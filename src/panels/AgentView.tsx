@@ -1,0 +1,739 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from "react";
+import { Button } from "../../packages/ui/index.js";
+import { ExtensionViewHeader } from "../extensions/ExtensionViewHeader";
+import { AgentBrainGlyph, AgentGlyph } from "./AgentGlyph";
+import { AgentLoading } from "./AgentLoading";
+import { AgentMarkdown } from "./AgentMarkdown";
+import { addAgentDraftInput, emptyAgentDraft, type AgentDraft, type AgentDraftAttachment } from "./agent-draft";
+import { getAgentToolPresentation, type AgentToolCall } from "./agent-tool-presentation";
+import "./agent.css";
+
+interface Artifact {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+}
+
+interface Message {
+  id: string;
+  runId: string;
+  role: "user" | "assistant";
+  text: string;
+  attachments?: Artifact[];
+}
+
+interface ThinkingStep {
+  id: number;
+  startedAt: number;
+  finishedAt?: number;
+  detail?: string;
+  order: number;
+}
+
+interface Run {
+  id: string;
+  status: "running" | "completed" | "failed" | "stopped" | "interrupted";
+  phase?: "thinking" | "tool" | "answer";
+  draftText?: string;
+  error?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  thinking?: ThinkingStep[];
+  tools?: AgentToolCall[];
+  artifacts?: Artifact[];
+}
+
+interface Snapshot {
+  messages: Message[];
+  runs: Run[];
+  memory?: Memory[];
+  hasEarlier?: boolean;
+}
+
+interface Memory {
+  scope: string;
+  key: string;
+  value: string;
+  source: string;
+  updatedAt: number;
+}
+
+type DraftUpdate = Dispatch<SetStateAction<AgentDraft>>;
+const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
+const MAX_ATTACHMENTS = 6;
+const MAX_PREVIEW_BYTES = 65_536;
+
+function displayError(error: unknown) {
+  return typeof error === "string" ? error : error instanceof Error ? error.message : "操作失败，请重试。";
+}
+
+function acceptLatest(previous: Snapshot | undefined, latest: Snapshot): Snapshot {
+  if (!previous || !latest.runs.length) return latest;
+  const match = previous.runs.findIndex((run) => run.id === latest.runs[0].id);
+  if (match <= 0) return latest;
+  const earlier = previous.runs.slice(0, match);
+  const ids = new Set(earlier.map((run) => run.id));
+  return {
+    ...latest,
+    hasEarlier: previous.hasEarlier,
+    runs: [...earlier, ...latest.runs],
+    messages: [...previous.messages.filter((message) => ids.has(message.runId)), ...latest.messages],
+  };
+}
+
+function toBase64(buffer: ArrayBuffer) {
+  const bytes = new Uint8Array(buffer);
+  let text = "";
+  for (let offset = 0; offset < bytes.length; offset += 8192) text += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+  return btoa(text);
+}
+
+function isTextArtifact(mime: string) {
+  return mime.startsWith("text/") || mime === "application/json" || mime.endsWith("+json");
+}
+
+function AgentArtifact({ artifact }: { artifact: Artifact }) {
+  const [preview, setPreview] = useState<string>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const image = /^image\/(png|jpeg|gif|webp)$/.test(artifact.mimeType);
+  const text = isTextArtifact(artifact.mimeType);
+  async function view() {
+    if (preview !== undefined) {
+      setPreview(undefined);
+      return;
+    }
+    setLoading(true);
+    setError("");
+    try {
+      const { base64 } = await invoke<{ base64: string }>("agent_artifact_read", {
+        id: artifact.id, offset: 0, length: MAX_PREVIEW_BYTES,
+      });
+      const bytes = Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
+      setPreview(image ? `data:${artifact.mimeType};base64,${base64}` : new TextDecoder().decode(bytes));
+    } catch (failure) {
+      setError(displayError(failure));
+    } finally {
+      setLoading(false);
+    }
+  }
+  async function save() {
+    setError("");
+    try {
+      await invoke("agent_artifact_save", { id: artifact.id });
+    } catch (failure) {
+      setError(displayError(failure));
+    }
+  }
+  return <>
+    <div className="agent-artifact">
+      <span className="agent-artifact-name">{artifact.name}</span>
+      <div className="agent-artifact-actions">
+        {(text || (image && artifact.size <= MAX_PREVIEW_BYTES)) && (
+          <Button variant="text" disabled={loading} onClick={() => void view()}>{preview === undefined ? "预览" : "收起"}</Button>
+        )}
+        <Button variant="capsule" onClick={() => void save()}>保存</Button>
+      </div>
+    </div>
+    {error && <div className="agent-error" role="alert">{error}</div>}
+    {preview !== undefined && (image
+      ? <img className="agent-artifact-image" src={preview} alt={artifact.name} />
+      : <pre className="agent-artifact-preview">{preview}{artifact.size > MAX_PREVIEW_BYTES ? "\n…" : ""}</pre>)}
+  </>;
+}
+
+const endedStatuses = { running: "", completed: "", failed: "运行失败", stopped: "已停止", interrupted: "上次运行已中断" };
+
+function AgentDisclosureChevron() {
+  return <svg className="agent-disclosure-chevron" aria-hidden="true" width="12" height="12"
+    viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+    <path d="m4.5 2.75 3.25 3.25-3.25 3.25" />
+  </svg>;
+}
+
+function AgentTimelineStep({ label, icon, title, onToggle, children }: {
+  label: string;
+  icon?: ReactNode;
+  title?: string;
+  onToggle?(open: boolean): void;
+  children?: ReactNode;
+}) {
+  const row = <>{icon}<span>{label}</span></>;
+  return <li className="agent-timeline-step">
+    {children ? <details className="agent-disclosure" onToggle={(event) => onToggle?.(event.currentTarget.open)}>
+      <summary className="agent-timeline-row">{row}<AgentDisclosureChevron /></summary>
+      <div className="agent-step-previews">{children}</div>
+    </details> : <div className="agent-timeline-row" title={title}>{row}</div>}
+  </li>;
+}
+
+function AgentThoughtStep({ step, draft, active, onOpenLink }: {
+  step: ThinkingStep;
+  draft?: string;
+  active: boolean;
+  onOpenLink(url: string): void;
+}) {
+  const summary = step.detail?.trim();
+  const stream = draft?.trim();
+  const text = summary || stream || (active ? "正在思考…" : "思考摘要未保存");
+  const breakIndex = text.search(/[\r\n]/);
+  const line = breakIndex === -1 ? text : text.slice(0, breakIndex);
+  const lineRef = useRef<HTMLSpanElement>(null);
+  const detailId = useId();
+  const [overflow, setOverflow] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  useLayoutEffect(() => {
+    const preview = lineRef.current;
+    if (!preview) return;
+    const measure = () => {
+      if (preview.clientWidth) setOverflow(preview.scrollWidth > preview.clientWidth);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(preview);
+    return () => observer.disconnect();
+  }, [line]);
+
+  const canExpand = breakIndex !== -1 || overflow;
+  const open = canExpand && expanded;
+  return <li className="agent-timeline-step">
+    <div className="agent-timeline-row agent-thought-row">
+      <AgentBrainGlyph />
+      <div className="agent-thought-copy">
+        <span ref={lineRef} className="agent-thought-line" aria-hidden={open || undefined}>
+          {line}{breakIndex !== -1 && "…"}
+        </span>
+        <div id={detailId} className="agent-thought-detail" hidden={!open} tabIndex={open && !summary ? 0 : undefined}>
+          {open && (summary
+            ? <p>{summary}</p>
+            : <AgentMarkdown text={text} incomplete onOpenLink={onOpenLink} />)}
+        </div>
+      </div>
+      {canExpand && <button className="agent-thought-toggle" type="button" aria-expanded={open}
+        aria-controls={detailId} aria-label={open ? "收起思考内容" : "展开思考内容"}
+        onClick={() => setExpanded(!open)}>
+        <AgentDisclosureChevron />
+      </button>}
+    </div>
+  </li>;
+}
+
+function AgentToolStep({ runId, tool, onOpenLink }: { runId: string; tool: AgentToolCall; onOpenLink(url: string): void }) {
+  const { Icon, label, Details, hasDetails } = getAgentToolPresentation(tool);
+  const [open, setOpen] = useState(false);
+  const [read, setRead] = useState<{ output: string } | { error: string }>();
+  const reading = useRef(false);
+  useEffect(() => {
+    if (!open || !tool.outputDeferred || read || reading.current) return;
+    reading.current = true;
+    void (async () => {
+      try {
+        setRead(await invoke<{ output: string }>("agent_tool_output", { runId, toolCallId: tool.id }));
+      } catch (error) {
+        setRead({ error: displayError(error) });
+      } finally {
+        reading.current = false;
+      }
+    })();
+  }, [open, read, runId, tool.id, tool.outputDeferred]);
+
+  const output = read && "output" in read ? read.output : undefined;
+  let details: ReactNode;
+  if (hasDetails) {
+    if (!tool.outputDeferred || output !== undefined) {
+      details = <Details tool={output !== undefined ? { ...tool, output } : tool} onOpenLink={onOpenLink} />;
+    } else if (read && "error" in read) {
+      details = <div className="agent-tool-load-error">
+        <span role="status">{read.error}</span>
+        <Button variant="text" onClick={() => setRead(undefined)}>重试</Button>
+      </div>;
+    } else {
+      details = <span role="status">正在读取搜索结果…</span>;
+    }
+  }
+  return <AgentTimelineStep label={label} icon={<Icon />} onToggle={setOpen}
+    title={!hasDetails && tool.status !== "running" ? "详情未保存" : undefined}>
+    {details}
+  </AgentTimelineStep>;
+}
+
+function describeDuration(seconds: number) {
+  const minutes = Math.floor(seconds / 60);
+  const remainder = seconds % 60;
+  if (minutes === 0) return `${remainder} 秒`;
+  return remainder === 0 ? `${minutes} 分钟` : `${minutes} 分 ${remainder} 秒`;
+}
+
+function elapsedSeconds(start: number, end: number) {
+  return Math.max(0, Math.floor((end - start) / 1000));
+}
+
+function AgentRunProgress({ run, onOpenLink }: { run: Run; onOpenLink(url: string): void }) {
+  const running = run.status === "running";
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
+
+  const end = running ? now : run.status === "interrupted" ? undefined : run.updatedAt;
+  const seconds = run.createdAt !== undefined && end !== undefined
+    ? elapsedSeconds(run.createdAt, end) : undefined;
+  const title = seconds === undefined ? "执行过程"
+    : <span>用时 <time dateTime={`PT${seconds}S`}>{describeDuration(seconds)}</time></span>;
+  const tools = run.tools ?? [];
+  const thinking = run.thinking ?? [];
+  const phase = run.phase ?? (tools.some(({ status }) => status === "running") ? "tool" : "thinking");
+  const activeThinking = running && phase === "thinking"
+    ? thinking.filter(({ finishedAt }) => finishedAt === undefined).at(-1) : undefined;
+  const steps = [
+    ...thinking.map((step) => ({
+      order: step.order,
+      element: <AgentThoughtStep key={`thinking-${step.id}`} step={step} active={step === activeThinking}
+        draft={step === activeThinking ? run.draftText : undefined} onOpenLink={onOpenLink} />,
+    })),
+    ...tools.map((tool) => ({
+      order: tool.order ?? Number.MAX_SAFE_INTEGER,
+      element: <AgentToolStep key={`tool-${tool.id}`} runId={run.id} tool={tool} onOpenLink={onOpenLink} />,
+    })),
+  ].sort((a, b) => a.order - b.order);
+
+  if (steps.length === 0 && (!running || phase === "answer")) return null;
+  return <details className="agent-disclosure agent-run-progress">
+    <summary className="agent-run-summary">{title}<AgentDisclosureChevron /></summary>
+    <ol className="agent-timeline" role="list" aria-label="执行过程">
+      {steps.map(({ element }) => element)}
+      {running && phase === "thinking" && !activeThinking &&
+        <AgentTimelineStep label="正在思考…" icon={<AgentBrainGlyph />} />}
+      {running && steps.length === 0 && phase === "tool" && <AgentTimelineStep label="调用工具" />}
+    </ol>
+  </details>;
+}
+
+function AgentRunOutcome({ run }: { run: Run }) {
+  const status = run.status === "running" ? "" : run.error || endedStatuses[run.status];
+  return <>
+    {Boolean(run.artifacts?.length) && <div className="agent-artifacts">
+      {run.artifacts?.map((artifact) => <AgentArtifact key={artifact.id} artifact={artifact} />)}
+    </div>}
+    {status && <div className={`agent-run-outcome ${run.status === "failed" ? "agent-error" : ""}`} role="status">{status}</div>}
+  </>;
+}
+
+function AgentConversationMessage({ message, incomplete, onOpenLink }: {
+  message: Message;
+  incomplete: boolean;
+  onOpenLink(url: string): void;
+}) {
+  const assistant = message.role === "assistant";
+  return <article className="agent-message" data-role={message.role} aria-label={assistant ? "Agent" : "你"}>
+    {assistant && <AgentGlyph size={18} />}
+    <div>
+      {message.text && (assistant
+        ? <AgentMarkdown text={message.text} incomplete={incomplete} onOpenLink={onOpenLink} />
+        : <p className="agent-user-text">{message.text}</p>)}
+      {Boolean(message.attachments?.length) && <div className="agent-attachments">
+        {message.attachments?.map((attachment) => <span key={attachment.id}><b>{attachment.name}</b></span>)}
+      </div>}
+    </div>
+  </article>;
+}
+
+const memoryGroups = [
+  { kind: "global", label: "全局" },
+  { kind: "topic", label: "主题" },
+  { kind: "project", label: "项目" },
+] as const;
+
+function AgentMemory({ entries, active, onRefresh }: {
+  entries: Memory[] | undefined;
+  active: boolean;
+  onRefresh(): Promise<void>;
+}) {
+  const [fallback, setFallback] = useState<{ entries?: Memory[]; error?: string }>();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    if (entries !== undefined) return;
+    let mounted = true;
+    void invoke<Memory[]>("agent_memory_list").then((result) => {
+      if (mounted) setFallback({ entries: result });
+    }).catch((failure) => {
+      if (mounted) setFallback({ error: displayError(failure) });
+    });
+    return () => { mounted = false; };
+  }, [entries]);
+
+  async function forget(entry: Memory) {
+    if (pending || active) return;
+    setPending(true);
+    setError("");
+    try {
+      await invoke("agent_memory_delete", { scope: entry.scope, key: entry.key });
+      if (entries === undefined) {
+        setFallback({ entries: await invoke<Memory[]>("agent_memory_list") });
+      } else {
+        await onRefresh();
+      }
+    } catch (failure) {
+      setError(displayError(failure));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  const saved = entries ?? fallback?.entries;
+  const statusError = error || (entries === undefined && fallback?.error);
+  const groups: Record<(typeof memoryGroups)[number]["kind"], { entry: Memory; scopeLabel?: string }[]> = {
+    global: [], topic: [], project: [],
+  };
+  for (const entry of saved ?? []) {
+    const scope = entry.scope.trim();
+    if (scope.toLowerCase() === "global") {
+      groups.global.push({ entry });
+      continue;
+    }
+    const prefix = /^(topic|project):(.+)$/i.exec(scope);
+    const kind = prefix?.[1].toLowerCase() === "project" ? "project" : "topic";
+    groups[kind].push({ entry, scopeLabel: prefix?.[2].trim() || scope });
+  }
+
+  return <section className="agent-memory" aria-labelledby="agent-memory-title">
+    <div className="agent-memory-inner">
+      <h2 id="agent-memory-title">长期记忆</h2>
+      <p>Agent 会从对话中保存长期偏好和约定。你可以在对话中请它更新或忘记。</p>
+      {statusError && <div className="agent-error" role="alert">{statusError}</div>}
+      {saved === undefined && !statusError && <p role="status">正在读取记忆…</p>}
+      {saved?.length === 0 && <p role="status">还没有保存的记忆。</p>}
+      {memoryGroups.map(({ kind, label }) => groups[kind].length > 0 &&
+        <section className="agent-memory-group" key={kind} aria-labelledby={`agent-memory-${kind}`}>
+          <h3 id={`agent-memory-${kind}`}>{label}</h3>
+          {groups[kind].map(({ entry, scopeLabel }) => {
+            const updatedAt = new Date(entry.updatedAt);
+            const source = entry.source === "agent" ? "Agent 保存" : entry.source === "user" ? "手动保存" : "";
+            return <article className="agent-memory-entry" key={JSON.stringify([entry.scope, entry.key])}>
+              <h4>{entry.key}</h4>
+              <p>{entry.value}</p>
+              <div>
+                <div className="agent-memory-meta">
+                  {scopeLabel && <span>{scopeLabel}</span>}
+                  {source && <span>{source}</span>}
+                  <time dateTime={updatedAt.toISOString()}>{updatedAt.toLocaleString()}</time>
+                </div>
+                <Button variant="text" disabled={pending || active} aria-label={`忘记${scopeLabel ? ` ${scopeLabel} 的` : ""} ${entry.key}`}
+                  onClick={() => void forget(entry)}>忘记</Button>
+              </div>
+            </article>;
+          })}
+        </section>)}
+    </div>
+  </section>;
+}
+
+export function AgentView({ draft, onDraftChange, onBack }: { draft: AgentDraft; onDraftChange: DraftUpdate; onBack(): void }) {
+  const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [error, setError] = useState("");
+  const [pending, setPending] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const [memory, setMemory] = useState(false);
+  const [showLatest, setShowLatest] = useState(false);
+  const history = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const composing = useRef(false);
+  const pinned = useRef(true);
+  const earlierAnchor = useRef<{ height: number; top: number } | undefined>(undefined);
+  const sending = useRef(false);
+  const active = snapshot?.runs.find((run) => run.status === "running");
+  const canSend = Boolean(snapshot && !pending && !active && !picking && (draft.text.trim() || draft.attachments.length));
+  const openLink = useCallback((url: string) => {
+    void invoke("agent_open_link", { url }).catch((failure) => setError(displayError(failure)));
+  }, []);
+
+  async function refresh() {
+    const latest = await invoke<Snapshot>("agent_snapshot");
+    setSnapshot((previous) => acceptLatest(previous, latest));
+  }
+
+  async function loadEarlier() {
+    const beforeRunId = snapshot?.runs[0]?.id;
+    if (!beforeRunId || loadingEarlier) return;
+    setLoadingEarlier(true);
+    setError("");
+    try {
+      const earlier = await invoke<Snapshot>("agent_snapshot", { beforeRunId });
+      if (history.current) earlierAnchor.current = { height: history.current.scrollHeight, top: history.current.scrollTop };
+      setSnapshot((current) => !current || current.runs[0]?.id !== beforeRunId ? current : {
+        ...current,
+        hasEarlier: earlier.hasEarlier,
+        runs: [...earlier.runs, ...current.runs],
+        messages: [...earlier.messages, ...current.messages],
+      });
+    } catch (failure) {
+      setError(displayError(failure));
+    } finally {
+      setLoadingEarlier(false);
+    }
+  }
+
+  useEffect(() => {
+    let mounted = true;
+    let streamed = false;
+    const subscription = listen<Snapshot>("agent-event", ({ payload }) => {
+      if (!mounted) return;
+      streamed = true;
+      setSnapshot((previous) => acceptLatest(previous, payload));
+    });
+    const runtimeErrors = listen<string>("agent-runtime-error", ({ payload }) => {
+      if (!mounted) return;
+      setError(payload);
+      setSnapshot((previous) => previous && ({ ...previous,
+        runs: previous.runs.map((run) => run.status === "running" ? { ...run, status: "interrupted" } : run),
+      }));
+    });
+    void subscription.then(() => invoke<Snapshot>("agent_snapshot")).then((result) => {
+      if (mounted && !streamed) setSnapshot(result);
+    }).catch((failure) => { if (mounted) setError(displayError(failure)); });
+    return () => {
+      mounted = false;
+      void subscription.then((unlisten) => unlisten(), () => {});
+      void runtimeErrors.then((unlisten) => unlisten(), () => {});
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!memory) composer.current?.focus();
+  }, [memory]);
+  const fitComposer = useCallback(() => {
+    const input = composer.current;
+    if (!input) return;
+    input.style.height = "auto";
+    input.style.height = `${input.scrollHeight}px`;
+    const area = history.current;
+    if (area && pinned.current) area.scrollTop = area.scrollHeight;
+  }, []);
+  useLayoutEffect(fitComposer, [draft.text, draft.attachments.length, memory, fitComposer]);
+  useEffect(() => {
+    window.addEventListener("resize", fitComposer);
+    return () => window.removeEventListener("resize", fitComposer);
+  }, [fitComposer]);
+
+  function followLatest() {
+    pinned.current = true;
+    setShowLatest(false);
+    const area = history.current;
+    if (area) area.scrollTop = area.scrollHeight;
+  }
+
+  useLayoutEffect(() => {
+    const area = history.current;
+    const anchor = earlierAnchor.current;
+    earlierAnchor.current = undefined;
+    if (!area) return;
+    if (anchor) area.scrollTop = anchor.top + area.scrollHeight - anchor.height;
+    else if (pinned.current) area.scrollTop = area.scrollHeight;
+  }, [snapshot, memory]);
+
+  function addFiles(files: File[]) {
+    if (!files.length || pending || picking) return;
+    const localFiles = [...draft.attachments.flatMap((attachment) => attachment.file ? [attachment.file] : []), ...files];
+    if (localFiles.reduce((sum, file) => sum + file.size, 0) > MAX_ATTACHMENT_BYTES
+      || draft.attachments.length + files.length > MAX_ATTACHMENTS) {
+      setError("每次最多添加 6 个附件，合计不超过 16 MB。");
+      return;
+    }
+    setError("");
+    onDraftChange((current) => addAgentDraftInput(current, "", files.map((file) => ({
+      id: crypto.randomUUID(), name: file.name, type: file.type, file,
+    }))));
+  }
+
+  async function pickFiles() {
+    const limit = MAX_ATTACHMENTS - draft.attachments.length;
+    if (pending || picking || limit < 1) return;
+    setPicking(true);
+    setError("");
+    try {
+      const attachments = await invoke<AgentDraftAttachment[]>("agent_pick_files", { limit });
+      onDraftChange((current) => addAgentDraftInput(current, "", attachments));
+    } catch (failure) {
+      setError(displayError(failure));
+    } finally {
+      setPicking(false);
+      composer.current?.focus();
+    }
+  }
+
+  async function send(event?: FormEvent) {
+    event?.preventDefault();
+    if (!canSend || sending.current) return;
+    sending.current = true;
+    setPending(true);
+    setError("");
+    try {
+      const attachments = [];
+      for (const { contextId, file, name, id, type } of draft.attachments) {
+        if (file) {
+          if (file.size > MAX_ATTACHMENT_BYTES) throw new Error("附件超过 16 MB，请缩小后重试。");
+          attachments.push({ name, mime: type || "application/octet-stream", base64: toBase64(await file.arrayBuffer()) });
+        } else if (contextId) {
+          attachments.push({ contextId, id });
+        }
+      }
+      await invoke("agent_send", { request: { requestId: draft.requestId, text: draft.text, attachments } });
+      onDraftChange((current) => current === draft ? emptyAgentDraft() : current);
+      followLatest();
+      await refresh();
+    } catch (failure) {
+      setError(displayError(failure));
+    } finally {
+      sending.current = false;
+      setPending(false);
+      composer.current?.focus();
+    }
+  }
+
+  async function stop() {
+    if (stopping || !active) return;
+    setStopping(true);
+    setError("");
+    try {
+      await invoke("agent_stop", { runId: active.id });
+      await refresh();
+    } catch (failure) {
+      setError(displayError(failure));
+    } finally {
+      setStopping(false);
+    }
+  }
+
+  const runs = new Map(snapshot?.runs.map((run) => [run.id, run]));
+  const turns = new Map<string, { prompts: Message[]; replies: Message[] }>();
+  for (const message of snapshot?.messages ?? []) {
+    let turn = turns.get(message.runId);
+    if (!turn) {
+      turn = { prompts: [], replies: [] };
+      turns.set(message.runId, turn);
+    }
+    (message.role === "user" ? turn.prompts : turn.replies).push(message);
+  }
+  return <main className="launcher agent-view" onKeyDown={(event) => {
+    if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+    event.preventDefault();
+    if (memory) setMemory(false);
+    else onBack();
+  }}>
+    <ExtensionViewHeader title="Agent" onBack={onBack}>
+      <div className="agent-header-actions">
+        <Button variant="capsule" aria-pressed={memory} onClick={() => setMemory(!memory)}>记忆</Button>
+        <Button variant="text" onClick={() => void invoke("show_settings", { page: "ai" }).catch((failure) => setError(displayError(failure)))}>AI 设置</Button>
+      </div>
+    </ExtensionViewHeader>
+    {memory ? <AgentMemory entries={snapshot?.memory} active={pending || Boolean(active)} onRefresh={refresh} /> : <>
+      <div className="agent-conversation">
+        <div className="agent-history" ref={history} role="region" aria-label="对话记录" tabIndex={0} onScroll={(event) => {
+          const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+          pinned.current = scrollHeight - scrollTop - clientHeight < 52;
+          setShowLatest(!pinned.current);
+        }}>
+          <div className="agent-history-inner">
+            {snapshot?.hasEarlier && <Button variant="text" className="agent-earlier" disabled={loadingEarlier}
+              onClick={() => void loadEarlier()}>{loadingEarlier ? "正在读取…" : "查看更早的消息"}</Button>}
+            {turns.size === 0 && (!snapshot && !error ? <AgentLoading label="正在读取对话…" /> : <div className="agent-empty">
+              <AgentGlyph size={26} />
+              <h2>{snapshot ? "有什么想问的？" : "Agent 暂不可用"}</h2>
+              {snapshot && <p>输入问题，也可以拖入文件或粘贴图片。</p>}
+              {!snapshot && error && <Button variant="text" onClick={() => {
+                setError("");
+                void refresh().catch((failure) => setError(displayError(failure)));
+              }}>重试</Button>}
+            </div>)}
+            {[...turns].map(([runId, { prompts, replies }]) => {
+              const run = runs.get(runId);
+              return <div className="agent-turn" key={runId}>
+                {prompts.map((message) => <AgentConversationMessage key={message.id} message={message}
+                  incomplete={false} onOpenLink={openLink} />)}
+                <div className="agent-reply">
+                  {run && <AgentRunProgress run={run} onOpenLink={openLink} />}
+                  {replies.map((message) => <AgentConversationMessage key={message.id} message={message}
+                    incomplete={Boolean(run && run.status !== "completed" && run.phase !== "answer")} onOpenLink={openLink} />)}
+                  {run && <AgentRunOutcome run={run} />}
+                </div>
+              </div>;
+            })}
+          </div>
+        </div>
+        {showLatest && turns.size > 0 && <Button variant="glass" size="large" iconOnly className="agent-latest"
+          aria-label="回到底部" title="回到底部" onClick={followLatest}>
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"
+            stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M8 3.25v9.5m-4-4 4 4 4-4" />
+          </svg>
+        </Button>}
+      </div>
+      <form className="agent-composer" onSubmit={(event) => void send(event)}
+        onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }}
+        onDrop={(event) => {
+          if (!event.dataTransfer.files.length) return;
+          event.preventDefault();
+          addFiles(Array.from(event.dataTransfer.files));
+        }}>
+        {error && <p className="agent-composer-notice agent-error" role="alert">{error}</p>}
+        <div className="agent-composer-box">
+          <div className="agent-attachments">
+            {draft.attachments.map((attachment) => <span key={attachment.id}>
+              <b title={attachment.name}>{attachment.name}</b>
+              <Button variant="text" size="small" iconOnly disabled={pending} aria-label={`移除 ${attachment.name}`}
+                onClick={() => onDraftChange((current) => ({ ...current, requestId: crypto.randomUUID(),
+                  attachments: current.attachments.filter((item) => item.id !== attachment.id) }))}>×</Button>
+            </span>)}
+          </div>
+          <textarea aria-label="消息" ref={composer} rows={1} value={draft.text} disabled={pending} placeholder="输入消息…"
+            onChange={(event) => {
+              const text = event.target.value;
+              onDraftChange((current) => ({ ...current, text, requestId: crypto.randomUUID() }));
+            }}
+            onPaste={(event) => { if (event.clipboardData.files.length) addFiles(Array.from(event.clipboardData.files)); }}
+            onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; }}
+            onBlur={() => { composing.current = false; }}
+            onKeyDown={(event) => {
+              if (event.key !== "Enter" || event.shiftKey || event.altKey || event.defaultPrevented
+                || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+              event.preventDefault();
+              if (!event.repeat) void send();
+            }} />
+          <div className="agent-composer-footer">
+            <Button variant="text" iconOnly aria-label="添加附件" title="添加附件"
+              disabled={pending || picking || draft.attachments.length >= MAX_ATTACHMENTS} onClick={() => void pickFiles()}>
+              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+                <path d="M15.54 8.2 9 14.75a2.6 2.6 0 0 1-3.68-3.67l6.6-6.6a1.6 1.6 0 1 1 2.27 2.25L8 12.93" />
+              </svg>
+            </Button>
+            {active
+              ? <Button variant="filled" iconOnly disabled={stopping}
+                aria-label={stopping ? "正在停止" : "停止"} title="停止" onClick={() => void stop()}>
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+                  <rect x="4" y="4" width="8" height="8" rx="1.5" />
+                </svg>
+              </Button>
+              : <Button variant="filled" iconOnly type="submit" disabled={!canSend} aria-label="发送"
+                title="回车发送 · Shift+回车换行" aria-keyshortcuts="Enter">
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor"
+                  strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M8 12.5v-9m-3.5 3.5L8 3.5 11.5 7" />
+                </svg>
+              </Button>}
+          </div>
+        </div>
+      </form>
+    </>}
+  </main>;
+}

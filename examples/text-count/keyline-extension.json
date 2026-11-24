@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 2,
+  "id": "example.text-count",
+  "title": "文字统计",
+  "keywords": ["统计", "stats"],
+  "capabilities": ["records"],
+  "matcher": "matcher.js",
+  "tool": { "type": "custom", "entry": "index.html" }
+}

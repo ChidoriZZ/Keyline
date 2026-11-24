@@ -1,0 +1,352 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { executeRaycastCommand, menuCommandId, raycastMenuCommand, type PackageCommand, type PackageViewCommand,
+  type RaycastMenuCommand } from "../extensions/commands";
+import { ExtensionIcon } from "../extensions/ExtensionIcon";
+import { ContextViewNavigation } from "../extensions/ExtensionViewHeader";
+import { contextRegisteredActions, loadRegisteredExtensions, matchCommands, type RegisteredExtension } from "../extensions/registry";
+import { ExtensionView } from "../extensions/raycast/ExtensionView";
+import { closeExtensionSession } from "../extensions/raycast/session";
+import type { ExtensionCommand, OpenView, ViewAction } from "../extensions/raycast/types";
+import type { JsonValue } from "../../packages/sdk/index.js";
+import { ShortcutKeys } from "../shared/ShortcutKeys";
+import { AgentGlyph } from "./AgentGlyph";
+import { readContextSelection, type ContextHandoffTarget, type ContextSnapshot } from "./context-handoff";
+import { contextPreferenceScopes, createCommandUse, keepCommandOrder, rankCommands, useCommandPreferences,
+  type CommandUse } from "../shared/command-preferences";
+import "./context.css";
+
+const agentChoice = "context-agent";
+
+function errorMessage(error: unknown) {
+  return typeof error === "string" ? error : "操作失败，请重试。";
+}
+
+export function ContextPanel() {
+  const [snapshot, setSnapshot] = useState<ContextSnapshot | null>(null);
+  const [commands, setCommands] = useState<ExtensionCommand[]>([]);
+  const [registeredActions, setRegisteredActions] = useState<PackageCommand[]>([]);
+  const [registeredView, setRegisteredView] = useState<PackageViewCommand | null>(null);
+  const [view, setView] = useState<OpenView | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ id: string; text: string }>();
+  const [error, setError] = useState("");
+  const [handoffError, setHandoffError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [activeId, setActiveId] = useState<string>();
+  const [lockedOrder, setLockedOrder] = useState<string[]>();
+  const panel = useRef<HTMLElement>(null);
+  const generation = useRef(0);
+  const pending = useRef(false);
+  const { history, refresh: refreshPreferences, record: recordUse, beginDetail, stopDetail,
+    detailReady, currentDetail, recordDetail } = useCommandPreferences();
+  const showingDetail = view !== null || registeredView !== null;
+
+  useEffect(() => {
+    let mounted = true;
+    let matching: AbortController | undefined;
+    let registrations: Promise<RegisteredExtension[]> | undefined;
+    const listeners: UnlistenFn[] = [];
+    const keep = (unlisten: UnlistenFn) => mounted ? listeners.push(unlisten) : unlisten();
+    const invalidateRegistrations = () => { registrations = undefined; };
+    const clear = () => {
+      matching?.abort();
+      stopDetail();
+      ++generation.current;
+      pending.current = false;
+      setBusy(false);
+      setSnapshot(null);
+      setCommands([]);
+      setRegisteredActions([]);
+      setView(null);
+      setFeedback(undefined);
+      setError("");
+      setHandoffError("");
+      setActiveId(undefined);
+      setLockedOrder(undefined);
+      setRegisteredView(null);
+    };
+    async function readContext() {
+      clear();
+      setLoading(true);
+      const request = generation.current;
+      const controller = new AbortController();
+      matching = controller;
+      const isCurrent = () => mounted && generation.current === request;
+      try {
+        const next = await invoke<ContextSnapshot | null>("context_snapshot");
+        if (!isCurrent() || !next) return;
+        setSnapshot(next);
+        registrations ??= loadRegisteredExtensions();
+        await Promise.allSettled([
+          refreshPreferences(),
+          invoke<ExtensionCommand[]>("context_actions").then(
+            (commands) => { if (isCurrent()) setCommands(commands); },
+            (failure: unknown) => { if (isCurrent()) setError(errorMessage(failure)); },
+          ),
+          Promise.all([registrations, readContextSelection(next)]).then(([extensions, context]) => {
+            if (!isCurrent()) return;
+            return matchCommands(extensions, { kind: "context", input: context }, (matches) => {
+              if (isCurrent()) setRegisteredActions(contextRegisteredActions(extensions, context, matches));
+            }, controller.signal);
+          }),
+        ]);
+      } catch (failure) {
+        if (isCurrent()) setError(errorMessage(failure));
+      } finally {
+        if (isCurrent()) {
+          setLoading(false);
+          const menu = panel.current;
+          if (menu && !menu.contains(document.activeElement)) menu.focus();
+        }
+      }
+    }
+    void Promise.all([
+      listen("context-opened", () => { void readContext(); }).then(keep),
+      listen("context-closed", clear).then(keep),
+      listen("keyline-extensions-changed", invalidateRegistrations).then(keep),
+      listen("ai-config-changed", invalidateRegistrations).then(keep),
+    ]).then(() => { if (mounted) return readContext(); }).catch((failure: unknown) => {
+      if (mounted) {
+        setLoading(false);
+        setError(errorMessage(failure));
+      }
+    });
+    return () => {
+      mounted = false;
+      matching?.abort();
+      listeners.forEach((unlisten) => unlisten());
+    };
+  }, [refreshPreferences, stopDetail]);
+
+  useEffect(() => {
+    if (!showingDetail) panel.current?.focus();
+  }, [showingDetail]);
+
+  useLayoutEffect(() => {
+    if (!snapshot) return;
+    const resize = (height: number | null) => {
+      void invoke("set_context_panel_height", { height }).catch(() => {});
+    };
+    if (showingDetail) {
+      resize(null);
+      return;
+    }
+    const menu = panel.current;
+    if (!menu) return;
+
+    let previousHeight = 0;
+    const fit = () => {
+      // Layout height excludes the panel's opening scale animation.
+      const height = menu.offsetHeight;
+      if (height > 0 && height !== previousHeight) {
+        previousHeight = height;
+        resize(height);
+      }
+    };
+    const observer = new ResizeObserver(fit);
+    observer.observe(menu);
+    fit();
+    return () => observer.disconnect();
+  }, [snapshot, showingDetail]);
+
+  useEffect(() => {
+    if (!feedback) return;
+    const timer = window.setTimeout(() => setFeedback(undefined), 1600);
+    return () => window.clearTimeout(timer);
+  }, [feedback]);
+
+  const candidates = useMemo(() => [...registeredActions, ...commands.map((command) => raycastMenuCommand(command, "context"))],
+    [registeredActions, commands]);
+  const scopes = useMemo(() => snapshot ? contextPreferenceScopes(snapshot, candidates, registeredActions, !loading) : [],
+    [snapshot, candidates, registeredActions, loading]);
+  const actions = useMemo(() => lockedOrder ? keepCommandOrder(candidates, lockedOrder) : rankCommands(candidates, scopes, history),
+    [candidates, lockedOrder, scopes, history]);
+  const canAskAgent = Boolean(snapshot && (snapshot.selectedText?.trim() || snapshot.selectedImage || snapshot.selectedFiles?.length));
+  const choices = canAskAgent ? [...actions.map(menuCommandId), agentChoice] : actions.map(menuCommandId);
+  const count = choices.length;
+  const active = Math.max(0, choices.indexOf(activeId ?? ""));
+
+  useLayoutEffect(() => {
+    if (!lockedOrder) return;
+    const visible = actions.map(menuCommandId);
+    if (visible.length !== lockedOrder.length || visible.some((id, index) => id !== lockedOrder[index])) {
+      setLockedOrder(visible);
+    }
+  }, [actions, lockedOrder]);
+
+  function lockOrder() {
+    if (!lockedOrder && count > 0) setLockedOrder(actions.map(menuCommandId));
+  }
+
+  async function action(work: (isCurrent: () => boolean) => Promise<void>) {
+    if (pending.current || !snapshot) return;
+    pending.current = true;
+    const request = generation.current;
+    const isCurrent = () => generation.current === request;
+    setBusy(true);
+    setError("");
+    setFeedback(undefined);
+    try {
+      await work(isCurrent);
+    } catch (failure) {
+      if (isCurrent()) setError(errorMessage(failure));
+    } finally {
+      if (isCurrent()) {
+        pending.current = false;
+        setBusy(false);
+      }
+    }
+  }
+
+  function run(command: ExtensionCommand, viewAction?: ViewAction, entry?: RaycastMenuCommand, selection?: CommandUse) {
+    const existingUse = currentDetail();
+    void action(async (isCurrent) => {
+      const result = await executeRaycastCommand(command, { surface: "context", action: viewAction, openView: view });
+      if (viewAction && !result.view?.result.confirmation) recordUse(existingUse);
+      else if (!result.view) recordUse(selection);
+      if (!isCurrent()) {
+        if (result.view) await closeExtensionSession(result.view.session);
+        return;
+      }
+      if (result.view) {
+        setView(result.view);
+        if (entry) {
+          beginDetail(selection);
+          detailReady();
+        }
+      } else if (result.message && entry) {
+        setFeedback({ id: menuCommandId(entry), text: result.message });
+      }
+    });
+  }
+
+  function activate(index: number, deliberate: boolean) {
+    if (pending.current) return;
+    const selected = actions[index];
+    if (canAskAgent && index === actions.length && snapshot) {
+      void action(() => invoke("open_context_in_launcher", {
+        contextId: snapshot.contextId, target: { kind: "agent" } satisfies ContextHandoffTarget,
+      }));
+      return;
+    }
+    if (!selected) return;
+    lockOrder();
+    const selection = createCommandUse(selected, scopes, actions.length, deliberate);
+    if ("run" in selected) {
+      void action(async (isCurrent) => {
+        const text = await selected.run();
+        recordUse(selection);
+        if (isCurrent() && text) setFeedback({ id: menuCommandId(selected), text });
+      });
+    } else if ("open" in selected) {
+      beginDetail(selection);
+      setRegisteredView(selected);
+    } else {
+      run(selected.command, undefined, selected, selection);
+    }
+  }
+
+  function dismiss() {
+    void invoke("dismiss_context").catch((failure: unknown) => { setError(errorMessage(failure)); });
+  }
+
+  function openLauncher(capture?: () => JsonValue | undefined | Promise<JsonValue | undefined>) {
+    if (!snapshot) return;
+    const selection = currentDetail();
+    void action(async (isCurrent) => {
+      setHandoffError("");
+      try {
+        let target: ContextHandoffTarget;
+        if (registeredView) target = { kind: "registered", command: registeredView.open, state: await capture?.() };
+        else if (view) target = { kind: "raycast", view };
+        else return;
+        if (isCurrent()) {
+          await invoke("open_context_in_launcher", { contextId: snapshot.contextId, target });
+          recordUse(selection);
+        }
+      } catch (failure) {
+        if (isCurrent()) setHandoffError(errorMessage(failure));
+      }
+    });
+  }
+
+  function keyDown(event: KeyboardEvent<HTMLElement>) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (!event.repeat) dismiss();
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      if (!count || pending.current) return;
+      event.preventDefault();
+      lockOrder();
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const next = (active + step + count) % count;
+      setActiveId(choices[next]);
+      document.getElementById(`context-action-${next}`)?.focus();
+    } else if (event.key === "Enter" && event.target === panel.current) {
+      event.preventDefault();
+      if (!event.repeat) activate(active, activeId !== undefined);
+    }
+  }
+
+  const navigation = { openLauncher, disabled: busy || !snapshot, error: handoffError };
+
+  if (registeredView) {
+    return <ContextViewNavigation value={navigation}>
+      {registeredView.render({ surface: "context", onReady: detailReady,
+        onUse: recordDetail, onBack: () => {
+        if (!pending.current) {
+          stopDetail();
+          setRegisteredView(null);
+        }
+      } })}
+    </ContextViewNavigation>;
+  }
+  if (view) {
+    return <ContextViewNavigation value={navigation}>
+      <ExtensionView view={view} busy={busy} error={error}
+        onBack={() => {
+          stopDetail();
+          void action(async (isCurrent) => {
+            await closeExtensionSession(view.session);
+            if (isCurrent()) setView(null);
+          });
+        }}
+        onAction={(request) => run(view.command, request)}
+        onCancelConfirmation={() => setView((current) => current && ({
+          ...current, result: { ...current.result, confirmation: undefined },
+        }))} />
+    </ContextViewNavigation>;
+  }
+
+  return (
+    <main ref={panel} tabIndex={-1} className="launcher context-panel" aria-label="随境操作" onKeyDown={keyDown}>
+      <header className="context-panel-heading">随境操作</header>
+      <div className="context-actions" aria-busy={loading || busy}>
+        {actions.map((action, index) => (
+            <button id={`context-action-${index}`} key={menuCommandId(action)} data-active={active === index} disabled={busy}
+              onPointerMove={(event) => { if (event.pointerType === "mouse" && !event.buttons) lockOrder(); }}
+              onFocus={() => { lockOrder(); setActiveId(menuCommandId(action)); }}
+              onClick={(event) => activate(index, event.detail > 0 || activeId !== undefined)}>
+              <span className="context-action-icon" aria-hidden="true">
+                <ExtensionIcon dataUrl={action.iconDataUrl} />
+              </span>
+              <span className="context-action-title" title={action.detail}>{action.name}</span>
+              <small aria-live="polite">{feedback?.id === menuCommandId(action) ? feedback.text : action.location}</small>
+            </button>
+        ))}
+        {canAskAgent && <button id={`context-action-${actions.length}`} data-active={active === actions.length} disabled={busy}
+          onFocus={() => { lockOrder(); setActiveId(agentChoice); }}
+          onClick={() => activate(actions.length, true)}>
+          <span className="context-action-icon"><AgentGlyph size={18} /></span>
+          <span className="context-action-title">Agent</span>
+          <small>Keyline</small>
+        </button>}
+        {!count && <p className="context-empty" role="status">{loading ? "正在读取当前位置…" : "当前位置没有可用操作。"}</p>}
+      </div>
+      {error && <p className="context-message error-text" role="alert">{error}</p>}
+      {count > 0 && <div className="context-enter-hint">{actions[active]?.enterLabel ?? "打开草稿"} <ShortcutKeys keys={["↵"]} /></div>}
+    </main>
+  );
+}

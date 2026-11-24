@@ -1,0 +1,28 @@
+:root {
+  --keyline-card-fill: rgb(33 38 50 / 4%);
+  --keyline-card-raised-fill: rgb(33 38 50 / 8%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-keyline-appearance]) {
+    --keyline-card-fill: rgb(255 255 255 / 6%);
+    --keyline-card-raised-fill: rgb(255 255 255 / 12%);
+  }
+}
+
+:root[data-keyline-appearance="dark"] {
+  --keyline-card-fill: rgb(255 255 255 / 6%);
+  --keyline-card-raised-fill: rgb(255 255 255 / 12%);
+}
+
+.keyline-card {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  padding: var(--keyline-card-padding, 14px);
+  border-radius: var(--keyline-card-radius, 14px);
+  background-color: var(--keyline-card-fill);
+}
+
+.keyline-card:where([data-card-layer="raised"], .keyline-card .keyline-card:not([data-card-layer="base"])) {
+  background-color: var(--keyline-card-raised-fill);
+}

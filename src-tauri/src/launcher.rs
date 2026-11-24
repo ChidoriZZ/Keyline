@@ -1,0 +1,1208 @@
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, RunEvent, State, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_global_shortcut::ShortcutState;
+
+use crate::command_preferences::{self, CommandPreferenceStore};
+use crate::context::{self, ContextFile, ContextImage, ContextSnapshot};
+use crate::platform::{self, AppEntry, FocusAnchor};
+use crate::{agent, ai, extensions, node_service::NodeService, raycast, shortcut};
+
+mod geometry;
+
+#[cfg(target_os = "macos")]
+const PANEL_OPEN_DURATION: Duration = Duration::from_millis(170);
+const PANEL_CLOSE_DURATION: Duration = Duration::from_millis(110);
+const CONTEXT_WIDTH: f64 = 354.0;
+const CONTEXT_MENU_HEIGHT: u32 = 52;
+const CONTEXT_DETAIL_HEIGHT: u32 = 272;
+const CONTEXT_HANDOFF_LIMIT: usize = 2 * 1024 * 1024;
+
+#[cfg(not(target_os = "macos"))]
+static EXTENSION_MANAGER_OPENING: Mutex<()> = Mutex::new(());
+
+#[derive(Default)]
+struct Catalog(Mutex<Option<Result<Vec<AppEntry>, String>>>);
+
+#[derive(Default)]
+struct PreviousFocus(Mutex<Option<FocusAnchor>>);
+
+#[derive(Default)]
+struct LauncherSuspended(Mutex<bool>);
+
+#[derive(Default)]
+struct ContextPanel(Mutex<Option<OpenContext>>);
+
+struct OpenContext {
+    id: String,
+    snapshot: ContextSnapshot,
+    previous_focus: Option<FocusAnchor>,
+    inherits_launcher_focus: bool,
+    point: PhysicalPosition<i32>,
+    opened_at: Instant,
+    handing_off: bool,
+}
+
+#[derive(Default)]
+struct LauncherContext(Mutex<Option<ActiveHandoff>>);
+
+struct ActiveHandoff {
+    id: String,
+    snapshot: ContextSnapshot,
+    target: Option<HandoffTarget>,
+    raycast_session: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum HandoffTarget {
+    Agent,
+    Registered {
+        command: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<Value>,
+    },
+    Raycast {
+        view: Value,
+    },
+}
+
+impl HandoffTarget {
+    fn byte_limit(&self) -> usize {
+        if matches!(self, Self::Raycast { .. }) {
+            raycast::CONTEXT_HANDOFF_LIMIT
+        } else {
+            CONTEXT_HANDOFF_LIMIT
+        }
+    }
+
+    fn live_view(&self) -> Result<Option<(&str, &str)>, String> {
+        let Self::Raycast { view } = self else {
+            return Ok(None);
+        };
+        let command = view
+            .get("command")
+            .and_then(|command| command.get("id"))
+            .and_then(Value::as_str)
+            .ok_or("扩展命令无效。")?;
+        let session = view
+            .get("session")
+            .and_then(Value::as_str)
+            .ok_or("扩展视图会话无效。")?;
+        if !view
+            .get("result")
+            .and_then(|result| result.get("view"))
+            .is_some_and(Value::is_object)
+        {
+            return Err("扩展没有可以移交的视图。".into());
+        }
+        Ok(Some((command, session)))
+    }
+}
+
+#[derive(Default)]
+struct ClosingPanels(Mutex<HashMap<String, Instant>>);
+
+#[derive(Serialize)]
+struct AppResult {
+    id: usize,
+    name: String,
+    alias: String,
+    location: String,
+    icon: Option<String>,
+}
+
+#[tauri::command]
+fn app_catalog(catalog: State<'_, Catalog>) -> Result<Option<Vec<AppResult>>, String> {
+    match catalog.0.lock().unwrap().as_ref() {
+        None => Ok(None),
+        Some(Err(error)) => Err(error.clone()),
+        Some(Ok(entries)) => Ok(Some(
+            entries
+                .iter()
+                .enumerate()
+                .map(|(id, entry)| AppResult {
+                    id,
+                    name: entry.name.clone(),
+                    alias: entry.alias.clone(),
+                    location: entry.location.clone(),
+                    icon: entry.icon.clone(),
+                })
+                .collect(),
+        )),
+    }
+}
+
+#[tauri::command]
+fn desktop_material(window: WebviewWindow) -> &'static str {
+    match window.label() {
+        "launcher" | "context" => platform::desktop_material(),
+        #[cfg(target_os = "macos")]
+        "settings" | extensions::MANAGER_WINDOW_LABEL => platform::desktop_material(),
+        _ => "native",
+    }
+}
+
+#[tauri::command]
+async fn system_colors(window: WebviewWindow) -> Option<platform::SystemColors> {
+    #[cfg(target_os = "macos")]
+    {
+        let (send, mut result) = tauri::async_runtime::channel(1);
+        let target = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let _ = send.try_send(platform::read_system_colors(&target));
+            })
+            .ok()?;
+        result.recv().await.flatten()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+#[tauri::command]
+fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
+    app.clipboard()
+        .write_text(text)
+        .map_err(|_| "无法写入剪贴板。".into())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VisibleContextSnapshot {
+    context_id: String,
+    #[serde(flatten)]
+    snapshot: ContextSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_image: Option<ContextImage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    selected_files: Vec<ContextFile>,
+}
+
+impl VisibleContextSnapshot {
+    fn new(context_id: String, mut snapshot: ContextSnapshot) -> Self {
+        let selected_image = snapshot.selected_image.take();
+        let selected_files = std::mem::take(&mut snapshot.selected_files);
+        Self {
+            context_id,
+            snapshot,
+            selected_image,
+            selected_files,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ContextHandoff {
+    target: HandoffTarget,
+    snapshot: VisibleContextSnapshot,
+}
+
+#[tauri::command]
+fn context_snapshot(window: WebviewWindow) -> Option<VisibleContextSnapshot> {
+    if window.label() != "context" {
+        return None;
+    }
+    let state = window.state::<ContextPanel>();
+    let panel = state.0.lock().unwrap();
+    let context = panel.as_ref().filter(|context| !context.handing_off)?;
+    Some(VisibleContextSnapshot::new(
+        context.id.clone(),
+        context.snapshot.clone(),
+    ))
+}
+
+#[tauri::command]
+fn take_context_handoff(window: WebviewWindow) -> Option<ContextHandoff> {
+    if window.label() != "launcher" {
+        return None;
+    }
+    let state = window.state::<LauncherContext>();
+    let mut pending = state.0.lock().unwrap();
+    let context = pending.as_mut()?;
+    Some(ContextHandoff {
+        target: context.target.take()?,
+        snapshot: VisibleContextSnapshot::new(context.id.clone(), context.snapshot.clone()),
+    })
+}
+
+#[tauri::command]
+async fn context_image(window: WebviewWindow, id: String) -> Result<tauri::ipc::Response, String> {
+    let image = if window.label() == "launcher" {
+        let state = window.state::<LauncherContext>();
+        let mut pending = state.0.lock().unwrap();
+        pending
+            .as_mut()
+            .filter(|context| context.target.is_none())
+            .and_then(|context| {
+                context
+                    .snapshot
+                    .selected_image
+                    .as_ref()
+                    .filter(|image| image.id == id)?;
+                context.snapshot.selected_image.take()
+            })
+    } else {
+        active_context(&window).and_then(|snapshot| snapshot.selected_image)
+    }
+    .filter(|image| image.id == id)
+    .ok_or("随境图片已不可用。")?;
+    Ok(tauri::ipc::Response::new(image.bytes.to_vec()))
+}
+
+pub(crate) fn active_context(window: &WebviewWindow) -> Option<ContextSnapshot> {
+    if window.label() != "context" {
+        return None;
+    }
+    let state = window.state::<ContextPanel>();
+    let snapshot = state
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|context| !context.handing_off)
+        .map(|context| context.snapshot.clone());
+    snapshot
+}
+
+pub(crate) fn transferred_context(
+    window: &WebviewWindow,
+    session: &str,
+) -> Option<ContextSnapshot> {
+    if window.label() != "launcher" {
+        return None;
+    }
+    let state = window.state::<LauncherContext>();
+    let pending = state.0.lock().unwrap();
+    pending
+        .as_ref()
+        .filter(|context| context.raycast_session.as_deref() == Some(session))
+        .map(|context| context.snapshot.clone())
+}
+
+#[tauri::command]
+async fn open_context_in_launcher(
+    window: WebviewWindow,
+    context_id: String,
+    target: HandoffTarget,
+) -> Result<(), String> {
+    if window.label() != "context" {
+        return Err("随境面板当前未打开。".into());
+    }
+    let data = serde_json::to_vec(&target).map_err(|error| error.to_string())?;
+    if data.len() > target.byte_limit() {
+        return Err("扩展视图内容超出可移交的大小。".into());
+    }
+    let (send, mut result) = tauri::async_runtime::channel(1);
+    let context = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let _ = send.try_send(handoff_context(&context, context_id, target));
+        })
+        .map_err(|error| error.to_string())?;
+    result.recv().await.ok_or("无法打开主面板。")?
+}
+
+fn handoff_context(
+    window: &WebviewWindow,
+    context_id: String,
+    target: HandoffTarget,
+) -> Result<(), String> {
+    let app = window.app_handle();
+    let launcher = app.get_webview_window("launcher").ok_or("找不到主面板。")?;
+    let live_view = target.live_view()?;
+    let visible = launcher.is_visible().map_err(|error| error.to_string())?;
+    if app
+        .state::<ClosingPanels>()
+        .0
+        .lock()
+        .unwrap()
+        .contains_key("context")
+    {
+        return Err("随境面板当前未打开。".into());
+    }
+    let state = app.state::<ContextPanel>();
+    let (source_focus, inherits_launcher_focus) = {
+        let mut active = state.0.lock().unwrap();
+        let context = active
+            .as_mut()
+            .filter(|context| context.id == context_id && !context.handing_off)
+            .ok_or("随境内容已更新，请重新打开。")?;
+        if matches!(target, HandoffTarget::Agent)
+            && context.snapshot.selected_image.is_none()
+            && context.snapshot.selected_files.is_empty()
+            && context
+                .snapshot
+                .selected_text
+                .as_deref()
+                .is_none_or(|text| text.trim().is_empty())
+        {
+            return Err("当前没有可交给 Agent 的选中内容。".into());
+        }
+        // Showing the launcher can deliver a native focus-loss event synchronously.
+        context.handing_off = true;
+        (
+            context.previous_focus.take(),
+            context.inherits_launcher_focus,
+        )
+    };
+    let previous_focus = app.state::<PreviousFocus>();
+    // Install the focus anchor before showing the launcher, including clearing a stale anchor
+    // if the context originated in a different Keyline window.
+    let old_focus = (!inherits_launcher_focus)
+        .then(|| std::mem::replace(&mut *previous_focus.0.lock().unwrap(), source_focus));
+    if !visible {
+        if let Err(error) = geometry::restore(&launcher) {
+            eprintln!("Could not restore launcher geometry: {error}");
+        }
+    }
+    let result = open_panel(&launcher, false)
+        .map_err(|error| error.to_string())
+        .and_then(|()| {
+            if let Some((command, session)) = live_view {
+                raycast::transfer_context_view(app, command, session)
+            } else {
+                raycast::open_window_views(app, "launcher");
+                Ok(())
+            }
+        });
+    if let Err(error) = result {
+        let source_focus = old_focus
+            .and_then(|old| std::mem::replace(&mut *previous_focus.0.lock().unwrap(), old));
+        if let Some(context) = state
+            .0
+            .lock()
+            .unwrap()
+            .as_mut()
+            .filter(|context| context.id == context_id)
+        {
+            context.handing_off = false;
+            context.previous_focus = source_focus;
+        }
+        if !visible {
+            let _ = launcher.hide();
+        }
+        let _ = window.set_focus();
+        return Err(error);
+    }
+    let snapshot = state
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|context| context.id == context_id)
+        .ok_or("随境面板当前未打开。")?
+        .snapshot
+        .clone();
+    if matches!(target, HandoffTarget::Agent) {
+        app.state::<agent::AgentState>()
+            .remember_context(&context_id, &snapshot);
+    }
+    *app.state::<LauncherSuspended>().0.lock().unwrap() = false;
+    *app.state::<LauncherContext>().0.lock().unwrap() = Some(ActiveHandoff {
+        id: context_id,
+        snapshot,
+        raycast_session: live_view.map(|(_, session)| session.to_owned()),
+        target: Some(target),
+    });
+    if let Err(error) = close_panel(window, false) {
+        eprintln!("Could not close context after handoff: {error}");
+    }
+    launcher
+        .emit_to("launcher", "context-handoff-ready", ())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn dismiss_context(window: WebviewWindow) -> Result<(), String> {
+    if window.label() != "context" {
+        return Err("随境面板当前未打开。".into());
+    }
+    if window
+        .state::<ContextPanel>()
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|context| context.handing_off)
+    {
+        return Ok(());
+    }
+    close_panel(&window, true).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn set_context_panel_height(window: WebviewWindow, height: Option<u32>) -> Result<(), String> {
+    if window.label() != "context" {
+        return Err("随境面板当前未打开。".into());
+    }
+    let panel = window.state::<ContextPanel>();
+    let Some(opened_at) = panel
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|context| context.opened_at)
+    else {
+        return Ok(());
+    };
+    let panel_window = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let window = panel_window;
+            let closing = window.state::<ClosingPanels>();
+            if closing.0.lock().unwrap().contains_key(window.label())
+                || !window.is_visible().unwrap_or(false)
+            {
+                return;
+            }
+            let panel = window.state::<ContextPanel>();
+            let point = panel
+                .0
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|context| context.opened_at == opened_at)
+                .map(|context| context.point);
+            if let Some(point) = point {
+                let height = height
+                    .map(|value| value.clamp(52, 240))
+                    .unwrap_or(CONTEXT_DETAIL_HEIGHT);
+                if let Err(error) = resize_context_panel(&window, point, height) {
+                    eprintln!("Could not resize context panel: {error}");
+                }
+            }
+        })
+        .map_err(|error| error.to_string())
+}
+
+fn panel_needs_open(window: &WebviewWindow) -> tauri::Result<bool> {
+    let closing = window.state::<ClosingPanels>();
+    let is_closing = closing.0.lock().unwrap().contains_key(window.label());
+    Ok(is_closing || !window.is_visible()? || !window.is_focused()?)
+}
+
+fn open_panel(window: &WebviewWindow, new_session: bool) -> tauri::Result<()> {
+    window
+        .state::<ClosingPanels>()
+        .0
+        .lock()
+        .unwrap()
+        .remove(window.label());
+
+    #[cfg(target_os = "macos")]
+    let animated = !platform::reduce_panel_motion();
+    #[cfg(target_os = "macos")]
+    if animated && !window.is_visible()? {
+        platform::set_panel_opacity(window, 0.18)?;
+    }
+
+    if new_session {
+        raycast::open_window_views(window.app_handle(), window.label());
+    }
+    let _ = window.emit_to(window.label(), "panel-motion", "opening");
+    let shown = window.show().and_then(|()| window.set_focus());
+    if new_session && shown.is_err() {
+        raycast::close_window_views(window.app_handle(), window.label());
+    }
+
+    #[cfg(target_os = "macos")]
+    if shown.is_ok() && animated {
+        if let Err(error) = platform::animate_panel_opacity(window, 1.0, PANEL_OPEN_DURATION) {
+            eprintln!("Could not animate panel opening: {error}");
+            platform::set_panel_opacity(window, 1.0)?;
+        }
+    } else {
+        platform::set_panel_opacity(window, 1.0)?;
+    }
+
+    shown
+}
+
+fn finish_panel_close(window: &WebviewWindow, started: Instant) -> tauri::Result<()> {
+    let closing = window.state::<ClosingPanels>();
+    let mut pending = closing.0.lock().unwrap();
+    if pending.get(window.label()) != Some(&started) {
+        return Ok(());
+    }
+    pending.remove(window.label());
+    drop(pending);
+
+    if window.label() == "context" {
+        window.state::<ContextPanel>().0.lock().unwrap().take();
+        window.hide()?;
+        window.emit("context-closed", ())
+    } else {
+        window.state::<PreviousFocus>().0.lock().unwrap().take();
+        window.hide()?;
+        window.emit("panel-closed", ())
+    }
+}
+
+pub(crate) fn close_panel(window: &WebviewWindow, restore: bool) -> tauri::Result<()> {
+    let closing = window.state::<ClosingPanels>();
+    let started = Instant::now();
+    {
+        let mut pending = closing.0.lock().unwrap();
+        if pending.contains_key(window.label()) {
+            return Ok(());
+        }
+        pending.insert(window.label().to_owned(), started);
+    }
+    if window.label() == "launcher" {
+        *window.state::<LauncherSuspended>().0.lock().unwrap() = false;
+        window.state::<LauncherContext>().0.lock().unwrap().take();
+        geometry::observe(window);
+    }
+    raycast::close_window_views(window.app_handle(), window.label());
+
+    let animated = window.is_visible().unwrap_or(false) && !platform::reduce_panel_motion();
+    if animated {
+        let _ = window.emit_to(window.label(), "panel-motion", "closing");
+        #[cfg(target_os = "macos")]
+        if let Err(error) = platform::animate_panel_opacity(window, 0.0, PANEL_CLOSE_DURATION) {
+            eprintln!("Could not animate panel closing: {error}");
+        }
+    }
+
+    if restore && window.is_focused().unwrap_or(false) {
+        let anchor = if window.label() == "context" {
+            window
+                .state::<ContextPanel>()
+                .0
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|context| context.previous_focus.take())
+        } else {
+            window.state::<PreviousFocus>().0.lock().unwrap().take()
+        };
+        if let Some(anchor) = anchor {
+            platform::restore_focus(anchor);
+        }
+    }
+
+    if !animated {
+        return finish_panel_close(window, started);
+    }
+
+    let window = window.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        thread::sleep(PANEL_CLOSE_DURATION);
+        let app = window.app_handle().clone();
+        if let Err(error) = app.run_on_main_thread(move || {
+            if let Err(error) = finish_panel_close(&window, started) {
+                eprintln!("Could not close panel: {error}");
+            }
+        }) {
+            eprintln!("Could not dispatch panel close: {error}");
+        }
+    });
+    Ok(())
+}
+
+fn suspend_launcher(window: &WebviewWindow) -> tauri::Result<()> {
+    if !window.is_visible()?
+        || window.is_focused()?
+        || platform::has_modal_dialog(window)
+        || window
+            .state::<ClosingPanels>()
+            .0
+            .lock()
+            .unwrap()
+            .contains_key(window.label())
+    {
+        return Ok(());
+    }
+    let suspended = window.state::<LauncherSuspended>();
+    {
+        let mut state = suspended.0.lock().unwrap();
+        if *state {
+            return Ok(());
+        }
+        *state = true;
+    }
+    geometry::observe(window);
+    if let Err(error) = window.hide() {
+        *suspended.0.lock().unwrap() = false;
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) fn show_context(
+    app: &AppHandle,
+    snapshot: ContextSnapshot,
+    point: PhysicalPosition<i32>,
+) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        if let Err(error) = show_context_window(&handle, snapshot, point) {
+            eprintln!("Could not show context panel: {error}");
+        }
+    }) {
+        eprintln!("Could not dispatch context gesture: {error}");
+    }
+}
+
+fn show_context_window(
+    app: &AppHandle,
+    snapshot: ContextSnapshot,
+    point: PhysicalPosition<i32>,
+) -> tauri::Result<()> {
+    let Some(window) = app.get_webview_window("context") else {
+        return Ok(());
+    };
+    if !panel_needs_open(&window)? {
+        return Ok(());
+    }
+    resize_context_panel(&window, point, CONTEXT_MENU_HEIGHT)?;
+    let previous_focus = platform::capture_focus();
+    let inherits_launcher_focus = previous_focus.is_none()
+        && app
+            .get_webview_window("launcher")
+            .is_some_and(|launcher| launcher.is_focused().unwrap_or(false));
+    *app.state::<ContextPanel>().0.lock().unwrap() = Some(OpenContext {
+        id: uuid::Uuid::new_v4().to_string(),
+        snapshot,
+        previous_focus,
+        inherits_launcher_focus,
+        point,
+        opened_at: Instant::now(),
+        handing_off: false,
+    });
+    if let Err(error) = open_panel(&window, true) {
+        app.state::<ContextPanel>().0.lock().unwrap().take();
+        return Err(error);
+    }
+    window.emit("context-opened", ())
+}
+
+fn context_size(height: u32) -> LogicalSize<f64> {
+    let gutter = platform::CONTEXT_SHADOW_INSET * 2.0;
+    LogicalSize::new(CONTEXT_WIDTH + gutter, f64::from(height) + gutter)
+}
+
+fn resize_context_panel(
+    window: &WebviewWindow,
+    point: PhysicalPosition<i32>,
+    height: u32,
+) -> tauri::Result<()> {
+    let monitor = window
+        .monitor_from_point(f64::from(point.x), f64::from(point.y))?
+        .or(window.primary_monitor()?);
+    let Some(monitor) = monitor else {
+        return Ok(());
+    };
+    let area = monitor.work_area();
+    let scale = monitor.scale_factor();
+    let logical_size = context_size(height);
+    let size = logical_size.to_physical::<i32>(scale);
+    let margin = (platform::CONTEXT_SHADOW_INSET * scale).round() as i32;
+    let min_x = area.position.x - margin;
+    let min_y = area.position.y - margin;
+    let max_x = (area.position.x + area.size.width as i32 + margin - size.width).max(min_x);
+    let max_y = (area.position.y + area.size.height as i32 + margin - size.height).max(min_y);
+    let position = if cfg!(target_os = "macos") {
+        point.to_logical::<f64>(1.0).to_physical::<i32>(scale)
+    } else {
+        point
+    };
+    let origin = PhysicalPosition::new(
+        (position.x - margin).clamp(min_x, max_x),
+        (position.y - margin).clamp(min_y, max_y),
+    );
+    platform::set_panel_frame(window, origin, logical_size, scale)
+}
+
+fn build_management_window(
+    app: &AppHandle,
+    label: &str,
+    title: &str,
+) -> tauri::Result<WebviewWindow> {
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::default())
+        .title(title)
+        .inner_size(850.0, 580.0)
+        .min_inner_size(540.0, 430.0)
+        .center()
+        .visible(false)
+        .focused(false);
+    #[cfg(target_os = "macos")]
+    {
+        let window = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(19.0, 28.0))
+            .transparent(true)
+            .build()?;
+        if let Err(error) = platform::configure_management_sidebar(&window) {
+            let _ = window.destroy();
+            return Err(error);
+        }
+        Ok(window)
+    }
+    #[cfg(not(target_os = "macos"))]
+    builder.build()
+}
+
+fn reveal_management_window(app: &AppHandle, window: &WebviewWindow) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window("context") {
+        if window.is_visible()? {
+            close_panel(&window, false)?;
+        }
+    }
+    if let Some(window) = app.get_webview_window("launcher") {
+        if window.is_visible()? {
+            close_panel(&window, false)?;
+        }
+    }
+    window.show()?;
+    if window.is_minimized()? {
+        window.unminimize()?;
+    }
+    window.set_focus()
+}
+
+fn show_settings_window(app: &AppHandle, page: Option<&str>) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window("settings") {
+        reveal_management_window(app, &window)?;
+        if let Some(page) = page {
+            app.emit_to("settings", "settings-page", page)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn show_settings(app: AppHandle, page: Option<String>) -> Result<(), String> {
+    show_settings_window(&app, page.as_deref()).map_err(|error| error.to_string())
+}
+
+fn show_extension_manager_window(app: &AppHandle) -> tauri::Result<()> {
+    let label = extensions::MANAGER_WINDOW_LABEL;
+    let window = match app.get_webview_window(label) {
+        Some(window) => window,
+        None => build_management_window(app, label, "扩展管理")?,
+    };
+    reveal_management_window(app, &window)
+}
+
+#[tauri::command]
+async fn show_extension_manager(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let (send, mut result) = tauri::async_runtime::channel(1);
+        let handle = app.clone();
+        app.run_on_main_thread(move || {
+            let _ = send.try_send(show_extension_manager_window(&handle));
+        })
+        .map_err(|error| error.to_string())?;
+        result
+            .recv()
+            .await
+            .ok_or("扩展管理窗口未能打开。")?
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // Creating WebView2 from a Windows UI callback can deadlock.
+        tauri::async_runtime::spawn_blocking(move || {
+            let _opening = EXTENSION_MANAGER_OPENING
+                .lock()
+                .map_err(|error| error.to_string())?;
+            show_extension_manager_window(&app).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
+#[tauri::command]
+fn dismiss_settings(window: WebviewWindow) -> Result<(), String> {
+    if !matches!(
+        window.label(),
+        "settings" | extensions::MANAGER_WINDOW_LABEL
+    ) {
+        return Err("管理窗口当前未打开。".into());
+    }
+    window.hide().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn dismiss_launcher(window: WebviewWindow) -> Result<(), String> {
+    close_panel(&window, true).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn launch_app(id: usize, window: WebviewWindow, catalog: State<'_, Catalog>) -> Result<(), String> {
+    let target = catalog
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .and_then(|entries| entries.get(id))
+        .map(|app| app.target.clone())
+        .ok_or("应用不在当前列表中。")?;
+    platform::open_app(&target)?;
+    close_panel(&window, false).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn resize_launcher(window: WebviewWindow, width: f64, height: f64) -> Result<(), String> {
+    if window.label() != "launcher" || !width.is_finite() || !height.is_finite() {
+        return Err("Keyline 窗口尺寸无效。".into());
+    }
+    let launcher = window.clone();
+    window
+        .run_on_main_thread(move || {
+            if let Err(error) = geometry::resize(&launcher, width, height) {
+                eprintln!("Could not resize launcher: {error}");
+            }
+        })
+        .map_err(|error| error.to_string())
+}
+
+fn show_launcher(app: &AppHandle) -> tauri::Result<()> {
+    let Some(window) = app.get_webview_window("launcher") else {
+        return Ok(());
+    };
+    if !panel_needs_open(&window)? {
+        return Ok(());
+    }
+
+    *app.state::<PreviousFocus>().0.lock().unwrap() = platform::capture_focus();
+    if !window.is_visible()? {
+        if let Err(error) = geometry::restore(&window) {
+            eprintln!("Could not restore launcher geometry: {error}");
+        }
+    }
+    let suspended = window.state::<LauncherSuspended>();
+    let resume = *suspended.0.lock().unwrap();
+    open_panel(&window, !resume)?;
+    if resume {
+        *suspended.0.lock().unwrap() = false;
+        Ok(())
+    } else {
+        app.state::<LauncherContext>().0.lock().unwrap().take();
+        window.emit("panel-opened", ())
+    }
+}
+
+pub(crate) fn request_show(app: &AppHandle) {
+    let handle = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || {
+        if let Err(error) = show_launcher(&handle) {
+            eprintln!("Could not show launcher: {error}");
+        }
+    }) {
+        eprintln!("Could not dispatch launcher action: {error}");
+    }
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .manage(Catalog::default())
+        .manage(PreviousFocus::default())
+        .manage(LauncherSuspended::default())
+        .manage(geometry::LauncherGeometry::default())
+        .manage(shortcut::LauncherShortcut::default())
+        .manage(ContextPanel::default())
+        .manage(CommandPreferenceStore::default())
+        .manage(LauncherContext::default())
+        .manage(ClosingPanels::default())
+        .manage(NodeService::default())
+        .manage(agent::AgentState::default())
+        .manage(extensions::ExtensionStore::default())
+        .manage(extensions::files::FileSaveState::default())
+        .manage(crate::system_clipboard::SystemClipboard::default())
+        .manage(raycast::RaycastWorkers::default())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if event.state() == ShortcutState::Pressed && shortcut::matches(app, shortcut) {
+                        request_show(app);
+                    }
+                })
+                .build(),
+        )
+        .register_asynchronous_uri_scheme_protocol(
+            extensions::custom_views::SCHEME,
+            |context, request, responder| {
+                let app = context.app_handle().clone();
+                let label = context.webview_label().to_owned();
+                tauri::async_runtime::spawn_blocking(move || {
+                    responder.respond(extensions::custom_views::serve(&app, &label, request));
+                });
+            },
+        )
+        .invoke_handler(tauri::generate_handler![
+            app_catalog,
+            desktop_material,
+            system_colors,
+            shortcut::shortcut_ready,
+            shortcut::launcher_shortcut_settings,
+            shortcut::set_launcher_shortcut,
+            dismiss_launcher,
+            resize_launcher,
+            launch_app,
+            copy_text,
+            context_snapshot,
+            command_preferences::command_preferences_snapshot,
+            command_preferences::record_command_preference,
+            context_image,
+            open_context_in_launcher,
+            take_context_handoff,
+            dismiss_context,
+            set_context_panel_height,
+            show_settings,
+            show_extension_manager,
+            dismiss_settings,
+            context::context_permission_status,
+            context::open_context_permissions,
+            context::set_context_enabled,
+            ai::ai_settings,
+            ai::ai_primary_language,
+            ai::save_ai_settings,
+            agent::agent_snapshot,
+            agent::agent_tool_output,
+            agent::agent_open_link,
+            agent::agent_pick_files,
+            agent::agent_send,
+            agent::agent_stop,
+            agent::agent_memory_list,
+            agent::agent_memory_update,
+            agent::agent_memory_delete,
+            agent::agent_artifact_read,
+            agent::agent_artifact_save,
+            extensions::extension_generate_text,
+            extensions::extension_ai_configuration_key,
+            extensions::extension_matcher_source,
+            extensions::extension_view_copy_text,
+            extensions::extension_view_copy_image,
+            extensions::files::extension_view_save_file,
+            extensions::local_files::extension_choose_folder,
+            extensions::local_files::extension_local_files,
+            extensions::hosts::extension_hosts,
+            extensions::records::extension_view_record_begin,
+            extensions::records::extension_view_record_write,
+            extensions::records::extension_view_record_commit,
+            extensions::records::extension_view_record_abort,
+            extensions::records::extension_view_record_list,
+            extensions::records::extension_view_record_read,
+            extensions::records::extension_view_record_delete,
+            crate::system_clipboard::extension_clipboard_capture_status,
+            crate::system_clipboard::extension_clipboard_set_capture,
+            extensions::import_extension,
+            extensions::installed_keyline_extensions,
+            raycast::import_raycast_extension,
+            raycast::raycast_commands,
+            raycast::run_raycast_command,
+            raycast::close_raycast_view,
+            extensions::extension_inventory,
+            extensions::extension_data,
+            extensions::set_extension_enabled,
+            extensions::uninstall_extension,
+            raycast::delete_extension_data,
+            raycast::context_actions,
+            raycast::run_context_action
+        ])
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            let window = app
+                .get_webview_window("launcher")
+                .ok_or("launcher window is missing")?;
+            platform::configure_window(&window)?;
+            geometry::initialize(app.handle());
+            let development_app = app.config().identifier == "dev.keyline.launcher.dev";
+            if development_app {
+                window.set_title("Keyline Dev")?;
+            }
+
+            let context_size = context_size(CONTEXT_MENU_HEIGHT);
+            let context_window = WebviewWindowBuilder::new(app, "context", WebviewUrl::default())
+                .title("随境面板")
+                .inner_size(context_size.width, context_size.height)
+                .visible(false)
+                .focused(false)
+                .decorations(false)
+                .resizable(false)
+                .always_on_top(true)
+                .visible_on_all_workspaces(true)
+                .skip_taskbar(true)
+                .shadow(!cfg!(target_os = "macos"))
+                .transparent(cfg!(target_os = "macos"))
+                .build()?;
+            platform::configure_window(&context_window)?;
+            build_management_window(app.handle(), "settings", "Keyline 设置")?;
+
+            let open = MenuItem::with_id(app, "open", "打开 Keyline", true, None::<&str>)?;
+            let settings = MenuItem::with_id(app, "settings", "Keyline 设置…", true, None::<&str>)?;
+            let extensions = MenuItem::with_id(
+                app,
+                extensions::MANAGER_WINDOW_LABEL,
+                "扩展管理…",
+                true,
+                None::<&str>,
+            )?;
+            let quit = MenuItem::with_id(app, "quit", "退出 Keyline", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open, &settings, &extensions, &quit])?;
+            let icon = app
+                .default_window_icon()
+                .ok_or("app icon is missing")?
+                .clone();
+            TrayIconBuilder::with_id(shortcut::TRAY_ID)
+                .icon(icon)
+                .icon_as_template(cfg!(target_os = "macos"))
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => request_show(app),
+                    "settings" => {
+                        let handle = app.clone();
+                        let _ = app.run_on_main_thread(move || {
+                            if let Err(error) = show_settings_window(&handle, None) {
+                                eprintln!("Could not show settings: {error}");
+                            }
+                        });
+                    }
+                    extensions::MANAGER_WINDOW_LABEL => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(error) = show_extension_manager(handle).await {
+                                eprintln!("Could not show extension manager: {error}");
+                            }
+                        });
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .build(app)?;
+
+            shortcut::setup(app.handle());
+            if let Err(error) = context::setup(app.handle()) {
+                eprintln!("Could not set up context gesture: {error}");
+            }
+
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let apps = platform::list_apps().map(|mut apps| {
+                    apps.sort_by_cached_key(|app| app.name.to_lowercase());
+                    apps
+                });
+                *handle.state::<Catalog>().0.lock().unwrap() = Some(apps);
+                if let Err(error) = handle.emit_to("launcher", "catalog-ready", ()) {
+                    eprintln!("Could not notify launcher about installed applications: {error}");
+                }
+            });
+            #[cfg(target_os = "macos")]
+            platform::observe_system_colors(app.handle());
+            Ok(())
+        })
+        .on_window_event(|window, event| match (window.label(), event) {
+            ("launcher", WindowEvent::CloseRequested { api, .. }) => {
+                api.prevent_close();
+                if let Some(window) = window.app_handle().get_webview_window("launcher") {
+                    let _ = close_panel(&window, true);
+                }
+            }
+            (
+                "settings" | extensions::MANAGER_WINDOW_LABEL,
+                WindowEvent::CloseRequested { api, .. },
+            ) => {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+            (label @ ("launcher" | "context"), WindowEvent::Focused(false))
+                if extensions::files::has_open_dialog(window.app_handle(), label) => {}
+            ("launcher", WindowEvent::Focused(false)) => {
+                if let Some(window) = window.app_handle().get_webview_window("launcher") {
+                    if let Err(error) = suspend_launcher(&window) {
+                        eprintln!("Could not hide launcher: {error}");
+                    }
+                }
+            }
+            (
+                "launcher",
+                WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. },
+            ) => {
+                if let Some(window) = window.app_handle().get_webview_window("launcher") {
+                    geometry::observe(&window);
+                }
+            }
+            ("context", WindowEvent::Focused(false)) => {
+                let active = window.app_handle().state::<ContextPanel>();
+                let handing_off = active
+                    .0
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|context| context.handing_off);
+                if !handing_off && matches!(window.is_focused(), Ok(false)) {
+                    if let Some(window) = window.app_handle().get_webview_window("context") {
+                        if window.is_visible().unwrap_or_default() {
+                            let _ = close_panel(&window, false);
+                        }
+                    }
+                }
+            }
+            (label @ ("launcher" | "context"), WindowEvent::Destroyed) => {
+                raycast::close_window_views(window.app_handle(), label);
+            }
+            _ => {}
+        })
+        .build(tauri::generate_context!())
+        .expect("failed to initialize Keyline")
+        .run(|app, event| match event {
+            RunEvent::Exit => {
+                #[cfg(target_os = "macos")]
+                platform::stop_observing_system_colors();
+                if let Some(window) = app.get_webview_window("launcher") {
+                    geometry::observe(&window);
+                }
+                geometry::flush(app);
+                crate::system_clipboard::shutdown(app);
+                raycast::shutdown(app);
+                app.state::<agent::AgentState>().shutdown();
+                app.state::<NodeService>().shutdown();
+            }
+            RunEvent::Ready => {
+                if let Err(error) = crate::system_clipboard::start(app) {
+                    eprintln!("Could not start system clipboard monitoring: {error}");
+                }
+                extensions::import_bundled_packages(app);
+                #[cfg(debug_assertions)]
+                extensions::import_development_packages(app);
+                if std::env::args_os().any(|arg| arg == "--show") {
+                    request_show(app);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => request_show(app),
+            _ => {}
+        });
+}

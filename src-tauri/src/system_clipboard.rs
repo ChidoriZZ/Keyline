@@ -1,0 +1,532 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{self, Cursor},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
+    thread,
+    time::Duration,
+};
+
+use crossbeam_channel::{bounded, Receiver, Sender};
+use image::{codecs::png::PngDecoder, DynamicImage, ImageDecoder, Limits, RgbaImage};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Manager, WebviewWindow};
+
+use crate::extensions::{self, custom_views, records, ExtensionStore, ToolCapability};
+
+#[path = "system_clipboard/legacy.rs"]
+mod legacy;
+
+#[cfg(target_os = "macos")]
+#[path = "system_clipboard/macos.rs"]
+mod native;
+#[cfg(target_os = "windows")]
+#[path = "system_clipboard/windows.rs"]
+mod native;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(350);
+const MAX_ENTRIES: usize = 100;
+const MAX_TEXT_BYTES: usize = 32 * 1024;
+const MAX_CAPTURE_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_IMAGE_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: u64 = 16_777_216;
+const MAX_IMAGE_BYTES: usize = 24 * 1024 * 1024;
+const MAX_CAPTURE_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_PREFERENCES_BYTES: u64 = 512 * 1024;
+
+enum ClipboardRead {
+    Retry,
+    Skip,
+    Text(String),
+    Image(ClipboardImage),
+}
+
+struct ImageMetadata {
+    width: u32,
+    height: u32,
+    bytes: usize,
+}
+struct ClipboardImage {
+    png: Vec<u8>,
+    metadata: ImageMetadata,
+    fingerprint: String,
+}
+
+impl ClipboardImage {
+    fn from_png(png: &[u8]) -> Option<Self> {
+        let pixels = decode_png(png)?;
+        Self::from_rgba(pixels.width(), pixels.height(), pixels.as_raw())
+    }
+
+    fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Self> {
+        if !valid_dimensions(width, height)
+            || rgba.len() as u64 != u64::from(width) * u64::from(height) * 4
+        {
+            return None;
+        }
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder.write_header().ok()?.write_image_data(rgba).ok()?;
+        (png.len() <= MAX_IMAGE_BYTES).then(|| Self {
+            metadata: ImageMetadata {
+                width,
+                height,
+                bytes: png.len(),
+            },
+            png,
+            fingerprint: image_fingerprint(width, height, rgba),
+        })
+    }
+}
+
+fn valid_dimensions(width: u32, height: u32) -> bool {
+    width > 0 && height > 0 && u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS
+}
+
+pub(crate) fn decode_png(data: &[u8]) -> Option<RgbaImage> {
+    if data.len() > MAX_IMAGE_SOURCE_BYTES {
+        return None;
+    }
+    let mut limits = Limits::default();
+    limits.max_alloc = Some((MAX_IMAGE_PIXELS * 8) + MAX_IMAGE_SOURCE_BYTES as u64);
+    let decoder = PngDecoder::with_limits(Cursor::new(data), limits).ok()?;
+    let (width, height) = decoder.dimensions();
+    if !valid_dimensions(width, height) {
+        return None;
+    }
+    Some(DynamicImage::from_decoder(decoder).ok()?.into_rgba8())
+}
+
+fn text_fingerprint(text: &str) -> String {
+    format!("text-{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn image_fingerprint(width: u32, height: u32, rgba: &[u8]) -> String {
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(width.to_le_bytes());
+    fingerprint.update(height.to_le_bytes());
+    fingerprint.update(rgba);
+    format!("image-{:x}", fingerprint.finalize())
+}
+
+struct Capture {
+    metadata: Value,
+    png: Option<Vec<u8>>,
+}
+
+impl Capture {
+    fn text(text: String) -> Option<Self> {
+        if text.len() > MAX_TEXT_BYTES || text.trim().is_empty() || text.contains('\0') {
+            return None;
+        }
+        let fingerprint = text_fingerprint(&text);
+        Some(Self {
+            metadata: json!({"kind":"clipboard.text","fingerprint":fingerprint,"text":text}),
+            png: None,
+        })
+    }
+
+    fn image(image: ClipboardImage) -> Self {
+        let ImageMetadata {
+            width,
+            height,
+            bytes,
+        } = image.metadata;
+        Self {
+            metadata: json!({
+                "kind":"clipboard.image",
+                "fingerprint":image.fingerprint,
+                "width":width,
+                "height":height,
+                "bytes":bytes,
+            }),
+            png: Some(image.png),
+        }
+    }
+}
+
+// Only clipboard captures participate in the monitor's retention policy. Other
+// records in the same extension remain owned by the extension.
+fn capture_sizes(metadata: &Value) -> Option<(usize, usize)> {
+    match metadata.get("kind")?.as_str()? {
+        "clipboard.text" => Some((metadata.get("text")?.as_str()?.len(), 0)),
+        "clipboard.image" => Some((0, usize::try_from(metadata.get("bytes")?.as_u64()?).ok()?)),
+        _ => None,
+    }
+}
+
+fn store_capture(app: &AppHandle, id: &str, capture: &Capture) -> Result<(), String> {
+    let previous = records::list_records(app, id)?;
+    let attachments = capture.png.as_deref().map(|png| [("png", png)]);
+    records::create_record(
+        app,
+        id,
+        capture.metadata.clone(),
+        attachments.as_ref().map_or(&[], |files| files.as_slice()),
+    )?;
+    let (mut text_bytes, mut image_bytes) = capture_sizes(&capture.metadata).unwrap_or_default();
+    let mut entries = 1;
+    let mut limit_reached = false;
+    let fingerprint = capture.metadata.get("fingerprint");
+    for record in previous {
+        let Some((text, image)) = capture_sizes(&record.metadata) else {
+            continue;
+        };
+        if record.metadata.get("fingerprint") != fingerprint {
+            text_bytes = text_bytes.saturating_add(text);
+            image_bytes = image_bytes.saturating_add(image);
+            entries += 1;
+            limit_reached |= entries > MAX_ENTRIES
+                || text_bytes > MAX_CAPTURE_TEXT_BYTES
+                || image_bytes > MAX_CAPTURE_IMAGE_BYTES;
+            if !limit_reached {
+                continue;
+            }
+        }
+        records::delete_record(app, id, &record.id)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Recorder {
+    enabled: bool,
+    sequence: Option<u64>,
+    generation: u64,
+    ignored_write: Option<(u64, String)>,
+}
+
+impl Recorder {
+    fn reset(&mut self, enabled: bool, sequence: Option<u64>) {
+        self.enabled = enabled;
+        self.sequence = sequence;
+        self.ignored_write = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn wants_capture(&mut self, sequence: u64) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match self.sequence {
+            Some(previous) => previous != sequence,
+            None => {
+                self.sequence = Some(sequence);
+                false
+            }
+        }
+    }
+
+    fn accepts(&self, generation: u64, sequence: u64) -> bool {
+        self.enabled && self.generation == generation && self.sequence != Some(sequence)
+    }
+
+    fn ignores(&mut self, sequence: u64, capture: &Capture) -> bool {
+        if self
+            .ignored_write
+            .as_ref()
+            .is_none_or(|(ignored, _)| *ignored != sequence)
+        {
+            return false;
+        }
+        self.ignored_write.take().is_some_and(|(_, fingerprint)| {
+            capture.metadata.get("fingerprint").and_then(Value::as_str)
+                == Some(fingerprint.as_str())
+        })
+    }
+}
+
+pub(crate) struct SystemClipboard {
+    recorders: Mutex<BTreeMap<String, Recorder>>,
+    notify: Sender<()>,
+    wake: Receiver<()>,
+    stopped: AtomicBool,
+}
+
+impl Default for SystemClipboard {
+    fn default() -> Self {
+        let (notify, wake) = bounded(1);
+        Self {
+            recorders: Mutex::default(),
+            notify,
+            wake,
+            stopped: AtomicBool::new(false),
+        }
+    }
+}
+
+fn load_preferences(app: &AppHandle) -> Result<BTreeMap<String, bool>, String> {
+    let path = extensions::data_path(app, "clipboard-capture.json")?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => extensions::read_json(&path, MAX_PREFERENCES_BYTES),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(error) => Err(extensions::friendly(error)),
+    }
+}
+
+fn authorized(app: &AppHandle, id: &str) -> Result<(), String> {
+    extensions::check_tool_capability(app, id, ToolCapability::ClipboardCapture)
+}
+
+pub(crate) fn start(app: &AppHandle) -> Result<(), String> {
+    let app = app.clone();
+    thread::Builder::new()
+        .name("system-clipboard".into())
+        .spawn(move || monitor(&app))
+        .map(|_| ())
+        .map_err(extensions::friendly)
+}
+
+pub(crate) fn shutdown(app: &AppHandle) {
+    let state = app.state::<SystemClipboard>();
+    state.stopped.store(true, Ordering::Release);
+    let _ = state.notify.try_send(());
+}
+
+// Installation changes and background record generation share the extension store lock.
+pub(crate) fn refresh_installations(app: &AppHandle) -> Result<(), String> {
+    let active_ids = extensions::clipboard_capture_ids(app)?;
+    let mut preferences = load_preferences(app)?;
+    if active_ids.iter().any(|id| id == legacy::EXTENSION_ID) {
+        if let Err(error) = legacy::migrate(app, &mut preferences) {
+            eprintln!("Could not migrate clipboard history: {error}");
+        }
+    }
+    let state = app.state::<SystemClipboard>();
+    let mut recorders = state.recorders.lock().map_err(extensions::friendly)?;
+    for (id, recorder) in &mut *recorders {
+        if recorder.enabled && !active_ids.contains(id) {
+            recorder.reset(false, None);
+        }
+    }
+    for id in active_ids {
+        let enabled = preferences.get(&id).copied().unwrap_or(true);
+        let recorder = recorders.entry(id).or_default();
+        if recorder.enabled != enabled {
+            recorder.reset(enabled, native::sequence());
+        }
+    }
+    let _ = state.notify.try_send(());
+    Ok(())
+}
+
+fn initialize(app: &AppHandle) -> Result<(), String> {
+    let access = app.state::<ExtensionStore>();
+    let _guard = access.0.lock().map_err(extensions::friendly)?;
+    refresh_installations(app)
+}
+
+type CaptureTargets = Vec<(String, u64)>;
+
+fn capture_targets(app: &AppHandle) -> Result<(bool, Option<(u64, CaptureTargets)>), String> {
+    let state = app.state::<SystemClipboard>();
+    let mut recorders = state.recorders.lock().map_err(extensions::friendly)?;
+    if !recorders.values().any(|recorder| recorder.enabled) {
+        return Ok((false, None));
+    }
+    let Some(sequence) = native::sequence() else {
+        return Ok((true, None));
+    };
+    let targets = recorders
+        .iter_mut()
+        .filter_map(|(id, recorder)| {
+            recorder
+                .wants_capture(sequence)
+                .then(|| (id.clone(), recorder.generation))
+        })
+        .collect::<Vec<_>>();
+    Ok((true, (!targets.is_empty()).then_some((sequence, targets))))
+}
+
+fn commit_capture(
+    app: &AppHandle,
+    sequence: u64,
+    targets: CaptureTargets,
+    read: ClipboardRead,
+) -> Result<(), String> {
+    let capture = match read {
+        ClipboardRead::Retry => return Ok(()),
+        ClipboardRead::Skip => None,
+        ClipboardRead::Text(text) => Capture::text(text),
+        ClipboardRead::Image(image) => Some(Capture::image(image)),
+    };
+    let access = app.state::<ExtensionStore>();
+    let _guard = access.0.lock().map_err(extensions::friendly)?;
+    let state = app.state::<SystemClipboard>();
+    if state.stopped.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let mut recorders = state.recorders.lock().map_err(extensions::friendly)?;
+    for (id, generation) in targets {
+        let Some(recorder) = recorders.get_mut(&id) else {
+            continue;
+        };
+        if !recorder.accepts(generation, sequence) {
+            continue;
+        }
+        if authorized(app, &id).is_err() {
+            recorder.reset(false, None);
+            continue;
+        }
+        recorder.sequence = Some(sequence);
+        if let Some(capture) = capture
+            .as_ref()
+            .filter(|capture| !recorder.ignores(sequence, capture))
+        {
+            if let Err(error) = store_capture(app, &id, capture) {
+                eprintln!("Could not store extension clipboard capture: {error}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn monitor(app: &AppHandle) {
+    if let Err(error) = initialize(app) {
+        eprintln!("Could not initialize clipboard capture: {error}");
+    }
+    let state = app.state::<SystemClipboard>();
+    while !state.stopped.load(Ordering::Acquire) {
+        let (active, capture) = capture_targets(app).unwrap_or((false, None));
+        if let Some((sequence, targets)) = capture {
+            // Release application locks before reading a potentially delayed OS provider.
+            if !state.stopped.load(Ordering::Acquire) {
+                let _ = commit_capture(app, sequence, targets, native::read(sequence));
+            }
+        }
+        if active {
+            let _ = state.wake.recv_timeout(POLL_INTERVAL);
+        } else {
+            let _ = state.wake.recv();
+        }
+    }
+}
+
+fn ignore_write(app: &AppHandle, id: &str, fingerprint: String) {
+    let state = app.state::<SystemClipboard>();
+    let (Some(sequence), Ok(mut recorders)) = (native::sequence(), state.recorders.lock()) else {
+        return;
+    };
+    if let Some(recorder) = recorders.get_mut(id) {
+        recorder.ignored_write = Some((sequence, fingerprint));
+    }
+}
+
+pub(crate) fn ignore_text_write(app: &AppHandle, id: &str, text: &str) {
+    ignore_write(app, id, text_fingerprint(text));
+}
+
+pub(crate) fn ignore_image_write(app: &AppHandle, id: &str, pixels: &RgbaImage) {
+    ignore_write(
+        app,
+        id,
+        image_fingerprint(pixels.width(), pixels.height(), pixels.as_raw()),
+    );
+}
+
+fn capture_window(window: &WebviewWindow) -> Result<(), String> {
+    if custom_views::allowed_window(window.label()) {
+        Ok(())
+    } else {
+        Err("此窗口无法使用剪贴板记录能力。".into())
+    }
+}
+
+#[tauri::command]
+pub async fn extension_clipboard_capture_status(
+    window: WebviewWindow,
+    extension_id: String,
+) -> Result<bool, String> {
+    capture_window(&window)?;
+    extensions::extension_job(window.app_handle().clone(), move |app| {
+        authorized(app, &extension_id)?;
+        Ok(load_preferences(app)?
+            .get(&extension_id)
+            .copied()
+            .unwrap_or(true))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn extension_clipboard_set_capture(
+    window: WebviewWindow,
+    extension_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    capture_window(&window)?;
+    extensions::extension_job(window.app_handle().clone(), move |app| {
+        authorized(app, &extension_id)?;
+        let mut preferences = load_preferences(app)?;
+        let state = app.state::<SystemClipboard>();
+        let mut recorders = state.recorders.lock().map_err(extensions::friendly)?;
+        if preferences.get(&extension_id).copied().unwrap_or(true) != enabled {
+            preferences.insert(extension_id.clone(), enabled);
+            let path = extensions::data_path(app, "clipboard-capture.json")?;
+            extensions::save_json(&path, &preferences, MAX_PREFERENCES_BYTES)?;
+        }
+        let recorder = recorders.entry(extension_id).or_default();
+        if recorder.enabled != enabled {
+            recorder.reset(enabled, native::sequence());
+        }
+        let _ = state.notify.try_send(());
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paused_generation_cannot_commit_and_resuming_skips_existing_clipboard() {
+        let mut recorder = Recorder::default();
+        recorder.reset(true, Some(5));
+        assert!(!recorder.wants_capture(5));
+        assert!(recorder.wants_capture(6));
+        let pending = recorder.generation;
+        recorder.reset(false, None);
+        assert!(!recorder.accepts(pending, 6));
+        recorder.reset(true, Some(6));
+        assert!(!recorder.wants_capture(6));
+        assert!(!recorder.accepts(pending, 7));
+        assert!(recorder.accepts(recorder.generation, 7));
+    }
+
+    #[test]
+    fn bounds_and_preserves_capture_contents() {
+        let capture = Capture::text("  details\n".into()).unwrap();
+        assert_eq!(capture.metadata["text"], "  details\n");
+        assert_eq!(capture_sizes(&capture.metadata), Some((10, 0)));
+        assert!(Capture::text(" \n".into()).is_none());
+        assert!(Capture::text("x".repeat(MAX_TEXT_BYTES + 1)).is_none());
+        assert!(Capture::text("invalid\0".into()).is_none());
+        let pixels = [25, 70, 110, 80, 10, 20, 30, 255];
+        let image = ClipboardImage::from_rgba(2, 1, &pixels).unwrap();
+        let capture = Capture::image(image);
+        let png = capture.png.unwrap();
+        assert_eq!(capture_sizes(&capture.metadata), Some((0, png.len())));
+        assert_eq!(decode_png(&png).unwrap().as_raw(), &pixels);
+    }
+
+    #[test]
+    fn ignores_only_the_requested_clipboard_write() {
+        let returned = Capture::text("returned".into()).unwrap();
+        let external = Capture::text("external".into()).unwrap();
+        let mut recorder = Recorder {
+            ignored_write: Some((6, text_fingerprint("returned"))),
+            ..Recorder::default()
+        };
+        assert!(!recorder.ignores(5, &external));
+        assert!(recorder.ignores(6, &returned));
+        assert!(!recorder.ignores(7, &returned));
+    }
+}

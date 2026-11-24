@@ -1,0 +1,75 @@
+:root[data-window="context"] .launcher {
+  border-radius: 20px;
+}
+
+.launcher.context-panel {
+  height: auto;
+  max-height: 240px;
+  gap: 6px;
+  padding: 8px;
+}
+.context-panel-heading {
+  padding: 3px 9px 1px;
+  color: var(--glass-secondary);
+  font-size: 12px;
+  line-height: 20px;
+}
+.context-actions {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 164px;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.context-actions button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 36px;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  padding: 6px 9px;
+  color: var(--glass-label);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.context-actions button[data-active="true"], .context-actions button:hover { background: var(--glass-selection); }
+.context-action-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+}
+.context-action-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.context-actions button small {
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--glass-secondary);
+}
+.context-empty {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  margin: 0;
+  padding: 0 9px;
+  color: var(--glass-secondary);
+  font-size: 12px;
+}
+.context-message { margin: 0; padding: 0 9px 3px; font-size: 12px; overflow-wrap: anywhere; }
+
+.context-enter-hint {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 5px;
+  padding-inline: 9px;
+  color: var(--glass-secondary);
+  font-size: 11px;
+}

@@ -1,0 +1,34 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/keyline-node", "binaries/keyline-hosts-writer"],
+    "macOS": {
+      "files": {
+        "Library/LaunchDaemons/keyline-hosts-writer.plist": "binaries/hosts-release/keyline-hosts-writer.plist"
+      }
+    }
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "launcher",
+        "title": "Keyline",
+        "width": 880,
+        "height": 620,
+        "minWidth": 680,
+        "minHeight": 480,
+        "decorations": false,
+        "backgroundColor": "#00000000",
+        "visible": false,
+        "focus": false,
+        "resizable": true,
+        "maximizable": false,
+        "minimizable": false,
+        "skipTaskbar": true,
+        "alwaysOnTop": true,
+        "visibleOnAllWorkspaces": true,
+        "transparent": true,
+        "shadow": false
+      }
+    ]
+  }
+}

@@ -1,0 +1,361 @@
+export const KEYLINE_CHANNEL = "keyline-extension-v1";
+
+const CONNECTION_TIMEOUT_MS = 8_000;
+const HANDSHAKE_RETRY_MS = 250;
+const REQUEST_TIMEOUT_MS = 12_000;
+const AI_TIMEOUT_MS = 120_000;
+const MAX_IMAGE_BYTES = 64 * 1024 * 1024;
+const MAX_EXPORT_BYTES = 96 * 1024 * 1024;
+const MAX_EXPORT_NAME_LENGTH = 256;
+const HOSTS_TIMEOUT_MS = 25_000;
+const RECORD_TRANSFER_TIMEOUT_MS = 120_000;
+const MAX_ATTACHMENT_BYTES = 96 * 1024 * 1024;
+const RECORD_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const RECORD_KEY_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const isAppearance = (value) => value === "light" || value === "dark";
+const isRecordId = (value) => typeof value === "string" && RECORD_ID_PATTERN.test(value);
+const isAttachmentKey = (value) => typeof value === "string" && RECORD_KEY_PATTERN.test(value);
+
+function isStoredRecord(value) {
+  return isRecord(value) && isRecordId(value.id) && Number.isSafeInteger(value.createdAt) && value.createdAt >= 0
+    && Object.hasOwn(value, "metadata");
+}
+
+function isSearchContext(value) {
+  return isRecord(value)
+    && typeof value.query === "string"
+    && (value.image === undefined
+      || (value.image instanceof File && value.image.size > 0 && value.image.type.startsWith("image/")));
+}
+
+function isLaunch(value) {
+  return isRecord(value)
+    && (value.layout === "comparison" || value.layout === "result")
+    && (value.input === undefined || typeof value.input === "string")
+    && (value.context === undefined || isRecord(value.context))
+    && (value.searchContext === undefined || isSearchContext(value.searchContext))
+    && (value.primaryLanguage === undefined || typeof value.primaryLanguage === "string")
+    && isAppearance(value.appearance);
+}
+
+function createClient() {
+  const frame = typeof window !== "undefined" && window.parent !== window ? window : undefined;
+  const params = new URLSearchParams(frame?.location.hash.slice(1));
+  const token = params.get("token");
+  const surface = params.get("surface");
+  const available = Boolean(frame && token && (surface === "body" || surface === "toolbar"));
+  const requests = new Map();
+  const listeners = new Set();
+  const recordListeners = new Set();
+  let connection;
+  let acceptLaunch;
+  let launch;
+  let nextRequestId = 0;
+  let captureHandler;
+
+  function post(type, fields) {
+    frame.parent.postMessage({ channel: KEYLINE_CHANNEL, token, type, ...fields }, "*");
+  }
+
+  function requireLaunch() {
+    if (!launch) throw new Error("Await keyline.ready() before using the Keyline SDK.");
+  }
+
+  function applyAppearance(appearance) {
+    frame.document.documentElement.dataset.keylineAppearance = appearance;
+  }
+
+  function watchToolbar() {
+    const body = frame.document.body;
+    if (!body) {
+      frame.document.addEventListener("DOMContentLoaded", watchToolbar, { once: true });
+      return;
+    }
+
+    // An intrinsic root keeps automatic body margins independent of the host viewport.
+    frame.document.documentElement.style.width = "max-content";
+    body.style.width = "max-content";
+    body.style.minWidth = "0";
+    body.style.maxWidth = "none";
+
+    let previousWidth;
+    let previousHeight;
+    const report = () => {
+      const style = frame.getComputedStyle(body);
+      const bounds = body.getBoundingClientRect();
+      const margin = (value) => Number.parseFloat(value) || 0;
+      const width = bounds.width ? Math.max(0, Math.ceil(bounds.width + margin(style.marginLeft) + margin(style.marginRight))) : 0;
+      const height = bounds.height ? Math.max(0, Math.ceil(bounds.height + margin(style.marginTop) + margin(style.marginBottom))) : 0;
+      if (width === previousWidth && height === previousHeight) return;
+      previousWidth = width;
+      previousHeight = height;
+      post("resize", { width, height });
+    };
+    if (typeof frame.ResizeObserver === "function") new frame.ResizeObserver(report).observe(body, { box: "border-box" });
+    if (typeof frame.MutationObserver === "function") {
+      new frame.MutationObserver(report).observe(body, { attributes: true, attributeFilter: ["class", "style", "hidden"] });
+    }
+    report();
+  }
+
+  function handleMessage(event) {
+    const message = event.data;
+    if (event.source !== frame.parent || !isRecord(message)
+      || message.channel !== KEYLINE_CHANNEL || message.token !== token) return;
+
+    if (message.type === "init" && acceptLaunch && isLaunch(message.launch)) {
+      acceptLaunch(message.launch);
+      return;
+    }
+    if (!launch) return;
+
+    switch (message.type) {
+      case "response": {
+        const request = requests.get(message.id);
+        if (!request || typeof message.ok !== "boolean") return;
+        requests.delete(message.id);
+        clearTimeout(request.timeout);
+        if (message.ok) request.resolve(message.value);
+        else request.reject(new Error(typeof message.error === "string" ? message.error : "Keyline rejected the request."));
+        break;
+      }
+      case "message":
+        if ("value" in message) for (const listener of listeners) listener(message.value);
+        break;
+      case "records-changed":
+        for (const listener of recordListeners) listener();
+        break;
+      case "appearance":
+        if (isAppearance(message.appearance)) applyAppearance(message.appearance);
+        break;
+      case "capture": {
+        if (surface !== "body" || !Number.isSafeInteger(message.id)) break;
+        const id = message.id;
+        Promise.resolve().then(() => captureHandler?.()).then(
+          (value) => post("capture-response", { id, ok: true, value }),
+        ).catch(() => post("capture-response", { id, ok: false }));
+        break;
+      }
+    }
+  }
+
+  function ready() {
+    if (!available) return Promise.reject(new Error("Open this extension view inside Keyline."));
+    if (connection) return connection;
+
+    connection = new Promise((resolve, reject) => {
+      const announce = () => post("ready");
+      const retry = setInterval(announce, HANDSHAKE_RETRY_MS);
+      const timeout = setTimeout(() => {
+        clearInterval(retry);
+        acceptLaunch = undefined;
+        connection = undefined;
+        reject(new Error("The extension view did not connect to Keyline."));
+      }, CONNECTION_TIMEOUT_MS);
+      acceptLaunch = (data) => {
+        clearInterval(retry);
+        clearTimeout(timeout);
+        acceptLaunch = undefined;
+        launch = Object.freeze({ ...data, surface });
+        applyAppearance(launch.appearance);
+        if (surface === "toolbar") watchToolbar();
+        if (captureHandler) post("capture-handler", { available: true });
+        resolve(launch);
+      };
+      announce();
+    });
+    return connection;
+  }
+
+  async function request(method, args, timeoutMs) {
+    await ready();
+    const id = ++nextRequestId;
+    return new Promise((resolve, reject) => {
+      const timeout = timeoutMs === undefined ? undefined : setTimeout(() => {
+        requests.delete(id);
+        reject(new Error(`Keyline did not respond to ${method}.`));
+      }, timeoutMs);
+      requests.set(id, { resolve, reject, timeout });
+      try {
+        post("request", { id, method, args });
+      } catch (error) {
+        requests.delete(id);
+        clearTimeout(timeout);
+        reject(error);
+      }
+    });
+  }
+
+  async function writeText(text, options) {
+    if (typeof text !== "string") throw new TypeError("clipboard.writeText requires a string.");
+    const preventCapture = options?.capture === false ? true : undefined;
+    await request("clipboard.writeText", { text, preventCapture }, REQUEST_TIMEOUT_MS);
+  }
+
+  async function writeImage(image, options) {
+    if (!(image instanceof Blob) || image.type !== "image/png" || !image.size || image.size > MAX_IMAGE_BYTES) {
+      throw new TypeError("clipboard.writeImage requires a nonempty PNG Blob up to 64 MiB.");
+    }
+    const preventCapture = options?.capture === false ? true : undefined;
+    await request("clipboard.writeImage", { image, preventCapture }, RECORD_TRANSFER_TIMEOUT_MS);
+  }
+
+  async function captureStatus() {
+    const enabled = await request("clipboard.captureStatus", undefined, REQUEST_TIMEOUT_MS);
+    if (typeof enabled !== "boolean") throw new Error("Keyline returned an invalid clipboard capture status.");
+    return enabled;
+  }
+
+  async function setCaptureEnabled(enabled) {
+    if (typeof enabled !== "boolean") throw new TypeError("clipboard.setCaptureEnabled requires a boolean.");
+    await request("clipboard.setCaptureEnabled", { enabled }, REQUEST_TIMEOUT_MS);
+  }
+
+  async function generateText(input) {
+    if (!isRecord(input) || typeof input.system !== "string" || typeof input.prompt !== "string"
+      || (input.configurationKey !== undefined && typeof input.configurationKey !== "string")) {
+      throw new TypeError("ai.generateText requires a system prompt and a text prompt.");
+    }
+    const { system, prompt, configurationKey } = input;
+    const text = await request("ai.generateText", { system, prompt, configurationKey }, AI_TIMEOUT_MS);
+    if (typeof text !== "string") throw new Error("Keyline returned an invalid AI result.");
+    return text;
+  }
+
+  async function getConfigurationKey() {
+    const value = await request("ai.getConfigurationKey", undefined, REQUEST_TIMEOUT_MS);
+    if (typeof value !== "string") throw new Error("Keyline returned an invalid AI configuration key.");
+    return value;
+  }
+
+  async function save(name, data) {
+    if (typeof name !== "string" || name.length > MAX_EXPORT_NAME_LENGTH || !(data instanceof Blob)) {
+      throw new TypeError("files.save requires a filename of up to 256 characters and a Blob.");
+    }
+    if (data.size > MAX_EXPORT_BYTES) throw new RangeError("The file exceeds the 96 MiB export limit.");
+    const saved = await request("files.save", { name, data });
+    if (typeof saved !== "boolean") throw new Error("Keyline returned an invalid files.save result.");
+    return saved;
+  }
+
+  async function createRecord(metadata, files) {
+    if (!Array.isArray(files)) throw new TypeError("records.create requires an array of attachments.");
+    const keys = new Set();
+    const attachments = Array.from(files, (file) => {
+      if (!isRecord(file) || !isAttachmentKey(file.key) || !(file.data instanceof Blob)) {
+        throw new TypeError("Each record attachment requires an ASCII key (A–Z, a–z, 0–9, _ or -), up to 64 characters, and a Blob.");
+      }
+      if (file.data.size > MAX_ATTACHMENT_BYTES) throw new RangeError("A record attachment exceeds 96 MiB.");
+      if (keys.has(file.key)) throw new TypeError("Record attachment keys must be unique.");
+      keys.add(file.key);
+      return { key: file.key, data: file.data };
+    });
+    const recordId = await request("records.begin", { metadata }, REQUEST_TIMEOUT_MS);
+    if (!isRecordId(recordId)) throw new Error("Keyline returned an invalid record ID.");
+
+    try {
+      for (const attachment of attachments) {
+        await request("records.write", { recordId, ...attachment }, RECORD_TRANSFER_TIMEOUT_MS);
+      }
+      await request("records.commit", { recordId }, REQUEST_TIMEOUT_MS);
+      return recordId;
+    } catch (error) {
+      try {
+        await request("records.abort", { recordId }, REQUEST_TIMEOUT_MS);
+      } catch {
+        // Preserve the error that caused the transaction to fail.
+      }
+      throw error;
+    }
+  }
+
+  async function listRecords() {
+    const records = await request("records.list", undefined, REQUEST_TIMEOUT_MS);
+    if (!Array.isArray(records) || !records.every(isStoredRecord)) {
+      throw new Error("Keyline returned an invalid record list.");
+    }
+    return records;
+  }
+
+  async function readRecord(recordId, key) {
+    if (!isRecordId(recordId) || !isAttachmentKey(key)) throw new TypeError("records.read requires a valid record ID and attachment key.");
+    const bytes = await request("records.read", { recordId, key }, RECORD_TRANSFER_TIMEOUT_MS);
+    if (!(bytes instanceof ArrayBuffer)) throw new Error("Keyline returned an invalid record attachment.");
+    return bytes;
+  }
+
+  async function deleteRecord(recordId) {
+    if (!isRecordId(recordId)) throw new TypeError("records.delete requires a valid record ID.");
+    await request("records.delete", { recordId }, REQUEST_TIMEOUT_MS);
+  }
+
+  if (available) {
+    frame.addEventListener("message", handleMessage);
+    frame.addEventListener("keydown", (event) => {
+      if (!launch || event.key !== "Escape" || event.repeat || event.isComposing || event.keyCode === 229) return;
+      // Give the extension a chance to handle Escape in a local control first.
+      setTimeout(() => { if (!event.defaultPrevented) post("back"); }, 0);
+    });
+  }
+
+  return {
+    ready,
+    clipboard: { writeText, writeImage, captureStatus, setCaptureEnabled },
+    ai: { generateText, getConfigurationKey },
+    files: { save },
+    hosts: {
+      status: () => request("hosts.status", undefined, HOSTS_TIMEOUT_MS),
+      requestAuthorization: () => request("hosts.requestAuthorization", undefined, HOSTS_TIMEOUT_MS),
+      openSettings: () => request("hosts.openSettings", undefined, REQUEST_TIMEOUT_MS),
+      apply: ({ expected, content }) => request("hosts.apply", { expected, content }, HOSTS_TIMEOUT_MS),
+      restore: ({ expected }) => request("hosts.restore", { expected }, HOSTS_TIMEOUT_MS),
+    },
+    localFiles: {
+      chooseFolder: () => request("localFiles.chooseFolder", undefined),
+      listFolders: () => request("localFiles.listFolders", undefined, REQUEST_TIMEOUT_MS),
+      removeFolder: (path) => request("localFiles.removeFolder", { path }, REQUEST_TIMEOUT_MS),
+      search: (query) => request("localFiles.search", { query }, REQUEST_TIMEOUT_MS),
+      open: (path, mode = "open") => request("localFiles.open", { path, mode }, REQUEST_TIMEOUT_MS),
+    },
+    records: {
+      create: createRecord, list: listRecords, read: readRecord, delete: deleteRecord,
+      subscribe(listener) {
+        if (typeof listener !== "function") throw new TypeError("records.subscribe requires a listener.");
+        recordListeners.add(listener);
+        return () => { recordListeners.delete(listener); };
+      },
+    },
+    messages: {
+      send(value) {
+        requireLaunch();
+        post("message", { value });
+      },
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+    },
+    navigation: {
+      back() {
+        requireLaunch();
+        post("back");
+      },
+      onCapture(handler) {
+        if (typeof handler !== "function" || surface === "toolbar") {
+          throw new TypeError("navigation.onCapture requires a state handler in the body view.");
+        }
+        captureHandler = handler;
+        if (launch) post("capture-handler", { available: true });
+        return () => {
+          if (captureHandler !== handler) return;
+          captureHandler = undefined;
+          if (launch) post("capture-handler", { available: false });
+        };
+      },
+    },
+  };
+}
+
+export const keyline = createClient();

@@ -1,0 +1,16 @@
+.launcher-frame {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.launcher-resize-grip {
+  position: absolute;
+  right: 0;
+  bottom: 7px;
+  z-index: 4;
+  width: 21px;
+  height: 21px;
+  cursor: nwse-resize;
+  touch-action: none;
+}

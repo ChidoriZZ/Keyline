@@ -1,0 +1,979 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use crossbeam_channel::{bounded, select_biased, RecvTimeoutError, Sender};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tauri::{path::BaseDirectory, AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri_plugin_dialog::DialogExt;
+
+use crate::{
+    ai,
+    context::{ContextFile, ContextImage, ContextSnapshot, MAX_CONTEXT_FILE_BYTES},
+    extensions::{agent_tools, files},
+};
+
+const ACK_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RPC_LINE: usize = 24 * 1024 * 1024;
+const MAX_ATTACHMENTS: usize = 6;
+const MAX_CONTEXT_GRANTS: usize = 12;
+const MAX_TOTAL_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOOL_CALLS: usize = 4;
+const ARTIFACT_CHUNK_SIZE: usize = 256 * 1024;
+const ARTIFACT_MAX_BYTES: usize = 16 * 1024 * 1024;
+const WORKER_ERROR: &str = "Agent 运行时已断开，请重新打开 Agent。";
+const START_ERROR: &str = "无法启动 Agent 运行时，请重新安装 Keyline。";
+const PROTOCOL_ERROR: &str = "Agent 运行时返回了无效数据。";
+
+#[derive(Default)]
+pub(crate) struct AgentState {
+    runtime: Mutex<Runtime>,
+    contexts: Mutex<VecDeque<ContextGrant>>,
+    submitting: Mutex<()>,
+    next_id: AtomicU64,
+}
+
+#[derive(Default)]
+struct Runtime {
+    worker: Option<Worker>,
+    closed: bool,
+}
+
+struct ContextGrant {
+    context_id: String,
+    image: Option<ContextImage>,
+    files: Vec<ContextFile>,
+}
+
+struct Worker {
+    child: Child,
+    client: Arc<Client>,
+}
+
+type Reply = Result<Value, String>;
+
+struct Client {
+    app: AppHandle,
+    input: Sender<Vec<u8>>,
+    stop: Sender<()>,
+    pending: Mutex<HashMap<u64, Sender<Reply>>>,
+    live: AtomicBool,
+    // Stop, disconnect and the final native write all pass through this gate.
+    stopped_runs: Mutex<VecDeque<String>>,
+    tool_count: AtomicUsize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SendRequest {
+    request_id: String,
+    text: String,
+    #[serde(default)]
+    attachments: Vec<DraftAttachment>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum DraftAttachment {
+    Context {
+        #[serde(rename = "contextId")]
+        context_id: String,
+        id: String,
+    },
+    Upload {
+        name: String,
+        mime: String,
+        base64: String,
+    },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Upload {
+    name: String,
+    mime_type: String,
+    base64: String,
+}
+
+enum NativeAttachment {
+    Image(ContextImage),
+    File(ContextFile),
+}
+
+impl AgentState {
+    pub(crate) fn remember_context(&self, context_id: &str, snapshot: &ContextSnapshot) {
+        if snapshot.selected_image.is_none() && snapshot.selected_files.is_empty() {
+            return;
+        }
+        self.remember_grant(ContextGrant {
+            context_id: context_id.to_owned(),
+            image: snapshot.selected_image.clone(),
+            files: snapshot.selected_files.clone(),
+        });
+    }
+
+    fn remember_grant(&self, grant: ContextGrant) {
+        let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
+        contexts.retain(|existing| existing.context_id != grant.context_id);
+        contexts.push_back(grant);
+        while contexts.len() > MAX_CONTEXT_GRANTS {
+            contexts.pop_front();
+        }
+    }
+
+    fn attachment(&self, context_id: &str, id: &str) -> Result<NativeAttachment, String> {
+        let contexts = self.contexts.lock().map_err(|_| WORKER_ERROR)?;
+        let grant = contexts
+            .iter()
+            .find(|grant| grant.context_id == context_id)
+            .ok_or("随境附件已失效，请重新选择。")?;
+        if let Some(image) = grant.image.as_ref().filter(|image| image.id == id) {
+            return Ok(NativeAttachment::Image(image.clone()));
+        }
+        grant
+            .files
+            .iter()
+            .find(|file| file.id == id)
+            .cloned()
+            .map(NativeAttachment::File)
+            .ok_or_else(|| "随境附件已失效，请重新选择。".into())
+    }
+
+    fn consume_attachments(&self, draft: &[DraftAttachment]) {
+        let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
+        for attachment in draft {
+            let DraftAttachment::Context { context_id, id } = attachment else {
+                continue;
+            };
+            if let Some(grant) = contexts
+                .iter_mut()
+                .find(|grant| grant.context_id == *context_id)
+            {
+                if grant.image.as_ref().is_some_and(|image| image.id == *id) {
+                    grant.image = None;
+                }
+                grant.files.retain(|file| file.id != *id);
+            }
+        }
+        contexts.retain(|grant| grant.image.is_some() || !grant.files.is_empty());
+    }
+
+    fn upload(&self, draft: &DraftAttachment, available: &mut usize) -> Result<Upload, String> {
+        let cap = (*available).min(MAX_CONTEXT_FILE_BYTES);
+        let (name, mime_type, base64, size) = match draft {
+            DraftAttachment::Context { context_id, id } => match self.attachment(context_id, id)? {
+                NativeAttachment::Image(image) => {
+                    if image.bytes.len() > cap {
+                        return Err(attachment_limit_error());
+                    }
+                    let size = image.bytes.len();
+                    (
+                        image.name,
+                        image.mime.into(),
+                        STANDARD.encode(&image.bytes),
+                        size,
+                    )
+                }
+                NativeAttachment::File(file) => {
+                    let bytes = file.read(cap)?;
+                    (
+                        file.name,
+                        file.mime.into(),
+                        STANDARD.encode(&bytes),
+                        bytes.len(),
+                    )
+                }
+            },
+            DraftAttachment::Upload { name, mime, base64 } => {
+                if base64.len() > cap.div_ceil(3) * 4 {
+                    return Err(attachment_limit_error());
+                }
+                let size = STANDARD.decode(base64).map_err(|_| "附件编码无效。")?.len();
+                (name.clone(), mime.clone(), base64.clone(), size)
+            }
+        };
+        if size > cap {
+            return Err(attachment_limit_error());
+        }
+        *available -= size;
+        Ok(Upload {
+            name: files::sanitize_name(&name),
+            mime_type: normalized_mime(&mime_type),
+            base64,
+        })
+    }
+
+    fn client(&self, app: &AppHandle) -> Result<Arc<Client>, String> {
+        let mut runtime = self.runtime.lock().map_err(|_| WORKER_ERROR)?;
+        if runtime.closed {
+            return Err(WORKER_ERROR.into());
+        }
+        if runtime
+            .worker
+            .as_ref()
+            .is_none_or(|worker| !worker.client.is_live())
+        {
+            runtime.worker.take();
+            runtime.worker = Some(Worker::start(app)?);
+        }
+        runtime
+            .worker
+            .as_ref()
+            .map(|worker| worker.client.clone())
+            .ok_or_else(|| START_ERROR.into())
+    }
+
+    fn call(&self, app: &AppHandle, method: &'static str, args: Value) -> Reply {
+        let client = self.client(app)?;
+        self.call_client(&client, method, args)
+    }
+
+    fn call_client(&self, client: &Client, method: &'static str, args: Value) -> Reply {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (reply, response) = bounded(1);
+        {
+            let mut pending = client.pending.lock().map_err(|_| WORKER_ERROR)?;
+            if !client.is_live() {
+                return Err(WORKER_ERROR.into());
+            }
+            if pending.len() >= 8 {
+                return Err("Agent 正在处理其他操作，请稍后再试。".into());
+            }
+            pending.insert(id, reply);
+        }
+        let result = client
+            .write(json!({ "id": id, "method": method, "args": args }))
+            .and_then(|()| {
+                response
+                    .recv_timeout(ACK_TIMEOUT)
+                    .map_err(|error| match error {
+                        RecvTimeoutError::Timeout => "Agent 未及时确认操作，请查看当前会话。",
+                        RecvTimeoutError::Disconnected => WORKER_ERROR,
+                    })?
+            });
+        if let Ok(mut pending) = client.pending.lock() {
+            pending.remove(&id);
+        }
+        result
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let worker = {
+            let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            runtime.closed = true;
+            runtime.worker.take()
+        };
+        drop(worker);
+    }
+}
+
+fn attachment_limit_error() -> String {
+    "单个附件不能超过 10 MB，合计不能超过 16 MB。".into()
+}
+
+fn normalized_mime(value: &str) -> String {
+    match value.split_once('/') {
+        Some((kind, subtype))
+            if value.len() <= 127
+                && [kind, subtype].iter().all(|part| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte))
+                }) =>
+        {
+            value.to_ascii_lowercase()
+        }
+        _ => "application/octet-stream".into(),
+    }
+}
+
+fn worker_command(app: &AppHandle) -> Result<Command, String> {
+    let runner = app
+        .path()
+        .resolve("raycast-runtime/agent-runner.mjs", BaseDirectory::Resource)
+        .map_err(|_| START_ERROR)?;
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| START_ERROR)?
+        .join("agent");
+    let mut directory = fs::DirBuilder::new();
+    directory.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        directory.mode(0o700);
+    }
+    directory.create(&data_dir).map_err(|_| START_ERROR)?;
+    let data_dir = data_dir.canonicalize().map_err(|_| START_ERROR)?;
+    let node = std::env::current_exe()
+        .map_err(|_| START_ERROR)?
+        .with_file_name(format!("keyline-node{}", std::env::consts::EXE_SUFFIX));
+    let mut command = Command::new(node);
+    command
+        .env_clear()
+        .args(["--permission", "--max-old-space-size=256"])
+        .arg(format!("--allow-fs-read={}", runner.display()))
+        .arg(format!("--allow-fs-read={}", data_dir.display()))
+        .arg(format!("--allow-fs-write={}", data_dir.display()))
+        .arg(runner)
+        .arg("--data-dir")
+        .arg(data_dir);
+    #[cfg(target_os = "windows")]
+    {
+        command.creation_flags(0x08000000);
+        if let Some(system_root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", system_root);
+        }
+    }
+    Ok(command)
+}
+
+impl Worker {
+    fn start(app: &AppHandle) -> Result<Self, String> {
+        let child = worker_command(app)?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| START_ERROR)?;
+        let (input, frames) = bounded::<Vec<u8>>(2);
+        let (stop, stopped) = bounded::<()>(1);
+        let mut worker = Self {
+            child,
+            client: Arc::new(Client {
+                app: app.clone(),
+                input,
+                stop,
+                pending: Mutex::default(),
+                live: AtomicBool::new(true),
+                stopped_runs: Mutex::default(),
+                tool_count: AtomicUsize::new(0),
+            }),
+        };
+        let stdout = worker.child.stdout.take().ok_or(START_ERROR)?;
+        let mut stdin = worker.child.stdin.take().ok_or(START_ERROR)?;
+        let writer = worker.client.clone();
+        thread::Builder::new()
+            .name("keyline-agent-write".into())
+            .spawn(move || {
+                loop {
+                    select_biased! {
+                        recv(stopped) -> _ => break,
+                        recv(frames) -> frame => {
+                            let Ok(frame) = frame else { break };
+                            if !writer.is_live() || stdin.write_all(&frame).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                writer.disconnect(true);
+            })
+            .map_err(|_| START_ERROR)?;
+        let reader = worker.client.clone();
+        thread::Builder::new()
+            .name("keyline-agent-read".into())
+            .spawn(move || {
+                let mut stdout = BufReader::new(stdout);
+                while reader.is_live() {
+                    let mut line = Vec::new();
+                    let valid_size = stdout
+                        .by_ref()
+                        .take((MAX_RPC_LINE + 1) as u64)
+                        .read_until(b'\n', &mut line)
+                        .is_ok_and(|size| (1..=MAX_RPC_LINE).contains(&size));
+                    if !valid_size || line.last() != Some(&b'\n') {
+                        break;
+                    }
+                    let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
+                        break;
+                    };
+                    if !reader.receive(frame) {
+                        break;
+                    }
+                }
+                reader.disconnect(true);
+            })
+            .map_err(|_| START_ERROR)?;
+        Ok(worker)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.client.disconnect(false);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Client {
+    fn is_live(&self) -> bool {
+        self.live.load(Ordering::Acquire)
+    }
+
+    fn write(&self, value: Value) -> Result<(), String> {
+        let mut line = serde_json::to_vec(&value).map_err(|_| PROTOCOL_ERROR)?;
+        if line.len() >= MAX_RPC_LINE {
+            return Err("Agent 请求内容过大。".into());
+        }
+        line.push(b'\n');
+        self.input
+            .try_send(line)
+            .map_err(|_| "Agent 正在处理其他操作，请稍后再试。".into())
+    }
+
+    fn disconnect(&self, notify: bool) {
+        let effect_gate = self.stopped_runs.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.live.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        drop(effect_gate);
+        let _ = self.stop.try_send(());
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, reply) in pending.drain() {
+            let _ = reply.try_send(Err(WORKER_ERROR.into()));
+        }
+        drop(pending);
+        if notify {
+            let _ = self
+                .app
+                .emit_to("launcher", "agent-runtime-error", WORKER_ERROR);
+        }
+    }
+
+    fn receive(self: &Arc<Self>, mut frame: Value) -> bool {
+        if let Some(id) = frame.get("id").and_then(Value::as_u64) {
+            let reply = self
+                .pending
+                .lock()
+                .ok()
+                .and_then(|mut pending| pending.remove(&id));
+            if let Some(reply) = reply {
+                let result = match frame.get("ok").and_then(Value::as_bool) {
+                    Some(true) => Ok(frame["result"].take()),
+                    Some(false) => Err(frame["error"].as_str().unwrap_or(PROTOCOL_ERROR).into()),
+                    None => return false,
+                };
+                let _ = reply.try_send(result);
+            }
+            return true;
+        }
+        if frame.get("event").and_then(Value::as_str) == Some("agent-event") {
+            let _ = self
+                .app
+                .emit_to("launcher", "agent-event", frame["payload"].take());
+            return true;
+        }
+        let Some(host_call) = frame.get("hostCall").cloned() else {
+            return false;
+        };
+        if !(host_call.is_number() || host_call.as_str().is_some_and(|id| id.len() <= 128)) {
+            return false;
+        }
+        let method = frame["method"].as_str().unwrap_or_default().to_owned();
+        self.handle_host_call(host_call, method, frame["args"].take());
+        true
+    }
+
+    fn handle_host_call(self: &Arc<Self>, id: Value, method: String, args: Value) {
+        if !matches!(method.as_str(), "tool.call" | "tool.list") {
+            self.finish_host_call(id, Err("Agent 请求了未知的宿主操作。".into()));
+            return;
+        }
+        let run_id = args
+            .get("runId")
+            .and_then(Value::as_str)
+            .filter(|id| valid_id(id));
+        if method == "tool.call" && run_id.is_none() {
+            self.finish_host_call(id, Err("Agent 工具调用缺少有效的任务 ID。".into()));
+            return;
+        }
+        let run_id = run_id.map(str::to_owned);
+        if self.tool_count.fetch_add(1, Ordering::AcqRel) >= MAX_TOOL_CALLS {
+            self.tool_count.fetch_sub(1, Ordering::AcqRel);
+            self.finish_host_call(id, Err("Agent 工具调用过多，请稍后再试。".into()));
+            return;
+        }
+        let client = self.clone();
+        let backup_id = id.clone();
+        if thread::Builder::new()
+            .name("keyline-agent-tool".into())
+            .spawn(move || {
+                let cancelled =
+                    || !client.is_live() || run_id.as_deref().is_some_and(|id| client.stopped(id));
+                let result = if cancelled() {
+                    Err("Agent 已停止该任务。".into())
+                } else {
+                    agent_tools::dispatch_with_effect(
+                        &client.app,
+                        &method,
+                        args,
+                        cancelled,
+                        |action| client.commit_effect(run_id.as_deref(), action),
+                    )
+                };
+                client.tool_count.fetch_sub(1, Ordering::AcqRel);
+                client.finish_host_call(id, result);
+            })
+            .is_err()
+        {
+            self.tool_count.fetch_sub(1, Ordering::AcqRel);
+            self.finish_host_call(backup_id, Err("无法启动 Agent 工具。".into()));
+        }
+    }
+
+    fn finish_host_call(&self, id: Value, result: Reply) {
+        let value = match result {
+            Ok(result) => json!({ "hostReply": id, "ok": true, "result": result }),
+            Err(error) => json!({ "hostReply": id, "ok": false, "error": error }),
+        };
+        if self.write(value).is_err() {
+            self.disconnect(true);
+        }
+    }
+
+    fn mark_stopped(&self, run_id: &str) {
+        let mut stopped = self.stopped_runs.lock().unwrap_or_else(|e| e.into_inner());
+        if !stopped.iter().any(|id| id == run_id) {
+            stopped.push_back(run_id.into());
+        }
+        while stopped.len() > 64 {
+            stopped.pop_front();
+        }
+    }
+
+    fn stopped(&self, run_id: &str) -> bool {
+        self.stopped_runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|id| id == run_id)
+    }
+
+    fn commit_effect(
+        &self,
+        run_id: Option<&str>,
+        action: &dyn Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let stopped = self.stopped_runs.lock().map_err(|_| WORKER_ERROR)?;
+        if !self.is_live() || run_id.is_none_or(|id| stopped.iter().any(|run| run == id)) {
+            return Err("Agent 已停止该任务。".into());
+        }
+        action()
+    }
+}
+
+fn valid_id(value: &str) -> bool {
+    value.len() <= 64 && uuid::Uuid::parse_str(value).is_ok()
+}
+
+fn launcher_only(window: &WebviewWindow) -> Result<AppHandle, String> {
+    if window.label() != "launcher" {
+        return Err("请在主面板使用 Agent。".into());
+    }
+    Ok(window.app_handle().clone())
+}
+
+fn web_link(raw: &str) -> Result<tauri::Url, String> {
+    let invalid = || "这个链接无法打开。".to_owned();
+    if raw.len() > 8192 || raw.chars().any(char::is_control) {
+        return Err(invalid());
+    }
+    let url = tauri::Url::parse(raw).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
+#[tauri::command]
+pub(crate) async fn agent_open_link(window: WebviewWindow, url: String) -> Result<(), String> {
+    launcher_only(&window)?;
+    let url = web_link(&url)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(target_os = "macos")]
+        let opened = Command::new("/usr/bin/open")
+            .arg(url.as_str())
+            .status()
+            .is_ok_and(|status| status.success());
+        #[cfg(target_os = "windows")]
+        let opened = crate::platform::open_app(std::path::Path::new(url.as_str())).is_ok();
+        opened.then_some(()).ok_or_else(|| "无法打开链接。".into())
+    })
+    .await
+    .map_err(|_| "无法打开链接。".to_owned())?
+}
+
+async fn invoke(app: AppHandle, method: &'static str, args: Value) -> Reply {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AgentState>().call(&app, method, args))
+        .await
+        .map_err(|_| WORKER_ERROR)?
+}
+
+#[tauri::command]
+pub(crate) async fn agent_snapshot(window: WebviewWindow, before_run_id: Option<String>) -> Reply {
+    let args = before_run_id.map_or_else(|| json!({}), |id| json!({"beforeRunId": id}));
+    invoke(launcher_only(&window)?, "snapshot", args).await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_tool_output(
+    window: WebviewWindow,
+    run_id: String,
+    tool_call_id: String,
+) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&run_id) || tool_call_id.trim().is_empty() {
+        return Err("搜索记录标识无效。".into());
+    }
+    invoke(
+        app,
+        "tool_output",
+        json!({ "runId": run_id, "toolCallId": tool_call_id }),
+    )
+    .await
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PickedFile {
+    context_id: String,
+    #[serde(flatten)]
+    file: ContextFile,
+}
+
+#[tauri::command]
+pub(crate) async fn agent_pick_files(
+    window: WebviewWindow,
+    state: State<'_, files::FileSaveState>,
+    limit: usize,
+) -> Result<Vec<PickedFile>, String> {
+    let app = launcher_only(&window)?;
+    if !(1..=MAX_ATTACHMENTS).contains(&limit) {
+        return Err("一条消息最多添加 6 个附件。".into());
+    }
+    let slot = files::window_slot(window.label()).ok_or("当前窗口无法选择附件。")?;
+    let _dialog = state.begin(slot)?;
+    let selected_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(selected) = selected_app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("添加 Agent 附件")
+            .blocking_pick_files()
+        else {
+            return Ok(Vec::new());
+        };
+        if selected.len() > limit {
+            return Err(format!("还可以添加 {limit} 个附件。"));
+        }
+        let mut paths = std::collections::HashSet::new();
+        let mut attachments = Vec::new();
+        for file in selected {
+            let path = file.into_path().map_err(|_| "附件必须是本地文件。")?;
+            let Some(file) = ContextFile::open(&path) else {
+                return Err("无法添加所选文件。请选择不超过 10 MB 的本地文件。".into());
+            };
+            if paths.insert(path) {
+                attachments.push(file);
+            }
+        }
+        let context_id = uuid::Uuid::new_v4().to_string();
+        let result = attachments
+            .iter()
+            .cloned()
+            .map(|file| PickedFile {
+                context_id: context_id.clone(),
+                file,
+            })
+            .collect();
+        app.state::<AgentState>().remember_grant(ContextGrant {
+            context_id,
+            image: None,
+            files: attachments,
+        });
+        Ok(result)
+    })
+    .await
+    .map_err(|_| "无法打开附件选择窗口。")?
+}
+
+#[tauri::command]
+pub(crate) async fn agent_send(window: WebviewWindow, request: SendRequest) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&request.request_id)
+        || request.text.len() > 32 * 1024
+        || request.attachments.len() > MAX_ATTACHMENTS
+        || request.text.trim().is_empty() && request.attachments.is_empty()
+    {
+        return Err("Agent 消息内容无效或超出长度限制。".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let agent = app.state::<AgentState>();
+        let _submission = agent
+            .submitting
+            .try_lock()
+            .map_err(|_| "Agent 正在提交另一条消息。")?;
+        let previous = agent.call(
+            &app,
+            "request_lookup",
+            json!({ "requestId": request.request_id }),
+        )?;
+        if !previous.is_null() {
+            return Ok(previous);
+        }
+        let mut available = MAX_TOTAL_ATTACHMENT_BYTES;
+        let attachments = request
+            .attachments
+            .iter()
+            .map(|attachment| agent.upload(attachment, &mut available))
+            .collect::<Result<Vec<_>, _>>()?;
+        let tools = agent_tools::dispatch(&app, "tool.list", json!({}), || false)?;
+        let connection = ai::agent_connection(&app)?;
+        let response = agent.call(
+            &app,
+            "send",
+            json!({
+                "requestId": request.request_id,
+                "text": request.text,
+                "attachments": attachments,
+                "connection": connection,
+                "tools": tools,
+            }),
+        )?;
+        agent.consume_attachments(&request.attachments);
+        Ok(response)
+    })
+    .await
+    .map_err(|_| WORKER_ERROR)?
+}
+
+#[tauri::command]
+pub(crate) async fn agent_stop(window: WebviewWindow, run_id: String) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&run_id) {
+        return Err("Agent 任务 ID 无效。".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let agent = app.state::<AgentState>();
+        let client = agent.client(&app)?;
+        client.mark_stopped(&run_id);
+        agent.call_client(&client, "stop", json!({ "runId": run_id }))
+    })
+    .await
+    .map_err(|_| WORKER_ERROR)?
+}
+
+#[tauri::command]
+pub(crate) async fn agent_memory_list(window: WebviewWindow) -> Reply {
+    invoke(launcher_only(&window)?, "memory_list", json!({})).await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_memory_update(
+    window: WebviewWindow,
+    scope: String,
+    key: String,
+    value: String,
+) -> Reply {
+    invoke(
+        launcher_only(&window)?,
+        "memory_update",
+        json!({ "scope": scope, "key": key, "value": value }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_memory_delete(
+    window: WebviewWindow,
+    scope: String,
+    key: String,
+) -> Reply {
+    invoke(
+        launcher_only(&window)?,
+        "memory_delete",
+        json!({ "scope": scope, "key": key }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_artifact_read(
+    window: WebviewWindow,
+    id: String,
+    offset: Option<usize>,
+    length: Option<usize>,
+) -> Reply {
+    let app = launcher_only(&window)?;
+    invoke(
+        app,
+        "artifact_read",
+        json!({ "id": id, "offset": offset, "length": length }),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct Artifact {
+    name: String,
+    size: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArtifactChunk {
+    offset: usize,
+    next_offset: Option<usize>,
+    base64: String,
+}
+
+#[tauri::command]
+pub(crate) async fn agent_artifact_save(
+    window: WebviewWindow,
+    state: State<'_, files::FileSaveState>,
+    id: String,
+) -> Result<bool, String> {
+    let app = launcher_only(&window)?;
+    let artifact: Artifact =
+        serde_json::from_value(invoke(app.clone(), "artifact_get", json!({ "id": id })).await?)
+            .map_err(|_| PROTOCOL_ERROR)?;
+    if artifact.size > ARTIFACT_MAX_BYTES {
+        return Err("产物超出可保存的大小。".into());
+    }
+    let slot = files::window_slot(window.label()).ok_or("当前窗口无法保存文件。")?;
+    let _dialog = state.begin(slot)?;
+    let destination_app = app.clone();
+    let name = files::sanitize_name(&artifact.name);
+    let destination = tauri::async_runtime::spawn_blocking(move || {
+        destination_app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("保存 Agent 产物")
+            .set_file_name(name)
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|_| "无法打开文件保存对话框。")?;
+    let Some(destination) = destination else {
+        return Ok(false);
+    };
+    let path = destination.into_path().map_err(|_| "无法打开所选文件。")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let agent = app.state::<AgentState>();
+        let mut bytes = Vec::with_capacity(artifact.size);
+        while bytes.len() < artifact.size {
+            let offset = bytes.len();
+            let chunk: ArtifactChunk = serde_json::from_value(agent.call(
+                &app,
+                "artifact_read",
+                json!({ "id": id, "offset": offset, "length": ARTIFACT_CHUNK_SIZE }),
+            )?)
+            .map_err(|_| PROTOCOL_ERROR)?;
+            let data = STANDARD.decode(&chunk.base64).map_err(|_| PROTOCOL_ERROR)?;
+            let end = offset + data.len();
+            if chunk.offset != offset
+                || data.is_empty()
+                || data.len() > ARTIFACT_CHUNK_SIZE
+                || end > artifact.size
+                || chunk.next_offset != (end < artifact.size).then_some(end)
+            {
+                return Err(PROTOCOL_ERROR.into());
+            }
+            bytes.extend(data);
+        }
+        files::write_export(&path, &bytes)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|_| WORKER_ERROR)?
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_links_open_only_web_addresses_without_credentials() {
+        assert!(web_link("https://example.com/doc#section").is_ok());
+        assert!(web_link("http://example.com/").is_ok());
+        for invalid in [
+            "javascript:alert(1)",
+            "file:///private/tmp/example",
+            "https://user:password@example.com",
+            "https://example.com/\nfile",
+            "//example.com",
+        ] {
+            assert!(web_link(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn native_attachment_uses_selected_descriptor_and_expires_after_ack() {
+        let temp = tempfile::tempdir().unwrap();
+        let selected = temp.path().join("note.json");
+        fs::write(&selected, b"first").unwrap();
+        let file = ContextFile::open(&selected).unwrap();
+        let id = file.id.clone();
+        fs::rename(&selected, temp.path().join("original.json")).unwrap();
+        fs::write(selected, b"replacement").unwrap();
+
+        let state = AgentState::default();
+        let request = DraftAttachment::Context {
+            context_id: "selected".into(),
+            id,
+        };
+        let mut available = MAX_CONTEXT_FILE_BYTES;
+        assert!(state.upload(&request, &mut available).is_err());
+        state.remember_context(
+            "selected",
+            &ContextSnapshot {
+                selected_files: vec![file],
+                ..Default::default()
+            },
+        );
+        let upload = state.upload(&request, &mut available).unwrap();
+        assert_eq!(STANDARD.decode(upload.base64).unwrap(), b"first");
+        assert_eq!(upload.mime_type, "application/json");
+        assert_eq!(available, MAX_CONTEXT_FILE_BYTES - 5);
+        state.consume_attachments(std::slice::from_ref(&request));
+        assert!(state.upload(&request, &mut available).is_err());
+    }
+
+    #[test]
+    fn native_attachment_rejects_symlinks_directories_and_over_budget_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("note");
+        let symlink = temp.path().join("alias");
+        fs::write(&original, b"abc").unwrap();
+        std::os::unix::fs::symlink(&original, &symlink).unwrap();
+        assert!(ContextFile::open(temp.path()).is_none());
+        assert!(ContextFile::open(&symlink).is_none());
+        let file = ContextFile::open(&original).unwrap();
+        assert!(file.read(2).is_err());
+        assert_eq!(file.read(3).unwrap(), b"abc");
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "@keyline/sdk",
+  "version": "0.7.0",
+  "description": "Framework-neutral SDK for Keyline extension views",
+  "type": "module",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "files": ["index.js", "index.d.ts"]
+}

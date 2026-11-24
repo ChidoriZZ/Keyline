@@ -1,0 +1,206 @@
+use std::{
+    collections::HashSet,
+    os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use serde::Deserialize;
+use windows_sys::Win32::{
+    Foundation::HWND,
+    UI::{
+        Input::KeyboardAndMouse::IsWindowEnabled,
+        Shell::ShellExecuteW,
+        WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow, SetWindowPos,
+            SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
+            SWP_NOZORDER, SW_SHOWNORMAL,
+        },
+    },
+};
+
+pub struct FocusAnchor {
+    hwnd: isize,
+    process_id: u32,
+}
+
+pub fn configure_window(_: &tauri::WebviewWindow) -> tauri::Result<()> {
+    Ok(())
+}
+
+pub fn desktop_material() -> &'static str {
+    "solid"
+}
+
+pub fn cursor_monitor(window: &tauri::WebviewWindow) -> tauri::Result<Option<tauri::Monitor>> {
+    let cursor = window.cursor_position()?;
+    window.monitor_from_point(cursor.x, cursor.y)
+}
+
+pub fn has_modal_dialog(window: &tauri::WebviewWindow) -> bool {
+    window
+        .hwnd()
+        .is_ok_and(|hwnd| unsafe { IsWindowEnabled(hwnd.0) == 0 })
+}
+
+pub fn set_panel_frame(
+    window: &tauri::WebviewWindow,
+    origin: tauri::PhysicalPosition<i32>,
+    size: tauri::LogicalSize<f64>,
+    scale: f64,
+) -> tauri::Result<()> {
+    let size = size.to_physical::<i32>(scale);
+    let moved = unsafe {
+        SetWindowPos(
+            window.hwnd()?.0,
+            std::ptr::null_mut(),
+            origin.x,
+            origin.y,
+            size.width,
+            size.height,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+        )
+    };
+    if moved == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+pub fn reduce_panel_motion() -> bool {
+    let mut enabled = 0i32;
+    let read = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        )
+    };
+    read != 0 && enabled == 0
+}
+
+pub fn capture_focus() -> Option<FocusAnchor> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut process_id = 0;
+        GetWindowThreadProcessId(hwnd, &mut process_id);
+        (process_id != 0 && process_id != std::process::id()).then_some(FocusAnchor {
+            hwnd: hwnd as isize,
+            process_id,
+        })
+    }
+}
+
+pub fn restore_focus(anchor: FocusAnchor) {
+    unsafe {
+        let hwnd = anchor.hwnd as HWND;
+        let mut process_id = 0;
+        GetWindowThreadProcessId(hwnd, &mut process_id);
+        if process_id == anchor.process_id {
+            // Invoke while the launcher still owns foreground activation.
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct StartApp {
+    name: String,
+    #[serde(rename = "AppID")]
+    app_id: String,
+}
+
+fn start_apps() -> Result<Vec<StartApp>, String> {
+    let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let powershell =
+        PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let output = Command::new(powershell)
+        .args([
+            "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ConvertTo-Json -InputObject @(Get-StartApps -ErrorAction Stop | Select-Object Name,AppID) -Compress",
+        ])
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .output()
+        .map_err(|error| error.to_string())?;
+
+    if !output.status.success() {
+        return Err("无法读取 Windows 开始菜单的应用列表。".into());
+    }
+    serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())
+}
+
+pub fn list_apps() -> Result<Vec<super::AppEntry>, String> {
+    let mut apps = Vec::new();
+    let mut seen = HashSet::new();
+    for base in ["APPDATA", "PROGRAMDATA"] {
+        let Some(root) = std::env::var_os(base) else {
+            continue;
+        };
+        let root = PathBuf::from(root).join(r"Microsoft\Windows\Start Menu\Programs");
+        for path in super::entries_under(&root, "lnk", 6) {
+            let Some(stem) = path.file_stem() else {
+                continue;
+            };
+            let name = stem.to_string_lossy().into_owned();
+            if seen.insert(name.to_lowercase()) {
+                apps.push(super::AppEntry {
+                    name,
+                    alias: String::new(),
+                    location: "开始菜单".into(),
+                    icon: None,
+                    target: path,
+                });
+            }
+        }
+    }
+    match start_apps() {
+        Ok(start_apps) => {
+            for app in start_apps {
+                if !app.name.trim().is_empty()
+                    && !app.app_id.trim().is_empty()
+                    && seen.insert(app.name.to_lowercase())
+                {
+                    apps.push(super::AppEntry {
+                        name: app.name,
+                        alias: String::new(),
+                        location: "应用程序".into(),
+                        icon: None,
+                        target: PathBuf::from(format!(r"shell:AppsFolder\{}", app.app_id)),
+                    });
+                }
+            }
+        }
+        Err(error) if apps.is_empty() => return Err(error),
+        Err(_) => {}
+    }
+    Ok(apps)
+}
+
+pub fn open_app(target: &Path) -> Result<(), String> {
+    let wide = |text: &std::ffi::OsStr| text.encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let open = wide("open".as_ref());
+    let file = wide(target.as_os_str());
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            open.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Windows 无法打开这个应用（错误 {}）。",
+            result as isize
+        ))
+    }
+}

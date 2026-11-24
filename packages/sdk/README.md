@@ -1,0 +1,89 @@
+# @keyline/sdk
+
+Keyline 扩展页面通过这个包获取启动参数、同步正文与工具栏、写入系统剪贴板、导出文件和保存扩展记录。SDK 可以在任意浏览器框架中使用。
+
+```ts
+import { keyline } from "@keyline/sdk";
+
+const launch = await keyline.ready();
+console.log(launch.input, launch.layout, launch.surface);
+
+export async function copyResult(result: string) {
+  await keyline.clipboard.writeText(result);
+}
+```
+
+- `ready()` 返回输入、视图布局、来源上下文、首选语言、视图状态、初始外观和当前页面区域。
+- `clipboard.writeText()` 需要在扩展清单中声明 `clipboard.writeText` 能力。
+- `clipboard.writeImage()` 需要声明 `clipboard.writeImage`。传入 `image/png` 类型的 `Blob`，上限为 64 MiB 和 16,777,216 像素。
+- 同时声明 `clipboard.capture` 和 `records` 可在扩展启用期间记录新复制的文本和图片。文本记录为 `{kind:"clipboard.text",text}`，图片记录为 `{kind:"clipboard.image",width,height,bytes}` 并含 `png` 附件。通过 `clipboard.captureStatus()` 读取录制状态，`clipboard.setCaptureEnabled(enabled)` 暂停或恢复。把已有记录复制回系统剪贴板时可传入 `{capture:false}`，避免给本扩展新增记录。
+- `records.subscribe(listener)` 在本扩展记录变更时调用监听函数，监听函数可以重新加载 `records.list()`。返回值用来取消订阅。
+- `files.save(name, data)` 需要在清单中声明 `files.save`。传入建议文件名和最大 96 MiB 的 `Blob`，由用户通过系统窗口选择保存位置。保存成功返回 `true`，取消返回 `false`，写入失败时抛错。
+- `ai.generateText({ system, prompt })` 使用 Keyline 配置的模型生成文本。`ai.getConfigurationKey()` 返回当前模型配置的标识，可用于区分本地缓存。生成时可传入 `configurationKey`，以便在配置变更时重新获取标识。这两个方法都需要声明 `ai.generateText`。
+- `messages.send(value)` 与 `messages.subscribe(listener)` 在同次打开的正文和工具栏之间交换 JSON 数据。订阅可以先注册。发送前需等待 `ready()`。
+- `navigation.back()` 返回 Keyline 的上一层。页面可通过取消 `Escape` 的默认行为，先关闭自己的浮层。
+- `navigation.onCapture(handler)` 在正文中注册状态采集函数。用户从随境面板打开主面板时，Keyline 等待函数返回最多 512 KiB 的 JSON 状态，主面板通过 `ready()` 的 `state` 接收。原始选区继续通过 `context` 传递。该方法返回注销函数。
+
+## 自绘视图的工具栏
+
+扩展清单的 `tool.entry` 加载正文，`tool.toolbar` 可指向同一扩展包内另一个 HTML 页面。Keyline 负责渲染标题与导航，并按工具栏内容尺寸分配右侧空间。在两个页面中分别调用 `ready()`，通过返回的 `surface` 区分 `body` 和 `toolbar`。工具栏可以通过 `messages.send({ type: "showExamples" })` 通知正文切换内容，正文使用 `messages.subscribe` 接收消息。需要用户直接点击触发的文件选择器放在接收点击的页面。
+
+## 扩展记录
+
+从 SDK 0.3.0 起，自定义视图可以在扩展清单的 `capabilities` 中声明 `records`，使用 Keyline 管理的扩展私有记录。
+
+```ts
+const id = await keyline.records.create({ title: "处理结果" }, [{ key: "output-0", data: imageBlob }]);
+const records = await keyline.records.list();
+const bytes = await keyline.records.read(id, "output-0");
+// 当用户选择删除这条记录时
+await keyline.records.delete(id);
+```
+
+`create()` 接收最多 512 KiB 的 JSON 元数据和一组 `Blob` 附件。附件键在同一记录内唯一，可使用 1–64 个英文字母、数字、下划线或连字符。每份附件最多 96 MiB。元数据和附件全部写入后才显示记录，成功时返回记录 ID。
+
+`list()` 按创建时间从新到旧返回 `{ id, createdAt, metadata }`，`createdAt` 为毫秒时间戳。`read()` 返回指定附件的二进制数据，`delete()` 删除记录及其附件。
+
+## 本地文件
+
+声明 `files.search` 后，可用 `keyline.localFiles.chooseFolder()` 让用户添加搜索目录。调用 `listFolders()` 读取已授权目录，`search(query)` 在这些目录内匹配文件名，`removeFolder(path)` 撤回对应目录的授权。不会读取其他扩展的搜索目录。
+
+`open(path, mode)` 支持 `open`、`reveal`、`terminal` 和 `editor`。路径必须位于已授权目录内。
+
+## 自定义匹配
+
+在扩展清单中声明 `"matcher": "matcher.js"`。匹配脚本调用一次 `registerMatcher`。同一个回调处理主搜索和随境输入，通过 `request.kind` 区分 `"search"` 和 `"context"`，返回最多 20 条命令。没有匹配时返回空数组。
+
+```js
+registerMatcher((request) => {
+  const input = request.kind === "search" ? request.input.query : request.input.selectedText;
+  return input?.trim() === "2 + 2"
+    ? [{ id: "sum", title: "4", action: { kind: "copy", text: "4" } }]
+    : [];
+});
+```
+
+命令的 `id` 在同批结果内唯一，可包含 1–64 个英文字母、数字、下划线或连字符。主面板和随境面板用它识别常用动作，同一种动作应保持相同的 `id`。用 `title` 和可选的 `detail` 描述结果，`enterLabel` 可设定回车提示。宿主显示提供该项的扩展名称。
+
+- `{ kind: "open", layout?, state? }` 打开扩展结果页。`state` 通过 `launch.state` 交给页面。
+- `{ kind: "copy", text, record? }` 需要 `clipboard.writeText`。同时声明 `records` 时可以附上记录元数据，成功复制后保存一次。
+- `{ kind: "path", path, mode? }` 在已授权的目录中打开或定位文件，需要 `files.search`。
+
+匹配函数在隔离的 Worker 中运行，支持异步返回。第二个参数的 `primaryLanguage` 来自宿主设置。声明 `records` 可调用 `host.records.list()`，声明 `files.search` 可调用 `host.localFiles.search(query)` 或 `listFolders()`。前缀、筛选和结果由扩展定义。
+
+把匹配器依赖一起打包，文件大小上限为 2 MiB。TypeScript 项目可以用 `ExtensionMatcher` 检查回调。清单中的 `search` 可声明独立的手动打开入口，其中 `layout` 控制页面布局，`enterLabel` 提供菜单提示。
+
+主搜索框提供 `SearchContext`，包含文字和可选的图片 `File`。随境菜单提供 `DesktopContext`。宿主能获取当前图片时，`selectedImage` 提供对应的 `File`。用户打开匹配项后，通过 `keyline.ready()` 获取 `launch.input`、`launch.searchContext` 或 `launch.context`。
+
+SDK 会在 `<html>` 设置 `data-keyline-appearance="light"` 或 `"dark"`，并随宿主外观更新。工具栏按内容和 `body` 外边距报告宽高，宿主据此分配空间。将工具栏控件放在正常文档流中，尺寸由内容决定。
+
+## Agent 工具
+
+扩展可在版本 2 清单中声明 `agent.tools` 能力和可选的 `agentTools` 对象。该对象采用 `version: 1`，`tools` 中的每项包含 `id`、`label`、`description`、`entry`、`parameters` 和 `sideEffect`。参数采用 JSON Schema 的单层对象，支持字符串、整数、数值和布尔值，以及字符串枚举和长度限制。声明 `required` 和 `additionalProperties: false`。
+
+`entry` 是随扩展成品打包的独立 JavaScript 文件。它向 `globalThis.keylineAgentTool` 注册一个同步函数，接收参数对象，返回 `{ output, artifacts? }`。工具代码运行在独立的 QuickJS WASM 环境里，可用数据来自本次参数。序列化后的参数最多 64 KiB，整个输出最多 512 KiB。
+
+文本产物使用 `{ name, mimeType, text }`，支持 JSON、纯文本、CSV 和 Markdown。宿主保存后在 Agent 对话中提供引用。
+
+`sideEffect: "none"` 适用于计算和本地文本转换。`sideEffect: "clipboard.writeText"` 同时需要已有的 `clipboard.writeText` 能力。工具在结果中返回 `clipboardText`，宿主展示待写入的内容，经用户确认后写入。宿主只注册已启用扩展的工具，并在调用时检查安装和能力。
+

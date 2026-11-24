@@ -1,0 +1,676 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
+import { once } from "node:events";
+import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const runner = fileURLToPath(new URL("../../src-tauri/runtime-dist/agent-runner.mjs", import.meta.url));
+const node = process.env.KEYLINE_AGENT_TEST_NODE || process.execPath;
+const tool = {
+  name: "ext_test_json",
+  label: "格式化 JSON",
+  description: "Format JSON",
+  sideEffect: "read",
+  parameters: { type: "object", properties: { input: { type: "string" } }, required: ["input"], additionalProperties: false },
+};
+
+function deferred() {
+  let resolve;
+  const answer = new Promise((accept) => { resolve = accept; });
+  return { answer, resolve };
+}
+
+async function localModel(t, respond, { authorization, webTools } = {}) {
+  const payloads = [];
+  const server = createServer(async (request, response) => {
+    try {
+      let raw = "";
+      for await (const chunk of request) raw += chunk;
+      const payload = JSON.parse(raw);
+      assert.equal(request.headers.authorization, authorization);
+      if (webTools && request.url.startsWith("/v1/tools/")) {
+        const result = webTools(request.url, payload);
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify(result));
+        return;
+      }
+      payloads.push(payload);
+      response.writeHead(200, {
+        "Content-Type": "text/event-stream", Connection: "keep-alive", "Cache-Control": "no-cache",
+      });
+      const send = (delta, finishReason = null) => response.write("data: " + JSON.stringify({
+        id: "local-" + payloads.length, object: "chat.completion.chunk", created: 1, model: "keyline-test",
+        choices: [{ index: 0, delta, finish_reason: finishReason }],
+      }) + "\n\n");
+      const finish = () => response.end("data: [DONE]\n\n");
+      await respond({ payload, request, response, send, finish, sequence: payloads.length });
+    } catch (error) {
+      if (!response.headersSent) response.writeHead(500);
+      response.end(String(error));
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  return {
+    payloads, connection: {
+      provider: "compatible", model: "keyline-test", apiKey: null, primaryLanguage: "en",
+      baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    },
+  };
+}
+
+function dataDirectory(t) {
+  const data = mkdtempSync(join(tmpdir(), "keyline-agent-test-"));
+  t.after(() => rmSync(data, { recursive: true, force: true }));
+  return data;
+}
+
+function boot(t, data, host = () => { throw new Error("Unexpected host RPC"); }, preload) {
+  const child = spawn(node, [
+    "--permission", `--allow-fs-read=${dirname(runner)}`, `--allow-fs-read=${data}`,
+    `--allow-fs-write=${data}`, ...(preload ? ["--import", preload] : []), runner, "--data-dir", data,
+  ], { stdio: ["pipe", "pipe", "inherit"] });
+  const line = createInterface({ input: child.stdout });
+  const pending = new Map();
+  const events = [];
+  let changed = deferred();
+  let next = 0;
+  const write = (value) => child.stdin.write(JSON.stringify(value) + "\n");
+  line.on("line", async (value) => {
+    const packet = JSON.parse(value);
+    if (packet.hostCall) {
+      try {
+        const result = await host(packet.method, packet.args);
+        write({ hostReply: packet.hostCall, ok: true, result });
+      } catch (error) {
+        write({ hostReply: packet.hostCall, ok: false, error: error.message });
+      }
+    } else if (packet.event === "agent-event") {
+      events.push(packet.payload);
+      changed.resolve();
+      changed = deferred();
+    } else {
+      const reply = pending.get(packet.id);
+      if (!reply) return;
+      pending.delete(packet.id);
+      if (packet.ok) reply.resolve(packet.result);
+      else reply.reject(new Error(packet.error));
+    }
+  });
+  child.once("exit", () => {
+    for (const request of pending.values()) request.reject(new Error("Agent subprocess exited"));
+    pending.clear();
+    changed.resolve();
+  });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill(); });
+  return {
+    request(method, args = {}) {
+      return new Promise((resolve, reject) => {
+        const id = next++;
+        pending.set(id, { resolve, reject });
+        write({ id, method, args });
+      });
+    },
+    async wait(predicate) {
+      for (;;) {
+        const result = events.find(predicate);
+        if (result) return result;
+        if (child.exitCode !== null || child.signalCode !== null) throw new Error("Agent subprocess exited");
+        await changed.answer;
+      }
+    },
+    async terminate(signal) {
+      const exited = once(child, "exit");
+      if (signal) child.kill(signal);
+      else child.stdin.end();
+      await exited;
+    },
+  };
+}
+
+function callTool(send, name, id, args) {
+  send({ role: "assistant", tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(args) } }] });
+  send({}, "tool_calls");
+}
+
+function done(snapshot, id) {
+  return snapshot.runs.some((run) => run.id === id && run.status !== "running");
+}
+
+test("streams through Pi, isolates attachment references, and persists tool artifacts and send deduplication", { timeout: 15_000 }, async (t) => {
+  const useTools = deferred();
+  const resume = deferred();
+  const preamble = "I will inspect the attachment.";
+  const privateReasoning = "fixture: internal model reasoning";
+  let firstRef;
+  const model = await localModel(t, async ({ payload, send, finish, sequence }) => {
+    const messages = JSON.stringify(payload.messages);
+    if (sequence === 1) {
+      firstRef = messages.match(/([a-f0-9-]{36})[^a-f0-9-]*name[^a-f0-9-]*note.txt/)[1];
+      send({ role: "assistant", reasoning_content: privateReasoning });
+      send({ role: "assistant", content: preamble });
+      await useTools.answer;
+      callTool(send, "keyline_read_reference", "read-1", { id: firstRef });
+    } else if (sequence === 2) {
+      assert.match(messages, /Fixture selected file/);
+      callTool(send, tool.name, "format-1", { input: '{"a":1}' });
+    } else {
+      assert.match(messages, /formatted.json/);
+      send({ role: "assistant", content: "Formatting" });
+      await resume.answer;
+      send({ content: " complete." });
+      send({}, "stop");
+    }
+    finish();
+  });
+  let calls = 0;
+  const data = dataDirectory(t);
+  const agent = boot(t, data, (method, args) => {
+    calls++;
+    assert.equal(method, "tool.call");
+    assert.deepEqual(args.arguments, { input: '{"a":1}' });
+    return { output: { valid: true, token: "fixture-private-token" }, artifacts: [
+      { name: "formatted.json", mimeType: "application/json", text: '{\n  "a": 1\n}' },
+    ] };
+  });
+  assert.equal((await agent.request("snapshot")).messages.length, 0);
+  const { runId } = await agent.request("send", {
+    requestId: "draft-1", text: "Format the JSON and check the selected file.",
+    attachments: [{ name: "note.txt", mimeType: "text/plain", base64: Buffer.from("Fixture selected file").toString("base64") }],
+    tools: [tool], connection: model.connection,
+  });
+  const starting = await agent.wait((snapshot) => done(snapshot, runId) || snapshot.runs[0]?.draftText === preamble);
+  assert.equal(starting.runs[0].phase, "thinking");
+  assert.equal(starting.runs[0].thinking.length, 1);
+  assert.equal(starting.runs[0].thinking[0].finishedAt, undefined);
+  assert.ok(starting.messages.every(({ role }) => role !== "assistant"));
+  useTools.resolve();
+  const calling = await agent.wait((snapshot) => done(snapshot, runId) || snapshot.runs[0]?.phase === "tool");
+  assert.equal(calling.runs[0].phase, "tool");
+  assert.ok(calling.runs[0].thinking[0].detail?.includes(preamble));
+  assert.equal(calling.runs[0].draftText, undefined);
+  const streaming = await agent.wait((snapshot) => done(snapshot, runId) ||
+    snapshot.runs[0]?.draftText === "Formatting");
+  assert.equal(streaming.runs[0].status, "running", streaming.runs[0].error);
+  assert.ok(streaming.messages.every(({ role }) => role !== "assistant"));
+  assert.deepEqual(streaming.runs[0].tools.map(({ id }) => id), ["read-1", "format-1"]);
+  resume.resolve();
+  const ready = await agent.wait((snapshot) => done(snapshot, runId));
+  assert.equal(ready.runs[0].status, "completed", ready.runs[0].error);
+  assert.equal(ready.messages[1].text, "Formatting complete.");
+  assert.deepEqual(ready.runs[0].tools.map(({ label, status }) => [label, status]),
+    [["读取附件", "completed"], ["格式化 JSON", "completed"]]);
+  assert.equal(ready.runs[0].draftText, undefined);
+  assert.equal(ready.runs[0].tools[0].output, "已读取附件内容。");
+  assert.deepEqual(JSON.parse(ready.runs[0].tools[1].input), { input: { a: 1 } });
+  assert.deepEqual(JSON.parse(ready.runs[0].tools[1].output).output, { valid: true, token: "[已隐藏]" });
+  const run = ready.runs[0];
+  const steps = [...run.thinking, ...run.tools].sort((a, b) => a.order - b.order);
+  assert.deepEqual(steps.map(({ id }) => id), [1, "read-1", 2, "format-1"]);
+  assert.ok(steps.every(({ startedAt, finishedAt }) =>
+    startedAt >= run.createdAt && finishedAt >= startedAt && finishedAt <= run.updatedAt));
+  assert.ok(run.thinking[0].detail.includes("读取附件"));
+  assert.ok(run.thinking[0].detail.includes(preamble));
+  assert.ok(!JSON.stringify(ready).includes(privateReasoning));
+  assert.equal(ready.messages[0].attachments[0].id, firstRef);
+  assert.equal(ready.runs[0].artifacts.length, 1);
+  const artifact = ready.runs[0].artifacts[0];
+  const first = await agent.request("artifact_read", { id: artifact.id, length: 2 });
+  assert.equal(Buffer.from(first.base64, "base64").toString(), "{\n");
+  assert.equal(first.nextOffset, 2);
+  await assert.rejects(agent.request("artifact_read", { id: artifact.id, length: 2 * 1024 * 1024 }), /读取范围无效/);
+  await agent.terminate();
+  const restored = boot(t, data);
+  assert.deepEqual(await restored.request("request_lookup", { requestId: "draft-1" }), { runId });
+  assert.deepEqual(await restored.request("send", { requestId: "draft-1" }), { runId });
+  const history = await restored.request("snapshot");
+  assert.deepEqual(history.messages, ready.messages);
+  assert.deepEqual(history.runs[0].tools, ready.runs[0].tools);
+  assert.deepEqual(history.runs[0].thinking, ready.runs[0].thinking);
+  assert.equal(calls, 1);
+  assert.equal(model.payloads.length, 3);
+});
+
+test("direct answers have no timeline, including conversations saved by older runtimes", { timeout: 15_000 }, async (t) => {
+  const model = await localModel(t, ({ send, finish }) => {
+    send({ role: "assistant", content: "A direct answer." });
+    send({}, "stop");
+    finish();
+  });
+  const data = dataDirectory(t);
+  const agent = boot(t, data);
+  const { runId } = await agent.request("send", {
+    requestId: "direct-answer", text: "Give a short answer.", tools: [], connection: model.connection,
+  });
+  const ready = await agent.wait((snapshot) => done(snapshot, runId));
+  assert.equal(ready.runs[0].status, "completed", ready.runs[0].error);
+  assert.deepEqual(ready.runs[0].tools, []);
+  assert.equal(ready.runs[0].thinking, undefined);
+  assert.equal(ready.messages[1].text, "A direct answer.");
+  assert.equal(model.payloads.length, 1);
+  await agent.terminate();
+
+  const db = new DatabaseSync(join(data, "agent.sqlite"));
+  const changed = db.prepare("UPDATE events SET kind = 'thinking_finished', payload = ? WHERE run_id = ? AND kind = 'model_finished'")
+    .run(JSON.stringify({ ordinal: 1, detail: "整理了本轮的回答。" }), runId);
+  db.close();
+  assert.equal(changed.changes, 1);
+
+  const restored = boot(t, data);
+  const history = await restored.request("snapshot");
+  assert.equal(history.runs[0].thinking, undefined);
+  assert.deepEqual(history.messages, ready.messages);
+});
+
+test("searches and reads DeepSeek web sources in the Agent loop when enabled", { timeout: 15_000 }, async (t) => {
+  const apiKey = "fixture-deepseek-key";
+  const query = "最新全国 GDP site:stats.gov.cn";
+  const url = "https://www.stats.gov.cn/fixture-gdp";
+  const title = "最新国内生产总值核算结果";
+  const summary = "最新 GDP 数据已经发布。";
+  const date = "2026-10-20T00:00:00Z";
+  const alternateQuery = "前三季度国内生产总值";
+  const alternateUrl = "https://www.stats.gov.cn/fixture-quarters";
+  const searches = new Map([
+    [query, [{ url, title, date, snippet: summary }]],
+    [alternateQuery, Array.from({ length: 7 }, (_, index) => ({
+      url: index === 0 ? alternateUrl : `${alternateUrl}-${index + 1}`,
+      title: `${title} ${"较长标题".repeat(37)} ${index + 1}`,
+      date,
+      snippet: index === 0 ? '{"保留":"普通摘要文本"}'
+        : `${"来源段落。".repeat(130)} 第 ${index + 1} 条尾部${index === 6 ? ` Bearer ${apiKey}` : ""}`,
+    }))],
+  ]);
+  const content = "# 核算结果\n\n示例数据为 123 万亿元。";
+  const answer = `最新数据为 123 万亿元。[${title}](${url})`;
+  const tools = ["keyline_web_search", "keyline_read_web_page"];
+  const webRequests = [];
+  const model = await localModel(t, ({ payload, send, finish, sequence }) => {
+    const names = (payload.tools ?? []).map(({ function: definition }) => definition.name);
+    if (sequence === 5) {
+      for (const name of tools) assert.ok(!names.includes(name));
+      send({ role: "assistant", content: "未启用联网。" });
+      send({}, "stop");
+    } else {
+      for (const name of tools) assert.ok(names.includes(name));
+      if (sequence === 1) {
+        send({
+          role: "assistant",
+          tool_calls: [query, alternateQuery].map((value, index) => ({
+            index, id: `search-${index + 1}`, type: "function",
+            function: { name: tools[0], arguments: JSON.stringify({ query: value }) },
+          })),
+        });
+        send({}, "tool_calls");
+      } else if (sequence === 2) {
+        const result = payload.messages.find(({ tool_call_id }) => tool_call_id === "search-1");
+        assert.ok(result?.content.includes(url));
+        assert.ok(result.content.includes(summary));
+        const alternate = payload.messages.find(({ tool_call_id }) => tool_call_id === "search-2");
+        const modelExcerpt = JSON.parse(alternate.content);
+        assert.equal(modelExcerpt.results[0].url, alternateUrl);
+        assert.equal(modelExcerpt.totalResults, searches.get(alternateQuery).length);
+        assert.ok(Buffer.byteLength(alternate.content) < 4_200);
+        assert.ok(!alternate.content.includes(apiKey));
+        callTool(send, tools[1], "fetch-1", { url });
+      } else if (sequence === 3) {
+        const result = payload.messages.find(({ tool_call_id }) => tool_call_id === "fetch-1");
+        assert.ok(result?.content.includes("123 万亿元"));
+        assert.ok(result.content.includes(title));
+        callTool(send, tools[1], "fetch-outside", { url: "https://www.stats.gov.cn/other-page" });
+      } else {
+        assert.equal(sequence, 4);
+        const result = payload.messages.find(({ tool_call_id }) => tool_call_id === "fetch-outside");
+        assert.ok(result?.content.includes("请使用本次搜索结果或用户提供的公开网页链接"));
+        send({ role: "assistant", content: answer });
+        send({}, "stop");
+      }
+    }
+    finish();
+  }, {
+    authorization: `Bearer ${apiKey}`,
+    webTools(path, payload) {
+      webRequests.push({ path, payload });
+      if (path === "/v1/tools/search") {
+        return { results: searches.get(payload.query) };
+      }
+      assert.equal(path, "/v1/tools/fetch");
+      return { title, content };
+    },
+  });
+  const data = realpathSync(dataDirectory(t));
+  const preload = join(data, "mock-deepseek.mjs");
+  const localOrigin = new URL(model.connection.baseUrl).origin;
+  writeFileSync(preload, `
+    const fetch = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      if (url.origin !== "https://api.deepseek.com") throw new Error("Unexpected network origin: " + url.origin);
+      return fetch(${JSON.stringify(localOrigin)} + url.pathname, {
+        method: request.method, headers: request.headers, body: await request.text(), signal: request.signal,
+      });
+    };
+  `);
+  const agent = boot(t, data, undefined, pathToFileURL(preload).href);
+  const connection = { provider: "deepseek", model: "deepseek-flash", apiKey, primaryLanguage: "zh-CN" };
+  const { runId } = await agent.request("send", {
+    requestId: "deepseek-search", text: "全国的 GDP 有多少？", tools: [],
+    connection: { ...connection, deepseekWebSearch: true },
+  });
+  const ready = await agent.wait((snapshot) => done(snapshot, runId));
+  assert.equal(ready.runs[0].status, "completed", ready.runs[0].error);
+  assert.equal(ready.messages[1].text, answer);
+  const trace = ready.runs[0].tools;
+  assert.deepEqual(trace.map(({ id, name, status }) => [id, name, status]), [
+    ["search-1", tools[0], "completed"], ["search-2", tools[0], "completed"],
+    ["fetch-1", tools[1], "completed"], ["fetch-outside", tools[1], "failed"],
+  ]);
+  for (const [index, [searchQuery, results]] of [...searches].entries()) {
+    const search = trace[index];
+    const live = await agent.wait((snapshot) => snapshot.runs[0]?.tools.some(
+      ({ id, status }) => id === search.id && status === "running",
+    ));
+    assert.deepEqual(JSON.parse(live.runs[0].tools.find(({ id }) => id === search.id).input), { query: searchQuery });
+    assert.deepEqual(JSON.parse(search.input), { query: searchQuery });
+    if (index === 0) {
+      assert.deepEqual(JSON.parse(search.output), { results });
+    } else {
+      assert.equal(search.outputDeferred, true);
+      assert.equal(search.output, undefined);
+      const full = await agent.request("tool_output", { runId, toolCallId: search.id });
+      assert.ok(Buffer.byteLength(full.output) > 6_144);
+      assert.deepEqual(JSON.parse(full.output), {
+        results: results.map(({ snippet, ...entry }) => ({ ...entry, snippet: snippet.replaceAll(apiKey, "[已隐藏]") })),
+      });
+      assert.ok(!full.output.includes(apiKey));
+    }
+  }
+  assert.deepEqual(JSON.parse(trace[2].input), { url });
+  assert.deepEqual(JSON.parse(trace[2].output), { url, title, content });
+  assert.deepEqual(JSON.parse(trace[3].input), { url: "https://www.stats.gov.cn/other-page" });
+  assert.match(trace[3].error, /请使用本次搜索结果或用户提供的公开网页链接/);
+  assert.ok(!JSON.stringify(ready).includes(apiKey));
+  assert.equal(model.payloads.length, 4);
+  assert.match(model.payloads[0].messages.find(({ role }) => role === "system")?.content ?? "", /\b\d{4}-\d{2}-\d{2}\b/);
+  assert.deepEqual(webRequests.map(({ path }) => path), ["/v1/tools/search", "/v1/tools/search", "/v1/tools/fetch"]);
+  assert.equal(webRequests[0].payload.query, query);
+  assert.equal(webRequests[0].payload.ori_question, undefined);
+  assert.equal(webRequests[1].payload.query, alternateQuery);
+  assert.deepEqual(webRequests[2].payload, { url });
+
+  const disabled = await agent.request("send", {
+    requestId: "deepseek-off", text: "全国的 GDP 有多少？", tools: [], connection,
+  });
+  const result = await agent.wait((snapshot) => done(snapshot, disabled.runId));
+  const run = result.runs.find(({ id }) => id === disabled.runId);
+  assert.equal(run.status, "completed", run.error);
+  assert.deepEqual(run.tools, []);
+  assert.equal(model.payloads.length, 5);
+  assert.equal(webRequests.length, 3);
+  await agent.terminate();
+
+  const restored = boot(t, data);
+  const history = await restored.request("snapshot");
+  assert.deepEqual(history.runs.find(({ id }) => id === runId).tools, trace);
+  const fullAfterRestart = await restored.request("tool_output", { runId, toolCallId: "search-2" });
+  assert.equal(JSON.parse(fullAfterRestart.output).results.at(-1).snippet,
+    searches.get(alternateQuery).at(-1).snippet.replaceAll(apiKey, "[已隐藏]"));
+  await assert.rejects(restored.request("tool_output", { runId, toolCallId: "fetch-1" }), /找不到/);
+  await assert.rejects(restored.request("tool_output", { runId: disabled.runId, toolCallId: "search-2" }), /找不到/);
+  await restored.terminate();
+
+  // Earlier history used this table without storing tool previews.
+  const database = new DatabaseSync(join(data, "agent.sqlite"));
+  database.exec("ALTER TABLE tool_executions DROP COLUMN input; ALTER TABLE tool_executions DROP COLUMN output");
+  database.close();
+  const migrated = boot(t, data);
+  const olderTrace = (await migrated.request("snapshot")).runs.find(({ id }) => id === runId).tools;
+  assert.deepEqual(olderTrace, trace.map(({ input, output, outputDeferred, ...step }) => step));
+  await migrated.terminate();
+  assert.equal(webRequests.length, 3);
+});
+
+test("stops a real provider stream and restores interrupted work without replay", { timeout: 15_000 }, async (t) => {
+  const model = await localModel(t, async ({ response, send }) => {
+    send({ role: "assistant", content: "Partial" });
+    await once(response, "close");
+  });
+  const data = dataDirectory(t);
+  const agent = boot(t, data);
+  const send = (requestId) => agent.request("send", { requestId, text: "Read", connection: model.connection, tools: [] });
+  const first = await send("stop");
+  const active = (id, snapshot) => snapshot.runs.some((run) => run.id === id && run.draftText === "Partial");
+  const streaming = await agent.wait((snapshot) => active(first.runId, snapshot) || done(snapshot, first.runId));
+  assert.equal(streaming.runs[0].status, "running", streaming.runs[0].error);
+  await assert.rejects(send("blocked"), /正在处理/);
+  await agent.request("stop", first);
+  const stopped = await agent.wait((snapshot) => done(snapshot, first.runId));
+  assert.equal(stopped.runs[0].status, "stopped");
+  assert.equal(stopped.runs[0].thinking, undefined);
+  assert.equal(stopped.messages.find(({ runId, role }) => runId === first.runId && role === "assistant").text, "Partial");
+  const second = await send("restart");
+  const more = await agent.wait((snapshot) => active(second.runId, snapshot) || done(snapshot, second.runId));
+  assert.equal(more.runs[1].status, "running", more.runs[1].error);
+  const previousRequests = model.payloads.length;
+  await agent.terminate("SIGKILL");
+  const db = new DatabaseSync(join(data, "agent.sqlite"));
+  const changed = db.prepare("UPDATE events SET kind = 'thinking_finished', payload = ? WHERE run_id = ? AND kind = 'model_finished'")
+    .run(JSON.stringify({ ordinal: 1, detail: "本轮分析已停止。" }), first.runId);
+  db.close();
+  assert.equal(changed.changes, 1);
+  const recovered = boot(t, data);
+  const restored = await recovered.request("snapshot");
+  assert.equal(restored.runs[0].thinking, undefined);
+  assert.equal(restored.runs[1].status, "interrupted");
+  assert.equal(restored.runs[1].thinking, undefined);
+  assert.equal(restored.messages.find(({ runId, role }) => runId === second.runId && role === "assistant").text, "Partial");
+  assert.deepEqual(await recovered.request("send", { requestId: "restart" }), second);
+  assert.equal(model.payloads.length, previousRequests);
+});
+
+test("checks every request budget, compacts repeatedly, and invalidates old memory provenance", { timeout: 20_000 }, async (t) => {
+  const model = await localModel(t, ({ payload, send, finish }) => {
+    const oldValue = JSON.stringify(payload).includes("old-remembered-value");
+    send({ role: "assistant", content: oldValue ? "Echo old-remembered-value" : "Ready" });
+    send({}, "stop");
+    finish();
+  });
+  const data = dataDirectory(t);
+  const agent = boot(t, data);
+  const submit = async (requestId, text) => {
+    const { runId } = await agent.request("send", { requestId, text, connection: model.connection, tools: [] });
+    const snapshot = await agent.wait((state) => done(state, runId));
+    return snapshot.runs.find(({ id }) => id === runId);
+  };
+  const record = await agent.request("memory_update", { scope: "global", key: "format", value: "old-remembered-value" });
+  assert.equal(record.source, "user");
+  for (let index = 0; index < 7; index++) {
+    const run = await submit(`sample-${index}`, `Keep version \`1.23.45\` for task ${index}. ` + "paragraph ".repeat(380));
+    assert.equal(run.status, "completed", run.error);
+  }
+  assert.ok(model.payloads.some((payload) => JSON.stringify(payload).includes("Background checkpoint")));
+  const count = model.payloads.length;
+  const blocked = await submit("large", "x".repeat(20_000));
+  assert.equal(blocked.status, "failed");
+  assert.match(blocked.error, /超过模型预算/);
+  assert.equal(model.payloads.length, count);
+  await agent.request("memory_update", { scope: "global", key: "format", value: "updated-remembered-value" });
+  await submit("updated", "What is the format now?");
+  assert.match(JSON.stringify(model.payloads.at(-1)), /updated-remembered-value/);
+  assert.doesNotMatch(JSON.stringify(model.payloads.at(-1)), /old-remembered-value/);
+  await agent.request("memory_delete", { scope: "global", key: "format" });
+  await submit("forgotten", "What is the format now?");
+  assert.doesNotMatch(JSON.stringify(model.payloads.at(-1)), /remembered-value/);
+  assert.deepEqual(await agent.request("memory_list"), []);
+  await agent.terminate();
+  const db = new DatabaseSync(join(data, "agent.sqlite"), { readOnly: true });
+  try {
+    const budgets = db.prepare("SELECT payload FROM events WHERE kind = 'model_request'").all();
+    assert.equal(budgets.length, model.payloads.length);
+    for (const row of budgets) {
+      const payload = JSON.parse(row.payload);
+      assert.ok(payload.charged <= payload.inputBudget);
+    }
+    assert.ok(db.prepare("SELECT count(*) AS n FROM events WHERE kind = 'context_compacted'").get().n >= 3);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM checkpoints WHERE payload LIKE '%remembered-value%'").get().n, 0);
+  } finally {
+    db.close();
+  }
+});
+
+test("manages layered memory from conversation and retires outdated memory context", { timeout: 20_000 }, async (t) => {
+  const manage = "keyline_manage_memory";
+  const lookup = "keyline_list_memory";
+  const key = "response format";
+  const general = { scope: "global", key, value: "Use concise replies." };
+  const topic = { scope: "topic:Workshop", key, value: "Use examples in Workshop replies." };
+  const project = { scope: "project:Atlas", key, value: "Use fixture Atlas style A9." };
+  const revised = { ...project, value: "Use fixture Atlas style B4." };
+  const data = dataDirectory(t);
+  let nextCalls = [];
+  const model = await localModel(t, ({ send, finish }) => {
+    const call = nextCalls.shift();
+    if (call) {
+      callTool(send, call.name, call.id, call.args);
+    } else {
+      send({ role: "assistant", content: "Ready." });
+      send({}, "stop");
+    }
+    finish();
+  });
+  let agent = boot(t, data);
+  async function submit(requestId, text, calls = []) {
+    const before = model.payloads.length;
+    nextCalls = calls.map((call, index) => ({ ...call, id: `${requestId}-${index}` }));
+    const { runId } = await agent.request("send", { requestId, text, tools: [], connection: model.connection });
+    const snapshot = await agent.wait((state) => done(state, runId));
+    const run = snapshot.runs.find(({ id }) => id === runId);
+    assert.equal(run.status, "completed", run.error);
+    const requests = model.payloads.slice(before);
+    assert.equal(requests.length, calls.length + 1);
+    return { run, requests };
+  }
+  async function save(requestId, text, memory, evidence = text) {
+    const result = await submit(requestId, text, [{
+      name: manage, args: { operation: "save", ...memory, evidence },
+    }]);
+    assert.equal(result.run.tools[0]?.name, manage);
+    assert.equal(result.run.tools[0]?.status, "completed", result.run.tools[0]?.error);
+    return result;
+  }
+  async function memories() {
+    return (await agent.request("memory_list")).map(({ scope, key, value, source }) => ({ scope, key, value, source }))
+      .sort((left, right) => left.scope.localeCompare(right.scope));
+  }
+  function injected(payload) {
+    return payload.messages.flatMap(({ role, content }) => {
+      if (role !== "user" || typeof content !== "string" || !content.startsWith("Saved user preference")) return [];
+      return [JSON.parse(content.slice(content.indexOf("{")))];
+    });
+  }
+
+  // These are ordinary preference statements. The model can save them without a manual UI action.
+  const first = await save("save-global", "I prefer concise replies across conversations.", general);
+  for (const builtin of [manage, lookup]) {
+    assert.ok(first.requests[0].tools.some(({ function: declaration }) => declaration.name === builtin));
+  }
+  await save("save-topic", "For the Workshop topic, I always prefer replies with examples.", topic);
+  await save("save-project", "For the Atlas project, I always prefer fixture Atlas style A9.", project);
+  assert.deepEqual(await memories(), [general, project, topic].map((row) => ({ ...row, source: "agent" })));
+
+  await agent.terminate();
+  agent = boot(t, data);
+  assert.deepEqual(await memories(), [general, project, topic].map((row) => ({ ...row, source: "agent" })));
+  const unrelated = await submit("unrelated", "What response format works for an everyday question about iced tea?");
+  assert.deepEqual(injected(unrelated.requests[0]).map(({ value }) => value), [general.value]);
+  assert.doesNotMatch(JSON.stringify(unrelated.requests[0]), /prefer replies with examples|fixture Atlas style A9/);
+  const workshop = await submit("workshop", "Give me a Workshop outline for the new session.");
+  const workshopValues = injected(workshop.requests[0]).map(({ value }) => value);
+  assert.equal(workshopValues[0], topic.value);
+  assert.ok(!workshopValues.includes(project.value));
+  assert.doesNotMatch(JSON.stringify(workshop.requests[0]), /fixture Atlas style A9/);
+  const atlas = await submit("atlas", "Draft the Atlas project update for the Workshop topic.");
+  assert.equal(injected(atlas.requests[0])[0]?.value, project.value);
+
+  const attempt = await submit("unsupported-write", "How high is the tallest mountain?", [{
+    name: manage, args: { operation: "save", scope: "global", key: "answer language", value: "French only",
+      evidence: "The user always asks for answers in French." },
+  }]);
+  assert.equal(attempt.run.tools[0]?.status, "failed");
+  assert.equal((await memories()).length, 3);
+
+  const updateText = "For Atlas, I now prefer fixture Atlas style B4 for future replies.";
+  const updated = await submit("update-project", updateText, [
+    { name: lookup, args: { scope: project.scope, key } },
+    { name: manage, args: { operation: "save", ...revised, evidence: updateText } },
+  ]);
+  assert.equal(updated.run.tools[1]?.status, "completed", updated.run.tools[1]?.error);
+  assert.match(JSON.stringify(updated.requests[1].messages.filter(({ role }) => role === "tool")), /fixture Atlas style A9/);
+  assert.doesNotMatch(JSON.stringify(updated.requests[2]), /fixture Atlas style A9/);
+  assert.deepEqual(await memories(), [general, revised, topic].map((row) => ({ ...row, source: "agent" })));
+  const read = await submit("read-project", "What response format have I saved for Atlas?", [{
+    name: lookup, args: { scope: revised.scope, key },
+  }]);
+  assert.equal(read.run.tools[0]?.status, "completed", read.run.tools[0]?.error);
+  assert.match(JSON.stringify(read.requests[1].messages.filter(({ role }) => role === "tool")), /fixture Atlas style B4/);
+  assert.doesNotMatch(JSON.stringify(read.requests[0]), /fixture Atlas style A9/);
+  const continued = await submit("continue-project", "Continue.");
+  assert.deepEqual(injected(continued.requests[0]).map(({ value }) => value), [revised.value]);
+
+  const forgetText = "Please forget my saved response format for the Atlas project.";
+  const forgotten = await submit("forget-project", forgetText, [{
+    name: manage, args: { operation: "forget", scope: revised.scope, key, evidence: forgetText },
+  }]);
+  assert.equal(forgotten.run.tools[0]?.status, "completed", forgotten.run.tools[0]?.error);
+  assert.deepEqual(await memories(), [general, topic].map((row) => ({ ...row, source: "agent" })));
+  const after = await submit("after-forget", "What response format applies to Atlas now?");
+  assert.deepEqual(injected(after.requests[0]).map(({ value }) => value), [general.value]);
+  assert.doesNotMatch(JSON.stringify(after.requests[0]), /fixture Atlas style [AB]/);
+  await agent.terminate();
+});
+
+test("compacts repeatedly between tool calls without sending orphaned tool messages", { timeout: 15_000 }, async (t) => {
+  const model = await localModel(t, ({ payload, send, finish, sequence }) => {
+    assert.ok(Buffer.byteLength(JSON.stringify(payload)) <= 14_336);
+    const toolCalls = payload.messages.flatMap((message) => message.tool_calls ?? []).map(({ id }) => id);
+    const results = payload.messages.filter(({ role }) => role === "tool").map(({ tool_call_id }) => tool_call_id);
+    assert.deepEqual(results, toolCalls);
+    if (sequence <= 7) {
+      callTool(send, tool.name, "format-" + sequence, { input: "fixture".repeat(510) });
+    } else {
+      send({ role: "assistant", content: "Ready" });
+      send({}, "stop");
+    }
+    finish();
+  });
+  const data = dataDirectory(t);
+  const agent = boot(t, data, () => ({ output: { fixture: "value".repeat(400) } }));
+  const { runId } = await agent.request("send", {
+    requestId: "long-run", text: "Please process the fixtures in order and keep each output.", connection: model.connection,
+    tools: [tool],
+  });
+  const { runs: [run] } = await agent.wait((snapshot) => done(snapshot, runId));
+  assert.equal(run.status, "completed", run.error);
+  assert.equal(run.tools.length, 7);
+  assert.equal(run.artifacts.length, 7);
+  assert.equal(model.payloads.length, 8);
+  assert.ok(model.payloads.some((payload) => JSON.stringify(payload).includes("Background checkpoint")));
+  await agent.terminate();
+  const db = new DatabaseSync(join(data, "agent.sqlite"), { readOnly: true });
+  try {
+    assert.ok(db.prepare("SELECT count(*) AS n FROM events WHERE kind = 'context_compacted'").get().n >= 3);
+  } finally {
+    db.close();
+  }
+});

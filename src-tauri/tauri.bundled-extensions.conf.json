@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "staged-extensions/": "bundled-extensions/"
+    }
+  }
+}

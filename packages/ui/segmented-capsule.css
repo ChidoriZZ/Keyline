@@ -1,0 +1,28 @@
+@import "./capsule.css";
+
+.keyline-segmented-capsule { position: relative; }
+.keyline-segmented-capsule[data-keyline-indicator]::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: var(--keyline-capsule-indicator-width);
+  height: var(--keyline-capsule-indicator-height);
+  border-radius: 999px;
+  background: var(--keyline-capsule-selected);
+  transform: translate(var(--keyline-capsule-indicator-x), var(--keyline-capsule-indicator-y));
+  pointer-events: none;
+}
+.keyline-segmented-capsule[data-keyline-indicator="sliding"]::before {
+  transition: transform 145ms cubic-bezier(.22, .85, .3, 1),
+    width 145ms cubic-bezier(.22, .85, .3, 1);
+}
+.keyline-segmented-capsule > button.keyline-button:where([data-variant="capsule"]) { position: relative; }
+.keyline-segmented-capsule[data-keyline-indicator] > .keyline-button:where([data-variant="capsule"]):is([aria-pressed="true"], [aria-selected="true"], :active) {
+  background-color: transparent;
+}
+.keyline-segmented-capsule[data-keyline-indicator] > .keyline-button:where([data-variant="capsule"]):is([aria-pressed="true"], [aria-selected="true"]):focus-visible {
+  background-color: var(--keyline-capsule-selected);
+}
+@media (prefers-reduced-motion: reduce) {
+  .keyline-segmented-capsule[data-keyline-indicator="sliding"]::before { transition: none; }
+}

@@ -1,0 +1,150 @@
+export const KEYLINE_CHANNEL: "keyline-extension-v1";
+
+export type ExtensionSurface = "body" | "toolbar";
+export type Appearance = "light" | "dark";
+export type JsonValue = null | boolean | number | string
+  | readonly JsonValue[] | { readonly [key: string]: JsonValue };
+
+export interface ContextElement {
+  readonly kind: string;
+  readonly role: string;
+  readonly name: string | null;
+  readonly url: string | null;
+}
+
+export interface DesktopContext {
+  readonly appName: string;
+  readonly appId: string;
+  readonly region: string;
+  readonly role: string;
+  readonly selectedText?: string | null;
+  readonly selectedImage?: File;
+  readonly window?: {
+    readonly id: string | null;
+    readonly title: string | null;
+    readonly elements: readonly ContextElement[];
+  } | null;
+  readonly target?: ContextElement | null;
+  readonly page?: { readonly title: string | null; readonly url: string | null } | null;
+}
+
+export interface SearchContext {
+  readonly query: string;
+  readonly image?: File;
+}
+
+export interface LocalPath {
+  path: string;
+  name: string;
+  isDirectory: boolean;
+  openedAt?: number | null;
+}
+
+export type PathMode = "open" | "reveal" | "terminal" | "editor";
+
+export type ToolLayout = "comparison" | "result";
+
+export type MatchRequest =
+  | { readonly kind: "search"; readonly input: SearchContext }
+  | { readonly kind: "context"; readonly input: DesktopContext };
+
+export interface MatchCommand {
+  id: string;
+  title: string;
+  detail?: string;
+  enterLabel?: string;
+  action: { kind: "copy"; text: string; record?: JsonValue }
+    | { kind: "path"; path: string; mode?: PathMode }
+    | { kind: "open"; layout?: ToolLayout; state?: JsonValue };
+}
+
+export interface MatcherHost {
+  readonly primaryLanguage: string;
+  readonly records: { list(): Promise<readonly StoredRecord[]> };
+  readonly localFiles: {
+    search(query: string): Promise<readonly LocalPath[]>;
+    listFolders(): Promise<readonly LocalPath[]>;
+  };
+}
+
+export type ExtensionMatcher = (request: MatchRequest, host: MatcherHost) =>
+  readonly MatchCommand[] | Promise<readonly MatchCommand[]>;
+
+export interface LaunchData {
+  readonly input?: string;
+  readonly layout: "comparison" | "result";
+  readonly context?: DesktopContext;
+  readonly searchContext?: SearchContext;
+  readonly primaryLanguage?: string;
+  readonly state?: JsonValue;
+  readonly appearance: Appearance;
+}
+
+export interface Launch extends LaunchData {
+  /** This page's slot in the extension view, set by Keyline. */
+  readonly surface: ExtensionSurface;
+}
+
+export interface StoredRecord {
+  readonly id: string;
+  readonly createdAt: number;
+  readonly metadata: unknown;
+}
+
+export interface ClipboardWriteOptions {
+  capture?: boolean;
+}
+
+export interface HostsStatus {
+  readonly authorization: "unregistered" | "requiresApproval" | "enabled" | "unavailable";
+  readonly content: string;
+  readonly canRestore: boolean;
+  readonly writerError?: string;
+}
+
+export interface KeylineClient {
+  ready(): Promise<Launch>;
+  readonly clipboard: {
+    writeText(text: string, options?: ClipboardWriteOptions): Promise<void>;
+    writeImage(image: Blob, options?: ClipboardWriteOptions): Promise<void>;
+    captureStatus(): Promise<boolean>;
+    setCaptureEnabled(enabled: boolean): Promise<void>;
+  };
+  readonly ai: {
+    generateText(input: { system: string; prompt: string; configurationKey?: string }): Promise<string>;
+    getConfigurationKey(): Promise<string>;
+  };
+  readonly localFiles: {
+    chooseFolder(): Promise<LocalPath | null>;
+    listFolders(): Promise<LocalPath[]>;
+    removeFolder(path: string): Promise<void>;
+    search(query: string): Promise<LocalPath[]>;
+    open(path: string, mode?: PathMode): Promise<void>;
+  };
+  readonly files: { save(name: string, data: Blob): Promise<boolean> };
+  readonly hosts: {
+    status(): Promise<HostsStatus>;
+    requestAuthorization(): Promise<HostsStatus>;
+    openSettings(): Promise<void>;
+    apply(input: { expected: string; content: string }): Promise<HostsStatus>;
+    restore(input: { expected: string }): Promise<HostsStatus>;
+  };
+  readonly records: {
+    create(metadata: unknown, files: readonly { key: string; data: Blob }[]): Promise<string>;
+    list(): Promise<StoredRecord[]>;
+    read(id: string, key: string): Promise<ArrayBuffer>;
+    delete(id: string): Promise<void>;
+    subscribe(listener: () => void): () => void;
+  };
+  /** Exchanges JSON values with the other slot in the same open extension view. */
+  readonly messages: {
+    send(value: JsonValue): void;
+    subscribe(listener: (value: JsonValue) => void): () => void;
+  };
+  readonly navigation: {
+    back(): void;
+    onCapture(handler: () => JsonValue | undefined | Promise<JsonValue | undefined>): () => void;
+  };
+}
+
+export const keyline: KeylineClient;

@@ -1,0 +1,91 @@
+.settings-content:has(.ai-settings-page) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ai-settings-page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.ai-settings-page > :not(.settings-form) { flex: none; }
+.ai-settings-page > .keyline-button { align-self: flex-start; }
+
+.ai-settings-page .settings-form {
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-height: 0;
+  gap: 12px;
+}
+
+.ai-settings-fields {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--settings-separator) transparent;
+}
+
+.ai-settings-secret .settings-control {
+  flex: 1 1 0;
+}
+
+.ai-settings-key-actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ai-settings-key-status { color: var(--settings-muted); font-size: 12px; white-space: nowrap; }
+
+.context-settings-status, .shortcut-settings-gesture {
+  color: var(--settings-muted);
+  font-size: 12px;
+}
+
+.context-settings-status[data-active="true"] {
+  color: var(--settings-positive);
+}
+
+.shortcut-settings-page .shortcut-keys {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.shortcut-settings-page .shortcut-keys kbd {
+  block-size: 22px;
+  min-inline-size: 22px;
+  padding-inline: 5px;
+  border-color: var(--settings-separator);
+  background: var(--settings-control);
+  color: var(--settings-ink);
+}
+
+.shortcut-settings-current, .shortcut-settings-editor {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.shortcut-settings-current output { min-width: 0; }
+
+.shortcut-settings-editor {
+  width: 100%;
+}
+
+.shortcut-settings-editor .settings-select {
+  flex: 0 1 auto;
+  font-size: 12px;
+}
+
+@container settings-content (max-width: 460px) {
+  .shortcut-settings-row:has(.shortcut-settings-editor) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

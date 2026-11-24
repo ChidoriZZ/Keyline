@@ -1,0 +1,57 @@
+@import "./capsule.css";
+
+.keyline-selection-list {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  gap: var(--keyline-selection-list-group-gap, 7px);
+  padding: var(--keyline-selection-list-inset, 7px);
+  overflow: auto;
+  scrollbar-width: thin;
+  border-radius: var(--keyline-selection-list-radius, 14px);
+  background: var(--keyline-selection-list-surface, var(--keyline-capsule-tint));
+}
+
+.keyline-selection-list-group {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.keyline-selection-list-item {
+  --selection-list-item-fill: transparent;
+  flex: none;
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: var(--keyline-selection-list-item-height, 31px);
+  margin: 0;
+  padding: 4px var(--keyline-selection-list-item-inset, 11px);
+  border: 0;
+  border-radius: var(--keyline-selection-list-item-radius, 8px);
+  background: var(--selection-list-item-fill);
+  color: var(--keyline-selection-list-label, var(--keyline-capsule-label));
+  font: inherit;
+  font-size: var(--keyline-selection-list-item-size, 13px);
+  text-align: start;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.keyline-selection-list-item[aria-pressed="true"] {
+  --selection-list-item-fill: var(--keyline-selection-list-indicator, var(--keyline-capsule-selected));
+}
+.keyline-selection-list-item:disabled { opacity: .55; cursor: default; }
+.keyline-selection-list button.keyline-selection-list-item:focus-visible:not(:disabled) {
+  outline: none;
+  background: var(--selection-list-item-fill);
+  text-decoration: underline;
+  text-underline-offset: .22em;
+  text-decoration-color: color-mix(in srgb, currentColor 55%, transparent);
+}
+.keyline-selection-list-item:not(:disabled, [aria-pressed="true"]):hover {
+  background: var(--keyline-selection-list-hover, color-mix(in srgb, var(--keyline-capsule-selected) 40%, transparent));
+}
+

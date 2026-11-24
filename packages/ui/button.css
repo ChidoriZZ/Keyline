@@ -1,0 +1,128 @@
+:root {
+  --keyline-capsule-scheme: light;
+  --keyline-capsule-label: #24262b;
+  --keyline-capsule-glint: rgb(255 255 255 / 48%);
+  --keyline-capsule-tint: rgb(255 255 255 / 23%);
+  --keyline-capsule-shadow: inset 0 1px 0 rgb(255 255 255 / 39%), 0 3px 12px rgb(20 25 36 / 10%);
+  --keyline-capsule-hover: rgb(255 255 255 / 35%);
+  --keyline-capsule-selected: rgb(40 44 52 / 8%);
+  --keyline-capsule-focus: rgb(36 38 43 / 15%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-keyline-appearance]) {
+    --keyline-capsule-scheme: dark;
+    --keyline-capsule-label: #f2f2f5;
+    --keyline-capsule-glint: rgb(255 255 255 / 11%);
+    --keyline-capsule-tint: rgb(32 33 40 / 36%);
+    --keyline-capsule-shadow: inset 0 1px 0 rgb(255 255 255 / 14%), 0 3px 12px rgb(0 0 0 / 25%);
+    --keyline-capsule-hover: rgb(255 255 255 / 6%);
+    --keyline-capsule-selected: rgb(255 255 255 / 12%);
+    --keyline-capsule-focus: rgb(242 242 245 / 20%);
+  }
+}
+
+:root[data-keyline-appearance="dark"] {
+  --keyline-capsule-scheme: dark;
+  --keyline-capsule-label: #f2f2f5;
+  --keyline-capsule-glint: rgb(255 255 255 / 11%);
+  --keyline-capsule-tint: rgb(32 33 40 / 36%);
+  --keyline-capsule-shadow: inset 0 1px 0 rgb(255 255 255 / 14%), 0 3px 12px rgb(0 0 0 / 25%);
+  --keyline-capsule-hover: rgb(255 255 255 / 6%);
+  --keyline-capsule-selected: rgb(255 255 255 / 12%);
+  --keyline-capsule-focus: rgb(242 242 245 / 20%);
+}
+
+:root {
+  --keyline-ui-label: #24262b;
+  --keyline-ui-secondary: #686a70;
+  --keyline-ui-control: rgb(255 255 255 / 34%);
+  --keyline-ui-hover: rgb(40 44 52 / 8%);
+  --keyline-ui-font: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+:root[data-keyline-appearance="dark"] {
+  color-scheme: dark;
+  --keyline-ui-label: #f2f2f5;
+  --keyline-ui-secondary: #a4a4ac;
+  --keyline-ui-control: rgb(255 255 255 / 8%);
+  --keyline-ui-hover: rgb(255 255 255 / 12%);
+}
+
+.keyline-action-capsule {
+  display: flex;
+  align-items: center;
+  box-sizing: border-box;
+  gap: 2px;
+  padding: 3px;
+}
+
+:is(.keyline-button, .keyline-select, .keyline-capsule-select-measure) {
+  --keyline-button-fill: transparent;
+  --keyline-button-hover-fill: var(--keyline-capsule-hover);
+  --keyline-button-pressed-fill: var(--keyline-capsule-selected);
+  --keyline-button-focus-fill: var(--keyline-capsule-focus);
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  gap: 6px;
+  min-height: 27px;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 999px;
+  background-color: var(--keyline-button-fill);
+  color: var(--keyline-capsule-label);
+  color-scheme: var(--keyline-capsule-scheme);
+  font: inherit;
+  font-size: 11px;
+  line-height: normal;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.keyline-button:where([data-variant="text"]) {
+  padding-inline: 8px;
+  color: color-mix(in srgb, var(--keyline-capsule-label) 76%, transparent);
+}
+
+.keyline-button:where([data-variant="filled"]) {
+  --keyline-button-icon-size: 30px;
+  --keyline-button-fill: var(--keyline-capsule-selected);
+  --keyline-button-hover-fill: var(--keyline-capsule-focus);
+  justify-content: center;
+}
+
+.keyline-button:where([data-size="small"]) { --keyline-button-icon-size: 20px; }
+.keyline-button:where([data-size="large"]) { --keyline-button-icon-size: 34px; }
+
+.keyline-button[data-icon-only] {
+  flex: none;
+  justify-content: center;
+  inline-size: var(--keyline-button-icon-size, 28px);
+  block-size: var(--keyline-button-icon-size, 28px);
+  min-height: 0;
+  padding: 0;
+}
+
+.keyline-button:where([data-variant="glass"]), .keyline-action-capsule {
+  border-radius: 999px;
+  background: linear-gradient(155deg, var(--keyline-capsule-glint), transparent 66%), var(--keyline-capsule-tint);
+  -webkit-backdrop-filter: blur(15px) saturate(155%);
+  backdrop-filter: blur(15px) saturate(155%);
+  box-shadow: var(--keyline-capsule-shadow);
+}
+
+:is(.keyline-button, .keyline-select):where(:hover:not(:disabled)) {
+  background-color: var(--keyline-button-hover-fill);
+}
+:is(.keyline-button, .keyline-select):where(:is(:active, [aria-pressed="true"], [aria-selected="true"], [aria-expanded="true"]):not(:disabled)) {
+  background-color: var(--keyline-button-pressed-fill);
+}
+:is(.keyline-button, .keyline-select):where(:focus-visible) {
+  outline: 0;
+  background-color: var(--keyline-button-focus-fill);
+}
+:is(.keyline-button, .keyline-select):where(:disabled) {
+  opacity: .4;
+  cursor: default;
+}

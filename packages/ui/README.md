@@ -1,0 +1,176 @@
+# @keyline/ui
+
+可选的 Keyline 组件和样式。使用 React 组件时，页面项目需要安装 React 18 或 19。
+
+```tsx
+import { Button, ShortcutKeys, Toolbar } from "@keyline/ui";
+import "@keyline/ui/styles.css";
+
+export function ResultTools({ onCopy }: { onCopy: () => void }) {
+  return (
+    <Toolbar aria-label="结果操作">
+      <Button variant="capsule" onClick={onCopy}>复制</Button>
+      <ShortcutKeys keys={["⌘", "C"]} />
+    </Toolbar>
+  );
+}
+```
+
+`ShortcutKeys` 负责显示快捷键。快捷键组合和执行行为由页面定义。
+
+## 按钮
+
+`Button` 接受原生按钮属性和 `ref`。默认使用 `capsule`，可按操作的层级选择其他样式。
+
+| `variant` | 使用场景 |
+| --- | --- |
+| `capsule` | 工具栏、底部操作和分段切换 |
+| `filled` | 需要明确识别的主操作，例如发送和停止 |
+| `text` | 重试、取消等辅助操作 |
+| `glass` | 回到底部、导入等需要独立玻璃底的操作 |
+
+`iconOnly` 使用圆形按钮，需通过 `aria-label` 提供名称。默认直径为 28px，实底样式为 30px。可用 `size="small"` 或 `size="large"` 选择 20px 或 34px。
+
+原生 HTML 页面可以引入 `@keyline/ui/button.css`，使用 `<button class="keyline-button" data-variant="capsule" type="button">`。图标按钮使用 `data-icon-only="true"`，尺寸通过 `data-size` 指定。
+
+## 半透明卡片
+
+`Card` 用半透明底色组织内容，透出 Keyline 窗口的玻璃背景。嵌套时内层自动使用更明显的底色。设置 `layer="raised"` 可选用较明显的底色，`layer="base"` 可指定基础底色。
+
+```tsx
+import { Card } from "@keyline/ui";
+import "@keyline/ui/card.css";
+
+<Card>
+  <h2>输入示例</h2>
+  <Card>10 mm in cm</Card>
+</Card>
+```
+
+HTML 页面可直接用 `.keyline-card` 配合 `data-card-layer="raised"` 或 `data-card-layer="base"`。内边距和圆角可通过 `--keyline-card-padding` 与 `--keyline-card-radius` 调整，卡片外观跟随 Keyline 或系统。
+
+## 玻璃胶囊
+
+`ActionCapsule` 为一组并排操作提供与 Keyline 主面板一致的玻璃底。容器和按钮都接受原生属性和 `ref`，按钮支持 `disabled`、`aria-pressed`、`aria-selected` 与 `aria-expanded` 状态。
+
+```tsx
+import { ActionCapsule, Button, ShortcutKeys } from "@keyline/ui";
+import "@keyline/ui/styles.css";
+
+<ActionCapsule role="group" aria-label="结果操作">
+  <Button variant="capsule" onClick={onCopy}>
+    复制 <ShortcutKeys keys={["↵"]} aria-hidden />
+  </Button>
+</ActionCapsule>
+```
+
+原生 HTML 项目可引入 `@keyline/ui/capsule.css`。容器使用 `.keyline-action-capsule`，按钮使用 `.keyline-button` 和 `data-variant="capsule"`，原生下拉框使用 `<select class="keyline-select">`。
+
+React 项目可使用 `CapsuleSelect`。它接受原生下拉选择器的属性，额外的 `selectedLabel` 让宽度随当前选项的文字调整。
+
+在设置行和工具栏中可使用 `variant="compact"`，显示带圆形箭头的紧凑选择器。悬停和键盘焦点覆盖整个选择区域。
+
+胶囊会跟随 SDK 同步的外观或系统外观，可通过 `--keyline-capsule-*` 变量定制。位置和快捷键行为由页面定义。
+
+## 滑动分段控件
+
+`SegmentedCapsule` 适合一组只能选中一项的按钮。通过 `aria-pressed` 或选项卡的 `aria-selected` 标记选中项，高亮会跟随移动，并按按钮宽度伸缩。选中状态及其对应的业务行为由页面控制。
+
+```tsx
+import { Button, SegmentedCapsule } from "@keyline/ui";
+import "@keyline/ui/styles.css";
+
+<SegmentedCapsule aria-label="输出方式">
+  {modes.map(({ value, label }) => (
+    <Button key={value} variant="capsule" aria-pressed={mode === value} onClick={() => setMode(value)}>
+      {label}
+    </Button>
+  ))}
+</SegmentedCapsule>
+```
+
+纯 HTML 页面可以引入 `@keyline/ui/segmented-capsule.css`。给容器添加 `.keyline-action-capsule.keyline-segmented-capsule`，以 `data-variant="capsule"` 的共享按钮作直接子元素。调用 `attachSegmentedCapsule(group)` 后更新按钮的 ARIA 状态即可切换高亮，卸载时调用它返回的清理函数。
+
+```ts
+import { attachSegmentedCapsule } from "@keyline/ui/segmented-capsule";
+import "@keyline/ui/segmented-capsule.css";
+
+const detach = attachSegmentedCapsule(group);
+```
+
+## 纵向选择列表
+
+`SelectionList` 适用于侧边栏里的一组选项，可用 `SelectionListGroup` 分组。`SelectionListItem` 接受原生按钮属性，用 `aria-pressed` 标记当前项并直接显示选中背景。列表内支持上下方向键、Home 和 End，并跳过禁用项。
+
+```tsx
+import { SelectionList, SelectionListGroup, SelectionListItem } from "@keyline/ui";
+import "@keyline/ui/styles.css";
+
+<SelectionList aria-label="处理方式">
+  {groups.map(({ label, options }) => (
+    <SelectionListGroup key={label} aria-label={label}>
+      {options.map(({ value, title }) => (
+        <SelectionListItem key={value} aria-pressed={selected === value} onClick={() => setSelected(value)}>
+          {title}
+        </SelectionListItem>
+      ))}
+    </SelectionListGroup>
+  ))}
+</SelectionList>
+```
+
+HTML 页面可以引入 `@keyline/ui/selection-list.css`，给列表、分组、按钮分别使用 `.keyline-selection-list`、`.keyline-selection-list-group` 和 `.keyline-selection-list-item`，再调用 `attachSelectionList(list)`（从 `@keyline/ui/selection-list` 导入）。按钮可以放在分组下，也可以直接放在列表下。选中后的操作由页面实现。卸载时调用返回的清理函数。用 `--keyline-selection-list-*` 变量调整尺寸和材质。
+
+## Popover 和菜单
+
+`Popover` 可承载任意内容。通过 `anchor` 提供锚点，`open` 控制开合，`onDismiss` 处理点击外部或 Esc。`placement` 支持 `up`、`down`，`align` 支持 `start`、`end`。宽度、间距和材质可以通过 `--keyline-popover-*` 变量调整。
+
+`Menu` 在 `Popover` 上实现分组选项、方向键导航和焦点恢复。用 `renderAnchor` 接入自己的按钮。两者共用开合动画并遵循系统的减少动态效果偏好。
+
+```tsx
+import { Button, Menu } from "@keyline/ui";
+import "@keyline/ui/styles.css";
+
+<Menu
+  label="结果操作"
+  open={open}
+  onOpenChange={setOpen}
+  placement="up"
+  align="end"
+  groups={[{ actions: [{ title: "复制", onSelect: onCopy }] }]}
+  renderAnchor={(props) => <Button {...props} variant="capsule">操作</Button>}
+/>
+```
+
+## Tooltip
+
+`Tooltip` 在鼠标悬停或键盘聚焦时显示简短说明，按 Esc 可收起。通过 `renderAnchor` 把描述关联到可聚焦的元素。默认优先显示在触发元素下方，可用 `placement="up"` 改为优先显示在上方。空间不足时会尝试在另一侧显示。
+
+```tsx
+import { Button, Tooltip } from "@keyline/ui";
+import "@keyline/ui/styles.css";
+
+<Tooltip
+  content="从系统重新读取当前文件。"
+  renderAnchor={(props) => <Button {...props} onClick={onRefresh}>刷新</Button>}
+/>
+```
+
+原生 HTML 页面可使用同一套样式和交互。给说明设置唯一的 ID，再用 `aria-describedby` 将它与触发元素关联。
+
+```html
+<span class="keyline-tooltip-anchor" data-placement="down">
+  <button type="button" aria-describedby="refresh-tip">刷新</button>
+  <span id="refresh-tip" class="keyline-tooltip" role="tooltip">从系统重新读取当前文件。</span>
+</span>
+```
+
+```js
+import "@keyline/ui/tooltip.css";
+import { attachTooltip } from "@keyline/ui/tooltip";
+
+const anchor = document.querySelector(".keyline-tooltip-anchor");
+const detach = attachTooltip(anchor);
+```
+
+移除触发元素时调用 `detach()`。

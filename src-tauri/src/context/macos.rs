@@ -1,0 +1,772 @@
+use std::{
+    collections::VecDeque,
+    ffi::{c_void, CStr},
+    mem,
+    ptr::{self, NonNull},
+    sync::{atomic::Ordering, mpsc::SyncSender},
+    thread,
+    time::{Duration, Instant},
+};
+
+use objc2::rc::autoreleasepool;
+use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+use super::{
+    selected_text, ContextElement, ContextPage, ContextSnapshot, ContextWindow, Gesture, Point,
+    CONFIGURED, INSTALLED, SELECTION_LIMIT,
+};
+
+#[path = "macos_image.rs"]
+mod image;
+
+type Ref = *mut c_void;
+
+#[repr(C)]
+struct CfRange {
+    location: isize,
+    length: isize,
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFRunLoopDefaultMode: Ref;
+    fn CFRetain(object: Ref) -> Ref;
+    fn CFRelease(object: Ref);
+    fn CFGetTypeID(object: Ref) -> usize;
+    fn CFEqual(left: Ref, right: Ref) -> u8;
+    fn CFMachPortCreateRunLoopSource(allocator: Ref, port: Ref, order: isize) -> Ref;
+    fn CFRunLoopGetCurrent() -> Ref;
+    fn CFRunLoopAddSource(run_loop: Ref, source: Ref, mode: Ref);
+    fn CFRunLoopRemoveSource(run_loop: Ref, source: Ref, mode: Ref);
+    fn CFRunLoopRunInMode(mode: Ref, seconds: f64, return_after_source: u8) -> i32;
+    fn CFStringCreateWithCString(
+        allocator: Ref,
+        value: *const std::ffi::c_char,
+        encoding: u32,
+    ) -> Ref;
+    fn CFStringGetTypeID() -> usize;
+    fn CFStringGetLength(value: Ref) -> isize;
+    fn CFStringGetCharacters(value: Ref, range: CfRange, buffer: *mut u16);
+    fn CFURLGetTypeID() -> usize;
+    fn CFURLGetString(value: Ref) -> Ref;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(array: Ref) -> isize;
+    fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        mask: u64,
+        callback: extern "C" fn(Ref, u32, Ref, Ref) -> Ref,
+        state: Ref,
+    ) -> Ref;
+    fn CGEventGetLocation(event: Ref) -> NSPoint;
+    fn CGEventTapEnable(tap: Ref, enabled: bool);
+    fn CGEventTapPostEvent(proxy: Ref, event: Ref);
+    fn CGEventTapIsEnabled(tap: Ref) -> bool;
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+    fn AXUIElementCreateSystemWide() -> Ref;
+    fn AXUIElementCreateApplication(pid: i32) -> Ref;
+    fn AXUIElementGetTypeID() -> usize;
+    fn AXUIElementSetMessagingTimeout(element: Ref, seconds: f32) -> i32;
+    fn AXUIElementCopyElementAtPosition(element: Ref, x: f32, y: f32, result: *mut Ref) -> i32;
+    fn AXUIElementCopyAttributeValue(element: Ref, attribute: Ref, result: *mut Ref) -> i32;
+    fn AXUIElementCopyAttributeValues(
+        element: Ref,
+        attribute: Ref,
+        index: isize,
+        max_values: isize,
+        result: *mut Ref,
+    ) -> i32;
+    fn AXUIElementGetPid(element: Ref, pid: *mut i32) -> i32;
+    fn AXValueGetTypeID() -> usize;
+    fn AXValueGetValue(value: Ref, kind: u32, output: Ref) -> u8;
+}
+
+const SESSION_TAP: u32 = 1;
+const HEAD_INSERT: u32 = 0;
+const FILTER_EVENTS: u32 = 0;
+const LEFT_DOWN: u32 = 1;
+const RIGHT_DOWN: u32 = 3;
+const RIGHT_UP: u32 = 4;
+const RIGHT_DRAG: u32 = 7;
+const OTHER_DOWN: u32 = 25;
+const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+const TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+const UTF8_ENCODING: u32 = 0x0800_0100;
+const CAPTURE_BUDGET: Duration = Duration::from_millis(650);
+const WINDOW_BUDGET: Duration = Duration::from_millis(130);
+const ANCESTOR_LIMIT: usize = 20;
+const WINDOW_DEPTH_LIMIT: usize = 5;
+const WINDOW_NODE_LIMIT: usize = 48;
+const WINDOW_ELEMENTS_LIMIT: usize = 24;
+const WINDOW_CHILD_LIMIT: usize = 10;
+const NAME_LIMIT: usize = 256;
+const URL_LIMIT: usize = 2_048;
+
+struct CfObject(NonNull<c_void>);
+
+impl CfObject {
+    fn from_owned(ptr: Ref) -> Option<Self> {
+        NonNull::new(ptr).map(Self)
+    }
+
+    fn as_ptr(&self) -> Ref {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for CfObject {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.as_ptr()) };
+    }
+}
+
+struct MouseTap {
+    port: Ref,
+    gesture: Gesture<CfObject>,
+    captures: SyncSender<(Point, Instant)>,
+}
+
+pub(super) fn permissions() -> (bool, bool) {
+    unsafe { (AXIsProcessTrusted() != 0, CGPreflightListenEventAccess()) }
+}
+
+pub(super) fn start(captures: SyncSender<(Point, Instant)>) -> Result<(), String> {
+    thread::Builder::new()
+        .name("context-mouse".into())
+        .spawn(move || loop {
+            if unsafe { AXIsProcessTrusted() != 0 } {
+                run_tap(captures.clone());
+            }
+            thread::sleep(Duration::from_secs(1));
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn run_tap(captures: SyncSender<(Point, Instant)>) {
+    let mut state = MouseTap {
+        port: ptr::null_mut(),
+        gesture: Gesture::Idle,
+        captures,
+    };
+    unsafe {
+        let mask = (1 << RIGHT_DOWN)
+            | (1 << RIGHT_UP)
+            | (1 << RIGHT_DRAG)
+            | (1 << LEFT_DOWN)
+            | (1 << OTHER_DOWN);
+        let Some(port) = CfObject::from_owned(CGEventTapCreate(
+            SESSION_TAP,
+            HEAD_INSERT,
+            FILTER_EVENTS,
+            mask,
+            mouse_event,
+            (&mut state as *mut MouseTap).cast(),
+        )) else {
+            return;
+        };
+        state.port = port.as_ptr();
+        let Some(source) = CfObject::from_owned(CFMachPortCreateRunLoopSource(
+            ptr::null_mut(),
+            port.as_ptr(),
+            0,
+        )) else {
+            return;
+        };
+        let mode = kCFRunLoopDefaultMode;
+        let run_loop = CFRunLoopGetCurrent();
+        CFRunLoopAddSource(run_loop, source.as_ptr(), mode);
+        CGEventTapEnable(port.as_ptr(), true);
+        while CGEventTapIsEnabled(port.as_ptr()) {
+            INSTALLED.store(true, Ordering::Relaxed);
+            let wait = match &state.gesture {
+                Gesture::Pending { at, .. } => {
+                    HOLD_POLL.max(super::HOLD_DURATION.saturating_sub(at.elapsed()))
+                }
+                _ => Duration::from_secs(1),
+            };
+            CFRunLoopRunInMode(mode, wait.as_secs_f64(), 1);
+            state.gesture.trigger(&state.captures);
+        }
+        INSTALLED.store(false, Ordering::Relaxed);
+        CFRunLoopRemoveSource(run_loop, source.as_ptr(), mode);
+    }
+}
+
+const HOLD_POLL: Duration = Duration::from_millis(16);
+
+extern "C" fn mouse_event(proxy: Ref, kind: u32, event: Ref, state: Ref) -> Ref {
+    // Quartz invokes this callback only on the owning run loop.
+    let state = unsafe { &mut *state.cast::<MouseTap>() };
+    if matches!(kind, TAP_DISABLED_BY_TIMEOUT | TAP_DISABLED_BY_USER_INPUT) {
+        state.gesture = Gesture::Idle;
+        if unsafe { AXIsProcessTrusted() != 0 } {
+            unsafe { CGEventTapEnable(state.port, true) };
+        }
+        return event;
+    }
+    if event.is_null() {
+        return event;
+    }
+    let location = unsafe { CGEventGetLocation(event) };
+    let point = Point {
+        x: location.x,
+        y: location.y,
+    };
+
+    match kind {
+        RIGHT_DOWN
+            if matches!(state.gesture, Gesture::Idle) && CONFIGURED.load(Ordering::Relaxed) =>
+        {
+            if let Some(down) = CfObject::from_owned(unsafe { CFRetain(event) }) {
+                state.gesture.press(point, down);
+                return ptr::null_mut();
+            }
+        }
+        RIGHT_UP => match mem::take(&mut state.gesture) {
+            Gesture::Pending { down, .. } => unsafe { CGEventTapPostEvent(proxy, down.as_ptr()) },
+            Gesture::Triggered => return ptr::null_mut(),
+            _ => {}
+        },
+        RIGHT_DRAG if matches!(state.gesture, Gesture::Triggered) => return ptr::null_mut(),
+        RIGHT_DRAG if state.gesture.crossed_tolerance(point) => {
+            replay_down(proxy, &mut state.gesture)
+        }
+        RIGHT_DRAG if matches!(state.gesture, Gesture::Pending { .. }) => return ptr::null_mut(),
+        LEFT_DOWN | OTHER_DOWN => replay_down(proxy, &mut state.gesture),
+        _ => {}
+    }
+    event
+}
+
+fn replay_down(proxy: Ref, gesture: &mut Gesture<CfObject>) {
+    if matches!(gesture, Gesture::Pending { .. }) {
+        if let Gesture::Pending { down, .. } = mem::replace(gesture, Gesture::Forwarded) {
+            unsafe { CGEventTapPostEvent(proxy, down.as_ptr()) };
+        }
+    }
+}
+
+fn ax_attribute_name(attribute: &CStr) -> Option<CfObject> {
+    CfObject::from_owned(unsafe {
+        CFStringCreateWithCString(ptr::null_mut(), attribute.as_ptr(), UTF8_ENCODING)
+    })
+}
+
+fn cf_string(value: Ref, limit: usize) -> Option<String> {
+    unsafe {
+        if value.is_null() || CFGetTypeID(value) != CFStringGetTypeID() {
+            return None;
+        }
+        let length = CFStringGetLength(value).min(limit as isize);
+        if length <= 0 {
+            return None;
+        }
+        let mut characters = vec![0; length as usize];
+        CFStringGetCharacters(
+            value,
+            CfRange {
+                location: 0,
+                length,
+            },
+            characters.as_mut_ptr(),
+        );
+        Some(String::from_utf16_lossy(&characters))
+    }
+}
+
+struct AxReader {
+    deadline: Instant,
+}
+
+struct AxNode {
+    element: CfObject,
+    role: String,
+}
+
+impl AxReader {
+    fn active(&self) -> bool {
+        Instant::now() < self.deadline
+    }
+
+    fn attribute(&self, element: &CfObject, attribute: &CStr) -> Option<CfObject> {
+        if !self.active() {
+            return None;
+        }
+        let name = ax_attribute_name(attribute)?;
+        let mut value = ptr::null_mut();
+        if unsafe { AXUIElementCopyAttributeValue(element.as_ptr(), name.as_ptr(), &mut value) }
+            != 0
+        {
+            return None;
+        }
+        CfObject::from_owned(value)
+    }
+
+    fn string(&self, element: &CfObject, attribute: &CStr, limit: usize) -> Option<String> {
+        let value = self.attribute(element, attribute)?;
+        cf_string(value.as_ptr(), limit)
+    }
+
+    fn element(&self, element: &CfObject, attribute: &CStr) -> Option<CfObject> {
+        let value = self.attribute(element, attribute)?;
+        (unsafe { CFGetTypeID(value.as_ptr()) == AXUIElementGetTypeID() }).then_some(value)
+    }
+
+    fn label(&self, element: &CfObject, attribute: &CStr) -> Option<String> {
+        self.string(element, attribute, NAME_LIMIT)
+            .and_then(|value| {
+                let value = value.trim();
+                (!value.is_empty()).then(|| value.to_owned())
+            })
+    }
+
+    fn url_string(&self, element: &CfObject, attribute: &CStr, limit: usize) -> Option<String> {
+        let value = self.attribute(element, attribute)?;
+        let text = unsafe {
+            let text = match CFGetTypeID(value.as_ptr()) {
+                kind if kind == CFURLGetTypeID() => CFURLGetString(value.as_ptr()),
+                kind if kind == CFStringGetTypeID() => value.as_ptr(),
+                _ => return None,
+            };
+            if text.is_null() || CFStringGetLength(text) > limit as isize {
+                return None;
+            }
+            cf_string(text, limit)?
+        };
+        Some(text)
+    }
+
+    fn web_url(&self, element: &CfObject, attribute: &CStr) -> Option<String> {
+        let text = self.url_string(element, attribute, URL_LIMIT)?;
+        let url = tauri::Url::parse(text.trim()).ok()?;
+        (matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none())
+        .then(|| url.to_string())
+    }
+
+    fn frame(&self, element: &CfObject) -> Option<NSRect> {
+        fn read<T>(value: &CfObject, kind: u32, output: &mut T) -> bool {
+            unsafe {
+                CFGetTypeID(value.as_ptr()) == AXValueGetTypeID()
+                    && AXValueGetValue(value.as_ptr(), kind, ptr::from_mut(output).cast()) != 0
+            }
+        }
+        let mut origin = NSPoint::ZERO;
+        let mut size = NSSize::ZERO;
+        let position = self.attribute(element, c"AXPosition")?;
+        let dimensions = self.attribute(element, c"AXSize")?;
+        (read(&position, 1, &mut origin) && read(&dimensions, 2, &mut size))
+            .then_some(NSRect::new(origin, size))
+    }
+
+    fn secure(&self, node: &AxNode) -> bool {
+        node.role == "AXSecureTextField"
+            || self.string(&node.element, c"AXSubrole", 64).as_deref() == Some("AXSecureTextField")
+    }
+
+    fn selection(&self, element: &CfObject) -> Option<String> {
+        selected_text(self.string(element, c"AXSelectedText", SELECTION_LIMIT * 2)?)
+    }
+
+    fn node(&self, element: CfObject) -> Option<AxNode> {
+        let role = self.string(&element, c"AXRole", 64)?;
+        Some(AxNode { element, role })
+    }
+
+    fn hierarchy(&self, first: CfObject, pid: i32) -> Vec<AxNode> {
+        let mut path = Vec::new();
+        let mut current = first;
+        for _ in 0..ANCESTOR_LIMIT {
+            if !self.active() || pid_of(&current) != Some(pid) {
+                break;
+            }
+            let Some(node) = self.node(current) else {
+                break;
+            };
+            let parent = if matches!(node.role.as_str(), "AXApplication" | "AXWindow") {
+                None
+            } else {
+                self.element(&node.element, c"AXParent")
+            };
+            path.push(node);
+            let Some(parent) = parent else { break };
+            current = parent;
+        }
+        path
+    }
+
+    fn element_list(
+        &self,
+        element: &CfObject,
+        attribute: &CStr,
+        limit: usize,
+    ) -> Option<Vec<CfObject>> {
+        if !self.active() {
+            return None;
+        }
+        let name = ax_attribute_name(attribute)?;
+        let mut result = ptr::null_mut();
+        if unsafe {
+            AXUIElementCopyAttributeValues(
+                element.as_ptr(),
+                name.as_ptr(),
+                0,
+                limit as isize,
+                &mut result,
+            )
+        } != 0
+        {
+            return None;
+        }
+        let array = CfObject::from_owned(result)?;
+        unsafe {
+            if CFGetTypeID(array.as_ptr()) != CFArrayGetTypeID() {
+                return None;
+            }
+            let count = CFArrayGetCount(array.as_ptr()).min(limit as isize);
+            Some(
+                (0..count)
+                    .filter_map(|index| {
+                        let item = CFArrayGetValueAtIndex(array.as_ptr(), index);
+                        if item.is_null() || CFGetTypeID(item) != AXUIElementGetTypeID() {
+                            return None;
+                        }
+                        CfObject::from_owned(CFRetain(item))
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    fn children(&self, element: &CfObject, limit: usize) -> Vec<CfObject> {
+        self.element_list(element, c"AXVisibleChildren", limit)
+            .or_else(|| self.element_list(element, c"AXChildren", limit))
+            .unwrap_or_default()
+    }
+}
+
+fn pid_of(element: &CfObject) -> Option<i32> {
+    let mut pid = 0;
+    (unsafe { AXUIElementGetPid(element.as_ptr(), &mut pid) } == 0 && pid > 0).then_some(pid)
+}
+
+fn hit_element(point: Point) -> Option<CfObject> {
+    unsafe {
+        let system = CfObject::from_owned(AXUIElementCreateSystemWide())?;
+        AXUIElementSetMessagingTimeout(system.as_ptr(), 0.2);
+        let mut result = ptr::null_mut();
+        if AXUIElementCopyElementAtPosition(
+            system.as_ptr(),
+            point.x as f32,
+            point.y as f32,
+            &mut result,
+        ) != 0
+        {
+            return None;
+        }
+        CfObject::from_owned(result)
+    }
+}
+
+fn editable(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox" | "AXSecureTextField"
+    )
+}
+
+fn region_for(role: &str, app_id: &str) -> &'static str {
+    match role {
+        role if editable(role) => "text",
+        "AXStaticText" | "AXHeading" => "text",
+        "AXWebArea" | "AXDocument" | "AXPDFPage" => "document",
+        "AXLink" => "link",
+        "AXRow" | "AXCell" | "AXOutline" | "AXImage" | "AXList" if app_id == "com.apple.finder" => {
+            "file"
+        }
+        "AXImage" => "image",
+        _ => "app",
+    }
+}
+
+fn element_kind(role: &str, app_id: &str) -> &'static str {
+    match role {
+        "AXWebArea" => "webpage",
+        "AXImage" => "image",
+        _ => match region_for(role, app_id) {
+            "app" => "control",
+            region => region,
+        },
+    }
+}
+
+fn element_name(reader: &AxReader, node: &AxNode, app_id: &str) -> Option<String> {
+    let file_name = if region_for(&node.role, app_id) == "file" {
+        reader.label(&node.element, c"AXFilename")
+    } else {
+        None
+    };
+    file_name
+        .or_else(|| reader.label(&node.element, c"AXTitle"))
+        .or_else(|| reader.label(&node.element, c"AXDescription"))
+}
+
+fn target_node<'a>(path: &'a [AxNode], hit: &'a AxNode, app_id: &str) -> &'a AxNode {
+    // An accessibility hit on a link's text leaf describes the enclosing actionable link.
+    if matches!(hit.role.as_str(), "AXStaticText" | "AXGroup" | "AXUnknown") {
+        if let Some(link) = path
+            .iter()
+            .take_while(|node| node.role != "AXWebArea")
+            .find(|node| node.role == "AXLink")
+        {
+            return link;
+        }
+        if app_id == "com.apple.finder" {
+            if let Some(row) = path
+                .iter()
+                .find(|node| matches!(node.role.as_str(), "AXCell" | "AXRow"))
+            {
+                return row;
+            }
+        }
+    }
+    hit
+}
+
+fn allows_selection(region: &str) -> bool {
+    matches!(region, "text" | "document" | "link")
+}
+
+fn focused_selection(reader: &AxReader, window: &CfObject, pid: i32) -> Option<String> {
+    let app = CfObject::from_owned(unsafe { AXUIElementCreateApplication(pid) })?;
+    let focused = reader.element(&app, c"AXFocusedUIElement")?;
+    let focused_window = reader.element(&focused, c"AXWindow")?;
+    if unsafe { CFEqual(window.as_ptr(), focused_window.as_ptr()) } == 0 {
+        return None;
+    }
+    let path = reader.hierarchy(focused, pid);
+    if path.iter().any(|node| reader.secure(node)) {
+        return None;
+    }
+    reader.selection(&path.first()?.element)
+}
+
+fn semantic_role(role: &str, app_id: &str) -> bool {
+    element_kind(role, app_id) != "control"
+        || matches!(
+            role,
+            "AXButton"
+                | "AXCheckBox"
+                | "AXRadioButton"
+                | "AXPopUpButton"
+                | "AXMenuButton"
+                | "AXMenuItem"
+                | "AXTab"
+                | "AXToolbar"
+        )
+}
+
+fn window_elements(
+    reader: &AxReader,
+    window: &CfObject,
+    page: Option<&AxNode>,
+    pid: i32,
+    app_id: &str,
+) -> Vec<ContextElement> {
+    let reader = AxReader {
+        deadline: reader.deadline.min(Instant::now() + WINDOW_BUDGET),
+    };
+    let mut queue = VecDeque::new();
+    if let Some(page) = page {
+        // The hit page can be nested under browser chrome deeper than the window traversal cap.
+        if let Some(element) = CfObject::from_owned(unsafe { CFRetain(page.element.as_ptr()) }) {
+            queue.push_back((element, 0));
+        }
+    }
+    queue.extend(
+        reader
+            .children(window, WINDOW_CHILD_LIMIT)
+            .into_iter()
+            .map(|element| (element, 1)),
+    );
+    let mut elements = Vec::new();
+    let mut seen: Vec<AxNode> = Vec::new();
+    for examined in 0..WINDOW_NODE_LIMIT {
+        let Some((element, depth)) = queue.pop_front() else {
+            break;
+        };
+        if !reader.active()
+            || elements.len() >= WINDOW_ELEMENTS_LIMIT
+            || pid_of(&element) != Some(pid)
+        {
+            continue;
+        }
+        if seen
+            .iter()
+            .any(|node| unsafe { CFEqual(element.as_ptr(), node.element.as_ptr()) } != 0)
+        {
+            continue;
+        }
+        let Some(node) = reader.node(element) else {
+            continue;
+        };
+        if reader.secure(&node) || matches!(node.role.as_str(), "AXWindow" | "AXApplication") {
+            continue;
+        }
+        if semantic_role(&node.role, app_id) {
+            elements.push(ContextElement {
+                kind: element_kind(&node.role, app_id).into(),
+                role: node.role.clone(),
+                name: element_name(&reader, &node, app_id),
+                url: None,
+            });
+        }
+        let remaining = WINDOW_NODE_LIMIT.saturating_sub(examined + queue.len() + 1);
+        if depth < WINDOW_DEPTH_LIMIT && !editable(&node.role) && remaining > 0 {
+            let children = reader.children(&node.element, WINDOW_CHILD_LIMIT.min(remaining));
+            queue.extend(children.into_iter().map(|element| (element, depth + 1)));
+        }
+        seen.push(node);
+    }
+    elements
+}
+
+fn describe_hit(
+    reader: &AxReader,
+    hit: CfObject,
+    pid: i32,
+    point: Point,
+    snapshot: &mut ContextSnapshot,
+) {
+    let path = reader.hierarchy(hit, pid);
+    let Some(hit) = path.first() else { return };
+    snapshot.role = hit.role.clone();
+    let target = target_node(&path, hit, &snapshot.app_id);
+    let region = path
+        .iter()
+        .map(|node| region_for(&node.role, &snapshot.app_id))
+        .find(|region| *region != "app")
+        .unwrap_or("app");
+    let target_region = region_for(&target.role, &snapshot.app_id);
+    snapshot.region = if target_region == "app" {
+        region
+    } else {
+        target_region
+    }
+    .into();
+    let page = path.iter().rev().find(|node| node.role == "AXWebArea");
+    let path_window = path.iter().find(|node| node.role == "AXWindow");
+    let reported_window = if path_window.is_none() {
+        reader
+            .element(&hit.element, c"AXWindow")
+            .filter(|element| pid_of(element) == Some(pid))
+    } else {
+        None
+    };
+    let window = path_window
+        .map(|node| &node.element)
+        .or(reported_window.as_ref());
+    let secure = path.iter().any(|node| reader.secure(node));
+    let kind = element_kind(&target.role, &snapshot.app_id);
+    if !secure && kind != "image" {
+        snapshot.selected_text = path
+            .iter()
+            .take(6)
+            .enumerate()
+            .filter(|(depth, node)| {
+                *depth == 0 || allows_selection(region_for(&node.role, &snapshot.app_id))
+            })
+            .find_map(|(_, node)| reader.selection(&node.element))
+            .or_else(|| page.and_then(|node| reader.selection(&node.element)))
+            .or_else(|| {
+                (allows_selection(&snapshot.region) || page.is_some())
+                    .then(|| focused_selection(reader, window?, pid))
+                    .flatten()
+            });
+    }
+    snapshot.target = Some(ContextElement {
+        kind: kind.into(),
+        role: target.role.clone(),
+        name: (!secure)
+            .then(|| element_name(reader, target, &snapshot.app_id))
+            .flatten(),
+        url: (!secure && matches!(kind, "link" | "image" | "webpage"))
+            .then(|| reader.web_url(&target.element, c"AXURL"))
+            .flatten(),
+    });
+    let mut window_title = window.and_then(|element| reader.label(element, c"AXTitle"));
+    let page_url = page
+        .and_then(|node| reader.web_url(&node.element, c"AXURL"))
+        .or_else(|| window.and_then(|element| reader.web_url(element, c"AXDocument")));
+    if page.is_some() || page_url.is_some() {
+        snapshot.page = Some(ContextPage {
+            title: page
+                .and_then(|node| reader.label(&node.element, c"AXTitle"))
+                .or_else(|| window_title.clone()),
+            url: page_url,
+        });
+    }
+    if !secure {
+        snapshot.selected_image =
+            image::capture(reader, &path, window, &snapshot.app_id, pid, point);
+        if snapshot.app_id == "com.apple.finder" {
+            snapshot.selected_files = image::finder_files(reader, &path, window, pid);
+        }
+    }
+    snapshot.window = window.map(|window| ContextWindow {
+        id: reader.label(window, c"AXIdentifier"),
+        title: window_title.take(),
+        elements: if secure {
+            Vec::new()
+        } else {
+            window_elements(reader, window, page, pid, &snapshot.app_id)
+        },
+    });
+}
+
+pub(super) fn capture(point: Point) -> ContextSnapshot {
+    autoreleasepool(|_| {
+        let reader = AxReader {
+            deadline: Instant::now() + CAPTURE_BUDGET,
+        };
+        let hit = hit_element(point);
+        let pid = hit.as_ref().and_then(pid_of);
+        let app = match pid {
+            Some(pid) => NSRunningApplication::runningApplicationWithProcessIdentifier(pid),
+            None => NSWorkspace::sharedWorkspace().frontmostApplication(),
+        };
+        let mut snapshot = ContextSnapshot {
+            app_name: app
+                .as_ref()
+                .and_then(|app| app.localizedName())
+                .map(|name| name.to_string())
+                .unwrap_or_default(),
+            app_id: app
+                .as_ref()
+                .and_then(|app| app.bundleIdentifier())
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            region: "app".into(),
+            ..Default::default()
+        };
+        if let Some((hit, pid)) = hit.zip(pid) {
+            describe_hit(&reader, hit, pid, point, &mut snapshot);
+        }
+        snapshot
+    })
+}

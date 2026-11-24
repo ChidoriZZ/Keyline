@@ -1,0 +1,95 @@
+@import "./button.css";
+
+select.keyline-select, .keyline-capsule-select-measure {
+  display: block;
+  padding-inline-end: 23px;
+}
+
+select.keyline-select {
+  appearance: none;
+  field-sizing: content;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6' viewBox='0 0 9 6'%3E%3Cpath d='m1.3 1.5 3.2 3.1 3.2-3.1' fill='none' stroke='%237c7e88' stroke-width='1.15' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-position: right 8px center;
+  background-repeat: no-repeat;
+}
+
+select.keyline-select:dir(rtl) { background-position: left 8px center; }
+
+.keyline-capsule-select {
+  position: relative;
+  display: inline-grid;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.keyline-capsule-select-measure {
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.keyline-capsule-select > select.keyline-select {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+}
+
+.keyline-capsule-select[data-variant="compact"] {
+  --keyline-capsule-select-indicator-size: 17px;
+  --keyline-capsule-select-indicator-inset: 6px;
+}
+
+.keyline-capsule-select[data-variant="compact"] > :is(.keyline-select, .keyline-capsule-select-measure) {
+  min-block-size: 28px;
+  overflow: hidden;
+  padding: 3px 10px;
+  padding-inline-end: calc(var(--keyline-capsule-select-indicator-size) + var(--keyline-capsule-select-indicator-inset) + 6px);
+  color: var(--keyline-capsule-select-label, var(--keyline-capsule-label));
+  font: inherit;
+  text-align: end;
+  text-overflow: ellipsis;
+}
+
+.keyline-capsule-select[data-variant="compact"] > select {
+  background-image: none;
+}
+
+.keyline-capsule-select[data-variant="compact"] > select:where(:hover:not(:disabled)) {
+  background-color: var(--keyline-capsule-select-hover, var(--keyline-capsule-selected));
+}
+
+.keyline-capsule-select[data-variant="compact"] > select:where(:focus-visible:not(:disabled)) {
+  outline: 2px solid var(--keyline-capsule-select-focus-ring, currentColor);
+  outline-offset: 2px;
+}
+
+.keyline-capsule-select-indicator {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: var(--keyline-capsule-select-indicator-inset);
+  display: grid;
+  place-content: center;
+  gap: 1px;
+  inline-size: var(--keyline-capsule-select-indicator-size);
+  block-size: var(--keyline-capsule-select-indicator-size);
+  margin-block: auto;
+  border-radius: 50%;
+  background: var(--keyline-capsule-select-indicator-fill, var(--keyline-capsule-selected));
+  color: var(--keyline-capsule-select-label, var(--keyline-capsule-label));
+  pointer-events: none;
+}
+
+.keyline-capsule-select-indicator::before,
+.keyline-capsule-select-indicator::after {
+  box-sizing: border-box;
+  inline-size: 4px;
+  block-size: 4px;
+  border-top: 1.25px solid;
+  border-left: 1.25px solid;
+  content: "";
+}
+
+.keyline-capsule-select-indicator::before { transform: translateY(1px) rotate(45deg); }
+.keyline-capsule-select-indicator::after { transform: translateY(-1px) rotate(225deg); }
+.keyline-capsule-select > select:disabled + .keyline-capsule-select-indicator { opacity: .4; }

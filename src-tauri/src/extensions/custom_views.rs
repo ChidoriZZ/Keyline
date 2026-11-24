@@ -1,0 +1,406 @@
+use std::{
+    collections::BTreeSet,
+    fs::{self, File},
+    io::Read,
+    path::Path,
+};
+
+use tauri::{
+    http::{Method, Request, Response, StatusCode, Uri},
+    AppHandle, Manager,
+};
+
+use super::{enabled, friendly, hosts, is_link, packages, read_enablement, ExtensionStore};
+
+pub(crate) const SCHEME: &str = "keyline-view";
+const MATCHER_FRAME_PATH: &str = "/__matcher__/runner.html";
+const BUNDLE_PREFIX: &str = "view-";
+const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_MATCHER_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_AGENT_TOOL_BYTES: u64 = 128 * 1024;
+const MAX_BUNDLE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ENTRIES: usize = 256;
+const MAX_DEPTH: usize = 8;
+
+pub(crate) fn allowed_window(label: &str) -> bool {
+    matches!(label, "launcher" | "context")
+}
+
+fn safe_segment(segment: &str) -> bool {
+    if segment.is_empty()
+        || segment.len() > 100
+        || segment.starts_with('.')
+        || segment.ends_with('.')
+    {
+        return false;
+    }
+    if !segment
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+    {
+        return false;
+    }
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !(stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit())
+}
+
+fn safe_path(path: &str) -> bool {
+    path.len() <= 512 && path.split('/').count() <= MAX_DEPTH && path.split('/').all(safe_segment)
+}
+
+pub(super) fn html_path(path: &str) -> bool {
+    safe_path(path) && content_type(path) == Some("text/html; charset=utf-8")
+}
+
+pub(super) fn matcher_path(path: &str) -> bool {
+    safe_path(path) && content_type(path) == Some("text/javascript; charset=utf-8")
+}
+
+fn content_type(path: &str) -> Option<&'static str> {
+    let (_, extension) = path.rsplit_once('.')?;
+    Some(match extension.to_ascii_lowercase().as_str() {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" | "map" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "avif" => "image/avif",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
+        _ => return None,
+    })
+}
+
+pub(super) fn bundle_name(name: &str) -> bool {
+    name.strip_prefix(BUNDLE_PREFIX).is_some_and(|suffix| {
+        suffix.len() == 12 && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+pub(super) fn stage_bundle(
+    source: &Path,
+    directory: &Path,
+    entry: &str,
+    toolbar: Option<&str>,
+) -> Result<tempfile::TempDir, String> {
+    let staging = new_bundle(directory)?;
+    let mut snapshot = Snapshot {
+        paths: BTreeSet::new(),
+        bytes: 0,
+    };
+    snapshot.copy_directory(source, staging.path(), "")?;
+    for page in std::iter::once(entry).chain(toolbar) {
+        if !html_path(page) || !staging.path().join(page).is_file() {
+            return Err(format!("找不到扩展页面 {page}。"));
+        }
+    }
+    Ok(staging)
+}
+
+pub(super) fn new_bundle(directory: &Path) -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix(BUNDLE_PREFIX)
+        .rand_bytes(12)
+        .tempdir_in(directory)
+        .map_err(friendly)
+}
+
+struct Snapshot {
+    paths: BTreeSet<String>,
+    bytes: u64,
+}
+
+impl Snapshot {
+    fn copy_directory(
+        &mut self,
+        source: &Path,
+        destination: &Path,
+        prefix: &str,
+    ) -> Result<(), String> {
+        for entry in fs::read_dir(source).map_err(friendly)? {
+            let entry = entry.map_err(friendly)?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "扩展资源文件名无效。")?;
+            if prefix.is_empty() && name == "keyline-extension.json" {
+                continue;
+            }
+            let relative = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if self.paths.len() >= MAX_ENTRIES
+                || !safe_path(&relative)
+                || !self.paths.insert(relative.to_ascii_lowercase())
+            {
+                return Err("扩展资源路径格式、数量或大小写冲突。".into());
+            }
+            let metadata = fs::symlink_metadata(entry.path()).map_err(friendly)?;
+            if is_link(&metadata) {
+                return Err("扩展资源不能包含链接。".into());
+            }
+            let target = destination.join(name);
+            if metadata.is_dir() {
+                fs::create_dir(&target).map_err(friendly)?;
+                self.copy_directory(&entry.path(), &target, &relative)?;
+            } else if metadata.is_file() && content_type(&relative).is_some() {
+                let remaining = (MAX_BUNDLE_BYTES - self.bytes).min(MAX_FILE_BYTES);
+                let payload = read_file(&entry.path(), remaining)?;
+                self.bytes += payload.len() as u64;
+                fs::write(&target, payload).map_err(friendly)?;
+            } else {
+                return Err(format!("扩展资源类型不受支持。{relative}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn prune_bundles(directory: &Path, active: &str) {
+    if let Ok(entries) = fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name != active && bundle_name(name))
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let meta = fs::symlink_metadata(path).map_err(friendly)?;
+    if is_link(&meta) || !meta.is_file() || meta.len() > limit {
+        return Err("扩展资源不是普通文件或已超出大小限制。".into());
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
+        .map_err(friendly)?;
+    if bytes.len() as u64 > limit {
+        return Err("扩展资源超出大小限制。".into());
+    }
+    Ok(bytes)
+}
+
+fn read_asset(directory: &Path, path: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let mut file = directory.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        file.push(part);
+        if parts.peek().is_some() {
+            let metadata = fs::symlink_metadata(&file).map_err(friendly)?;
+            if is_link(&metadata) || !metadata.is_dir() {
+                return Err("扩展资源目录无效。".into());
+            }
+        }
+    }
+    read_file(&file, limit)
+}
+
+pub(super) fn read_matcher(directory: &Path, path: &str) -> Result<String, String> {
+    if !matcher_path(path) {
+        return Err("扩展匹配器需要使用有效的 JavaScript 文件路径。".into());
+    }
+    let bytes = read_asset(directory, path, MAX_MATCHER_BYTES)?;
+    String::from_utf8(bytes).map_err(|_| "扩展匹配器需要使用 UTF-8 编码。".into())
+}
+
+pub(super) fn read_agent_tool(directory: &Path, path: &str) -> Result<String, String> {
+    if !matcher_path(path) {
+        return Err("扩展 Agent 工具需要有效的 JavaScript 文件路径。".into());
+    }
+    let bytes = read_asset(directory, path, MAX_AGENT_TOOL_BYTES)?;
+    String::from_utf8(bytes).map_err(|_| "扩展 Agent 工具需要使用 UTF-8 编码。".into())
+}
+
+fn protocol_address(uri: &Uri) -> bool {
+    matches!(
+        (uri.scheme_str(), uri.host()),
+        (Some(SCHEME), Some("localhost"))
+            | (Some("http" | "https"), Some("keyline-view.localhost"))
+    )
+}
+
+fn matcher_frame_address(uri: &Uri) -> bool {
+    let authority = uri.authority().map(|authority| authority.as_str());
+    matches!(
+        (uri.scheme_str(), authority),
+        (Some(SCHEME), Some("localhost"))
+            | (Some("http" | "https"), Some("keyline-view.localhost"))
+    ) && uri.path() == MATCHER_FRAME_PATH
+        && uri.query().is_none()
+}
+
+fn address(uri: &Uri) -> Option<(&str, &str)> {
+    if !protocol_address(uri) || uri.path() == MATCHER_FRAME_PATH {
+        return None;
+    }
+    let (id, path) = uri.path().strip_prefix('/')?.split_once('/')?;
+    // Reject any alternative URL encoding instead of decoding filesystem paths.
+    (packages::valid_id(id) && safe_path(path) && content_type(path).is_some())
+        .then_some((id, path))
+}
+
+fn content_policy(id: &str) -> String {
+    let assets = format!(
+        "keyline-view://localhost/{id}/ http://keyline-view.localhost/{id}/ https://keyline-view.localhost/{id}/"
+    );
+    format!(
+        "default-src 'none'; script-src 'wasm-unsafe-eval' {assets}; style-src 'unsafe-inline' {assets}; \
+         img-src data: blob: {assets}; font-src {assets}; connect-src 'none'; \
+         object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; \
+         sandbox allow-scripts; frame-ancestors tauri: http://tauri.localhost https://tauri.localhost http://127.0.0.1:1420"
+    )
+}
+
+fn error_response(status: StatusCode) -> Response<Vec<u8>> {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "text/plain; charset=utf-8")
+        .header("Cache-Control", "no-store")
+        .header("X-Content-Type-Options", "nosniff")
+        .body("无法加载扩展页面资源。".as_bytes().to_vec())
+        .expect("static response headers")
+}
+
+pub(crate) fn serve(app: &AppHandle, label: &str, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
+    if !allowed_window(label) || request.method() != Method::GET {
+        return error_response(StatusCode::FORBIDDEN);
+    }
+    if matcher_frame_address(request.uri()) {
+        return Response::builder()
+            .header("Content-Type", "text/html; charset=utf-8")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Referrer-Policy", "no-referrer")
+            .header("Cache-Control", "no-store")
+            .body(include_bytes!("matcher_frame.html").to_vec())
+            .expect("static matcher frame headers");
+    }
+    let Some((id, path)) = address(request.uri()) else {
+        return error_response(StatusCode::NOT_FOUND);
+    };
+    let asset = (|| -> Result<Vec<u8>, String> {
+        let store = app.state::<ExtensionStore>();
+        let _guard = store.0.lock().map_err(friendly)?;
+        if !enabled(&read_enablement(app)?, id) {
+            return Err("扩展已停用。".into());
+        }
+        if id == hosts::ID {
+            if packages::get(app, id)?.is_none() {
+                return Err("Hosts 扩展未安装。".into());
+            }
+            return hosts::asset(path).map(<[u8]>::to_vec).ok_or_else(|| "找不到 Hosts 扩展资源。".into());
+        }
+        read_asset(
+            &packages::custom_asset_directory(app, id)?,
+            path,
+            MAX_FILE_BYTES,
+        )
+    })();
+
+    match asset {
+        Ok(bytes) => Response::builder()
+            .header(
+                "Content-Type",
+                content_type(path).expect("validated asset type"),
+            )
+            .header("Content-Security-Policy", content_policy(id))
+            .header("Access-Control-Allow-Origin", "null")
+            .header("X-Content-Type-Options", "nosniff")
+            .header("Referrer-Policy", "no-referrer")
+            .header("Cache-Control", "no-store")
+            .body(bytes)
+            .expect("validated response headers"),
+        Err(_) => error_response(StatusCode::NOT_FOUND),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_accepts_only_bundle_asset_paths() {
+        for prefix in ["keyline-view://localhost", "http://keyline-view.localhost"] {
+            let url: Uri = format!("{prefix}/keyline.demo/assets/App.js")
+                .parse()
+                .unwrap();
+            assert_eq!(address(&url), Some(("keyline.demo", "assets/App.js")));
+        }
+        for suffix in [
+            "assets/../App.js",
+            "assets/%2e%2e/App.js",
+            "C:/App.js",
+            "App.exe",
+            "aux.js",
+            "//App.js",
+        ] {
+            let url: Uri = format!("keyline-view://localhost/keyline.demo/{suffix}")
+                .parse()
+                .unwrap();
+            assert_eq!(address(&url), None, "{suffix}");
+        }
+    }
+
+    #[test]
+    fn matcher_frame_is_a_reserved_exact_protocol_route() {
+        for host in ["keyline-view://localhost", "https://keyline-view.localhost"] {
+            let uri = format!("{host}{MATCHER_FRAME_PATH}").parse().unwrap();
+            assert!(matcher_frame_address(&uri));
+            assert_eq!(address(&uri), None);
+        }
+        for uri in [
+            "keyline-view://localhost/__matcher__/runner.html?query=source",
+            "keyline-view://localhost/__matcher__/%72unner.html",
+            "keyline-view://localhost:2026/__matcher__/runner.html",
+            "keyline-view://localhost/keyline.demo/__matcher__/runner.html",
+            "keyline-view://example.com/__matcher__/runner.html",
+        ] {
+            assert!(!matcher_frame_address(&uri.parse().unwrap()), "{uri}");
+        }
+    }
+
+    #[test]
+    fn stages_only_valid_assets_and_checks_entry_pages() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        fs::write(source.path().join("index.html"), "<p>extension</p>").unwrap();
+        fs::write(
+            source.path().join("keyline-extension.json"),
+            "private manifest",
+        )
+        .unwrap();
+        assert!(stage_bundle(
+            source.path(),
+            destination.path(),
+            "index.html",
+            Some("toolbar.html")
+        )
+        .is_err());
+        let staged = stage_bundle(source.path(), destination.path(), "index.html", None).unwrap();
+        assert!(!staged.path().join("keyline-extension.json").exists());
+        assert!(bundle_name(
+            staged.path().file_name().unwrap().to_str().unwrap()
+        ));
+        fs::write(source.path().join("forbidden.exe"), "other data").unwrap();
+        assert!(stage_bundle(source.path(), destination.path(), "index.html", None).is_err());
+    }
+}

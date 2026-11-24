@@ -1,0 +1,52 @@
+@import "./popover.css";
+
+.keyline-tooltip-anchor {
+  --keyline-tooltip-gap: 5px;
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+
+.keyline-tooltip-anchor[hidden] { display: none; }
+
+.keyline-tooltip {
+  position: absolute;
+  z-index: var(--keyline-tooltip-z-index, 3);
+  inset-block-start: calc(100% + var(--keyline-tooltip-gap));
+  left: var(--keyline-tooltip-x, 0px);
+  box-sizing: border-box;
+  inline-size: max-content;
+  max-inline-size: min(248px, calc(100vw - 16px));
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  border-radius: 8px;
+  background: var(--glass-popover, var(--keyline-popover-background-default));
+  color: var(--glass-label, var(--keyline-popover-text-default));
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 3px 10px rgb(0 0 0 / 10%);
+  font-size: 11px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.keyline-tooltip::before {
+  position: absolute;
+  inset-inline: 0;
+  inset-block-end: 100%;
+  block-size: calc(var(--keyline-tooltip-gap) + 1px);
+  content: "";
+}
+
+.keyline-tooltip-anchor[data-tooltip-side="up"] > .keyline-tooltip {
+  inset-block: auto calc(100% + var(--keyline-tooltip-gap));
+}
+.keyline-tooltip-anchor[data-tooltip-side="up"] > .keyline-tooltip::before { inset-block: 100% auto; }
+
+.keyline-tooltip-anchor[data-tooltip-visible] > .keyline-tooltip {
+  visibility: visible;
+  pointer-events: auto;
+}

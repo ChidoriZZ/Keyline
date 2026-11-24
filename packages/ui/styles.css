@@ -1,0 +1,33 @@
+@import "./segmented-capsule.css";
+@import "./selection-list.css";
+@import "./menu.css";
+@import "./card.css";
+@import "./tooltip.css";
+
+.keyline-ui-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.keyline-ui-shortcut-keys {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+  color: var(--keyline-ui-label);
+}
+
+.keyline-ui-shortcut-keys kbd {
+  display: inline-grid;
+  place-items: center;
+  box-sizing: border-box;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 3px;
+  border: 1px solid color-mix(in srgb, var(--keyline-ui-secondary) 40%, transparent);
+  border-radius: 5px;
+  background: var(--keyline-ui-control);
+  font: 600 11px/1 var(--keyline-ui-font);
+}

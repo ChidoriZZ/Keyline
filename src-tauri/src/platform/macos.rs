@@ -1,0 +1,460 @@
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use objc2::{
+    define_class, msg_send,
+    rc::{autoreleasepool, Retained},
+    runtime::AnyClass,
+    sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
+};
+use objc2_app_kit::{
+    NSAnimatablePropertyContainer, NSAnimationContext, NSApplication,
+    NSApplicationActivationOptions, NSAutoresizingMaskOptions, NSBitmapImageFileType,
+    NSBitmapImageRep, NSColor, NSEvent, NSGlassEffectView, NSGlassEffectViewStyle,
+    NSGraphicsContext, NSRunningApplication, NSScreen, NSView, NSViewLayerContentsRedrawPolicy,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWorkspace,
+};
+use objc2_foundation::{
+    NSBundle, NSDataBase64EncodingOptions, NSDictionary, NSFileManager, NSObjectProtocol, NSPoint,
+    NSRect, NSSize, NSString, NSURL,
+};
+
+use objc2_core_graphics::{CGBlendMode, CGContext, CGPath};
+
+use super::{AppEntry, CONTEXT_SHADOW_INSET, LAUNCHER_SHADOW_INSET};
+
+mod system_colors;
+pub use system_colors::{observe_system_colors, read_system_colors, stop_observing_system_colors};
+
+pub type FocusAnchor = i32;
+
+#[derive(Clone, Copy)]
+struct PanelAppearance {
+    inset: f64,
+    radius: f64,
+    ambient_blur: f64,
+}
+
+define_class!(
+    // The shadow view adds plain Rust layout values to NSView.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = PanelAppearance]
+    #[name = "KeylinePanelShadow"]
+    struct PanelShadow;
+
+    impl PanelShadow {
+        #[unsafe(method(drawRect:))]
+        fn draw_shadow(&self, _: NSRect) {
+            let Some(graphics) = NSGraphicsContext::currentContext() else { return; };
+            let cg_context = graphics.CGContext();
+            let context = Some(&*cg_context);
+            // Quartz shadow offsets and blur are independent of the current transform.
+            let scale = CGContext::convert_size_to_device_space(context, NSSize::new(1.0, 1.0)).width.abs().max(1.0);
+            let bounds = self.bounds();
+            let PanelAppearance { inset, radius, ambient_blur } = *self.ivars();
+            let fill = NSRect::new(
+                NSPoint::new(inset, inset),
+                NSSize::new(bounds.size.width - 2.0 * inset, bounds.size.height - 2.0 * inset),
+            );
+            // Keep the opaque silhouette inside the cutout by more than a device pixel.
+            // Drawing and clearing the same antialiased edge would leave a dark fringe.
+            let clearance = 1.5 / scale;
+            let silhouette = NSRect::new(
+                NSPoint::new(inset + clearance, inset + clearance),
+                NSSize::new(fill.size.width - 2.0 * clearance, fill.size.height - 2.0 * clearance),
+            );
+            let silhouette_radius = radius - clearance;
+            let source = unsafe {
+                CGPath::with_rounded_rect(silhouette, silhouette_radius, silhouette_radius, std::ptr::null())
+            };
+            let cutout = unsafe { CGPath::with_rounded_rect(fill, radius, radius, std::ptr::null()) };
+            CGContext::save_g_state(context);
+            CGContext::set_rgb_fill_color(context, 0.0, 0.0, 0.0, 1.0);
+            let color = NSColor::blackColor().colorWithAlphaComponent(0.11);
+            CGContext::set_shadow_with_color(
+                context,
+                NSSize::new(0.0, -3.0 * scale),
+                ambient_blur * scale,
+                Some(&color.CGColor()),
+            );
+            CGContext::add_path(context, Some(&source));
+            CGContext::fill_path(context);
+            // Clear the silhouette so the glass samples the original backdrop.
+            CGContext::set_shadow_with_color(context, NSSize::new(0.0, 0.0), 0.0, None);
+            CGContext::set_blend_mode(context, CGBlendMode::Clear);
+            CGContext::add_path(context, Some(&cutout));
+            CGContext::fill_path(context);
+            CGContext::restore_g_state(context);
+        }
+    }
+);
+
+pub fn configure_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let appearance = if window.label() == "context" {
+        PanelAppearance {
+            inset: CONTEXT_SHADOW_INSET,
+            radius: 20.0,
+            ambient_blur: 15.0,
+        }
+    } else {
+        PanelAppearance {
+            inset: LAUNCHER_SHADOW_INSET,
+            radius: 28.0,
+            ambient_blur: 27.0,
+        }
+    };
+    let PanelAppearance { inset, radius, .. } = appearance;
+    let pointer = window.ns_window()?;
+    // The Tauri setup callback runs on the main thread and owns this NSWindow.
+    unsafe {
+        let window = &*pointer.cast::<NSWindow>();
+        let behavior =
+            window.collectionBehavior() | NSWindowCollectionBehavior::FullScreenAuxiliary;
+        window.setCollectionBehavior(behavior);
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setHasShadow(false);
+
+        let Some(content) = window.contentView() else {
+            return Ok(());
+        };
+        let marker = MainThreadMarker::new().expect("window setup must run on the main thread");
+        // Reserve transparent space around the visible glass for its soft shadow.
+        let shell_frame = content.bounds();
+        let glass_size = NSSize::new(
+            shell_frame.size.width - inset * 2.0,
+            shell_frame.size.height - inset * 2.0,
+        );
+        let frame = NSRect::new(NSPoint::new(inset, inset), glass_size);
+        content.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), glass_size));
+
+        let shell = NSView::initWithFrame(NSView::alloc(marker), shell_frame);
+        shell.setAutoresizesSubviews(true);
+        let resizing = NSAutoresizingMaskOptions::ViewWidthSizable
+            | NSAutoresizingMaskOptions::ViewHeightSizable;
+        let shadow: Retained<PanelShadow> = msg_send![super(PanelShadow::alloc(marker).set_ivars(appearance)), initWithFrame: shell_frame];
+        shadow.setAutoresizingMask(resizing);
+        shadow.setWantsLayer(true);
+        shadow.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::DuringViewResize);
+        window.setContentView(Some(&shell));
+        shell.addSubview(&shadow);
+        content.setAutoresizingMask(resizing);
+        content.setWantsLayer(true);
+        if let Some(layer) = content.layer() {
+            layer.setCornerRadius(radius);
+            layer.setMasksToBounds(true);
+        }
+
+        if desktop_material() == "liquid-glass" {
+            let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(marker), frame);
+            glass.setStyle(NSGlassEffectViewStyle::Regular);
+            glass.setCornerRadius(radius);
+            glass.setAutoresizingMask(resizing);
+            glass.setWantsLayer(true);
+            if let Some(layer) = glass.layer() {
+                layer.setCornerRadius(radius);
+                layer.setMasksToBounds(true);
+            }
+            shell.addSubview(&glass);
+            glass.setContentView(Some(&content));
+        } else {
+            let glass = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(marker), frame);
+            glass.setMaterial(NSVisualEffectMaterial::Popover);
+            glass.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+            glass.setState(NSVisualEffectState::Active);
+            glass.setAutoresizingMask(resizing);
+            glass.setWantsLayer(true);
+            if let Some(layer) = glass.layer() {
+                layer.setCornerRadius(radius);
+                layer.setMasksToBounds(true);
+            }
+            shell.addSubview(&glass);
+            glass.addSubview(&content);
+        }
+    }
+    Ok(())
+}
+
+pub fn desktop_material() -> &'static str {
+    if AnyClass::get(c"NSGlassEffectView").is_some() {
+        "liquid-glass"
+    } else {
+        "vibrancy"
+    }
+}
+
+pub fn configure_management_sidebar(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let marker = MainThreadMarker::new().expect("window setup must run on the main thread");
+    let pointer = window.ns_window()?;
+    // The native frame matches the transparent sidebar in settings.css in logical points.
+    const INSET: f64 = 8.0;
+    const WIDTH: f64 = 200.0;
+    const RADIUS: f64 = 21.0;
+    // The caller owns the NSWindow on the main thread.
+    let window = unsafe { &*pointer.cast::<NSWindow>() };
+    let Some(content) = window.contentView() else {
+        return Err(std::io::Error::other("management window has no content view").into());
+    };
+    window.setBackgroundColor(Some(&NSColor::textBackgroundColor()));
+    window.setOpaque(true);
+    content.setAutoresizesSubviews(true);
+    let frame = NSRect::new(
+        NSPoint::new(INSET, INSET),
+        NSSize::new(WIDTH, (content.bounds().size.height - INSET * 2.0).max(0.0)),
+    );
+    let resizing = NSAutoresizingMaskOptions::ViewHeightSizable;
+
+    // Leave the webview and the system title bar in their original view hierarchy.
+    if desktop_material() == "liquid-glass" {
+        let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(marker), frame);
+        glass.setStyle(NSGlassEffectViewStyle::Regular);
+        glass.setCornerRadius(RADIUS);
+        glass.setAutoresizingMask(resizing);
+        content.addSubview_positioned_relativeTo(&glass, NSWindowOrderingMode::Below, None);
+    } else {
+        let glass = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(marker), frame);
+        glass.setMaterial(NSVisualEffectMaterial::Sidebar);
+        glass.setBlendingMode(NSVisualEffectBlendingMode::WithinWindow);
+        glass.setAutoresizingMask(resizing);
+        glass.setWantsLayer(true);
+        if let Some(layer) = glass.layer() {
+            layer.setCornerRadius(RADIUS);
+            layer.setMasksToBounds(true);
+        }
+        content.addSubview_positioned_relativeTo(&glass, NSWindowOrderingMode::Below, None);
+    }
+    Ok(())
+}
+
+pub fn reduce_panel_motion() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+pub fn cursor_monitor(window: &tauri::WebviewWindow) -> tauri::Result<Option<tauri::Monitor>> {
+    let marker = MainThreadMarker::new()
+        .ok_or_else(|| std::io::Error::other("monitor must be read on the main thread"))?;
+    let Some(primary) = NSScreen::screens(marker).firstObject() else {
+        return Ok(None);
+    };
+    let frame = primary.frame();
+    let cursor = NSEvent::mouseLocation();
+    window.monitor_from_point(cursor.x, frame.origin.y + frame.size.height - cursor.y)
+}
+
+pub fn has_modal_dialog(window: &tauri::WebviewWindow) -> bool {
+    let Some(marker) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Ok(pointer) = window.ns_window() else {
+        return false;
+    };
+    let window = unsafe { &*pointer.cast::<NSWindow>() };
+    window.attachedSheet().is_some()
+        || NSApplication::sharedApplication(marker)
+            .modalWindow()
+            .is_some()
+}
+
+fn cocoa_top_left(
+    marker: MainThreadMarker,
+    position: tauri::LogicalPosition<f64>,
+) -> Option<NSPoint> {
+    let frame = NSScreen::screens(marker).firstObject()?.frame();
+    Some(NSPoint::new(
+        position.x,
+        frame.origin.y + frame.size.height - position.y,
+    ))
+}
+
+pub fn set_panel_frame(
+    window: &tauri::WebviewWindow,
+    origin: tauri::PhysicalPosition<i32>,
+    size: tauri::LogicalSize<f64>,
+    scale: f64,
+) -> tauri::Result<()> {
+    let marker = MainThreadMarker::new()
+        .ok_or_else(|| std::io::Error::other("panel frame must be set on the main thread"))?;
+    let Some(top_left) = cocoa_top_left(marker, origin.to_logical::<f64>(scale)) else {
+        return Ok(());
+    };
+    let pointer = window.ns_window()?;
+    let window = unsafe { &*pointer.cast::<NSWindow>() };
+    let frame = NSRect::new(
+        NSPoint::new(top_left.x, top_left.y - size.height),
+        NSSize::new(size.width, size.height),
+    );
+    if window.frame() != frame {
+        window.setFrame_display(frame, false);
+        // configure_window installs the shadow as the shell's first child.
+        if let Some(shadow) = window
+            .contentView()
+            .and_then(|shell| shell.subviews().firstObject())
+        {
+            shadow.setNeedsDisplay(true);
+        }
+    }
+    Ok(())
+}
+
+pub fn set_panel_opacity(window: &tauri::WebviewWindow, opacity: f64) -> tauri::Result<()> {
+    let _main_thread = MainThreadMarker::new()
+        .ok_or_else(|| std::io::Error::other("panel opacity must be set on the main thread"))?;
+    let pointer = window.ns_window()?;
+    // A direct assignment establishes the opacity before ordering the window on screen.
+    let window = unsafe { &*pointer.cast::<NSWindow>() };
+    window.setAlphaValue(opacity);
+    Ok(())
+}
+
+pub fn animate_panel_opacity(
+    window: &tauri::WebviewWindow,
+    opacity: f64,
+    duration: Duration,
+) -> tauri::Result<()> {
+    let _main_thread = MainThreadMarker::new()
+        .ok_or_else(|| std::io::Error::other("panel opacity must be set on the main thread"))?;
+    let pointer = window.ns_window()?;
+    // A live WebviewWindow owns this NSWindow for the duration of the animation setup.
+    let window = unsafe { &*pointer.cast::<NSWindow>() };
+    NSAnimationContext::beginGrouping();
+    NSAnimationContext::currentContext().setDuration(duration.as_secs_f64());
+    window.animator().setAlphaValue(opacity);
+    NSAnimationContext::endGrouping();
+    Ok(())
+}
+
+fn app_icon(path: &NSString) -> Option<String> {
+    let resolved = PathBuf::from(path.to_string()).canonicalize().ok()?;
+    let resolved = NSString::from_str(resolved.to_str()?);
+    let image = NSWorkspace::sharedWorkspace().iconForFile(&resolved);
+    image.setSize(NSSize::new(32.0, 32.0));
+    let mut rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(64.0, 64.0));
+    // AppKit selects an appropriate icon representation for this destination size.
+    let cg_image = unsafe { image.CGImageForProposedRect_context_hints(&mut rect, None, None)? };
+    let bitmap = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &cg_image);
+    let data = unsafe {
+        bitmap
+            .representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())?
+    };
+    let encoded = data.base64EncodedStringWithOptions(NSDataBase64EncodingOptions::empty());
+    Some(format!("data:image/png;base64,{encoded}"))
+}
+
+pub fn capture_focus() -> Option<FocusAnchor> {
+    let pid = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()?
+        .processIdentifier();
+    (pid > 0 && pid as u32 != std::process::id()).then_some(pid)
+}
+
+pub fn restore_focus(pid: FocusAnchor) {
+    let Some(main_thread) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(target) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+        return;
+    };
+    let application = NSApplication::sharedApplication(main_thread);
+    if application.respondsToSelector(sel!(yieldActivationToApplication:)) {
+        application.yieldActivationToApplication(&target);
+        if target.activateFromApplication_options(
+            &NSRunningApplication::currentApplication(),
+            NSApplicationActivationOptions::empty(),
+        ) {
+            return;
+        }
+    }
+    target.activateWithOptions(NSApplicationActivationOptions::empty());
+}
+
+pub fn list_apps() -> Result<Vec<AppEntry>, String> {
+    autoreleasepool(|_| {
+        let mut roots = Vec::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push((PathBuf::from(home).join("Applications"), "用户应用"));
+        }
+        roots.push((PathBuf::from("/Applications"), "应用程序"));
+        roots.push((PathBuf::from("/System/Applications"), "系统应用"));
+        let finder = PathBuf::from("/System/Library/CoreServices/Finder.app");
+        let running_identifier = NSBundle::mainBundle()
+            .bundleIdentifier()
+            .map(|identifier| identifier.to_string());
+
+        let mut seen = HashSet::new();
+        let mut apps = Vec::new();
+        for (root, location) in roots {
+            for path in super::entries_under(&root, "app", 3) {
+                add_app(
+                    path,
+                    location,
+                    running_identifier.as_deref(),
+                    &mut seen,
+                    &mut apps,
+                );
+            }
+        }
+        add_app(
+            finder,
+            "系统应用",
+            running_identifier.as_deref(),
+            &mut seen,
+            &mut apps,
+        );
+        Ok(apps)
+    })
+}
+
+fn add_app(
+    path: PathBuf,
+    location: &str,
+    running_identifier: Option<&str>,
+    seen: &mut HashSet<String>,
+    apps: &mut Vec<AppEntry>,
+) {
+    let Some(path_text) = path.to_str() else {
+        return;
+    };
+    let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+        return;
+    };
+    let path_string = NSString::from_str(path_text);
+    let Some(bundle) = NSBundle::bundleWithPath(&path_string) else {
+        return;
+    };
+    let Some(identifier) = bundle.bundleIdentifier() else {
+        return;
+    };
+    let identifier = identifier.to_string();
+    if identifier == "dev.keyline.launcher"
+        || running_identifier == Some(identifier.as_str())
+        || !seen.insert(identifier)
+    {
+        return;
+    }
+    let localized = NSFileManager::defaultManager().displayNameAtPath(&path_string);
+    let name = localized.to_string();
+    let name = name.strip_suffix(".app").unwrap_or(&name);
+    apps.push(AppEntry {
+        name: name.to_owned(),
+        alias: stem.to_owned(),
+        location: location.to_owned(),
+        icon: app_icon(&path_string),
+        target: path,
+    });
+}
+
+pub fn open_app(path: &Path) -> Result<(), String> {
+    let path = path.to_str().ok_or("应用路径无法读取。")?;
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+    let opened = NSWorkspace::sharedWorkspace().openURL(&url);
+    if opened {
+        Ok(())
+    } else {
+        Err("macOS 无法打开这个应用。".into())
+    }
+}

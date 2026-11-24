@@ -1,0 +1,127 @@
+export const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
+export const MAX_TEXT_BYTES = 32 * 1024;
+export const MAX_ARTIFACT_READ_BYTES = 1024 * 1024;
+export const WEB_SEARCH_TOOL_NAME = "keyline_web_search";
+
+export type RunStatus = "running" | "completed" | "stopped" | "failed" | "interrupted";
+export type RunPhase = "thinking" | "tool" | "answer";
+export type ToolStatus = "running" | "completed" | "failed";
+export type SideEffect = "read" | "write" | "external";
+
+export interface Artifact {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  createdAt: number;
+}
+
+export interface ConversationMessage {
+  id: string;
+  runId: string;
+  role: "user" | "assistant";
+  text: string;
+  attachments: Artifact[];
+  createdAt: number;
+}
+
+export interface ToolExecution {
+  id: string;
+  name: string;
+  label?: string;
+  status: ToolStatus;
+  error?: string;
+  input?: string;
+  output?: string;
+  outputDeferred?: true;
+  startedAt?: number;
+  finishedAt?: number;
+  order?: number;
+}
+
+export interface ThinkingStep {
+  id: number;
+  startedAt: number;
+  finishedAt?: number;
+  detail?: string;
+  order: number;
+}
+
+export interface Run {
+  id: string;
+  status: RunStatus;
+  error?: string;
+  phase?: RunPhase;
+  draftText?: string;
+  createdAt: number;
+  updatedAt: number;
+  thinking?: ThinkingStep[];
+  tools: ToolExecution[];
+  artifacts: Artifact[];
+}
+
+export interface Memory {
+  scope: string;
+  key: string;
+  value: string;
+  source: string;
+  updatedAt: number;
+}
+
+export interface Snapshot {
+  messages: ConversationMessage[];
+  runs: Run[];
+  memory: Memory[];
+  hasEarlier: boolean;
+}
+
+export interface ToolDefinition {
+  name: string;
+  label?: string;
+  description: string;
+  parameters: Record<string, unknown>;
+  sideEffect: SideEffect;
+}
+
+export interface Connection {
+  provider: "openai" | "anthropic" | "google" | "deepseek" | "compatible";
+  model: string;
+  apiKey: string | null;
+  baseUrl?: string;
+  primaryLanguage?: string;
+  deepseekWebSearch?: boolean;
+}
+
+export interface Send {
+  requestId: string;
+  text: string;
+  attachments?: (string | { name: string; mimeType: string; base64: string })[];
+  connection: Connection;
+  tools?: ToolDefinition[];
+}
+
+export interface HostToolResult {
+  output: unknown;
+  artifacts?: { name: string; mimeType: string; text: string }[];
+}
+
+export interface Checkpoint {
+  range: { start: string; end: string };
+  constraints: string[];
+  exactValues: string[];
+  completed: string[];
+  unresolved: string[];
+  refs: string[];
+}
+
+export function boundText(text: string, bytes: number): string {
+  const encoded = Buffer.from(text, "utf8");
+  if (encoded.byteLength <= bytes) return text;
+  return encoded.subarray(0, Math.max(0, bytes - 3)).toString("utf8").replace(/\uFFFD$/, "") + "…";
+}
+
+export function errorMessage(error: unknown, secret?: string): string {
+  let message = error instanceof Error ? error.message : typeof error === "string" ? error : "操作失败。";
+  if (secret) message = message.replaceAll(secret, "[已隐藏]");
+  return boundText(message.replace(/\b(Bearer\s+)[^\s"'，。]+/gi, "$1[已隐藏]"), 1_200);
+}
