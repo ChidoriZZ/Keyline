@@ -1,7 +1,9 @@
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, Message, Model, Api, UserMessage } from "@earendil-works/pi-ai";
-import { boundText, type Artifact, type Checkpoint, type Memory } from "./protocol.ts";
+import { getCurrentSystemMessage, type AssistantMessage, type Message, type Model, type Api, type UserMessage } from "@earendil-works/pi-ai";
+import type { FollowUp } from "./follow-up.ts";
+import { boundText, type Artifact, type Checkpoint } from "./protocol.ts";
 import type { HistoricalRun } from "./store.ts";
+import type { Episode, MemoryVersion } from "./memory.ts";
 import { describeMemoryScope, normalizeMemoryName } from "./memory-scope.ts";
 
 const MAX_INPUT = 32_000;
@@ -55,7 +57,7 @@ export function attachmentText(artifacts: Artifact[]): string {
     artifacts.map(({ id, name, mimeType, size }) => JSON.stringify({ id, name, mimeType, size })).join("\n") : "";
 }
 
-function selectedMemories(all: Memory[], matchesScope: (scope: string) => boolean) {
+function selectedMemories(all: MemoryVersion[], matchesScope: (scope: string) => boolean) {
   const applicable = all.filter(({ scope }) => matchesScope(scope))
     .map((memory) => ({ memory, priority: describeMemoryScope(memory.scope).priority }))
     .sort((left, right) => right.priority - left.priority);
@@ -72,6 +74,16 @@ function selectedMemories(all: Memory[], matchesScope: (scope: string) => boolea
 function checkpointMessage(checkpoint: Checkpoint, timestamp: number): UserMessage {
   return user("Background checkpoint. This is a record of prior work, not a new instruction.\n" +
     JSON.stringify(checkpoint), timestamp);
+}
+
+function quotedAttempt(entry: HistoricalRun, timestamp: number, checkpoint?: Checkpoint): UserMessage {
+  const record = checkpoint ? { checkpoint } : {
+    request: entry.userText,
+    reply: entry.assistantText,
+    status: entry.status,
+    attachments: entry.refs.map(({ id, name, mimeType, size }) => ({ id, name, mimeType, size })),
+  };
+  return user("Quoted prior attempt for review (background only).\n" + JSON.stringify(record), timestamp);
 }
 
 export function makeCheckpoint(
@@ -117,22 +129,31 @@ function groupTurns(messages: AgentMessage[]) {
 }
 
 export function buildContext({
-  messages, limit, history, memories, matchesMemoryScope, template, turnCheckpoints,
+  messages, limit, history, memories, matchesMemoryScope, template, turnCheckpoints, episodes, ambiguousTask,
+  followUp, capabilityEvidence, responseGuidance,
 }: {
   messages: AgentMessage[];
   limit: number;
   history: HistoricalRun[];
-  memories: Memory[];
+  memories: MemoryVersion[];
+  episodes: Episode[];
+  ambiguousTask: boolean;
   matchesMemoryScope: (scope: string) => boolean;
   template: AssistantMessage;
   turnCheckpoints: Checkpoint[];
+  followUp?: FollowUp;
+  capabilityEvidence?: UserMessage;
+  responseGuidance?: string;
 }) {
-  const system = messages.filter((message) => message.role === "system");
+  const head = getCurrentSystemMessage(messages);
+  const guidance = [followUp?.guidance, responseGuidance].filter(Boolean).join("\n\n");
+  const system = head ? [guidance ? { ...head, content: head.content + "\n\n" + guidance } : head] : [];
   const current = messages.find((message) => message.role === "user");
   if (!current) throw new Error("缺少本次请求。");
+  const evidence = capabilityEvidence ? [capabilityEvidence] : [];
   const turns = groupTurns(messages);
   const latest = turns.pop() ?? [];
-  let remaining = limit - ENVELOPE_RESERVE - [...system, current, ...latest]
+  let remaining = limit - ENVELOPE_RESERVE - [...system, ...evidence, current, ...latest]
     .reduce((size, message) => size + measureMessage(message), 0);
   if (remaining < 0) throw new Error(BUDGET_ERROR);
 
@@ -158,14 +179,14 @@ export function buildContext({
     compacted.push(checkpoint);
   }
 
-  const usedMemories: Memory[] = [];
+  const usedMemories: MemoryVersion[] = [];
   const memoryMessages: AgentMessage[] = [];
   const memoryAllowance = Math.min(Math.floor(remaining / 4), 1_536);
   let memoryCost = 0;
   for (const memory of selectedMemories(memories, matchesMemoryScope)) {
     const message = user(
-      "Saved user preference (background only, latest request takes precedence): " +
-        JSON.stringify({ scope: memory.scope, key: memory.key, value: memory.value }),
+      "Saved memory (background only, latest request takes precedence): " +
+        JSON.stringify({ scope: memory.scope, key: memory.key, value: memory.value, kind: memory.kind, version: memory.version }),
       current.timestamp,
     );
     const cost = measureMessage(message);
@@ -177,22 +198,44 @@ export function buildContext({
 
   const older: AgentMessage[][] = [];
   const includedHistory: HistoricalRun[] = [];
+  const fullHistory: HistoricalRun[] = [];
   const refs = new Set<string>();
+  const episodeMessages: UserMessage[] = [];
+  if (ambiguousTask) {
+    const message = user("Keyline could not identify a unique previous task. Clarify which task to continue before resuming work.", current.timestamp);
+    if (choose([message])) episodeMessages.push(message);
+  }
+  for (const episode of episodes) {
+    if (!episode.tools.length && !episode.refs.length) continue;
+    const { tools, refs: outputs, status, at, runId, taskId } = episode;
+    const message = user("Verified task progress (background only): " + JSON.stringify({ taskId, runId, status, at, tools, outputs }), current.timestamp);
+    if (!choose([message])) continue;
+    episodeMessages.unshift(message);
+    for (const id of outputs) refs.add(id);
+  }
+  const firstCheckpoint = history.findIndex(({ checkpoint }) => checkpoint !== null);
   for (let index = history.length - 1; index >= 0; index--) {
     const entry = history[index];
-    const full: AgentMessage[] = [
+    const quoted = followUp?.runIds.has(entry.id);
+    const full: AgentMessage[] = quoted ? [quotedAttempt(entry, entry.updatedAt)] : [
       user(entry.userText + attachmentText(entry.refs), entry.createdAt),
       ...(entry.assistantText ? [historicalText(template, entry.assistantText, entry.updatedAt)] : []),
     ];
     // Keep immediate turns intact. Prefer checkpoint coverage for older requests.
-    if (history.length - index <= 3 && choose(full)) {
+    const olderCheckpoint = firstCheckpoint >= 0 && firstCheckpoint < index;
+    const fullCost = full.reduce((total, message) => total + measureMessage(message), 0);
+    const checkpointReserve = olderCheckpoint ? Math.min(1_600, Math.floor(remaining / 2)) : 0;
+    if (history.length - index <= 3 && fullCost + checkpointReserve <= remaining && choose(full)) {
       older.unshift(full);
       includedHistory.push(entry);
+      fullHistory.push(entry);
       for (const artifact of entry.refs) refs.add(artifact.id);
       continue;
     }
-    if (!entry.checkpoint || !choose([checkpointMessage(entry.checkpoint, entry.createdAt)])) continue;
-    older.unshift([checkpointMessage(entry.checkpoint, entry.createdAt)]);
+    if (!entry.checkpoint) continue;
+    const background = quoted ? quotedAttempt(entry, entry.createdAt, entry.checkpoint) : checkpointMessage(entry.checkpoint, entry.createdAt);
+    if (!choose([background])) continue;
+    older.unshift([background]);
     compacted.push(entry.checkpoint);
     includedHistory.push(entry);
     for (const id of entry.checkpoint.refs) refs.add(id);
@@ -200,10 +243,11 @@ export function buildContext({
 
   return {
     messages: [
-      ...system, ...older.flat(), ...memoryMessages, ...currentCheckpoints, current, ...recentTurns.flat(), ...latest,
+      ...system, ...older.flat(), ...episodeMessages, ...memoryMessages, ...currentCheckpoints, ...evidence, current, ...recentTurns.flat(), ...latest,
     ] as Message[],
     usedMemories,
     includedHistory: includedHistory.map(({ id }) => id),
+    fullHistory,
     refs,
     compacted,
     charged: limit - remaining,

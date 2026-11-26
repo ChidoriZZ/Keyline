@@ -1,6 +1,6 @@
 # @keyline/sdk
 
-Keyline 扩展页面通过这个包获取启动参数、同步正文与工具栏、写入系统剪贴板、导出文件和保存扩展记录。SDK 可以在任意浏览器框架中使用。
+Keyline 扩展页面通过这个包获取启动参数、写入系统剪贴板、导出文件和保存扩展记录。SDK 可以在任意浏览器框架中使用。
 
 ```ts
 import { keyline } from "@keyline/sdk";
@@ -20,13 +20,14 @@ export async function copyResult(result: string) {
 - `records.subscribe(listener)` 在本扩展记录变更时调用监听函数，监听函数可以重新加载 `records.list()`。返回值用来取消订阅。
 - `files.save(name, data)` 需要在清单中声明 `files.save`。传入建议文件名和最大 96 MiB 的 `Blob`，由用户通过系统窗口选择保存位置。保存成功返回 `true`，取消返回 `false`，写入失败时抛错。
 - `ai.generateText({ system, prompt })` 使用 Keyline 配置的模型生成文本。`ai.getConfigurationKey()` 返回当前模型配置的标识，可用于区分本地缓存。生成时可传入 `configurationKey`，以便在配置变更时重新获取标识。这两个方法都需要声明 `ai.generateText`。
-- `messages.send(value)` 与 `messages.subscribe(listener)` 在同次打开的正文和工具栏之间交换 JSON 数据。订阅可以先注册。发送前需等待 `ready()`。
 - `navigation.back()` 返回 Keyline 的上一层。页面可通过取消 `Escape` 的默认行为，先关闭自己的浮层。
 - `navigation.onCapture(handler)` 在正文中注册状态采集函数。用户从随境面板打开主面板时，Keyline 等待函数返回最多 512 KiB 的 JSON 状态，主面板通过 `ready()` 的 `state` 接收。原始选区继续通过 `context` 传递。该方法返回注销函数。
 
-## 自绘视图的工具栏
+## 自绘视图
 
-扩展清单的 `tool.entry` 加载正文，`tool.toolbar` 可指向同一扩展包内另一个 HTML 页面。Keyline 负责渲染标题与导航，并按工具栏内容尺寸分配右侧空间。在两个页面中分别调用 `ready()`，通过返回的 `surface` 区分 `body` 和 `toolbar`。工具栏可以通过 `messages.send({ type: "showExamples" })` 通知正文切换内容，正文使用 `messages.subscribe` 接收消息。需要用户直接点击触发的文件选择器放在接收点击的页面。
+扩展清单的 `tool.entry` 加载正文。把扩展的操作控件放在正文中，并在页面里调用 `ready()` 连接 Keyline。Keyline 提供标题和导航。旧清单中的 `tool.toolbar` 会被忽略，正文仍可打开。
+
+Keyline 的扩展页面默认关闭界面文本选择。输入框、可编辑内容和预格式化内容可以选中。其他需要复制的正文或结果可在容器上加 `data-keyline-selectable`。
 
 ## 扩展记录
 
@@ -49,6 +50,17 @@ await keyline.records.delete(id);
 声明 `files.search` 后，可用 `keyline.localFiles.chooseFolder()` 让用户添加搜索目录。调用 `listFolders()` 读取已授权目录，`search(query)` 在这些目录内匹配文件名，`removeFolder(path)` 撤回对应目录的授权。不会读取其他扩展的搜索目录。
 
 `open(path, mode)` 支持 `open`、`reveal`、`terminal` 和 `editor`。路径必须位于已授权目录内。
+
+## macOS 系统工具
+
+从 SDK 0.8.0 起，Keyline 主面板的扩展正文可以调用对应的系统工具接口。`mole.manage` 仅供 `keyline.mole` 使用，`homebrew.manage` 仅供 `keyline.homebrew` 使用。
+
+- `keyline.mole.status()` 检测 Mole。`preview()` 返回清理预览和本次预览的令牌。`clean({ token })` 使用该令牌请求清理。
+- SDK 0.9 新增 `keyline.mole.inspect({ view, path? })` 读取磁盘分析、系统状态和操作历史。`chooseFolder()` 为磁盘分析选择目录。`previewOptimization()` 返回系统优化的 dry run 输出。`open({ tool, mode })` 只接受宿主列出的 Mole 功能和运行模式，用于终端中的交互式预览、选择和确认。
+- `keyline.mole.cleanupState()` 读取 Keyline 当前会话内的磁盘清理状态。重新打开插件时可恢复扫描进度、预览、结果或失败信息。过期预览保留内容，清理令牌随有效期失效。
+- `taskInventory({ task })` 列出可选应用或安装包。`taskPreview({ task, target? })` 为卸载、安装包清理、产物清理或优化生成预览。持有有效预览令牌时可调用 `taskApply({ token })`，确认由 Keyline 宿主处理。
+- `keyline.homebrew.status()` 返回 Homebrew 安装位置及选用的安装。`inventory({ installationId })` 返回已安装项和可更新项的 JSON 文本。`change({ installationId, operation, kind, name })` 请求安装、升级或卸载指定 formula 或 cask。
+- 两个工具均通过 `install()` 请求打开安装流程。返回 `{ started: true }` 表示宿主已发起流程，之后可通过 `status()` 重新检测。用户取消时返回 `{ cancelled: true }`。
 
 ## 自定义匹配
 
@@ -75,15 +87,21 @@ registerMatcher((request) => {
 
 主搜索框提供 `SearchContext`，包含文字和可选的图片 `File`。随境菜单提供 `DesktopContext`。宿主能获取当前图片时，`selectedImage` 提供对应的 `File`。用户打开匹配项后，通过 `keyline.ready()` 获取 `launch.input`、`launch.searchContext` 或 `launch.context`。
 
-SDK 会在 `<html>` 设置 `data-keyline-appearance="light"` 或 `"dark"`，并随宿主外观更新。工具栏按内容和 `body` 外边距报告宽高，宿主据此分配空间。将工具栏控件放在正常文档流中，尺寸由内容决定。
+SDK 会在 `<html>` 设置 `data-keyline-appearance="light"` 或 `"dark"`，并随宿主外观更新。
 
-## Agent 工具
+## 扩展命令
 
-扩展可在版本 2 清单中声明 `agent.tools` 能力和可选的 `agentTools` 对象。该对象采用 `version: 1`，`tools` 中的每项包含 `id`、`label`、`description`、`entry`、`parameters` 和 `sideEffect`。参数采用 JSON Schema 的单层对象，支持字符串、整数、数值和布尔值，以及字符串枚举和长度限制。声明 `required` 和 `additionalProperties: false`。
+扩展在版本 2 清单中声明可选的 `commands: { version: 1, commands: [...] }`。每项包含 `id`、`label`、`description`、`entry`、`parameters` 和 `sideEffect`。参数采用单层 JSON Schema 对象，支持字符串、整数、数值和布尔值。声明 `required` 和 `additionalProperties: false`。
 
-`entry` 是随扩展成品打包的独立 JavaScript 文件。它向 `globalThis.keylineAgentTool` 注册一个同步函数，接收参数对象，返回 `{ output, artifacts? }`。工具代码运行在独立的 QuickJS WASM 环境里，可用数据来自本次参数。序列化后的参数最多 64 KiB，整个输出最多 512 KiB。
+`entry` 是随扩展打包的独立 JavaScript 文件，将同步函数赋给 `globalThis.keylineCommand`。它接收参数对象，返回 `{ output, artifacts? }`。函数在独立的 QuickJS 环境里运行，序列化后的参数最多 64 KiB，结果最多 512 KiB。文本产物使用 `{ name, mimeType, text }`，支持 JSON、纯文本、CSV 和 Markdown。
 
-文本产物使用 `{ name, mimeType, text }`，支持 JSON、纯文本、CSV 和 Markdown。宿主保存后在 Agent 对话中提供引用。
+扩展页面使用 `await keyline.commands.run(id, arguments)` 调用自己的命令。Agent 可以查询已启用的扩展，并按扩展 ID 加载所需的命令。页面和 Agent 通过同一执行器拿到结果。
 
-`sideEffect: "none"` 适用于计算和本地文本转换。`sideEffect: "clipboard.writeText"` 同时需要已有的 `clipboard.writeText` 能力。工具在结果中返回 `clipboardText`，宿主展示待写入的内容，经用户确认后写入。宿主只注册已启用扩展的工具，并在调用时检查安装和能力。
+`sideEffect: "none"` 适用于计算和本地文本转换。`sideEffect: "clipboard.writeText"` 同时需要已有的 `clipboard.writeText` 能力。函数可在结果中返回 `clipboardText`，宿主展示内容并在用户确认后写入。
+
+使用 `runtime: "web"` 的命令在和扩展页面相同的隔离 WebView 环境中运行。脚本入口可提供异步函数 `keylineCommand(args, host)`，使用 Canvas、Blob 和包内编解码资源。声明 `attachments: ["image"]` 可将命令的字符串参数标记为图片引用。页面调用时传入 `File` 或 `Blob`，Agent 使用当前任务中可见的附件 ID。命令用 `await host.attachments.read(args.image)` 获取文件，可通过 `{ name, mimeType, data: blob }` 返回图片。输入和输出各最多 12 MiB。
+
+声明 `ai.generateText` 的扩展可调用 `host.ai.generateText({ system, prompt, configurationKey? })` 每次运行最多一次。目标语言可读取 `host.primaryLanguage`。系统工具由本体提供已注册的服务，命令用 `service` 指定既有操作。安装、卸载和清理等操作使用 `sideEffect: "system.change"`，沿用服务自身的权限、预览和确认。
+
+现有扩展也会自动进入 Agent 的扩展列表。Agent 可以读取标准匹配结果，或者把输入交给插件页面。需要交互的页面可用 `keyline.ready()` 接收文字和图片。
 

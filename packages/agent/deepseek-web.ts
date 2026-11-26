@@ -1,6 +1,7 @@
 import { isIP } from "node:net";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { WEB_SEARCH_TOOL_NAME, boundText } from "./protocol.ts";
+import { boundText } from "./protocol.ts";
+import { WEB_READ, WEB_SEARCH_TOOL_NAME } from "./tool-names.ts";
 
 const MAX_RESPONSE_BYTES = 1024 * 1024;
 const MAX_WEB_CALLS = 8;
@@ -8,7 +9,7 @@ const MAX_URL_LENGTH = 8_192;
 const SEARCH_RESULTS = 5;
 const MODEL_SEARCH_RESULT_BYTES = 4_096;
 const WEB_ERRORS: Partial<Record<number, string>> = {
-  401: "请检查 AI 设置中的 DeepSeek API 密钥。",
+  401: "请检查「AI 服务」中的 DeepSeek API 密钥。",
   402: "DeepSeek 账户余额不足。",
   403: "DeepSeek 无法访问这个网页。",
   404: "未能读取网页正文。",
@@ -144,7 +145,7 @@ export function deepseekWebTools(apiKey: string, userText: string): AgentTool[] 
       },
     },
     {
-      name: "keyline_read_web_page", label: "读取网页", replay: "never",
+      name: WEB_READ, label: "读取网页", replay: "never",
       description: "Read a public page from this run's search results or the latest user message. Returns a Markdown excerpt with its source URL.",
       parameters: {
         type: "object", properties: { url: { type: "string", maxLength: MAX_URL_LENGTH } },

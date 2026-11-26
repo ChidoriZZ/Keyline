@@ -4,7 +4,6 @@ export type { ToolLayout } from "../../packages/sdk/index.js";
 export interface CustomTool {
   type: "custom";
   entry: string;
-  toolbar?: string | null;
 }
 
 export interface InstalledSearchContribution {
@@ -18,7 +17,8 @@ export interface InstalledManifest {
   title: string;
   iconDataUrl?: string;
   keywords: string[];
-  capabilities: ("agent.tools" | "ai.generateText" | "clipboard.capture" | "clipboard.writeImage" | "clipboard.writeText" | "files.save" | "files.search" | "hosts.manage" | "records")[];
+  capabilities: ("agent.tools" | "ai.generateText" | "clipboard.capture" | "clipboard.writeImage" | "clipboard.writeText"
+    | "files.save" | "files.search" | "homebrew.manage" | "hosts.manage" | "mole.manage" | "records")[];
   matcher?: string | null;
   search?: InstalledSearchContribution | null;
   tool: CustomTool;

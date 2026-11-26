@@ -2,6 +2,7 @@ import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useLayout
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { ActionCapsule, Button, Menu } from "../../packages/ui/index.js";
+import type { ExtensionHandoff } from "../../packages/agent/protocol.ts";
 import { getClipboardImage } from "../shared/clipboard-image";
 import { createCommandUse, keepCommandOrder, launcherPreferenceScopes, rankCommands, useCommandPreferences,
   type CommandUse } from "../shared/command-preferences";
@@ -12,7 +13,8 @@ import { applicationCommand, executeRaycastCommand, menuCommandId as rowId, rayc
   type Application, type MenuCommand as Result, type PackageViewCommand } from "../extensions/commands";
 import { ExtensionActionMenu } from "../extensions/ExtensionActionMenu";
 import { ExtensionIcon } from "../extensions/ExtensionIcon";
-import { loadRegisteredExtensions, matchCommands, restorePackageView, searchMatcherCandidates, searchRegisteredActions,
+import { PinExtensionNavigation } from "../extensions/ExtensionViewHeader";
+import { loadRegisteredExtensions, matchCommands, matchExtensionInput, openExtensionWithInput, restorePackageView, searchMatcherCandidates, searchRegisteredActions,
   type MatcherResult, type RegisteredExtension } from "../extensions/registry";
 import { ExtensionView } from "../extensions/raycast/ExtensionView";
 import { closeExtensionSession } from "../extensions/raycast/session";
@@ -21,6 +23,7 @@ import { readContextSelection, type ContextHandoff } from "./context-handoff";
 import { createSelectionGlass } from "./selection-glass";
 import { addAgentDraftInput, emptyAgentDraft, type AgentDraft } from "./agent-draft";
 import { AgentOpening } from "./AgentLoading";
+import { readAgentImage } from "./agent-image";
 import "./launcher.css";
 
 const AgentView = lazy(() => import("./AgentView").then(({ AgentView }) => ({ default: AgentView })));
@@ -167,6 +170,7 @@ export function Launcher() {
   const [searchImage, setSearchImage] = useState<File>();
   const [agentOpen, setAgentOpen] = useState(false);
   const [agentDraft, setAgentDraft] = useState<AgentDraft>(emptyAgentDraft);
+  const [agentSearchSubmission, setAgentSearchSubmission] = useState<AgentDraft>();
   const [openView, setOpenView] = useState<OpenView | null>(null);
   const [selection, setSelection] = useState<Selection>({ index: 0 });
   const selectionIntent = useRef(selection);
@@ -184,7 +188,32 @@ export function Launcher() {
   const [registered, setRegistered] = useState<RegisteredExtension[]>([]);
   const [searchMatches, setSearchMatches] = useState<SearchMatches>();
   const [panelActive, setPanelActive] = useState(true);
-  const [registeredView, setRegisteredView] = useState<{ action: PackageViewCommand; state?: JsonValue } | null>(null);
+  const [registeredView, setRegisteredView] = useState<{
+    action: PackageViewCommand; state?: JsonValue; backToAgent?: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!isTauri()) return;
+    const requests = new Set<AbortController>();
+    const listening = listen<{ id: string; extensionId: string; input: string }>("agent-extension-match", ({ payload }) => {
+      const controller = new AbortController();
+      requests.add(controller);
+      const timeout = setTimeout(() => controller.abort(), 6500);
+      void matchExtensionInput(payload.extensionId, payload.input, controller.signal).then(
+        (result) => invoke("agent_extension_match_reply", { id: payload.id, result }),
+        (error: unknown) => invoke("agent_extension_match_reply", {
+          id: payload.id, error: error instanceof Error ? error.message.slice(0, 240) : "无法匹配此扩展。",
+        }),
+      ).catch(console.error).finally(() => {
+        requests.delete(controller);
+        clearTimeout(timeout);
+      });
+    });
+    return () => {
+      for (const request of requests) request.abort();
+      void listening.then((unlisten) => unlisten());
+    };
+  }, []);
   const [argumentCommand, setArgumentCommand] = useState<ExtensionCommand | null>(null);
   const [lockedResults, setLockedResults] = useState<LockedResults>();
   const [actionsOpen, setActionsOpen] = useState(false);
@@ -333,6 +362,7 @@ export function Launcher() {
       setBusy(false);
       setOpenView(null);
       setAgentOpen(false);
+      setAgentSearchSubmission(undefined);
       setRegisteredView(null);
       setActionsOpen(false);
       setBrandMenuOpen(false);
@@ -635,16 +665,20 @@ export function Launcher() {
     input.current?.focus({ preventScroll: true });
   }
 
-  function openAgent(fromSearch = false) {
+  function openAgent(mode: "open" | "draft" | "send" = "open") {
     if (pending.current) return;
     stopListScroll();
     setActionsOpen(false);
     setBrandMenuOpen(false);
-    if (fromSearch) {
-      const attachment = searchImage && {
+    if (mode !== "open") {
+      const attachments = searchImage ? [{
         id: crypto.randomUUID(), name: searchImage.name, type: searchImage.type, file: searchImage,
-      };
-      setAgentDraft((draft) => addAgentDraftInput(draft, query, attachment ? [attachment] : []));
+      }] : [];
+      if (mode === "send" && (query.trim() || attachments.length)) {
+        setAgentSearchSubmission({ requestId: crypto.randomUUID(), text: query, attachments });
+      } else if (mode === "draft") {
+        setAgentDraft((draft) => addAgentDraftInput(draft, query, attachments));
+      }
     }
     setAgentOpen(true);
   }
@@ -704,7 +738,7 @@ export function Launcher() {
     if (showActions || argumentCommand || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (event.key === "Tab" && event.target === input.current && !pending.current) {
       event.preventDefault();
-      if (!event.repeat) openAgent(true);
+      if (!event.repeat) openAgent("send");
       return;
     }
     if (event.key === "Backspace" && event.target === input.current && searchImage && !query) {
@@ -727,26 +761,64 @@ export function Launcher() {
     }
   }
 
+  async function openAgentExtension(handoff: ExtensionHandoff) {
+    const [extension] = await loadRegisteredExtensions(handoff.extensionId);
+    if (!extension) throw new Error("扩展已停用或移除。");
+    const image = handoff.image && await readAgentImage(handoff.image);
+    setRegisteredView({ action: openExtensionWithInput(extension, { query: handoff.input, image }), backToAgent: true });
+    setAgentOpen(false);
+  }
+
   if (agentOpen) {
     const back = () => {
+      setAgentSearchSubmission(undefined);
       setAgentOpen(false);
       requestAnimationFrame(restoreSearchFocus);
     };
+    const takeSearchSubmission = (submission: AgentDraft) => {
+      setAgentSearchSubmission(undefined);
+      setQuery((current) => current === submission.text ? "" : current);
+      setSearchImage((current) => current === submission.attachments[0]?.file ? undefined : current);
+      resetSearchResults();
+    };
     return <Suspense fallback={<AgentOpening onBack={back} />}>
-      <AgentView draft={agentDraft} onDraftChange={setAgentDraft} onBack={back} />
+      <AgentView draft={agentDraft} onDraftChange={setAgentDraft}
+        searchSubmission={agentSearchSubmission} onTakeSearchSubmission={takeSearchSubmission}
+        onBack={back} onOpenExtension={openAgentExtension} />
     </Suspense>;
   }
 
-  if (registeredView) return registeredView.action.render({
-    surface: "launcher", state: registeredView.state, onReady: detailReady, onUse: recordDetail,
-    onBack: () => {
+  if (registeredView) return <PinExtensionNavigation value={isTauri() ? {
+    launch: (state) => registeredView.action.pinnedLaunch(state === undefined ? registeredView.state : state),
+    onPinned: (state) => {
+      // A body that cannot export its draft keeps the original view available.
+      if (state === undefined) return;
       stopDetail();
       setRegisteredView(null);
     },
-  });
+  } : null}>
+    {registeredView.action.render({
+      surface: "launcher", state: registeredView.state, onReady: detailReady, onUse: recordDetail,
+      onBack: () => {
+        stopDetail();
+        setRegisteredView(null);
+        if (registeredView.backToAgent) setAgentOpen(true);
+      },
+    })}
+  </PinExtensionNavigation>;
 
   if (openView) {
-    return <ExtensionView
+    return <PinExtensionNavigation value={isTauri() ? {
+      disabled: busy || Boolean(openView.result.confirmation),
+      launch: () => ({
+        kind: "raycast", command: openView.command, arguments: openView.arguments,
+        sourceSession: openView.session, result: openView.result,
+      }),
+      onPinned: () => {
+        stopDetail();
+        setOpenView(null);
+      },
+    } : null}><ExtensionView
       view={openView}
       busy={busy}
       error={actionError}
@@ -761,7 +833,7 @@ export function Launcher() {
       onCancelConfirmation={() => setOpenView((current) => current && ({
         ...current, result: { ...current.result, confirmation: undefined },
       }))}
-    />;
+    /></PinExtensionNavigation>;
   }
 
   const emptyText = matching ? "正在匹配扩展…" : searchImage
@@ -804,7 +876,7 @@ export function Launcher() {
           }}>参数</Button>
         )}
         {!argumentCommand && <Button variant="text" className="launcher-agent-shortcut" aria-keyshortcuts="Tab"
-          disabled={busy} onClick={() => openAgent(true)}>
+          disabled={busy} onClick={() => openAgent("draft")}>
           Agent <ShortcutKeys keys={["Tab"]} aria-hidden />
         </Button>}
         {argumentCommand && <Button variant="text" disabled={busy}

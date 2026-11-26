@@ -8,6 +8,11 @@ const MAX_IMAGE_BYTES = 64 * 1024 * 1024;
 const MAX_EXPORT_BYTES = 96 * 1024 * 1024;
 const MAX_EXPORT_NAME_LENGTH = 256;
 const HOSTS_TIMEOUT_MS = 25_000;
+const UTILITY_STATUS_TIMEOUT_MS = 15_000;
+const UTILITY_INSTALL_TIMEOUT_MS = 90_000;
+const UTILITY_READ_TIMEOUT_MS = 5 * 60_000;
+const MOLE_PREVIEW_TIMEOUT_MS = 15 * 60_000;
+const UTILITY_CHANGE_TIMEOUT_MS = 30 * 60_000;
 const RECORD_TRANSFER_TIMEOUT_MS = 120_000;
 const MAX_ATTACHMENT_BYTES = 96 * 1024 * 1024;
 const RECORD_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -45,10 +50,10 @@ function createClient() {
   const params = new URLSearchParams(frame?.location.hash.slice(1));
   const token = params.get("token");
   const surface = params.get("surface");
-  const available = Boolean(frame && token && (surface === "body" || surface === "toolbar"));
+  const available = Boolean(frame && token && surface === "body");
   const requests = new Map();
-  const listeners = new Set();
   const recordListeners = new Set();
+  const moleMonitorListeners = new Map();
   let connection;
   let acceptLaunch;
   let launch;
@@ -65,39 +70,6 @@ function createClient() {
 
   function applyAppearance(appearance) {
     frame.document.documentElement.dataset.keylineAppearance = appearance;
-  }
-
-  function watchToolbar() {
-    const body = frame.document.body;
-    if (!body) {
-      frame.document.addEventListener("DOMContentLoaded", watchToolbar, { once: true });
-      return;
-    }
-
-    // An intrinsic root keeps automatic body margins independent of the host viewport.
-    frame.document.documentElement.style.width = "max-content";
-    body.style.width = "max-content";
-    body.style.minWidth = "0";
-    body.style.maxWidth = "none";
-
-    let previousWidth;
-    let previousHeight;
-    const report = () => {
-      const style = frame.getComputedStyle(body);
-      const bounds = body.getBoundingClientRect();
-      const margin = (value) => Number.parseFloat(value) || 0;
-      const width = bounds.width ? Math.max(0, Math.ceil(bounds.width + margin(style.marginLeft) + margin(style.marginRight))) : 0;
-      const height = bounds.height ? Math.max(0, Math.ceil(bounds.height + margin(style.marginTop) + margin(style.marginBottom))) : 0;
-      if (width === previousWidth && height === previousHeight) return;
-      previousWidth = width;
-      previousHeight = height;
-      post("resize", { width, height });
-    };
-    if (typeof frame.ResizeObserver === "function") new frame.ResizeObserver(report).observe(body, { box: "border-box" });
-    if (typeof frame.MutationObserver === "function") {
-      new frame.MutationObserver(report).observe(body, { attributes: true, attributeFilter: ["class", "style", "hidden"] });
-    }
-    report();
   }
 
   function handleMessage(event) {
@@ -121,17 +93,19 @@ function createClient() {
         else request.reject(new Error(typeof message.error === "string" ? message.error : "Keyline rejected the request."));
         break;
       }
-      case "message":
-        if ("value" in message) for (const listener of listeners) listener(message.value);
-        break;
       case "records-changed":
         for (const listener of recordListeners) listener();
         break;
+      case "mole-monitor": {
+        const listener = moleMonitorListeners.get(message.id);
+        if (listener && isRecord(message.update)) listener(message.update);
+        break;
+      }
       case "appearance":
         if (isAppearance(message.appearance)) applyAppearance(message.appearance);
         break;
       case "capture": {
-        if (surface !== "body" || !Number.isSafeInteger(message.id)) break;
+        if (!Number.isSafeInteger(message.id)) break;
         const id = message.id;
         Promise.resolve().then(() => captureHandler?.()).then(
           (value) => post("capture-response", { id, ok: true, value }),
@@ -160,7 +134,6 @@ function createClient() {
         acceptLaunch = undefined;
         launch = Object.freeze({ ...data, surface });
         applyAppearance(launch.appearance);
-        if (surface === "toolbar") watchToolbar();
         if (captureHandler) post("capture-handler", { available: true });
         resolve(launch);
       };
@@ -186,6 +159,19 @@ function createClient() {
         reject(error);
       }
     });
+  }
+
+  function watchMoleStatus(listener) {
+    requireLaunch();
+    if (typeof listener !== "function") {
+      throw new TypeError("Mole status needs a listener in the extension body.");
+    }
+    const id = ++nextRequestId;
+    moleMonitorListeners.set(id, listener);
+    post("mole-monitor-start", { id });
+    return () => {
+      if (moleMonitorListeners.delete(id)) post("mole-monitor-stop", { id });
+    };
   }
 
   async function writeText(text, options) {
@@ -302,6 +288,23 @@ function createClient() {
 
   return {
     ready,
+    commands: {
+      async run(commandId, args = {}) {
+        if (typeof commandId !== "string" || !/^[a-z][a-z0-9_]{0,31}$/.test(commandId) || !isRecord(args)) {
+          throw new TypeError("commands.run requires a command ID and an arguments object.");
+        }
+        const result = await request("commands.run", { commandId, arguments: args }, AI_TIMEOUT_MS);
+        if (!isRecord(result) || !Object.hasOwn(result, "output")) {
+          throw new Error("Keyline returned an invalid command result.");
+        }
+        if (Array.isArray(result.artifacts)) {
+          result.artifacts = result.artifacts.map(({ base64, ...artifact }) => typeof base64 === "string"
+            ? { ...artifact, data: new Blob([Uint8Array.from(atob(base64), (character) => character.charCodeAt(0))], { type: artifact.mimeType }) }
+            : artifact);
+        }
+        return result;
+      },
+    },
     clipboard: { writeText, writeImage, captureStatus, setCaptureEnabled },
     ai: { generateText, getConfigurationKey },
     files: { save },
@@ -309,8 +312,30 @@ function createClient() {
       status: () => request("hosts.status", undefined, HOSTS_TIMEOUT_MS),
       requestAuthorization: () => request("hosts.requestAuthorization", undefined, HOSTS_TIMEOUT_MS),
       openSettings: () => request("hosts.openSettings", undefined, REQUEST_TIMEOUT_MS),
-      apply: ({ expected, content }) => request("hosts.apply", { expected, content }, HOSTS_TIMEOUT_MS),
-      restore: ({ expected }) => request("hosts.restore", { expected }, HOSTS_TIMEOUT_MS),
+      apply: ({ expected, content }) => request("hosts.apply", { expected, content }),
+      restore: ({ expected }) => request("hosts.restore", { expected }),
+    },
+    mole: {
+      status: () => request("mole.status", undefined, UTILITY_STATUS_TIMEOUT_MS),
+      cleanupState: () => request("mole.cleanupState", undefined, UTILITY_STATUS_TIMEOUT_MS),
+      taskInventory: ({ task, refresh }) => request("mole.taskInventory", { task, refresh }, MOLE_PREVIEW_TIMEOUT_MS),
+      taskPreview: ({ task, target }) => request("mole.taskPreview", { task, target }, MOLE_PREVIEW_TIMEOUT_MS),
+      taskApply: ({ token }) => request("mole.taskApply", { token }, UTILITY_CHANGE_TIMEOUT_MS),
+      install: () => request("mole.install", undefined, UTILITY_INSTALL_TIMEOUT_MS),
+      preview: () => request("mole.preview", undefined, MOLE_PREVIEW_TIMEOUT_MS),
+      clean: ({ token }) => request("mole.clean", { token }, UTILITY_CHANGE_TIMEOUT_MS),
+      inspect: ({ view, path }) => request("mole.inspect", { view, path }, UTILITY_READ_TIMEOUT_MS),
+      watchStatus: watchMoleStatus,
+      chooseFolder: () => request("mole.chooseFolder", undefined, UTILITY_INSTALL_TIMEOUT_MS),
+      previewOptimization: () => request("mole.previewOptimization", undefined, MOLE_PREVIEW_TIMEOUT_MS),
+      open: ({ tool, mode }) => request("mole.open", { tool, mode }, UTILITY_INSTALL_TIMEOUT_MS),
+    },
+    homebrew: {
+      status: () => request("homebrew.status", undefined, UTILITY_STATUS_TIMEOUT_MS),
+      install: () => request("homebrew.install", undefined, UTILITY_INSTALL_TIMEOUT_MS),
+      inventory: ({ installationId }) => request("homebrew.inventory", { installationId }, UTILITY_READ_TIMEOUT_MS),
+      change: ({ installationId, operation, kind, name }) =>
+        request("homebrew.change", { installationId, operation, kind, name }, UTILITY_CHANGE_TIMEOUT_MS),
     },
     localFiles: {
       chooseFolder: () => request("localFiles.chooseFolder", undefined),
@@ -327,23 +352,13 @@ function createClient() {
         return () => { recordListeners.delete(listener); };
       },
     },
-    messages: {
-      send(value) {
-        requireLaunch();
-        post("message", { value });
-      },
-      subscribe(listener) {
-        listeners.add(listener);
-        return () => { listeners.delete(listener); };
-      },
-    },
     navigation: {
       back() {
         requireLaunch();
         post("back");
       },
       onCapture(handler) {
-        if (typeof handler !== "function" || surface === "toolbar") {
+        if (typeof handler !== "function") {
           throw new TypeError("navigation.onCapture requires a state handler in the body view.");
         }
         captureHandler = handler;

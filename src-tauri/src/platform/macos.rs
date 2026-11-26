@@ -8,15 +8,15 @@ use objc2::{
     define_class, msg_send,
     rc::{autoreleasepool, Retained},
     runtime::AnyClass,
-    sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly,
+    sel, AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
-    NSAnimatablePropertyContainer, NSAnimationContext, NSApplication,
+    NSAnimatablePropertyContainer, NSAnimationContext, NSApplication, NSBackingStoreType,
     NSApplicationActivationOptions, NSAutoresizingMaskOptions, NSBitmapImageFileType,
     NSBitmapImageRep, NSColor, NSEvent, NSGlassEffectView, NSGlassEffectViewStyle,
     NSGraphicsContext, NSRunningApplication, NSScreen, NSView, NSViewLayerContentsRedrawPolicy,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWorkspace,
+    NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSBundle, NSDataBase64EncodingOptions, NSDictionary, NSFileManager, NSObjectProtocol, NSPoint,
@@ -27,7 +27,11 @@ use objc2_core_graphics::{CGBlendMode, CGContext, CGPath};
 
 use super::{AppEntry, CONTEXT_SHADOW_INSET, LAUNCHER_SHADOW_INSET};
 
+mod dialogs;
+mod pinned_windows;
 mod system_colors;
+pub(crate) use dialogs::{panel_confirm, run_panel_modal};
+pub(crate) use pinned_windows::{install_pinned_window_shortcut, remove_pinned_window_shortcut, sync_pinned_window_levels};
 pub use system_colors::{observe_system_colors, read_system_colors, stop_observing_system_colors};
 
 pub type FocusAnchor = i32;
@@ -37,6 +41,39 @@ struct PanelAppearance {
     inset: f64,
     radius: f64,
     ambient_blur: f64,
+}
+
+impl PanelAppearance {
+    fn new(label: &str) -> Self {
+        if label == "context" {
+            Self {
+                inset: CONTEXT_SHADOW_INSET,
+                radius: 20.0,
+                ambient_blur: 15.0,
+            }
+        } else {
+            Self {
+                // Standalone windows use the full native frame for resizing and sheets.
+                inset: if crate::launcher::pinned::is_pinned_label(label) {
+                    0.0
+                } else {
+                    LAUNCHER_SHADOW_INSET
+                },
+                radius: 28.0,
+                ambient_blur: 27.0,
+            }
+        }
+    }
+
+    fn glass_frame(self, bounds: NSRect) -> NSRect {
+        NSRect::new(
+            NSPoint::new(self.inset, self.inset),
+            NSSize::new(
+                bounds.size.width - 2.0 * self.inset,
+                bounds.size.height - 2.0 * self.inset,
+            ),
+        )
+    }
 }
 
 define_class!(
@@ -94,55 +131,83 @@ define_class!(
     }
 );
 
+fn panel_shadow_window(window: &NSWindow) -> Option<Retained<NSWindow>> {
+    window.childWindows()?.iter().find(|child| {
+        child.contentView().is_some_and(|view| view.isKindOfClass(PanelShadow::class()))
+    })
+}
+
+fn attach_panel_shadow(
+    window: &NSWindow,
+    marker: MainThreadMarker,
+    appearance: PanelAppearance,
+    bounds: NSRect,
+) {
+    // Keep actual shadow pixels out of the panel's mouse-down hit region.
+    unsafe {
+        let shadow: Retained<PanelShadow> = msg_send![super(PanelShadow::alloc(marker).set_ivars(appearance)), initWithFrame: bounds];
+        shadow.setWantsLayer(true);
+        shadow.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::DuringViewResize);
+        let child = NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(marker),
+            window.frame(),
+            NSWindowStyleMask::Borderless,
+            NSBackingStoreType::Buffered,
+            false,
+        );
+        child.setReleasedWhenClosed(false);
+        child.setOpaque(false);
+        child.setBackgroundColor(Some(&NSColor::clearColor()));
+        child.setHasShadow(false);
+        child.setIgnoresMouseEvents(true);
+        child.setExcludedFromWindowsMenu(true);
+        child.setLevel(window.level());
+        child.setCollectionBehavior(window.collectionBehavior() | NSWindowCollectionBehavior::IgnoresCycle);
+        child.setContentView(Some(&shadow));
+        window.addChildWindow_ordered(&child, NSWindowOrderingMode::Below);
+    }
+}
+
 pub fn configure_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
-    let appearance = if window.label() == "context" {
-        PanelAppearance {
-            inset: CONTEXT_SHADOW_INSET,
-            radius: 20.0,
-            ambient_blur: 15.0,
-        }
-    } else {
-        PanelAppearance {
-            inset: LAUNCHER_SHADOW_INSET,
-            radius: 28.0,
-            ambient_blur: 27.0,
-        }
-    };
-    let PanelAppearance { inset, radius, .. } = appearance;
+    let window_label = window.label();
+    let appearance = PanelAppearance::new(window_label);
+    let radius = appearance.radius;
     let pointer = window.ns_window()?;
     // The Tauri setup callback runs on the main thread and owns this NSWindow.
     unsafe {
         let window = &*pointer.cast::<NSWindow>();
-        let behavior =
+        let mut behavior =
             window.collectionBehavior() | NSWindowCollectionBehavior::FullScreenAuxiliary;
+        if crate::launcher::pinned::is_pinned_label(window_label) {
+            // Keep a pinned panel in place when Show Desktop moves other windows aside.
+            behavior.remove(
+                NSWindowCollectionBehavior::Managed | NSWindowCollectionBehavior::Transient,
+            );
+            behavior.insert(NSWindowCollectionBehavior::Stationary);
+            window.setHidesOnDeactivate(false);
+        }
         window.setCollectionBehavior(behavior);
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
+        // AppKit's shadow also strokes a dark rim around transparent windows.
         window.setHasShadow(false);
 
         let Some(content) = window.contentView() else {
             return Ok(());
         };
         let marker = MainThreadMarker::new().expect("window setup must run on the main thread");
-        // Reserve transparent space around the visible glass for its soft shadow.
         let shell_frame = content.bounds();
-        let glass_size = NSSize::new(
-            shell_frame.size.width - inset * 2.0,
-            shell_frame.size.height - inset * 2.0,
-        );
-        let frame = NSRect::new(NSPoint::new(inset, inset), glass_size);
-        content.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), glass_size));
+        let frame = appearance.glass_frame(shell_frame);
+        content.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), frame.size));
 
         let shell = NSView::initWithFrame(NSView::alloc(marker), shell_frame);
         shell.setAutoresizesSubviews(true);
         let resizing = NSAutoresizingMaskOptions::ViewWidthSizable
             | NSAutoresizingMaskOptions::ViewHeightSizable;
-        let shadow: Retained<PanelShadow> = msg_send![super(PanelShadow::alloc(marker).set_ivars(appearance)), initWithFrame: shell_frame];
-        shadow.setAutoresizingMask(resizing);
-        shadow.setWantsLayer(true);
-        shadow.setLayerContentsRedrawPolicy(NSViewLayerContentsRedrawPolicy::DuringViewResize);
         window.setContentView(Some(&shell));
-        shell.addSubview(&shadow);
+        if appearance.inset > 0.0 {
+            attach_panel_shadow(window, marker, appearance, shell_frame);
+        }
         content.setAutoresizingMask(resizing);
         content.setWantsLayer(true);
         if let Some(layer) = content.layer() {
@@ -260,6 +325,52 @@ pub fn has_modal_dialog(window: &tauri::WebviewWindow) -> bool {
             .is_some()
 }
 
+pub fn show_context_menu(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let _main_thread = MainThreadMarker::new()
+        .ok_or_else(|| std::io::Error::other("context menu must be shown on the main thread"))?;
+    let pointer = window.ns_window()?;
+    let native = unsafe { &*pointer.cast::<NSWindow>() };
+    // Tauri's show() makes the window key on macOS. Ordering it directly
+    // keeps the source application's focused window and text selection intact.
+    native.orderFrontRegardless();
+    Ok(())
+}
+
+pub fn focus_interactive_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let marker = MainThreadMarker::new()
+        .ok_or_else(|| std::io::Error::other("window must be focused on the main thread"))?;
+    let pointer = window.ns_window()?;
+    let app = NSApplication::sharedApplication(marker);
+    if app.respondsToSelector(sel!(activate)) {
+        app.activate();
+    } else {
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
+    let native = unsafe { &*pointer.cast::<NSWindow>() };
+    native.makeKeyAndOrderFront(None);
+    Ok(())
+}
+
+pub fn context_menu_bounds(window: &tauri::WebviewWindow) -> tauri::Result<Option<[f64; 4]>> {
+    let marker = MainThreadMarker::new()
+        .ok_or_else(|| std::io::Error::other("context menu bounds need the main thread"))?;
+    let Some(primary) = NSScreen::screens(marker).firstObject() else {
+        return Ok(None);
+    };
+    let primary_frame = primary.frame();
+    let screen_top = primary_frame.origin.y + primary_frame.size.height;
+    let pointer = window.ns_window()?;
+    let frame = unsafe { &*pointer.cast::<NSWindow>() }.frame();
+    let inset = CONTEXT_SHADOW_INSET;
+    Ok(Some([
+        frame.origin.x + inset,
+        screen_top - frame.origin.y - frame.size.height + inset,
+        frame.origin.x + frame.size.width - inset,
+        screen_top - frame.origin.y - inset,
+    ]))
+}
+
 fn cocoa_top_left(
     marker: MainThreadMarker,
     position: tauri::LogicalPosition<f64>,
@@ -290,12 +401,8 @@ pub fn set_panel_frame(
     );
     if window.frame() != frame {
         window.setFrame_display(frame, false);
-        // configure_window installs the shadow as the shell's first child.
-        if let Some(shadow) = window
-            .contentView()
-            .and_then(|shell| shell.subviews().firstObject())
-        {
-            shadow.setNeedsDisplay(true);
+        if let Some(shadow) = panel_shadow_window(window) {
+            shadow.setFrame_display(frame, true);
         }
     }
     Ok(())
@@ -308,6 +415,9 @@ pub fn set_panel_opacity(window: &tauri::WebviewWindow, opacity: f64) -> tauri::
     // A direct assignment establishes the opacity before ordering the window on screen.
     let window = unsafe { &*pointer.cast::<NSWindow>() };
     window.setAlphaValue(opacity);
+    if let Some(shadow) = panel_shadow_window(window) {
+        shadow.setAlphaValue(opacity);
+    }
     Ok(())
 }
 
@@ -324,6 +434,9 @@ pub fn animate_panel_opacity(
     NSAnimationContext::beginGrouping();
     NSAnimationContext::currentContext().setDuration(duration.as_secs_f64());
     window.animator().setAlphaValue(opacity);
+    if let Some(shadow) = panel_shadow_window(window) {
+        shadow.animator().setAlphaValue(opacity);
+    }
     NSAnimationContext::endGrouping();
     Ok(())
 }
@@ -343,6 +456,10 @@ fn app_icon(path: &NSString) -> Option<String> {
     };
     let encoded = data.base64EncodedStringWithOptions(NSDataBase64EncodingOptions::empty());
     Some(format!("data:image/png;base64,{encoded}"))
+}
+
+pub(crate) fn application_icon(path: &Path) -> Option<String> {
+    autoreleasepool(|_| app_icon(&NSString::from_str(path.to_str()?)))
 }
 
 pub fn capture_focus() -> Option<FocusAnchor> {

@@ -1,7 +1,8 @@
 export const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 export const MAX_TEXT_BYTES = 32 * 1024;
 export const MAX_ARTIFACT_READ_BYTES = 1024 * 1024;
-export const WEB_SEARCH_TOOL_NAME = "keyline_web_search";
+export const MAX_COMMAND_IMAGE_BYTES = 12 * 1024 * 1024;
+export const WEB_SEARCH_TOOL_NAME = "web_search";
 
 export type RunStatus = "running" | "completed" | "stopped" | "failed" | "interrupted";
 export type RunPhase = "thinking" | "tool" | "answer";
@@ -16,6 +17,13 @@ export interface Artifact {
   createdAt: number;
 }
 
+export interface ExtensionHandoff {
+  extensionId: string;
+  title: string;
+  input: string;
+  image?: Artifact;
+}
+
 export interface ConversationMessage {
   id: string;
   runId: string;
@@ -23,6 +31,13 @@ export interface ConversationMessage {
   text: string;
   attachments: Artifact[];
   createdAt: number;
+  replyTo?: MessageReference;
+}
+
+export interface MessageReference {
+  id: string;
+  role: ConversationMessage["role"];
+  excerpt: string;
 }
 
 export interface ToolExecution {
@@ -55,9 +70,14 @@ export interface Run {
   draftText?: string;
   createdAt: number;
   updatedAt: number;
+  restartAfter?: number;
+  backgroundTaskId?: string;
+  taskId?: string;
+  topicId?: string;
   thinking?: ThinkingStep[];
   tools: ToolExecution[];
   artifacts: Artifact[];
+  extensions?: ExtensionHandoff[];
 }
 
 export interface Memory {
@@ -68,11 +88,108 @@ export interface Memory {
   updatedAt: number;
 }
 
+export interface MemoryGraphNode {
+  id: string;
+  scope: string;
+  key: string;
+  title: string;
+  version: number;
+  active: boolean;
+}
+
+export interface MemoryGraphLink {
+  source: string;
+  target: string;
+  sourceVersion: number;
+  targetVersion: number;
+  kind: "caused_by" | "depends_on";
+}
+
+export interface MemoryGraph {
+  nodes: MemoryGraphNode[];
+  links: MemoryGraphLink[];
+}
+
+export interface MemoryGraphVersion extends Memory {
+  version: number;
+  validFrom: number | null;
+  validUntil: number | null;
+  corrected: number;
+  messageId: string | null;
+  quote: string | null;
+}
+
 export interface Snapshot {
   messages: ConversationMessage[];
   runs: Run[];
   memory: Memory[];
   hasEarlier: boolean;
+  tasks?: BackgroundTask[];
+  schedules?: TaskSchedule[];
+  hasEarlierTasks?: boolean;
+  nextTaskCursor?: string;
+  activeTopicRun?: Run;
+  latestTopicReply?: { runId: string; taskId: string };
+  anchorTopicId?: string;
+}
+
+export interface BackgroundTask {
+  id: string;
+  title: string;
+  text: string;
+  status: RunStatus | "queued";
+  createdAt: number;
+  updatedAt: number;
+  runId?: string;
+  sourceRunId?: string;
+  sourceMessageId?: string;
+  mode?: "foreground";
+  discussionOnly?: true;
+  topicId?: string;
+  topicReplyCount?: number;
+  scheduleId?: string;
+  scheduledAt?: number;
+  finishedAt?: number;
+  error?: string;
+  result?: { text: string; artifacts: Artifact[]; extensions?: ExtensionHandoff[] };
+  previousAttempts?: {
+    runId: string;
+    finishedAt: number;
+    status: Exclude<RunStatus, "running">;
+    error?: string;
+    result?: BackgroundTask["result"];
+  }[];
+}
+
+export interface BackgroundTaskDetail {
+  task: BackgroundTask;
+  run?: Run;
+  messages: ConversationMessage[];
+  relatedMessages?: ConversationMessage[];
+  discussion?: {
+    anchor?: ConversationMessage;
+    runs: Run[];
+    messages: ConversationMessage[];
+    tasks?: BackgroundTask[];
+  };
+}
+
+export type TaskScheduleCadence = "once" | "daily" | "weekly";
+
+export interface TaskScheduleInput {
+  title: string;
+  text: string;
+  startsAt: number;
+  timeZone: string;
+  cadence: TaskScheduleCadence;
+}
+
+export interface TaskSchedule extends TaskScheduleInput {
+  id: string;
+  enabled: boolean;
+  nextAt?: number;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface ToolDefinition {
@@ -81,6 +198,7 @@ export interface ToolDefinition {
   description: string;
   parameters: Record<string, unknown>;
   sideEffect: SideEffect;
+  attachmentArguments?: string[];
 }
 
 export interface Connection {
@@ -97,12 +215,19 @@ export interface Send {
   text: string;
   attachments?: (string | { name: string; mimeType: string; base64: string })[];
   connection: Connection;
-  tools?: ToolDefinition[];
+  replyTo?: string;
+  taskId?: string;
+  topicAnchorId?: string;
+}
+
+export interface SendReceipt {
+  runId: string;
+  topicId?: string;
 }
 
 export interface HostToolResult {
   output: unknown;
-  artifacts?: { name: string; mimeType: string; text: string }[];
+  artifacts?: ({ name: string; mimeType: string } & ({ text: string } | { base64: string }))[];
 }
 
 export interface Checkpoint {

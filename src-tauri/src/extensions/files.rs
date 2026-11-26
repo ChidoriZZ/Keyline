@@ -1,7 +1,8 @@
 use std::{
+    collections::BTreeSet,
     io::Write,
-    path::Path,
-    sync::atomic::{AtomicU8, Ordering},
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc, Mutex},
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -10,7 +11,9 @@ use tauri::{
     ipc::{InvokeBody, Request},
     AppHandle, Manager, State, WebviewWindow,
 };
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+
+use crate::launcher::pinned::is_pinned_label;
 
 use super::{check_tool_capability, extension_job, friendly, ToolCapability};
 
@@ -20,36 +23,155 @@ const MAX_NAME_BYTES: usize = 240;
 const WRITE_ERROR: &str = "无法写入所选文件。";
 
 #[derive(Default)]
-pub(crate) struct FileSaveState(AtomicU8);
+pub(crate) struct FileSaveState(Arc<Mutex<BTreeSet<String>>>);
 
-pub(crate) fn window_slot(label: &str) -> Option<u8> {
-    match label {
-        "launcher" => Some(1),
-        "context" => Some(2),
-        _ => None,
-    }
+pub(crate) fn window_slot(label: &str) -> Option<String> {
+    (super::custom_views::allowed_window(label) || is_pinned_label(label)).then(|| label.to_owned())
 }
 
 impl FileSaveState {
-    pub(crate) fn begin(&self, slot: u8) -> Result<SaveDialog<'_>, String> {
-        self.0
-            .compare_exchange(0, slot, Ordering::AcqRel, Ordering::Acquire)
-            .map_err(|_| "已有文件正在保存。")?;
-        Ok(SaveDialog(&self.0))
+    pub(crate) fn begin(&self, label: impl AsRef<str>) -> Result<SaveDialog, String> {
+        let label = label.as_ref();
+        let mut active = self.0.lock().map_err(friendly)?;
+        // The two transient panels use app-modal dialogs on macOS. A normal
+        // pinned window owns its sheet independently of the transient panels.
+        let panel = super::custom_views::allowed_window(label);
+        if (panel && (active.contains("launcher") || active.contains("context")))
+            || !active.insert(label.to_owned())
+        {
+            return Err("请先关闭已打开的系统对话框。".into());
+        }
+        Ok(SaveDialog(self.0.clone(), label.to_owned()))
     }
 }
 
-pub(crate) struct SaveDialog<'a>(&'a AtomicU8);
+pub(crate) struct SaveDialog(Arc<Mutex<BTreeSet<String>>>, String);
 
-impl Drop for SaveDialog<'_> {
+impl Drop for SaveDialog {
     fn drop(&mut self) {
-        self.0.store(0, Ordering::Release);
+        if let Ok(mut active) = self.0.lock() {
+            active.remove(&self.1);
+        }
     }
 }
 
 pub(crate) fn has_open_dialog(app: &AppHandle, label: &str) -> bool {
-    window_slot(label)
-        .is_some_and(|slot| app.state::<FileSaveState>().0.load(Ordering::Acquire) == slot)
+    app.state::<FileSaveState>()
+        .0
+        .lock()
+        .is_ok_and(|active| active.contains(label))
+}
+
+pub(crate) fn pick_files(window: &WebviewWindow, title: &'static str) -> Result<Vec<PathBuf>, String> {
+    #[cfg(target_os = "macos")]
+    if !is_pinned_label(window.label()) {
+        return crate::platform::run_panel_modal(window, move || {
+            rfd::FileDialog::new()
+                .set_title(title)
+                .set_can_create_directories(true)
+                .pick_files()
+                .unwrap_or_default()
+        });
+    }
+    window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_parent(window)
+        .set_title(title)
+        .blocking_pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|file| file.into_path().map_err(|_| "附件必须是本地文件。".into()))
+        .collect()
+}
+
+pub(crate) fn pick_folder(
+    window: &WebviewWindow,
+    title: &'static str,
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(target_os = "macos")]
+    if !is_pinned_label(window.label()) {
+        return crate::platform::run_panel_modal(window, move || {
+            rfd::FileDialog::new().set_title(title).pick_folder()
+        });
+    }
+    window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_parent(window)
+        .set_title(title)
+        .blocking_pick_folder()
+        .map(|file| file.into_path().map_err(friendly))
+        .transpose()
+}
+
+pub(crate) fn save_file(
+    window: &WebviewWindow,
+    title: &'static str,
+    name: String,
+) -> Result<Option<PathBuf>, String> {
+    #[cfg(target_os = "macos")]
+    if !is_pinned_label(window.label()) {
+        return crate::platform::run_panel_modal(window, move || {
+            rfd::FileDialog::new()
+                .set_title(title)
+                .set_file_name(name)
+                .set_can_create_directories(true)
+                .save_file()
+        });
+    }
+    window
+        .app_handle()
+        .dialog()
+        .file()
+        .set_parent(window)
+        .set_title(title)
+        .set_file_name(name)
+        .blocking_save_file()
+        .map(|file| file.into_path().map_err(friendly))
+        .transpose()
+}
+
+pub(crate) fn show_confirmation(
+    window: &WebviewWindow,
+    title: impl Into<String>,
+    message: impl Into<String>,
+    button: &str,
+) -> Result<mpsc::Receiver<Result<bool, String>>, String> {
+    let app = window.app_handle();
+    let slot = window_slot(window.label()).ok_or("主窗口不可用。")?;
+    let dialog = app.state::<FileSaveState>().begin(slot)?;
+    let (sender, answer) = mpsc::sync_channel(1);
+    let done = move |response| {
+        // Keep the slot reserved until the native dialog closes, even if its caller stops waiting.
+        drop(dialog);
+        let _ = sender.send(response);
+    };
+    #[cfg(target_os = "macos")]
+    if !is_pinned_label(window.label()) {
+        crate::platform::panel_confirm(window, title.into(), message.into(), button.into(), done)?;
+        return Ok(answer);
+    }
+    app.dialog()
+        .message(message.into())
+        .title(title.into())
+        .parent(window)
+        .buttons(MessageDialogButtons::OkCancelCustom(button.into(), "取消".into()))
+        .show(move |allowed| done(Ok(allowed)));
+    Ok(answer)
+}
+
+pub(crate) fn confirm(
+    window: &WebviewWindow,
+    title: &str,
+    message: impl Into<String>,
+    button: &str,
+) -> Result<bool, String> {
+    show_confirmation(window, title, message, button)?
+        .recv()
+        .map_err(friendly)?
 }
 
 fn suggested_name(headers: &HeaderMap) -> Result<String, String> {
@@ -144,6 +266,9 @@ pub async fn extension_view_save_file(
         .filter(|id| super::packages::valid_id(id))
         .ok_or("导出请求缺少有效的扩展 ID。")?
         .to_owned();
+    if !super::allows_extension(&window, &extension_id) {
+        return Err("当前窗口无法保存文件。".into());
+    }
     let name = suggested_name(request.headers())?;
     let app = window.app_handle().clone();
     let checked_id = extension_id.clone();
@@ -152,22 +277,12 @@ pub async fn extension_view_save_file(
     })
     .await?;
     let _dialog = state.begin(slot)?;
-    let dialog_app = app.clone();
-    let selected = tauri::async_runtime::spawn_blocking(move || {
-        dialog_app
-            .dialog()
-            .file()
-            .set_parent(&window)
-            .set_title("保存文件")
-            .set_file_name(name)
-            .blocking_save_file()
-    })
-    .await
-    .map_err(friendly)?;
-    let Some(selected) = selected else {
+    let selected = tauri::async_runtime::spawn_blocking(move || save_file(&window, "保存文件", name))
+        .await
+        .map_err(friendly)??;
+    let Some(path) = selected else {
         return Ok(false);
     };
-    let path = selected.into_path().map_err(|_| WRITE_ERROR)?;
     let bytes = bytes.clone();
     extension_job(app, move |app| {
         check_tool_capability(app, &extension_id, ToolCapability::FilesSave)?;
@@ -208,8 +323,13 @@ mod tests {
         let state = FileSaveState::default();
         let active = state.begin(window_slot("launcher").unwrap()).unwrap();
         assert!(state.begin(window_slot("context").unwrap()).is_err());
+        let pinned = "pinned-extension-6359e39a-06bc-4ebc-9c58-7abaade7d901";
+        let pinned_dialog = state.begin(window_slot(pinned).unwrap()).unwrap();
+        assert!(state.begin(pinned).is_err());
         drop(active);
         assert!(state.begin(window_slot("context").unwrap()).is_ok());
+        drop(pinned_dialog);
+        assert!(state.begin(pinned).is_ok());
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("export.bin");

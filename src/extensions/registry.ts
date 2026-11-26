@@ -5,6 +5,7 @@ import type { PackageCommand, PackageViewCommand, PackageViewTarget } from "./co
 import type { InstalledManifest } from "./installed-types";
 import { CustomExtensionView } from "./custom/CustomExtensionView";
 import { runExtensionMatcher } from "./matchers/runner";
+import { decodePinnedInput, encodePinnedLaunch, type PinnedRegisteredLaunch } from "./pinned-extension";
 
 const pathActionLabels: Record<PathMode, string> = {
   open: "打开",
@@ -21,12 +22,12 @@ export interface RegisteredExtension {
 
 export type MatcherResult = MatchCommand[];
 
-export async function loadRegisteredExtensions(): Promise<RegisteredExtension[]> {
+export async function loadRegisteredExtensions(filterId?: string): Promise<RegisteredExtension[]> {
   const [manifests, primaryLanguage] = await Promise.all([
     invoke<InstalledManifest[]>("installed_keyline_extensions"),
     invoke<string>("ai_primary_language").catch(() => "zh-CN"),
   ]);
-  return Promise.all(manifests.map(async (manifest) => ({
+  return Promise.all(manifests.filter(({ id }) => !filterId || id === filterId).map(async (manifest) => ({
     manifest, primaryLanguage: primaryLanguage || "zh-CN",
     matcherSource: manifest.matcher ? await invoke<string | null>("extension_matcher_source", {
       extensionId: manifest.id,
@@ -58,11 +59,15 @@ function openPackage(
   const searchContext = request?.kind === "search" ? request.input : undefined;
   return {
     ...extensionEntry(manifest, request ? `match:${target.id}` : "main", target.title), enterLabel, open: target,
+    pinnedLaunch: (state = target.state) => encodePinnedLaunch({
+      ...target, title, layout: context ? search?.layout ?? target.layout : target.layout, state,
+    }, context, searchContext),
     render: ({ onBack, onReady, onUse, surface, state }) => createElement(CustomExtensionView, {
       key: id, extensionId: id, title: surface === "context" ? target.title : title,
       tool, input: searchContext?.query ?? context?.selectedText ?? undefined,
       layout: context && surface === "launcher" ? search?.layout ?? target.layout : target.layout,
       context, searchContext, onBack, onReady, onUse, primaryLanguage, state: state === undefined ? target.state : state,
+      standalone: surface === "pinned",
       canCopy: capabilities.includes("clipboard.writeText"),
       canWriteImage: capabilities.includes("clipboard.writeImage"),
       canCaptureClipboard: capabilities.includes("clipboard.capture"),
@@ -71,13 +76,46 @@ function openPackage(
       canSearchFiles: capabilities.includes("files.search"),
       canUseRecords: capabilities.includes("records"),
       canManageHosts: id === "keyline.hosts" && capabilities.includes("hosts.manage"),
+      canManageMole: surface !== "context" && id === "keyline.mole" && capabilities.includes("mole.manage"),
+      canManageHomebrew: surface !== "context" && id === "keyline.homebrew" && capabilities.includes("homebrew.manage"),
     }),
   };
+}
+
+export function restorePinnedPackageView(extensions: RegisteredExtension[], launch: PinnedRegisteredLaunch) {
+  const extension = extensions.find(({ manifest }) => manifest.id === launch.command.extensionId);
+  if (extension) return openPackage(extension, launch.command, "打开", decodePinnedInput(launch));
 }
 
 export function restorePackageView(extensions: RegisteredExtension[], target: PackageViewTarget, context: DesktopContext) {
   const extension = extensions.find(({ manifest }) => manifest.id === target.extensionId);
   if (extension) return openPackage(extension, target, "打开", { kind: "context", input: context });
+}
+
+export function openExtensionWithInput(extension: RegisteredExtension, input: SearchContext) {
+  const { id, title, search } = extension.manifest;
+  return openPackage(extension, { extensionId: id, id: "main", title, layout: search?.layout ?? "result" },
+    search?.enterLabel ?? "打开", { kind: "search", input });
+}
+
+export async function matchExtensionInput(extensionId: string, input: string, signal: AbortSignal) {
+  const [extension] = await loadRegisteredExtensions(extensionId);
+  if (!extension?.matcherSource || signal.aborted) throw new Error("扩展匹配器不可用。");
+  const commands = await match(extension, { kind: "search", input: { query: input } }, signal);
+  const capabilities = extension.manifest.capabilities;
+  return commands.flatMap<{ id: string; title: string; detail?: string; value?: string; path?: string; requiresView?: boolean }>(
+    ({ id, title, detail, action }) => {
+      const item = { id, title, detail };
+      if (action.kind === "copy" && capabilities.includes("clipboard.writeText")) {
+        return [{ ...item, value: action.text }];
+      }
+      if (action.kind === "path" && capabilities.includes("files.search")) {
+        return [{ ...item, path: action.path }];
+      }
+      if (action.kind === "open") return [{ ...item, requiresView: true }];
+      return [];
+    },
+  );
 }
 
 function menuCommands(extension: RegisteredExtension, commands: MatchCommand[], request: MatchRequest): PackageCommand[] {

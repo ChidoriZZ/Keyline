@@ -1,0 +1,419 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import type { BackgroundTask, RunStatus, TaskSchedule, TaskScheduleInput } from "./protocol.ts";
+
+export type BackgroundTaskInput = Pick<BackgroundTask, "title" | "text" | "sourceRunId" | "sourceMessageId"> & {
+  requestId: string;
+  attachments?: string[];
+};
+
+export type ScheduleInput = TaskScheduleInput;
+
+interface WorkRun {
+  id: string;
+  status: RunStatus;
+  updatedAt: number;
+  error?: string | null;
+}
+
+type TaskRow = Omit<BackgroundTask, "mode" | "discussionOnly" | "topicId" | "runId" | "sourceRunId" | "sourceMessageId" | "scheduleId" | "scheduledAt" | "finishedAt" | "error"> & {
+  mode: "foreground" | null;
+  discussionOnly: number;
+  topicId: string | null;
+  sourceMessageId: string | null;
+  runId: string | null;
+  sourceRunId: string | null;
+  scheduleId: string | null;
+  scheduledAt: number | null;
+  finishedAt: number | null;
+  error: string | null;
+};
+
+type ScheduleRow = Omit<TaskSchedule, "enabled" | "nextAt"> & {
+  enabled: number;
+  nextAt: number | null;
+};
+
+const DISCUSSION_ONLY = "(background_tasks.mode IS 'foreground' AND substr(background_tasks.request_id, 1, 6) = 'topic:')";
+const taskColumns = `id, title, text, status, run_id AS runId, source_run_id AS sourceRunId,
+  mode, COALESCE(source_message_id, (SELECT user_id FROM runs WHERE id = background_tasks.source_run_id)) AS sourceMessageId,
+  ${DISCUSSION_ONLY} AS discussionOnly,
+  (SELECT topic_id FROM runs WHERE id = background_tasks.source_run_id) AS topicId,
+  schedule_id AS scheduleId, scheduled_at AS scheduledAt, error, finished_at AS finishedAt,
+  created_at AS createdAt, updated_at AS updatedAt`;
+const HAS_VISIBLE_WORK = `NOT (
+  ${DISCUSSION_ONLY} AND NOT EXISTS (
+    SELECT 1 FROM runs r JOIN messages m ON m.id = r.user_id
+    WHERE r.topic_id = background_tasks.id AND (trim(m.text) != '' OR m.attachments != '[]')
+  )
+)`;
+const scheduleColumns = `id, title, text, starts_at AS startsAt, time_zone AS timeZone, cadence, enabled,
+  next_at AS nextAt, created_at AS createdAt, updated_at AS updatedAt`;
+
+function taskFromRow({ mode, discussionOnly, topicId, runId, sourceRunId, sourceMessageId, scheduleId, scheduledAt, finishedAt, error, ...task }: TaskRow): BackgroundTask {
+  return {
+    ...task,
+    ...(mode ? { mode } : {}),
+    ...(discussionOnly ? { discussionOnly: true } : {}),
+    ...(topicId ? { topicId } : {}),
+    ...(sourceMessageId ? { sourceMessageId } : {}),
+    ...(runId ? { runId } : {}),
+    ...(sourceRunId ? { sourceRunId } : {}),
+    ...(scheduleId ? { scheduleId } : {}),
+    ...(scheduledAt !== null ? { scheduledAt } : {}),
+    ...(finishedAt !== null ? { finishedAt } : {}),
+    ...(error ? { error } : {}),
+  };
+}
+
+function scheduleFromRow({ enabled, nextAt, ...schedule }: ScheduleRow): TaskSchedule {
+  return { ...schedule, enabled: Boolean(enabled), ...(nextAt !== null ? { nextAt } : {}) };
+}
+
+const PAGE_SIZE = 48;
+const MAX_QUEUED_TASKS = 24;
+const MAX_SCHEDULES = 24;
+const DAY = 24 * 60 * 60 * 1000;
+
+function scheduleClock(timeZone: string) {
+  const formatter = new Intl.DateTimeFormat("en-GB", {
+    timeZone,
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hourCycle: "h23",
+  });
+  return (instant: number) => {
+    const parts = Object.fromEntries(formatter.formatToParts(instant).map(({ type, value }) => [type, Number(value)]));
+    const local = new Date(0);
+    local.setUTCFullYear(parts.year!, parts.month! - 1, parts.day!);
+    local.setUTCHours(parts.hour!, parts.minute!, parts.second!, ((instant % 1000) + 1000) % 1000);
+    return local.getTime();
+  };
+}
+
+function assertSchedule(input: ScheduleInput) {
+  if (!Number.isSafeInteger(input.startsAt) || input.startsAt < 0 || input.startsAt > Date.UTC(9999, 0, 1)) {
+    throw new Error("请选择有效的任务时间。");
+  }
+  if (input.cadence !== "once" && input.cadence !== "daily" && input.cadence !== "weekly") {
+    throw new Error("请选择有效的重复方式。");
+  }
+  try {
+    scheduleClock(input.timeZone);
+  } catch {
+    throw new Error("请选择有效的时区。");
+  }
+}
+
+function instantForLocalTime(clock: ReturnType<typeof scheduleClock>, local: number) {
+  // Probe both sides of a possible offset transition. Repeated times use the first occurrence.
+  // A skipped time keeps its minutes by moving forward by the size of the gap.
+  const probes = [local - DAY, local, local + DAY];
+  const candidates = [...new Set(probes.map((probe) => local + probe - clock(probe)))];
+  const exact = candidates.filter((candidate) => clock(candidate) === local);
+  if (exact.length) return Math.min(...exact);
+  return candidates.filter((candidate) => clock(candidate) > local)
+    .sort((left, right) => clock(left) - clock(right))[0]!;
+}
+
+function occurrences(schedule: ScheduleInput, now: number) {
+  const { startsAt, cadence, timeZone } = schedule;
+  if (startsAt > now) return { nextAt: startsAt };
+  if (cadence === "once") return { dueAt: startsAt };
+  const clock = scheduleClock(timeZone);
+  const anchor = clock(startsAt);
+  const interval = (cadence === "daily" ? 1 : 7) * DAY;
+  const occurrence = (index: number) => index === 0 ? startsAt : instantForLocalTime(clock, anchor + index * interval);
+  let index = Math.max(0, Math.floor((clock(now) - anchor) / interval));
+  if (index > 0 && occurrence(index) > now) index--;
+  if (occurrence(index + 1) <= now) index++;
+  return { dueAt: occurrence(index), nextAt: occurrence(index + 1) };
+}
+
+export class BackgroundStore {
+  private readonly db: DatabaseSync;
+
+  constructor(db: DatabaseSync) {
+    this.db = db;
+  }
+
+  initialize() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS task_schedules (
+        id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, text TEXT NOT NULL,
+        starts_at INTEGER NOT NULL, time_zone TEXT NOT NULL, cadence TEXT NOT NULL,
+        enabled INTEGER NOT NULL, next_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS background_tasks (
+        id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, title TEXT NOT NULL, text TEXT NOT NULL,
+        attachments TEXT NOT NULL, status TEXT NOT NULL, run_id TEXT REFERENCES runs(id),
+        source_run_id TEXT REFERENCES runs(id), schedule_id TEXT, scheduled_at INTEGER,
+        error TEXT, finished_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        mode TEXT, source_message_id TEXT
+      ) STRICT;
+      CREATE INDEX IF NOT EXISTS background_tasks_queue_idx ON background_tasks(status, updated_at);
+      CREATE INDEX IF NOT EXISTS background_tasks_run_idx ON background_tasks(run_id);
+      CREATE INDEX IF NOT EXISTS background_tasks_source_idx ON background_tasks(source_run_id);
+      CREATE INDEX IF NOT EXISTS background_tasks_updated_idx ON background_tasks(updated_at);
+      CREATE INDEX IF NOT EXISTS task_schedules_due_idx ON task_schedules(enabled, next_at);
+    `);
+    const columns = this.db.prepare("PRAGMA table_info(background_tasks)").all();
+    if (!columns.some(({ name }) => name === "mode")) this.db.exec("ALTER TABLE background_tasks ADD COLUMN mode TEXT");
+    if (!columns.some(({ name }) => name === "source_message_id")) this.db.exec("ALTER TABLE background_tasks ADD COLUMN source_message_id TEXT");
+    // Earlier discussion replies could take ownership of the original task record.
+    this.db.exec(`UPDATE background_tasks
+      SET run_id = source.id, status = source.status, error = source.error,
+        finished_at = CASE WHEN source.status = 'running' THEN NULL ELSE source.updated_at END
+      FROM runs source
+      WHERE ${DISCUSSION_ONLY} AND background_tasks.run_id IS NOT source.id
+        AND source.id = COALESCE(background_tasks.source_run_id,
+          (SELECT run_id FROM messages WHERE id = background_tasks.source_message_id))`);
+  }
+
+  task(id: string) {
+    const task = this.findTask(id);
+    if (!task) throw new Error("找不到这项后台任务。");
+    return task;
+  }
+
+  findTask(id: string) {
+    const row = this.db.prepare(`SELECT ${taskColumns} FROM background_tasks WHERE id = ?`).get(id) as TaskRow | undefined;
+    return row ? taskFromRow(row) : undefined;
+  }
+
+  visibleTask(id: string) {
+    const row = this.db.prepare(`SELECT ${taskColumns} FROM background_tasks WHERE id = ? AND ${HAS_VISIBLE_WORK}`)
+      .get(id) as TaskRow | undefined;
+    return row ? taskFromRow(row) : undefined;
+  }
+
+  findRequest(requestId: string) {
+    const row = this.db.prepare(`SELECT ${taskColumns} FROM background_tasks WHERE request_id = ?`)
+      .get(requestId) as TaskRow | undefined;
+    return row ? taskFromRow(row) : undefined;
+  }
+
+  createTask(input: BackgroundTaskInput, at: number, schedule?: { id: string; at: number }) {
+    const { requestId, title, text, sourceRunId, sourceMessageId, attachments = [] } = input;
+    this.db.prepare(`INSERT INTO background_tasks
+      (id, request_id, title, text, attachments, status, source_run_id, source_message_id, schedule_id, scheduled_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(request_id) DO NOTHING`)
+      .run(randomUUID(), requestId, title, text, JSON.stringify(attachments), sourceRunId ?? null,
+        sourceMessageId ?? null, schedule?.id ?? null, schedule?.at ?? null, at, at);
+    return this.findRequest(requestId)!;
+  }
+
+  createForegroundTask(input: BackgroundTaskInput, run: WorkRun, at: number) {
+    const task = this.createTask(input, at);
+    this.db.prepare(`UPDATE background_tasks
+      SET mode = 'foreground', run_id = ?, status = ?, error = ?, finished_at = ? WHERE id = ?`)
+      .run(run.id, run.status, run.error ?? null, run.status === "running" ? null : run.updatedAt, task.id);
+    return this.task(task.id);
+  }
+
+  continueForegroundTask(id: string, runId: string, at: number) {
+    this.db.prepare(`UPDATE background_tasks
+      SET source_run_id = COALESCE(source_run_id, (SELECT run_id FROM messages WHERE id = source_message_id), run_id),
+      run_id = ?, status = 'running', error = NULL,
+      finished_at = NULL, updated_at = ? WHERE id = ? AND mode = 'foreground'
+      AND NOT ${DISCUSSION_ONLY} AND status NOT IN ('running', 'queued')`).run(runId, at, id);
+    return this.task(id);
+  }
+
+  recordDiscussionActivity(id: string, at: number) {
+    this.db.prepare(`UPDATE background_tasks SET updated_at = MAX(updated_at, ?) WHERE id = ? AND ${DISCUSSION_ONLY}`)
+      .run(at, id);
+  }
+
+  moveForegroundTask(id: string, runId: string, input: { text: string; attachments: string[] }, at: number) {
+    const moved = this.db.prepare(`UPDATE background_tasks
+      SET mode = NULL, run_id = ?, status = 'running', error = NULL, finished_at = NULL,
+        text = ?, attachments = ?, updated_at = ?
+      WHERE id = ? AND mode = 'foreground' AND (run_id = ? OR status NOT IN ('running', 'queued'))`)
+      .run(runId, input.text, JSON.stringify(input.attachments), at, id, runId);
+    return moved.changes === 1 ? this.task(id) : undefined;
+  }
+
+  searchWork(query: string) {
+    const terms = [...new Set([...new Intl.Segmenter(undefined, { granularity: "word" }).segment(query)]
+      .filter(({ isWordLike, segment }) => isWordLike && segment.length > 1).map(({ segment }) => segment.toLowerCase()))].slice(0, 8);
+    const rows = this.db.prepare(`WITH matches AS (
+      SELECT rowid AS chronology, ${taskColumns},
+        5 * (instr(id, ?) = 1) + 4 * (instr(lower(title), lower(?)) > 0) + 2 * (instr(lower(text), lower(?)) > 0)
+        + 6 * (length(title) > 1 AND instr(lower(?), lower(title)) > 0)
+        + COALESCE((SELECT SUM(2 * (instr(lower(title), value) > 0) + (instr(lower(text), value) > 0))
+                    FROM json_each(?)), 0) AS relevance
+      FROM background_tasks WHERE ${HAS_VISIBLE_WORK}
+    )
+    SELECT * FROM matches WHERE ? = '' OR relevance > 0 ORDER BY relevance DESC, updatedAt DESC, chronology DESC LIMIT 8`)
+      .all(query, query, query, query, JSON.stringify(terms), query) as unknown as (TaskRow & { chronology: number; relevance: number })[];
+    return rows.map(({ chronology: _, relevance: _score, ...task }) => taskFromRow(task));
+  }
+
+  fromSourceRun(runId: string) {
+    return (this.db.prepare(`SELECT ${taskColumns} FROM background_tasks
+      WHERE source_run_id = ? AND ${HAS_VISIBLE_WORK} ORDER BY rowid DESC LIMIT 4`).all(runId) as unknown as TaskRow[]).map(taskFromRow);
+  }
+
+  fromTopic(topicId: string) {
+    return (this.db.prepare(`SELECT ${taskColumns} FROM background_tasks
+      WHERE mode IS NULL AND source_run_id IN (SELECT id FROM runs WHERE topic_id = ?)
+      ORDER BY rowid`).all(topicId) as unknown as TaskRow[]).map(taskFromRow);
+  }
+
+  nextTask() {
+    const row = this.db.prepare(`SELECT ${taskColumns}, attachments FROM background_tasks
+      WHERE status = 'queued' ORDER BY updated_at, rowid LIMIT 1`).get() as (TaskRow & { attachments: string }) | undefined;
+    if (!row) return undefined;
+    const { attachments, ...task } = row;
+    return { task: taskFromRow(task), attachments: JSON.parse(attachments) as string[] };
+  }
+
+  private availableQueueSlots() {
+    const count = this.db.prepare("SELECT count(*) AS count FROM background_tasks WHERE status = 'queued'").get();
+    return MAX_QUEUED_TASKS - Number(count?.count ?? 0);
+  }
+
+  ensureQueueCapacity() {
+    if (this.availableQueueSlots() < 1) throw new Error("等待中的后台任务太多了，等几个任务结束后再添加。");
+  }
+
+  start(id: string, runId: string, at: number) {
+    const started = this.db.prepare(`UPDATE background_tasks
+      SET status = 'running', run_id = ?, updated_at = ? WHERE id = ? AND status = 'queued'`).run(runId, at, id);
+    if (started.changes !== 1) throw new Error("这项后台任务已不在队列中。");
+  }
+
+  finishRun(runId: string, status: Exclude<RunStatus, "running">, at: number, error?: string) {
+    return this.db.prepare(`UPDATE background_tasks SET status = ?, updated_at = ?, finished_at = ?, error = ?
+      WHERE run_id = ? AND status = 'running'`).run(status, at, at, error ?? null, runId).changes === 1;
+  }
+
+  finishQueued(id: string, status: "stopped" | "failed", at: number, error?: string) {
+    const finished = this.db.prepare(`UPDATE background_tasks SET status = ?, updated_at = ?, finished_at = ?, error = ?
+      WHERE id = ? AND status = 'queued'`).run(status, at, at, error ?? null, id);
+    if (finished.changes !== 1) throw new Error("这项后台任务已不在队列中。");
+  }
+
+  retry(id: string, at: number) {
+    this.ensureQueueCapacity();
+    const queued = this.db.prepare(`UPDATE background_tasks SET status = 'queued', run_id = NULL,
+      error = NULL, finished_at = NULL, updated_at = ?
+      WHERE id = ? AND mode IS NULL AND status IN ('stopped', 'failed', 'interrupted')`).run(at, id);
+    if (queued.changes !== 1) throw new Error("只能重试已停止、失败或中断的后台任务。");
+  }
+
+  recentStatuses() {
+    return this.db.prepare(`SELECT title, status FROM background_tasks
+      WHERE ${HAS_VISIBLE_WORK}
+      ORDER BY updated_at DESC, rowid DESC LIMIT 3`).all() as Pick<BackgroundTask, "title" | "status">[];
+  }
+
+  taskPage(beforeTaskId?: string) {
+    const rows = this.db.prepare(`SELECT ${taskColumns} FROM background_tasks
+      WHERE ${HAS_VISIBLE_WORK} AND (? IS NULL OR (updated_at, rowid) < (SELECT updated_at, rowid FROM background_tasks WHERE id = ?))
+      ORDER BY updated_at DESC, rowid DESC LIMIT ?`)
+      .all(beforeTaskId ?? null, beforeTaskId ?? null, PAGE_SIZE + 1) as unknown as TaskRow[];
+    const hasEarlierTasks = rows.length > PAGE_SIZE;
+    const page = rows.slice(0, PAGE_SIZE).map(taskFromRow);
+    const tasks = new Map(page.map((task) => [task.id, task]));
+    if (!beforeTaskId) {
+      const active = this.db.prepare(`SELECT ${taskColumns} FROM background_tasks
+        WHERE status IN ('queued', 'running') AND ${HAS_VISIBLE_WORK} ORDER BY updated_at DESC, rowid DESC`).all() as unknown as TaskRow[];
+      for (const row of active) if (!tasks.has(row.id)) tasks.set(row.id, taskFromRow(row));
+    }
+    return { tasks: [...tasks.values()], hasEarlierTasks, ...(hasEarlierTasks ? { nextTaskCursor: page.at(-1)!.id } : {}) };
+  }
+
+  schedules() {
+    const rows = this.db.prepare(`SELECT ${scheduleColumns} FROM task_schedules
+      ORDER BY enabled DESC, next_at, rowid DESC`).all() as unknown as ScheduleRow[];
+    return rows.map(scheduleFromRow);
+  }
+
+  schedule(id: string) {
+    const row = this.db.prepare(`SELECT ${scheduleColumns} FROM task_schedules WHERE id = ?`).get(id) as ScheduleRow | undefined;
+    if (!row) throw new Error("找不到这项定时任务。");
+    return scheduleFromRow(row);
+  }
+
+  createSchedule(input: ScheduleInput & { requestId: string }, at: number) {
+    const { requestId, title, text, startsAt, timeZone, cadence } = input;
+    const existing = this.db.prepare(`SELECT ${scheduleColumns} FROM task_schedules WHERE request_id = ?`)
+      .get(requestId) as ScheduleRow | undefined;
+    if (existing) return scheduleFromRow(existing);
+    assertSchedule(input);
+    const count = this.db.prepare("SELECT count(*) AS count FROM task_schedules").get();
+    if (Number(count?.count ?? 0) >= MAX_SCHEDULES) throw new Error("定时任务已达上限，删除不再需要的任务后可以继续添加。");
+    this.db.prepare(`INSERT INTO task_schedules
+      (id, request_id, title, text, starts_at, time_zone, cadence, enabled, next_at, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?) ON CONFLICT(request_id) DO NOTHING`)
+      .run(randomUUID(), requestId, title, text, startsAt, timeZone, cadence, startsAt, at, at);
+    const row = this.db.prepare(`SELECT ${scheduleColumns} FROM task_schedules WHERE request_id = ?`).get(requestId) as ScheduleRow;
+    return scheduleFromRow(row);
+  }
+
+  setScheduleEnabled(id: string, enabled: boolean, at: number) {
+    const schedule = this.schedule(id);
+    if (schedule.enabled === enabled) return;
+    let nextAt: number | null = null;
+    if (enabled) {
+      if (schedule.cadence === "once") {
+        const used = this.db.prepare(`SELECT 1 FROM background_tasks
+          WHERE request_id = ?`).get(this.occurrenceKey(id, schedule.startsAt));
+        if (used) throw new Error("这项定时任务已经触发。可以修改时间后再启用。");
+        nextAt = schedule.startsAt;
+      } else {
+        nextAt = occurrences(schedule, at).nextAt ?? null;
+      }
+    }
+    this.db.prepare("UPDATE task_schedules SET enabled = ?, next_at = ?, updated_at = ? WHERE id = ?")
+      .run(Number(enabled), nextAt, at, id);
+  }
+
+  updateSchedule(id: string, input: ScheduleInput, at: number) {
+    const schedule = this.schedule(id);
+    assertSchedule(input);
+    const timingChanged = schedule.startsAt !== input.startsAt || schedule.timeZone !== input.timeZone ||
+      schedule.cadence !== input.cadence;
+    const nextAt = schedule.enabled && timingChanged ? input.startsAt : schedule.nextAt;
+    this.db.prepare(`UPDATE task_schedules SET title = ?, text = ?, starts_at = ?, time_zone = ?, cadence = ?,
+      next_at = ?, updated_at = ? WHERE id = ?`)
+      .run(input.title, input.text, input.startsAt, input.timeZone, input.cadence, nextAt ?? null, at, id);
+    return this.schedule(id);
+  }
+
+  deleteSchedule(id: string) {
+    const deleted = this.db.prepare("DELETE FROM task_schedules WHERE id = ?").run(id);
+    if (deleted.changes !== 1) throw new Error("找不到这项定时任务。");
+  }
+
+  hasDueSchedule(now: number) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM task_schedules WHERE enabled = 1 AND next_at <= ? LIMIT 1`).get(now))
+      && this.availableQueueSlots() > 0;
+  }
+
+  materializeSchedules(now: number) {
+    const available = this.availableQueueSlots();
+    if (available < 1) return false;
+    const due = this.db.prepare(`SELECT ${scheduleColumns} FROM task_schedules
+      WHERE enabled = 1 AND next_at <= ? ORDER BY next_at, rowid LIMIT ?`).all(now, available) as unknown as ScheduleRow[];
+    for (const row of due) {
+      const schedule = scheduleFromRow(row);
+      const { dueAt, nextAt } = occurrences(schedule, now);
+      if (dueAt !== undefined && dueAt >= row.nextAt!) {
+        this.createTask({
+          requestId: this.occurrenceKey(schedule.id, dueAt), title: schedule.title, text: schedule.text,
+        }, now, { id: schedule.id, at: dueAt });
+      }
+      this.db.prepare("UPDATE task_schedules SET enabled = ?, next_at = ?, updated_at = ? WHERE id = ?")
+        .run(Number(nextAt !== undefined), nextAt ?? null, now, schedule.id);
+    }
+    return due.length > 0;
+  }
+
+  private occurrenceKey(scheduleId: string, at: number) {
+    return `schedule:${scheduleId}:${at}`;
+  }
+}

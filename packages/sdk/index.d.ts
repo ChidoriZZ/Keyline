@@ -1,9 +1,18 @@
 export const KEYLINE_CHANNEL: "keyline-extension-v1";
 
-export type ExtensionSurface = "body" | "toolbar";
+export type ExtensionSurface = "body";
 export type Appearance = "light" | "dark";
 export type JsonValue = null | boolean | number | string
   | readonly JsonValue[] | { readonly [key: string]: JsonValue };
+
+export type CommandArguments = Readonly<Record<string, string | number | boolean | Blob>>;
+
+export interface CommandResult<Output extends JsonValue = JsonValue> {
+  readonly output: Output;
+  readonly artifacts?: readonly ({ name: string; mimeType: string } & ({ text: string } | { data: Blob }))[];
+}
+
+export type CommandHandler<Args extends CommandArguments = CommandArguments> = (args: Args) => CommandResult;
 
 export interface ContextElement {
   readonly kind: string;
@@ -81,7 +90,7 @@ export interface LaunchData {
 }
 
 export interface Launch extends LaunchData {
-  /** This page's slot in the extension view, set by Keyline. */
+  /** The extension body as identified by Keyline. */
   readonly surface: ExtensionSurface;
 }
 
@@ -102,8 +111,90 @@ export interface HostsStatus {
   readonly writerError?: string;
 }
 
+export interface MoleStatus {
+  readonly installed: boolean;
+  readonly path?: string;
+  readonly version?: string;
+  readonly canSlim?: boolean;
+}
+
+export type MoleInspection = { view: "analyze"; path?: string } | { view: "monitor" | "history"; path?: never };
+export type MoleTool = MoleInspection["view"] | "uninstall" | "purge" | "installer" | "optimize" | "slim"
+  | "cleanWhitelist" | "optimizeWhitelist" | "purgePaths" | "touchId" | "completion" | "update" | "remove";
+
+export type MoleTaskPreview =
+  | { task: "uninstall" | "installer"; target: string }
+  | { task: "purge" | "optimize"; target?: never };
+
+export interface MoleTaskRow {
+  readonly name: string;
+  readonly path: string;
+  readonly iconDataUrl?: string | null;
+  readonly size?: string;
+  readonly bytes?: number;
+  readonly source?: string;
+}
+
+export interface MolePreview {
+  readonly token: string;
+  readonly output: string;
+  readonly details?: string;
+  readonly uninstall?: {
+    readonly entries: readonly { readonly path: string; readonly kind: "app" | "related" | "reviewOnly" }[];
+    readonly totalBytes?: number | null;
+    readonly homebrew: boolean;
+  };
+}
+
+export type MoleMonitorUpdate =
+  | { readonly kind: "sample"; readonly data: Record<string, unknown> }
+  | { readonly kind: "failed"; readonly error: string };
+
+export type MoleCleanupState =
+  | { readonly state: "idle" }
+  | { readonly state: "scanning" | "cleaning"; readonly elapsedSeconds: number }
+  | { readonly state: "preview"; readonly preview: Omit<MolePreview, "token"> & { readonly token?: string } }
+  | { readonly state: "result"; readonly result: { readonly code: number; readonly output: string } }
+  | { readonly state: "failed"; readonly error: string };
+
+export type UtilityInstallResult = { readonly started: true } | { readonly cancelled: true };
+
+export type UtilityCommandResult = { readonly code: number; readonly output: string } | { readonly cancelled: true };
+
+export type HomebrewInstallationId = "apple-silicon" | "intel";
+
+export interface HomebrewInstallation {
+  readonly id: HomebrewInstallationId;
+  readonly path: string;
+  readonly version: string;
+}
+
+export interface HomebrewStatus {
+  readonly installed: boolean;
+  readonly path?: string;
+  readonly version?: string;
+  readonly installations: readonly HomebrewInstallation[];
+  readonly preferredId?: HomebrewInstallationId;
+}
+
+export interface HomebrewInventory {
+  readonly installed: string;
+  readonly outdated: string;
+  readonly outdatedError?: string;
+}
+
+export interface HomebrewPackageChange {
+  readonly installationId: HomebrewInstallationId;
+  readonly operation: "install" | "upgrade" | "uninstall";
+  readonly kind: "formula" | "cask";
+  readonly name: string;
+}
+
 export interface KeylineClient {
   ready(): Promise<Launch>;
+  readonly commands: {
+    run<Output extends JsonValue = JsonValue>(commandId: string, args?: CommandArguments): Promise<CommandResult<Output>>;
+  };
   readonly clipboard: {
     writeText(text: string, options?: ClipboardWriteOptions): Promise<void>;
     writeImage(image: Blob, options?: ClipboardWriteOptions): Promise<void>;
@@ -129,17 +220,33 @@ export interface KeylineClient {
     apply(input: { expected: string; content: string }): Promise<HostsStatus>;
     restore(input: { expected: string }): Promise<HostsStatus>;
   };
+  readonly mole: {
+    status(): Promise<MoleStatus>;
+    cleanupState(): Promise<MoleCleanupState>;
+    taskInventory(input: { task: "uninstall"; refresh?: boolean } | { task: "installer" }): Promise<MoleTaskRow[]>;
+    taskPreview(input: MoleTaskPreview): Promise<MolePreview>;
+    taskApply(input: { token: string }): Promise<UtilityCommandResult>;
+    install(): Promise<UtilityInstallResult>;
+    preview(): Promise<MolePreview>;
+    clean(input: { token: string }): Promise<UtilityCommandResult>;
+    inspect(input: MoleInspection): Promise<Record<string, unknown>>;
+    watchStatus(listener: (update: MoleMonitorUpdate) => void): () => void;
+    chooseFolder(): Promise<string | null>;
+    previewOptimization(): Promise<{ readonly code: number; readonly output: string }>;
+    open(input: { tool: MoleTool; mode: "preview" | "run" }): Promise<UtilityInstallResult>;
+  };
+  readonly homebrew: {
+    status(): Promise<HomebrewStatus>;
+    install(): Promise<UtilityInstallResult>;
+    inventory(input: { installationId: HomebrewInstallationId }): Promise<HomebrewInventory>;
+    change(input: HomebrewPackageChange): Promise<UtilityCommandResult | { readonly started: true }>;
+  };
   readonly records: {
     create(metadata: unknown, files: readonly { key: string; data: Blob }[]): Promise<string>;
     list(): Promise<StoredRecord[]>;
     read(id: string, key: string): Promise<ArrayBuffer>;
     delete(id: string): Promise<void>;
     subscribe(listener: () => void): () => void;
-  };
-  /** Exchanges JSON values with the other slot in the same open extension view. */
-  readonly messages: {
-    send(value: JsonValue): void;
-    subscribe(listener: (value: JsonValue) => void): () => void;
   };
   readonly navigation: {
     back(): void;

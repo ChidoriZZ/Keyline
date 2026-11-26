@@ -9,7 +9,6 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{Manager, WebviewWindow};
-use tauri_plugin_dialog::DialogExt;
 
 use super::{
     check_tool_capability, extension_job, files, friendly, packages, read_json, save_json,
@@ -345,6 +344,9 @@ pub async fn extension_choose_folder(
     window: WebviewWindow,
     extension_id: String,
 ) -> Result<Option<LocalPath>, String> {
+    if !super::allows_extension(&window, &extension_id) {
+        return Err("此窗口无法选择目录。".into());
+    }
     let slot = files::window_slot(window.label()).ok_or("此窗口无法选择目录。")?;
     let app = window.app_handle().clone();
     let checked_id = extension_id.clone();
@@ -353,13 +355,7 @@ pub async fn extension_choose_folder(
         let app = window.app_handle();
         let state = app.state::<files::FileSaveState>();
         let _dialog = state.begin(slot)?;
-        app.dialog()
-            .file()
-            .set_parent(&window)
-            .set_title("添加文件搜索目录")
-            .blocking_pick_folder()
-            .map(|path| path.into_path().map_err(friendly))
-            .transpose()
+        files::pick_folder(&window, "添加文件搜索目录")
     })
     .await
     .map_err(friendly)??;
@@ -394,7 +390,7 @@ pub async fn extension_local_files(
     query: Option<String>,
     mode: Option<String>,
 ) -> Result<Value, String> {
-    if files::window_slot(window.label()).is_none() {
+    if !super::allows_extension(&window, &extension_id) {
         return Err("此窗口无法查询本地文件。".into());
     }
     let app = window.app_handle().clone();

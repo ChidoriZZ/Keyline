@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
 use super::{
-    agent_tools, custom_views, data_path, friendly, hosts, icons, is_link, read_json, save_json, Imported,
+    commands, custom_views, data_path, friendly, hosts, icons, is_link, read_json, save_json,
+    system_utilities, Imported,
 };
 use crate::raycast;
 
@@ -35,14 +36,16 @@ pub struct PackageManifest {
     pub(super) title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     icon: Option<String>,
-    keywords: Vec<String>,
+    pub(super) keywords: Vec<String>,
     capabilities: Vec<Capability>,
     #[serde(skip_serializing_if = "Option::is_none")]
     matcher: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     search: Option<Search>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) agent_tools: Option<agent_tools::Declaration>,
+    pub(super) commands: Option<commands::Declaration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) agent_tools: Option<commands::LegacyDeclaration>,
     tool: Tool,
 }
 
@@ -73,6 +76,10 @@ pub(crate) enum Capability {
     FilesSearch,
     #[serde(rename = "hosts.manage")]
     HostsManage,
+    #[serde(rename = "mole.manage")]
+    MoleManage,
+    #[serde(rename = "homebrew.manage")]
+    HomebrewManage,
     #[serde(rename = "records")]
     Records,
 }
@@ -96,14 +103,23 @@ enum Layout {
 enum Tool {
     Custom {
         entry: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        toolbar: Option<String>,
+        // Older packages and install records may still declare a title toolbar.
+        #[serde(rename = "toolbar", skip_serializing)]
+        _legacy_toolbar: Option<String>,
     },
 }
 
 impl PackageManifest {
+    pub(super) fn has_matcher(&self) -> bool {
+        self.matcher.is_some()
+    }
+
     pub(super) fn has_capability(&self, capability: Capability) -> bool {
         self.capabilities.contains(&capability)
+    }
+
+    fn has_legacy_tools(&self) -> bool {
+        self.agent_tools.is_some() || self.has_capability(Capability::AgentTools)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -146,7 +162,16 @@ impl PackageManifest {
             return Err("剪贴板采集需要扩展声明 records 能力。".into());
         }
         if self.has_capability(Capability::HostsManage) && self.id != hosts::ID {
-            return Err("Hosts 写入仅供 Keyline 随应用提供的 Hosts 扩展使用。".into());
+            return Err("Hosts 管理仅供 Keyline Hosts 扩展使用。".into());
+        }
+
+        if self.has_capability(Capability::MoleManage) && self.id != system_utilities::MOLE_ID {
+            return Err("Mole 能力仅供 Keyline-Mole 扩展使用。".into());
+        }
+        if self.has_capability(Capability::HomebrewManage)
+            && self.id != system_utilities::HOMEBREW_ID
+        {
+            return Err("Homebrew 能力仅供 Keyline-Homebrew 扩展使用。".into());
         }
 
         let mut unique_capabilities = BTreeSet::new();
@@ -157,16 +182,18 @@ impl PackageManifest {
         {
             return Err("扩展的每项能力只能声明一次。".into());
         }
+        if let Some(declaration) = &self.commands {
+            if self.has_legacy_tools() {
+                return Err("扩展不能同时声明共享命令和旧版 Agent 工具。".into());
+            }
+            declaration.validate(self)?;
+        }
         if let Some(declaration) = &self.agent_tools {
             declaration.validate(self)?;
         }
-        let Tool::Custom { entry, toolbar } = &self.tool;
-        if !custom_views::html_path(entry)
-            || toolbar
-                .as_ref()
-                .is_some_and(|path| !custom_views::html_path(path))
-        {
-            return Err("扩展需要有效的 HTML 正文入口与可选的标题栏入口。".into());
+        let Tool::Custom { entry, .. } = &self.tool;
+        if !custom_views::html_path(entry) {
+            return Err("扩展需要有效的 HTML 正文入口。".into());
         }
         Ok(())
     }
@@ -212,6 +239,9 @@ fn read_manifest(directory: &Path) -> Result<PackageManifest, String> {
     let manifest: PackageManifest = read_json(&directory.join(FILE_NAME), MANIFEST_LIMIT)
         .map_err(|error| format!("无法读取 {FILE_NAME}：{error}"))?;
     manifest.validate()?;
+    if manifest.has_legacy_tools() {
+        return Err("请在扩展清单中使用 commands 声明共享命令。".into());
+    }
     Ok(manifest)
 }
 
@@ -227,17 +257,7 @@ fn read_installed(directory: &Path, expected: &str) -> Result<PackageManifest, S
     read_installation(directory, expected).map(|(_, manifest)| manifest)
 }
 
-fn hosts_manifest() -> Result<PackageManifest, String> {
-    let bytes = hosts::asset(FILE_NAME).ok_or("系统不支持随应用提供的 Hosts 扩展。")?;
-    let manifest: PackageManifest = serde_json::from_slice(bytes).map_err(friendly)?;
-    manifest.validate()?;
-    if manifest.id != hosts::ID || !manifest.has_capability(Capability::HostsManage) {
-        return Err("随应用提供的 Hosts 扩展清单无效。".into());
-    }
-    Ok(manifest)
-}
-
-fn read_installation(
+pub(super) fn read_installation(
     directory: &Path,
     expected: &str,
 ) -> Result<(PathBuf, PackageManifest), String> {
@@ -251,8 +271,7 @@ fn read_installation(
     if !directory_exists(&assets)? {
         return Err("扩展资源不存在。".into());
     }
-    let manifest = if expected == hosts::ID { hosts_manifest()? } else { install.manifest };
-    Ok((assets, manifest))
+    Ok((assets, install.manifest))
 }
 
 pub(super) fn installed_location(app: &AppHandle, id: &str) -> Result<Option<PathBuf>, String> {
@@ -331,17 +350,19 @@ fn install_bundle(
     source: &Path,
     manifest: PackageManifest,
 ) -> Result<(), String> {
-    let Tool::Custom { entry, toolbar } = &manifest.tool;
-    let staging = custom_views::stage_bundle(source, directory, entry, toolbar.as_deref())?;
+    let Tool::Custom { entry, .. } = &manifest.tool;
+    let staging = custom_views::stage_bundle(source, directory, entry)?;
     if let Some(icon) = &manifest.icon {
         icons::read_png(staging.path(), icon)?;
     }
     if let Some(path) = &manifest.matcher {
         custom_views::read_matcher(staging.path(), path)?;
     }
-    if let Some(declaration) = &manifest.agent_tools {
-        for tool in &declaration.tools {
-            custom_views::read_agent_tool(staging.path(), &tool.entry)?;
+    if let Some(declaration) = &manifest.commands {
+        for command in &declaration.commands {
+            if let Some(entry) = &command.entry {
+                custom_views::read_command(staging.path(), entry, command.is_web())?;
+            }
         }
     }
     let bundle = staging
@@ -373,9 +394,6 @@ pub(super) fn import(app: &AppHandle, directory: &Path) -> Result<Imported, Stri
         return Err("请选择 Keyline 扩展目录。".into());
     }
     let manifest = read_manifest(directory)?;
-    if manifest.id == hosts::ID {
-        return Err("Hosts 扩展由 Keyline 随应用提供，请通过应用更新安装。".into());
-    }
     if raycast::has_extension_id(app, &manifest.id)? {
         return Err(format!("扩展 ID {} 已被使用。", manifest.id));
     }
@@ -435,7 +453,7 @@ mod tests {
             "keywords": ["tool"],
             "capabilities": ["clipboard.writeText"],
             "search": { "layout": "comparison", "enterLabel": "Run" },
-            "tool": { "type": "custom", "entry": "index.html", "toolbar": "toolbar.html" },
+            "tool": { "type": "custom", "entry": "index.html" },
         })
     }
 
@@ -445,10 +463,10 @@ mod tests {
         Ok(parsed)
     }
 
-    fn agent_tools() -> Value {
+    fn commands() -> Value {
         json!({
             "version": 1,
-            "tools": [{
+            "commands": [{
                 "id": "test",
                 "label": "Test",
                 "description": "Example tool",
@@ -474,7 +492,6 @@ mod tests {
         matcher.as_object_mut().unwrap().remove("search");
         assert!(validate(matcher.clone()).is_err());
         matcher["matcher"] = json!("assets/matcher.js");
-        matcher["tool"].as_object_mut().unwrap().remove("toolbar");
         let parsed = validate(matcher.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), matcher);
     }
@@ -520,12 +537,10 @@ mod tests {
             ("matcher", json!("assets/%2ematcher.js")),
             ("matcher", json!("assets/matcher.html")),
             ("tool", json!({"type": "custom", "entry": "../index.html"})),
-            (
-                "tool",
-                json!({"type": "custom", "entry": "index.html", "toolbar": "toolbar.js"}),
-            ),
             ("capabilities", json!(["clipboard.history"])),
             ("capabilities", json!(["hosts.manage"])),
+            ("capabilities", json!(["mole.manage"])),
+            ("capabilities", json!(["homebrew.manage"])),
             ("capabilities", json!(["clipboard.capture"])),
             (
                 "capabilities",
@@ -554,25 +569,95 @@ mod tests {
     }
 
     #[test]
-    fn validates_agent_tool_versions_paths_and_explicit_capabilities() {
+    fn system_utility_capabilities_are_bound_to_extension_ids() {
+        for (id, capability) in [
+            (hosts::ID, "hosts.manage"),
+            (system_utilities::MOLE_ID, "mole.manage"),
+            (system_utilities::HOMEBREW_ID, "homebrew.manage"),
+        ] {
+            let mut source = manifest();
+            source["id"] = json!(id);
+            source["capabilities"] = json!([capability]);
+            assert!(validate(source).is_ok(), "{id}");
+        }
+    }
+
+    #[test]
+    fn hosts_upgrade_uses_the_installed_manifest_and_retains_saved_records() {
+        let root = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let mut value = manifest();
+        value["id"] = json!(hosts::ID);
+        value["title"] = json!("Hosts");
+        value["capabilities"] = json!(["hosts.manage", "records"]);
+        fs::write(source.path().join("index.html"), "Hosts original").unwrap();
+        install_at(root.path(), source.path(), validate(value.clone()).unwrap()).unwrap();
+        let location = package_directory(root.path(), hosts::ID);
+        let record = location.join(".records/saved-plan");
+        fs::create_dir(record.parent().unwrap()).unwrap();
+        fs::write(&record, "Existing plan").unwrap();
+        let (original, old) = read_installation(&location, hosts::ID).unwrap();
+        assert_eq!(old.title, "Hosts");
+
+        value["title"] = json!("Hosts updated");
+        fs::write(source.path().join("index.html"), "Hosts updated").unwrap();
+        install_at(root.path(), source.path(), validate(value).unwrap()).unwrap();
+        let (active, updated) = read_installation(&location, hosts::ID).unwrap();
+        assert_eq!(updated.title, "Hosts updated");
+        assert_eq!(
+            fs::read_to_string(active.join("index.html")).unwrap(),
+            "Hosts updated"
+        );
+        assert_eq!(fs::read_to_string(record).unwrap(), "Existing plan");
+        assert!(!original.exists());
+    }
+
+    #[test]
+    fn validates_shared_command_versions_paths_and_explicit_side_effect_capabilities() {
         let mut source = manifest();
-        source["agentTools"] = agent_tools();
-        assert!(validate(source.clone()).is_err());
-        source["capabilities"] = json!(["agent.tools"]);
+        source["commands"] = commands();
+        source["capabilities"] = json!([]);
         let parsed = validate(source.clone()).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), source);
 
-        let declaration = source["agentTools"].clone();
-        source["agentTools"]["version"] = json!(2);
+        let declaration = source["commands"].clone();
+        source["capabilities"] = json!(["agent.tools"]);
         assert!(validate(source.clone()).is_err());
-        source["agentTools"] = declaration.clone();
-        source["agentTools"]["tools"][0]["entry"] = json!("assets/../other.js");
+        source["capabilities"] = json!([]);
+        source["commands"]["version"] = json!(2);
         assert!(validate(source.clone()).is_err());
-        source["agentTools"] = declaration;
-        source["agentTools"]["tools"][0]["sideEffect"] = json!("clipboard.writeText");
+        source["commands"] = declaration.clone();
+        source["commands"]["commands"][0]["entry"] = json!("assets/../other.js");
         assert!(validate(source.clone()).is_err());
-        source["capabilities"] = json!(["agent.tools", "clipboard.writeText"]);
+        source["commands"] = declaration;
+        source["commands"]["commands"][0]["sideEffect"] = json!("clipboard.writeText");
+        assert!(validate(source.clone()).is_err());
+        source["capabilities"] = json!(["clipboard.writeText"]);
         assert!(validate(source).is_ok());
+    }
+
+    #[test]
+    fn retains_existing_agent_tools_but_new_imports_require_shared_commands() {
+        let mut legacy = manifest();
+        legacy["capabilities"] = json!(["agent.tools"]);
+        legacy["agentTools"] = json!({ "version": 1, "tools": commands()["commands"] });
+        let fixtures = tempfile::tempdir().unwrap();
+        let root = fixtures.path();
+        fs::write(root.join(FILE_NAME), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(read_manifest(root).err().unwrap().contains("commands"));
+        let bundle = "view-RjF53xEMmrft";
+        fs::create_dir(root.join(bundle)).unwrap();
+        fs::write(
+            root.join(BUNDLE_INSTALL_NAME),
+            serde_json::to_vec(&json!({
+                "manifest": legacy, "bundle": bundle,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, installed) = read_installation(root, "keyline.tool").unwrap();
+        assert!(installed.commands.is_none());
+        assert_eq!(installed.agent_tools.unwrap().tools.len(), 1);
     }
 
     #[test]
@@ -589,31 +674,38 @@ mod tests {
         let mut package = manifest();
         package["matcher"] = json!("matcher.js");
         let install = || {
+            let mut legacy = package.clone();
+            legacy["tool"]["toolbar"] = json!("toolbar.html");
             install_at(
                 root.path(),
                 source.path(),
-                validate(package.clone()).unwrap(),
+                validate(legacy).unwrap(),
             )
         };
         let entry = source.path().join("index.html");
-        let toolbar = source.path().join("toolbar.html");
         let matcher = source.path().join("matcher.js");
         fs::write(&entry, "first").unwrap();
-        fs::write(&toolbar, "toolbar").unwrap();
         fs::write(&matcher, "registerMatcher(() => []);").unwrap();
         install().unwrap();
         let (first, installed) = read_installation(&destination, "keyline.tool").unwrap();
         assert_eq!(serde_json::to_value(installed).unwrap(), package);
 
-        fs::write(&entry, "updated").unwrap();
-        fs::remove_file(&toolbar).unwrap();
+        let install_record = destination.join(BUNDLE_INSTALL_NAME);
+        let mut record: Value = read_json(&install_record, BUNDLE_INSTALL_LIMIT).unwrap();
+        record["manifest"]["tool"]["toolbar"] = json!("toolbar.html");
+        save_json(&install_record, &record, BUNDLE_INSTALL_LIMIT).unwrap();
+        let (active, legacy_installed) = read_installation(&destination, "keyline.tool").unwrap();
+        assert_eq!(active, first);
+        assert_eq!(serde_json::to_value(legacy_installed).unwrap(), package);
+
+        fs::remove_file(&entry).unwrap();
         assert!(install().is_err());
         assert_eq!(
             read_installation(&destination, "keyline.tool").unwrap().0,
             first
         );
 
-        fs::write(&toolbar, "toolbar").unwrap();
+        fs::write(&entry, "updated").unwrap();
         fs::write(&matcher, [0xff]).unwrap();
         assert!(install().is_err());
         assert_eq!(
@@ -636,8 +728,8 @@ mod tests {
         );
         assert!(!current.join(".records").exists());
 
-        package["capabilities"] = json!(["agent.tools"]);
-        package["agentTools"] = agent_tools();
+        package["capabilities"] = json!([]);
+        package["commands"] = commands();
         assert!(install_at(
             root.path(),
             source.path(),
@@ -650,12 +742,12 @@ mod tests {
         );
         fs::write(
             source.path().join("tool.js"),
-            "globalThis.keylineAgentTool = () => ({ output: true });",
+            "globalThis.keylineCommand = () => ({ output: true });",
         )
         .unwrap();
         install_at(root.path(), source.path(), validate(package).unwrap()).unwrap();
         let (active, installed) = read_installation(&destination, "keyline.tool").unwrap();
         assert!(active.join("tool.js").exists());
-        assert!(installed.has_capability(Capability::AgentTools));
+        assert_eq!(installed.commands.unwrap().commands.len(), 1);
     }
 }

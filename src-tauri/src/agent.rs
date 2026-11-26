@@ -2,29 +2,29 @@ use std::{
     collections::{HashMap, VecDeque},
     fs,
     io::{BufRead, BufReader, Read, Write},
+    path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use crossbeam_channel::{bounded, select_biased, RecvTimeoutError, Sender};
+use crossbeam_channel::{bounded, select_biased, RecvTimeoutError, Sender, TryRecvError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{path::BaseDirectory, AppHandle, Emitter, Manager, State, WebviewWindow};
-use tauri_plugin_dialog::DialogExt;
 
 use crate::{
     ai,
     context::{ContextFile, ContextImage, ContextSnapshot, MAX_CONTEXT_FILE_BYTES},
-    extensions::{agent_tools, files},
+    extensions::{commands, files},
 };
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -33,6 +33,8 @@ const MAX_ATTACHMENTS: usize = 6;
 const MAX_CONTEXT_GRANTS: usize = 12;
 const MAX_TOTAL_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOOL_CALLS: usize = 4;
+const BACKGROUND_TICK_INTERVAL: Duration = Duration::from_secs(3);
+const BACKGROUND_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 const ARTIFACT_CHUNK_SIZE: usize = 256 * 1024;
 const ARTIFACT_MAX_BYTES: usize = 16 * 1024 * 1024;
 const WORKER_ERROR: &str = "Agent 运行时已断开，请重新打开 Agent。";
@@ -42,6 +44,7 @@ const PROTOCOL_ERROR: &str = "Agent 运行时返回了无效数据。";
 #[derive(Default)]
 pub(crate) struct AgentState {
     runtime: Mutex<Runtime>,
+    scheduler: Mutex<Option<Sender<()>>>,
     contexts: Mutex<VecDeque<ContextGrant>>,
     submitting: Mutex<()>,
     next_id: AtomicU64,
@@ -84,6 +87,43 @@ pub(crate) struct SendRequest {
     text: String,
     #[serde(default)]
     attachments: Vec<DraftAttachment>,
+    reply_to: Option<String>,
+    task_id: Option<String>,
+    topic_anchor_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackgroundRequest {
+    #[serde(flatten)]
+    message: SendRequest,
+    title: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScheduleRequest {
+    request_id: String,
+    #[serde(flatten)]
+    definition: ScheduleDefinition,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScheduleDefinition {
+    title: String,
+    text: String,
+    starts_at: i64,
+    time_zone: String,
+    cadence: ScheduleCadence,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ScheduleCadence {
+    Once,
+    Daily,
+    Weekly,
 }
 
 #[derive(Deserialize)]
@@ -217,6 +257,14 @@ impl AgentState {
         })
     }
 
+    fn uploads(&self, draft: &[DraftAttachment]) -> Result<Vec<Upload>, String> {
+        let mut available = MAX_TOTAL_ATTACHMENT_BYTES;
+        draft
+            .iter()
+            .map(|attachment| self.upload(attachment, &mut available))
+            .collect()
+    }
+
     fn client(&self, app: &AppHandle) -> Result<Arc<Client>, String> {
         let mut runtime = self.runtime.lock().map_err(|_| WORKER_ERROR)?;
         if runtime.closed {
@@ -271,12 +319,77 @@ impl AgentState {
         result
     }
 
+    pub(crate) fn start_background_scheduler(&self, app: &AppHandle) -> Result<(), String> {
+        let mut scheduler = self.scheduler.lock().map_err(|_| WORKER_ERROR)?;
+        if scheduler.is_some() {
+            return Ok(());
+        }
+        let database = data_directory(app)?.join("agent.sqlite");
+        let app = app.clone();
+        let (stop, stopped) = bounded(1);
+        thread::Builder::new()
+            .name("keyline-agent-scheduler".into())
+            .spawn(move || {
+                let agent = app.state::<AgentState>();
+                let mut connection_retry_at = Instant::now();
+                while matches!(stopped.try_recv(), Err(TryRecvError::Empty)) {
+                    // A new installation can stay idle until the Agent is first used.
+                    let delay = if database.is_file() {
+                        match agent.background_tick(&app, &mut connection_retry_at) {
+                            Ok(()) => BACKGROUND_TICK_INTERVAL,
+                            Err(_) => BACKGROUND_RETRY_INTERVAL,
+                        }
+                    } else {
+                        BACKGROUND_TICK_INTERVAL
+                    };
+                    if !matches!(stopped.recv_timeout(delay), Err(RecvTimeoutError::Timeout)) {
+                        break;
+                    }
+                }
+            })
+            .map_err(|_| START_ERROR)?;
+        *scheduler = Some(stop);
+        Ok(())
+    }
+
+    fn background_tick(
+        &self,
+        app: &AppHandle,
+        connection_retry_at: &mut Instant,
+    ) -> Result<(), String> {
+        let client = self.client(app)?;
+        let tick = self.call_client(&client, "background_tick", json!({}))?;
+        if tick["needsConnection"] == true && Instant::now() >= *connection_retry_at {
+            let needs_connection = match ai::agent_connection(app) {
+                Ok(connection) => {
+                    self.call_client(
+                        &client,
+                        "background_tick",
+                        json!({ "connection": connection }),
+                    )?["needsConnection"]
+                        == true
+                }
+                Err(_) => true,
+            };
+            if needs_connection {
+                *connection_retry_at = Instant::now() + BACKGROUND_RETRY_INTERVAL;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn shutdown(&self) {
+        let scheduler = self
+            .scheduler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         let worker = {
             let mut runtime = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
             runtime.closed = true;
             runtime.worker.take()
         };
+        drop(scheduler);
         drop(worker);
     }
 }
@@ -302,16 +415,20 @@ fn normalized_mime(value: &str) -> String {
     }
 }
 
+fn data_directory(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(|_| START_ERROR)?
+        .join("agent"))
+}
+
 fn worker_command(app: &AppHandle) -> Result<Command, String> {
     let runner = app
         .path()
         .resolve("raycast-runtime/agent-runner.mjs", BaseDirectory::Resource)
         .map_err(|_| START_ERROR)?;
-    let data_dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| START_ERROR)?
-        .join("agent");
+    let data_dir = data_directory(app)?;
     let mut directory = fs::DirBuilder::new();
     directory.recursive(true);
     #[cfg(unix)]
@@ -493,19 +610,23 @@ impl Client {
     }
 
     fn handle_host_call(self: &Arc<Self>, id: Value, method: String, args: Value) {
-        if !matches!(method.as_str(), "tool.call" | "tool.list") {
+        let extension_request = matches!(
+            method.as_str(),
+            "extension.list" | "extension.catalog" | "extension.use"
+        );
+        if !extension_request && !matches!(method.as_str(), "tool.call" | "tool.list") {
             self.finish_host_call(id, Err("Agent 请求了未知的宿主操作。".into()));
             return;
         }
-        let run_id = args
+        let Some(run_id) = args
             .get("runId")
             .and_then(Value::as_str)
-            .filter(|id| valid_id(id));
-        if method == "tool.call" && run_id.is_none() {
+            .filter(|id| valid_id(id))
+        else {
             self.finish_host_call(id, Err("Agent 工具调用缺少有效的任务 ID。".into()));
             return;
-        }
-        let run_id = run_id.map(str::to_owned);
+        };
+        let run_id = run_id.to_owned();
         if self.tool_count.fetch_add(1, Ordering::AcqRel) >= MAX_TOOL_CALLS {
             self.tool_count.fetch_sub(1, Ordering::AcqRel);
             self.finish_host_call(id, Err("Agent 工具调用过多，请稍后再试。".into()));
@@ -516,17 +637,23 @@ impl Client {
         if thread::Builder::new()
             .name("keyline-agent-tool".into())
             .spawn(move || {
-                let cancelled =
-                    || !client.is_live() || run_id.as_deref().is_some_and(|id| client.stopped(id));
+                let cancelled = || !client.is_live() || client.stopped(&run_id);
                 let result = if cancelled() {
                     Err("Agent 已停止该任务。".into())
-                } else {
-                    agent_tools::dispatch_with_effect(
+                } else if extension_request {
+                    crate::extensions::agent_plugins::dispatch(
                         &client.app,
                         &method,
                         args,
                         cancelled,
-                        |action| client.commit_effect(run_id.as_deref(), action),
+                    )
+                } else {
+                    commands::dispatch_with_effect(
+                        &client.app,
+                        &method,
+                        args,
+                        cancelled,
+                        |action| client.commit_effect(Some(&run_id), action),
                     )
                 };
                 client.tool_count.fetch_sub(1, Ordering::AcqRel);
@@ -584,6 +711,47 @@ fn valid_id(value: &str) -> bool {
     value.len() <= 64 && uuid::Uuid::parse_str(value).is_ok()
 }
 
+impl SendRequest {
+    fn validate(&self) -> Result<(), String> {
+        if !valid_id(&self.request_id)
+            || self.text.len() > 32 * 1024
+            || self.attachments.len() > MAX_ATTACHMENTS
+            || self.text.trim().is_empty() && self.attachments.is_empty()
+        {
+            return Err("Agent 消息内容无效或超出长度限制。".into());
+        }
+        if self.reply_to.as_deref().is_some_and(|id| !valid_id(id))
+            || self.task_id.as_deref().is_some_and(|id| !valid_id(id))
+            || self
+                .topic_anchor_id
+                .as_deref()
+                .is_some_and(|id| !valid_id(id))
+        {
+            return Err("引用的消息或子话题标识无效。".into());
+        }
+        if self.task_id.is_some() && self.topic_anchor_id.is_some() {
+            return Err("请只选择一个话题入口。".into());
+        }
+        Ok(())
+    }
+}
+
+impl ScheduleDefinition {
+    fn validate(&self) -> Result<(), String> {
+        if self.title.trim().is_empty()
+            || self.title.len() > 480
+            || self.text.trim().is_empty()
+            || self.text.len() > 32 * 1024
+            || self.starts_at <= 0
+            || self.time_zone.trim().is_empty()
+            || self.time_zone.len() > 128
+        {
+            return Err("定时任务内容无效或超出长度限制。".into());
+        }
+        Ok(())
+    }
+}
+
 fn launcher_only(window: &WebviewWindow) -> Result<AppHandle, String> {
     if window.label() != "launcher" {
         return Err("请在主面板使用 Agent。".into());
@@ -638,6 +806,30 @@ pub(crate) async fn agent_snapshot(window: WebviewWindow, before_run_id: Option<
 }
 
 #[tauri::command]
+pub(crate) async fn agent_history_anchor(window: WebviewWindow, message_id: String) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&message_id) {
+        return Err("原消息标识无效。".into());
+    }
+    invoke(app, "history_anchor", json!({ "messageId": message_id })).await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_restart(window: WebviewWindow) -> Reply {
+    let app = launcher_only(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let agent = app.state::<AgentState>();
+        let _submission = agent
+            .submitting
+            .try_lock()
+            .map_err(|_| "Agent 正在提交消息，请稍后重试。")?;
+        agent.call(&app, "restart", json!({}))
+    })
+    .await
+    .map_err(|_| WORKER_ERROR)?
+}
+
+#[tauri::command]
 pub(crate) async fn agent_tool_output(
     window: WebviewWindow,
     run_id: String,
@@ -675,24 +867,17 @@ pub(crate) async fn agent_pick_files(
     }
     let slot = files::window_slot(window.label()).ok_or("当前窗口无法选择附件。")?;
     let _dialog = state.begin(slot)?;
-    let selected_app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(selected) = selected_app
-            .dialog()
-            .file()
-            .set_parent(&window)
-            .set_title("添加 Agent 附件")
-            .blocking_pick_files()
-        else {
+        let selected = files::pick_files(&window, "添加 Agent 附件")?;
+        if selected.is_empty() {
             return Ok(Vec::new());
-        };
+        }
         if selected.len() > limit {
             return Err(format!("还可以添加 {limit} 个附件。"));
         }
         let mut paths = std::collections::HashSet::new();
         let mut attachments = Vec::new();
-        for file in selected {
-            let path = file.into_path().map_err(|_| "附件必须是本地文件。")?;
+        for path in selected {
             let Some(file) = ContextFile::open(&path) else {
                 return Err("无法添加所选文件。请选择不超过 10 MB 的本地文件。".into());
             };
@@ -723,13 +908,7 @@ pub(crate) async fn agent_pick_files(
 #[tauri::command]
 pub(crate) async fn agent_send(window: WebviewWindow, request: SendRequest) -> Reply {
     let app = launcher_only(&window)?;
-    if !valid_id(&request.request_id)
-        || request.text.len() > 32 * 1024
-        || request.attachments.len() > MAX_ATTACHMENTS
-        || request.text.trim().is_empty() && request.attachments.is_empty()
-    {
-        return Err("Agent 消息内容无效或超出长度限制。".into());
-    }
+    request.validate()?;
     tauri::async_runtime::spawn_blocking(move || {
         let agent = app.state::<AgentState>();
         let _submission = agent
@@ -744,25 +923,24 @@ pub(crate) async fn agent_send(window: WebviewWindow, request: SendRequest) -> R
         if !previous.is_null() {
             return Ok(previous);
         }
-        let mut available = MAX_TOTAL_ATTACHMENT_BYTES;
-        let attachments = request
-            .attachments
-            .iter()
-            .map(|attachment| agent.upload(attachment, &mut available))
-            .collect::<Result<Vec<_>, _>>()?;
-        let tools = agent_tools::dispatch(&app, "tool.list", json!({}), || false)?;
+        let attachments = agent.uploads(&request.attachments)?;
         let connection = ai::agent_connection(&app)?;
-        let response = agent.call(
-            &app,
-            "send",
-            json!({
-                "requestId": request.request_id,
-                "text": request.text,
-                "attachments": attachments,
-                "connection": connection,
-                "tools": tools,
-            }),
-        )?;
+        let mut args = json!({
+            "requestId": request.request_id,
+            "text": request.text,
+            "attachments": attachments,
+            "connection": connection,
+        });
+        if let Some(reply_to) = request.reply_to {
+            args["replyTo"] = json!(reply_to);
+        }
+        if let Some(task_id) = request.task_id {
+            args["taskId"] = json!(task_id);
+        }
+        if let Some(topic_anchor_id) = request.topic_anchor_id {
+            args["topicAnchorId"] = json!(topic_anchor_id);
+        }
+        let response = agent.call(&app, "send", args)?;
         agent.consume_attachments(&request.attachments);
         Ok(response)
     })
@@ -787,8 +965,207 @@ pub(crate) async fn agent_stop(window: WebviewWindow, run_id: String) -> Reply {
 }
 
 #[tauri::command]
+pub(crate) async fn agent_task_list(
+    window: WebviewWindow,
+    before_task_id: Option<String>,
+) -> Reply {
+    let app = launcher_only(&window)?;
+    if before_task_id.as_deref().is_some_and(|id| !valid_id(id)) {
+        return Err("后台任务 ID 无效。".into());
+    }
+    let args = before_task_id.map_or_else(|| json!({}), |id| json!({ "beforeTaskId": id }));
+    invoke(app, "background_snapshot", args).await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_task_detail(window: WebviewWindow, task_id: String) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&task_id) {
+        return Err("后台任务 ID 无效。".into());
+    }
+    invoke(app, "background_detail", json!({ "taskId": task_id })).await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_task_create_topic(
+    window: WebviewWindow,
+    message_id: String,
+    title: Option<String>,
+) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&message_id) {
+        return Err("原消息标识无效。".into());
+    }
+    if title.as_ref().is_some_and(|title| title.len() > 320) {
+        return Err("子话题标题过长。".into());
+    }
+    let mut args = json!({ "messageId": message_id });
+    if let Some(title) = title {
+        args["title"] = json!(title);
+    }
+    invoke(app, "topic_create", args).await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_task_move(window: WebviewWindow, run_id: String) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&run_id) {
+        return Err("Agent 任务 ID 无效。".into());
+    }
+    invoke(app, "background_move", json!({ "runId": run_id })).await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_task_submit(window: WebviewWindow, request: BackgroundRequest) -> Reply {
+    let app = launcher_only(&window)?;
+    let BackgroundRequest { message, title } = request;
+    message.validate()?;
+    if title.as_ref().is_some_and(|title| title.len() > 480) {
+        return Err("后台任务标题过长。".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let agent = app.state::<AgentState>();
+        let _submission = agent
+            .submitting
+            .try_lock()
+            .map_err(|_| "Agent 正在提交另一条消息。")?;
+        let client = agent.client(&app)?;
+        let previous = agent.call_client(
+            &client,
+            "background_request_lookup",
+            json!({ "requestId": message.request_id }),
+        )?;
+        if !previous.is_null() {
+            agent.consume_attachments(&message.attachments);
+            return Ok(previous);
+        }
+        let attachments = agent.uploads(&message.attachments)?;
+        let mut args = json!({
+            "requestId": message.request_id,
+            "text": message.text,
+            "attachments": attachments,
+        });
+        if let Some(title) = title {
+            args["title"] = json!(title);
+        }
+        let response = agent.call_client(&client, "background_submit", args)?;
+        agent.consume_attachments(&message.attachments);
+        Ok(response)
+    })
+    .await
+    .map_err(|_| WORKER_ERROR)?
+}
+
+#[tauri::command]
+pub(crate) async fn agent_task_stop(window: WebviewWindow, task_id: String) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&task_id) {
+        return Err("后台任务 ID 无效。".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let agent = app.state::<AgentState>();
+        let client = agent.client(&app)?;
+        let stopped =
+            agent.call_client(&client, "background_stop", json!({ "taskId": task_id }))?;
+        if let Some(id) = stopped["runId"].as_str().filter(|id| valid_id(id)) {
+            client.mark_stopped(id);
+        }
+        Ok(stopped)
+    })
+    .await
+    .map_err(|_| WORKER_ERROR)?
+}
+
+#[tauri::command]
+pub(crate) async fn agent_task_retry(window: WebviewWindow, task_id: String) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&task_id) {
+        return Err("后台任务 ID 无效。".into());
+    }
+    invoke(app, "background_retry", json!({ "taskId": task_id })).await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_schedule_create(
+    window: WebviewWindow,
+    request: ScheduleRequest,
+) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&request.request_id) {
+        return Err("定时任务请求 ID 无效。".into());
+    }
+    request.definition.validate()?;
+    invoke(app, "schedule_create", json!(request)).await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_schedule_update(
+    window: WebviewWindow,
+    schedule_id: String,
+    request: ScheduleDefinition,
+) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&schedule_id) {
+        return Err("定时任务 ID 无效。".into());
+    }
+    request.validate()?;
+    let mut args = json!(request);
+    args["scheduleId"] = json!(schedule_id);
+    invoke(app, "schedule_update", args).await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_schedule_set_enabled(
+    window: WebviewWindow,
+    schedule_id: String,
+    enabled: bool,
+) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&schedule_id) {
+        return Err("定时任务 ID 无效。".into());
+    }
+    invoke(
+        app,
+        "schedule_set_enabled",
+        json!({ "scheduleId": schedule_id, "enabled": enabled }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_schedule_delete(window: WebviewWindow, schedule_id: String) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&schedule_id) {
+        return Err("定时任务 ID 无效。".into());
+    }
+    invoke(app, "schedule_delete", json!({ "scheduleId": schedule_id })).await
+}
+
+#[tauri::command]
 pub(crate) async fn agent_memory_list(window: WebviewWindow) -> Reply {
     invoke(launcher_only(&window)?, "memory_list", json!({})).await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_memory_graph(window: WebviewWindow) -> Reply {
+    invoke(launcher_only(&window)?, "memory_graph", json!({})).await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_memory_graph_versions(
+    window: WebviewWindow,
+    id: String,
+    version: Option<u64>,
+) -> Reply {
+    let app = launcher_only(&window)?;
+    if !valid_id(&id) {
+        return Err("记忆标识无效。".into());
+    }
+    let mut args = json!({ "id": id });
+    if let Some(version) = version {
+        args["version"] = json!(version);
+    }
+    invoke(app, "memory_graph_versions", args).await
 }
 
 #[tauri::command]
@@ -865,23 +1242,15 @@ pub(crate) async fn agent_artifact_save(
     }
     let slot = files::window_slot(window.label()).ok_or("当前窗口无法保存文件。")?;
     let _dialog = state.begin(slot)?;
-    let destination_app = app.clone();
     let name = files::sanitize_name(&artifact.name);
     let destination = tauri::async_runtime::spawn_blocking(move || {
-        destination_app
-            .dialog()
-            .file()
-            .set_parent(&window)
-            .set_title("保存 Agent 产物")
-            .set_file_name(name)
-            .blocking_save_file()
+        files::save_file(&window, "保存 Agent 产物", name)
     })
     .await
-    .map_err(|_| "无法打开文件保存对话框。")?;
-    let Some(destination) = destination else {
+    .map_err(|_| "无法打开文件保存对话框。")??;
+    let Some(path) = destination else {
         return Ok(false);
     };
-    let path = destination.into_path().map_err(|_| "无法打开所选文件。")?;
     tauri::async_runtime::spawn_blocking(move || {
         let agent = app.state::<AgentState>();
         let mut bytes = Vec::with_capacity(artifact.size);

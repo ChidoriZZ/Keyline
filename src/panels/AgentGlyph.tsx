@@ -14,3 +14,18 @@ export function AgentBrainGlyph() {
     <path d={hemisphere} transform="translate(20) scale(-1 1)" />
   </svg>;
 }
+
+export function AgentQuoteGlyph() {
+  return <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"
+    stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M6 4 2.5 7.5 6 11m-3.5-3.5H9a4.5 4.5 0 0 1 4.5 4.5v.5" />
+  </svg>;
+}
+
+export function AgentTopicGlyph({ create }: { create: boolean }) {
+  return <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none"
+    stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M2.75 3v6.25a3 3 0 0 0 3 3h2.75m-2-8.5H13m-6.5 4.25H13" />
+    <path d={create ? "M8.5 12.25H14m-2.75-2.75V15" : "M8.5 12.25H13"} />
+  </svg>;
+}
