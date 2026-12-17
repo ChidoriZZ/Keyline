@@ -1,0 +1,632 @@
+import { invoke } from "@tauri-apps/api/core";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import type {
+  SkillPackageFile,
+  SkillPackageFileContent,
+  SkillResourceSummary,
+  SkillUpstreamSource,
+} from "../../packages/agent/protocol";
+import { Button, Modal, Switch } from "../../packages/ui/index.js";
+import {
+  buildSkillFileTree,
+  collectAncestorDirPaths,
+  type SkillFileTreeNode,
+} from "./skill-file-tree";
+import {
+  formatSkillUpstreamLabel,
+  resolveSkillUpstreamUrl,
+} from "./skill-upstream-url";
+import "./skill-package.css";
+
+export interface SkillPackageInfo {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  source: "builtin" | "custom";
+  instructions: string;
+  packageDir?: string;
+  fileCount?: number;
+  resourceSummary?: SkillResourceSummary;
+  files?: SkillPackageFile[];
+  upstream?: SkillUpstreamSource;
+}
+
+export function formatSkillFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+export function formatSkillRelativeTime(input?: number | string): string {
+  if (input === undefined || input === null || input === "") return "";
+  const ts = typeof input === "number" ? input : Date.parse(input);
+  if (!Number.isFinite(ts)) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "刚刚";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86_400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  if (diffSec < 30 * 86_400) return `${Math.floor(diffSec / 86_400)} 天前`;
+  return new Date(ts).toLocaleDateString("zh-CN");
+}
+
+function summarizeResourceText(summary?: SkillResourceSummary, fileCount?: number): string {
+  const parts: string[] = [];
+  if (summary) {
+    if (summary.scripts > 0) parts.push(`${summary.scripts} 个脚本`);
+    if (summary.references > 0) parts.push(`${summary.references} 份文档`);
+    if (summary.assets > 0) parts.push(`${summary.assets} 个资源`);
+  }
+  if (parts.length > 0) return `${fileCount ?? 1} 个文件（${parts.join(" · ")}）`;
+  if ((fileCount ?? 1) > 1) return `${fileCount} 个文件`;
+  return "1 个文件";
+}
+
+const ALLOWED_MARKDOWN_ELEMENTS = [
+  "p", "h1", "h2", "h3", "h4", "h5", "h6",
+  "ul", "ol", "li", "code", "pre", "em", "strong", "del",
+  "blockquote", "br", "hr",
+  "table", "thead", "tbody", "tr", "th", "td",
+];
+
+function isMarkdownPath(relativePath: string): boolean {
+  return /\.(?:md|mdx|markdown)$/i.test(relativePath);
+}
+
+function errorText(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object" && "message" in err && typeof (err as { message?: unknown }).message === "string") {
+    return (err as { message: string }).message;
+  }
+  return "无法读取该文件内容。";
+}
+
+function TreeChevron({ expanded }: { expanded: boolean }) {
+  return (
+    <svg
+      width="11"
+      height="11"
+      viewBox="0 0 12 12"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={expanded ? "skill-pkg-tree-chevron is-expanded" : "skill-pkg-tree-chevron"}
+      aria-hidden="true"
+    >
+      <path d="M4.2 2.8 7.6 6 4.2 9.2" />
+    </svg>
+  );
+}
+
+function FolderGlyph({ expanded }: { expanded: boolean }) {
+  return expanded ? (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" className="skill-pkg-tree-icon is-folder" aria-hidden="true">
+      <path d="M2 5.2A1.2 1.2 0 0 1 3.2 4h3l1.3 1.4h5.3A1.2 1.2 0 0 1 14 6.6v.6H3.3a1.1 1.1 0 0 0-1.08.9L1.7 11.4A1.2 1.2 0 0 0 2.88 12.8h10.24a1.2 1.2 0 0 0 1.18-.98l.65-3.4a1 1 0 0 0-.98-1.22H3.3" />
+    </svg>
+  ) : (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" className="skill-pkg-tree-icon is-folder" aria-hidden="true">
+      <path d="M2 4.4A1.4 1.4 0 0 1 3.4 3h2.9l1.4 1.5h4.9A1.4 1.4 0 0 1 14 5.9v5.7a1.4 1.4 0 0 1-1.4 1.4H3.4A1.4 1.4 0 0 1 2 11.6V4.4Z" />
+    </svg>
+  );
+}
+
+function FileGlyph({ kind, name }: { kind: SkillPackageFile["kind"]; name: string }) {
+  if (kind === "script") {
+    return (
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" className="skill-pkg-tree-icon" aria-hidden="true">
+        <path d="M5.2 5.2 2.4 8l2.8 2.8M10.8 5.2 13.6 8l-2.8 2.8M9 3.6 7 12.4" />
+      </svg>
+    );
+  }
+  if (kind === "asset") {
+    return (
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" className="skill-pkg-tree-icon" aria-hidden="true">
+        <rect x="2.5" y="2.8" width="11" height="10.4" rx="1.6" />
+        <circle cx="6" cy="6.2" r="1" />
+        <path d="m3.3 11.4 2.9-2.8 2.1 2 1.7-1.6 2.7 2.4" />
+      </svg>
+    );
+  }
+  if (kind === "skill_doc" || kind === "reference" || isMarkdownPath(name)) {
+    return (
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" className={kind === "skill_doc" ? "skill-pkg-tree-icon is-entry" : "skill-pkg-tree-icon"} aria-hidden="true">
+        <path d="M4 2.3h5.3L12.5 5.5v8.2a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.3a1 1 0 0 1 1-1Z" />
+        <path d="M9.2 2.4v3.2h3.2M5.4 8.2h5.2M5.4 10.8h3.6" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round" className="skill-pkg-tree-icon" aria-hidden="true">
+      <path d="M4 2.3h5.3L12.5 5.5v8.2a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.3a1 1 0 0 1 1-1Z" />
+      <path d="M9.2 2.4v3.2h3.2" />
+    </svg>
+  );
+}
+
+function ExternalLinkGlyph() {
+  return (
+    <svg
+      width="11"
+      height="11"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.65"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="skill-pkg-source-link-icon"
+      aria-hidden="true"
+    >
+      <path d="M6.2 3.8h6v6" />
+      <path d="M12 4 4.2 11.8" />
+    </svg>
+  );
+}
+
+interface SkillPackageModalProps {
+  skill: SkillPackageInfo | null;
+  busy?: boolean;
+  enabled?: boolean;
+  enabledLabel?: string;
+  onToggleEnabled?: (enabled: boolean) => void;
+  onClose: () => void;
+  onReveal?: (id: string) => void;
+  onOpenSource?: (url: string) => void;
+  onCheckUpdate?: (id: string) => void;
+  onSyncUpstream?: (id: string) => void;
+  onRemove?: (skill: SkillPackageInfo) => void;
+  extraFooterActions?: ReactNode;
+}
+
+function isClickOutsideDialog(event: MouseEvent<HTMLDialogElement>): boolean {
+  if (event.target !== event.currentTarget) return false;
+  const rect = event.currentTarget.getBoundingClientRect();
+  return (
+    event.clientX < rect.left
+    || event.clientX > rect.right
+    || event.clientY < rect.top
+    || event.clientY > rect.bottom
+  );
+}
+
+export function SkillPackageModal({
+  skill,
+  busy = false,
+  enabled,
+  enabledLabel,
+  onToggleEnabled,
+  onClose,
+  onReveal,
+  onOpenSource,
+  onCheckUpdate,
+  onSyncUpstream,
+  onRemove,
+  extraFooterActions,
+}: SkillPackageModalProps) {
+  const modalRef = useRef<HTMLDialogElement>(null);
+  const backdropPressRef = useRef(false);
+  const files = useMemo<SkillPackageFile[]>(() => {
+    if (!skill) return [];
+    if (Array.isArray(skill.files) && skill.files.length > 0) return skill.files;
+    return [{
+      relativePath: "SKILL.md",
+      size: skill.instructions.length,
+      kind: "skill_doc",
+      executable: false,
+    }];
+  }, [skill]);
+
+  const fileTree = useMemo(() => buildSkillFileTree(files), [files]);
+  const hasAnyDir = useMemo(() => fileTree.some((node) => node.type === "dir"), [fileTree]);
+
+  const primaryDocPath = useMemo(() => {
+    const doc = files.find((f) => f.kind === "skill_doc");
+    return doc?.relativePath ?? "SKILL.md";
+  }, [files]);
+
+  const [selectedPath, setSelectedPath] = useState<string>("SKILL.md");
+  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set());
+  const [rawView, setRawView] = useState(false);
+  const [loadingFile, setLoadingFile] = useState(false);
+  const [fileError, setFileError] = useState("");
+  const [fileContent, setFileContent] = useState<SkillPackageFileContent | null>(null);
+
+  useLayoutEffect(() => {
+    if (!skill) return;
+    // Keep keyboard focus inside the dialog root on open instead of auto-focusing
+    // the upstream source link or enable switch with a visible focus ring.
+    modalRef.current?.focus({ preventScroll: true });
+  }, [skill?.id]);
+
+  useEffect(() => {
+    if (!skill) return;
+    setSelectedPath(primaryDocPath);
+    setCollapsedDirs(new Set());
+    setRawView(false);
+    setFileError("");
+    setFileContent(null);
+  }, [skill?.id, primaryDocPath]);
+
+  const selectedFile = useMemo(
+    () => files.find((f) => f.relativePath === selectedPath) ?? files[0],
+    [files, selectedPath],
+  );
+
+  const isPrimaryDoc = selectedFile?.kind === "skill_doc";
+
+  useEffect(() => {
+    if (!skill || !selectedFile) return;
+    if (isPrimaryDoc && !rawView) {
+      setFileContent(null);
+      setFileError("");
+      setLoadingFile(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingFile(true);
+    setFileError("");
+    void invoke<SkillPackageFileContent>("agent_skill_read_file", {
+      id: skill.id,
+      relativePath: selectedFile.relativePath,
+      offset: 0,
+    }).then((res) => {
+      if (!cancelled) setFileContent(res);
+    }).catch((err) => {
+      if (!cancelled) {
+        setFileContent(null);
+        setFileError(errorText(err));
+      }
+    }).finally(() => {
+      if (!cancelled) setLoadingFile(false);
+    });
+    return () => { cancelled = true; };
+  }, [skill?.id, selectedFile?.relativePath, isPrimaryDoc, rawView]);
+
+  const handleLoadMore = async () => {
+    if (!skill || !selectedFile || !fileContent || fileContent.nextOffset === null || loadingFile) return;
+    setLoadingFile(true);
+    setFileError("");
+    try {
+      const next = await invoke<SkillPackageFileContent>("agent_skill_read_file", {
+        id: skill.id,
+        relativePath: selectedFile.relativePath,
+        offset: fileContent.nextOffset,
+      });
+      setFileContent((prev) => (prev ? { ...next, content: prev.content + next.content } : next));
+    } catch (err) {
+      setFileError(errorText(err));
+    } finally {
+      setLoadingFile(false);
+    }
+  };
+
+  const toggleDir = (dirPath: string) => {
+    setCollapsedDirs((prev) => {
+      const next = new Set(prev);
+      if (next.has(dirPath)) next.delete(dirPath);
+      else next.add(dirPath);
+      return next;
+    });
+  };
+
+  const selectFile = (relativePath: string) => {
+    setSelectedPath(relativePath);
+    setRawView(false);
+    const ancestors = collectAncestorDirPaths(relativePath);
+    if (ancestors.length > 0) {
+      setCollapsedDirs((prev) => {
+        if (!ancestors.some((dir) => prev.has(dir))) return prev;
+        const next = new Set(prev);
+        for (const dir of ancestors) next.delete(dir);
+        return next;
+      });
+    }
+  };
+
+  if (!skill) return null;
+
+  const canRenderMarkdown = selectedFile ? isMarkdownPath(selectedFile.relativePath) : true;
+  const upstream = skill.upstream;
+  const upstreamUrl = resolveSkillUpstreamUrl(upstream);
+  const upstreamLabel = upstream ? formatSkillUpstreamLabel(upstream) : "";
+  const sourceLabel = skill.source === "builtin" ? "内置技能" : "自定义技能";
+  const resourceText = summarizeResourceText(skill.resourceSummary, skill.fileCount ?? files.length);
+  const metaParts: string[] = [sourceLabel, skill.id];
+  if (resourceText) metaParts.push(resourceText);
+
+  const handleOpenSource = () => {
+    if (!upstreamUrl) return;
+    if (onOpenSource) {
+      onOpenSource(upstreamUrl);
+      return;
+    }
+    void invoke("agent_runtime_open_url", { url: upstreamUrl }).catch(() => {});
+  };
+
+  const renderTreeNodes = (nodes: SkillFileTreeNode[], depth: number): ReactNode => nodes.map((node) => {
+    if (node.type === "dir") {
+      const expanded = !collapsedDirs.has(node.path);
+      return (
+        <div key={`dir:${node.path}`} className="skill-pkg-tree-branch">
+          <button
+            type="button"
+            role="treeitem"
+            aria-expanded={expanded}
+            className="skill-pkg-tree-row skill-pkg-tree-dir"
+            style={{ "--tree-depth": depth } as CSSProperties}
+            onClick={() => toggleDir(node.path)}
+            title={node.path}
+          >
+            <TreeChevron expanded={expanded} />
+            <FolderGlyph expanded={expanded} />
+            <span className="skill-pkg-tree-name">{node.name}</span>
+            <span className="skill-pkg-tree-count">{node.fileCount}</span>
+          </button>
+          {expanded && (
+            <div
+              className="skill-pkg-tree-group"
+              role="group"
+              style={{ "--tree-guide-depth": depth } as CSSProperties}
+            >
+              {renderTreeNodes(node.children, depth + 1)}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    const active = node.path === selectedFile?.relativePath;
+    return (
+      <button
+        key={`file:${node.path}`}
+        type="button"
+        role="treeitem"
+        aria-selected={active}
+        className={
+          active
+            ? (hasAnyDir ? "skill-pkg-tree-row skill-pkg-tree-file is-active" : "skill-pkg-tree-row skill-pkg-tree-file is-flat is-active")
+            : (hasAnyDir ? "skill-pkg-tree-row skill-pkg-tree-file" : "skill-pkg-tree-row skill-pkg-tree-file is-flat")
+        }
+        style={{ "--tree-depth": depth } as CSSProperties}
+        onClick={() => selectFile(node.path)}
+        title={node.path}
+      >
+        {hasAnyDir && <span className="skill-pkg-tree-spacer" aria-hidden="true" />}
+        <FileGlyph kind={node.file.kind} name={node.name} />
+        <span className="skill-pkg-tree-name">{node.name}</span>
+        <span className="skill-pkg-tree-size">{formatSkillFileSize(node.file.size)}</span>
+      </button>
+    );
+  });
+
+  return (
+    <Modal
+      ref={modalRef}
+      open
+      tabIndex={-1}
+      className="skill-pkg-modal"
+      title={skill.name || skill.id}
+      description={skill.description}
+      onCancel={onClose}
+      onMouseDown={(event: MouseEvent<HTMLDialogElement>) => {
+        backdropPressRef.current = isClickOutsideDialog(event);
+      }}
+      onClick={(event: MouseEvent<HTMLDialogElement>) => {
+        const shouldClose = backdropPressRef.current && isClickOutsideDialog(event);
+        backdropPressRef.current = false;
+        if (shouldClose) onClose();
+      }}
+      actions={(
+        <div className="skill-pkg-footer">
+          <div className="skill-pkg-footer-left">
+            {skill.source === "custom" && onReveal && (
+              <Button variant="text" disabled={busy} onClick={() => onReveal(skill.id)}>
+                打开目录
+              </Button>
+            )}
+            {upstream && onCheckUpdate && (
+              <Button variant="text" disabled={busy} onClick={() => onCheckUpdate(skill.id)}>
+                检查更新
+              </Button>
+            )}
+            {skill.source === "custom" && onRemove && (
+              <Button variant="text" disabled={busy} onClick={() => onRemove(skill)}>
+                移除
+              </Button>
+            )}
+          </div>
+          <div className="skill-pkg-footer-right">
+            {extraFooterActions}
+            <Button variant="capsule" onClick={onClose}>完成</Button>
+          </div>
+        </div>
+      )}
+    >
+      <div className="skill-pkg-meta-line">
+        <div className="skill-pkg-meta-info">
+          <span className="skill-pkg-meta-text" title={skill.packageDir ? `${metaParts.join(" · ")}\n${skill.packageDir}` : metaParts.join(" · ")}>
+            {metaParts.join(" · ")}
+          </span>
+          {upstream && (
+            <>
+              <span className="skill-pkg-meta-sep" aria-hidden="true">·</span>
+              <span className="skill-pkg-meta-source">
+                <span className="skill-pkg-meta-source-prefix">来源</span>
+                {upstreamUrl ? (
+                  <button
+                    type="button"
+                    className="skill-pkg-source-link"
+                    onClick={handleOpenSource}
+                    title={`在浏览器中打开 ${upstreamUrl}`}
+                    aria-label={`在浏览器中打开来源 ${upstreamLabel}`}
+                  >
+                    <span className="skill-pkg-source-link-label">{upstreamLabel}</span>
+                    <ExternalLinkGlyph />
+                  </button>
+                ) : (
+                  <span className="skill-pkg-meta-source-static" title={upstream.repoUrl}>
+                    {upstreamLabel}
+                  </span>
+                )}
+                {upstream.kind === "skillhub" && upstream.installedVersion && (
+                  <span className="skill-pkg-meta-version">· v{upstream.installedVersion}</span>
+                )}
+              </span>
+            </>
+          )}
+        </div>
+        <div className="skill-pkg-meta-actions">
+          {upstream?.localModified && (
+            <span className="skill-pkg-pill skill-pkg-pill-warn">本地已修改</span>
+          )}
+          {skill.source === "builtin" && !onToggleEnabled && (
+            <span className="skill-pkg-pill">默认对全部伙伴开启 · 只读</span>
+          )}
+          {onToggleEnabled && (
+            <label className="skill-pkg-enable-toggle">
+              <span>{enabledLabel ?? (enabled ? "已启用" : "未启用")}</span>
+              <Switch
+                aria-label={enabledLabel ?? `启用${skill.name || skill.id}`}
+                checked={Boolean(enabled)}
+                disabled={busy}
+                onChange={(event) => onToggleEnabled(event.target.checked)}
+              />
+            </label>
+          )}
+        </div>
+      </div>
+
+      {upstream && (upstream.updateAvailable || upstream.lastCheckError) && (
+        <div className={upstream.updateAvailable ? "skill-pkg-banner is-update" : "skill-pkg-banner is-error"}>
+          <div className="skill-pkg-banner-copy">
+            {upstream.updateAvailable ? (
+              <>
+                <span className="skill-pkg-banner-title">
+                  {upstream.kind === "skillhub" && upstream.upstreamVersion
+                    ? `上游有新版本 v${upstream.upstreamVersion}`
+                    : "上游有新版本"}
+                  {upstream.upstreamUpdatedAt ? ` · ${formatSkillRelativeTime(upstream.upstreamUpdatedAt)}` : ""}
+                </span>
+                {upstream.upstreamCommitMessage && (
+                  <span className="skill-pkg-banner-sub" title={upstream.upstreamCommitMessage}>
+                    {upstream.upstreamCommitMessage}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="skill-pkg-banner-sub">{upstream.lastCheckError}</span>
+            )}
+          </div>
+          {upstream.updateAvailable && onSyncUpstream && (
+            <Button
+              variant="filled"
+              size="small"
+              disabled={busy}
+              onClick={() => onSyncUpstream(skill.id)}
+            >
+              立即更新
+            </Button>
+          )}
+        </div>
+      )}
+
+      <div className="skill-pkg-body">
+        <aside className="skill-pkg-tree" aria-label="技能目录结构">
+          <div className="skill-pkg-tree-head">
+            <span className="skill-pkg-tree-root-label" title={skill.packageDir || skill.id}>
+              {skill.id}
+            </span>
+            <span className="skill-pkg-tree-total">{files.length} 个文件</span>
+          </div>
+          <div className="skill-pkg-tree-scroll" role="tree" aria-label={`${skill.name || skill.id} 文件树`}>
+            {renderTreeNodes(fileTree, 0)}
+          </div>
+        </aside>
+
+        <section className="skill-pkg-preview" aria-label="文件内容预览">
+          {selectedFile && (
+            <div className="skill-pkg-preview-head">
+              <div className="skill-pkg-preview-title">
+                <span className="skill-pkg-preview-path" title={selectedFile.relativePath}>
+                  {selectedFile.relativePath}
+                </span>
+                <span className="skill-pkg-preview-size">{formatSkillFileSize(selectedFile.size)}</span>
+                {selectedFile.executable && (
+                  <span className="skill-pkg-pill">可执行</span>
+                )}
+              </div>
+              {canRenderMarkdown && (
+                <button
+                  type="button"
+                  className="skill-pkg-mode-toggle"
+                  onClick={() => setRawView((prev) => !prev)}
+                >
+                  {rawView ? "预览" : "源码"}
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="skill-pkg-preview-scroll">
+            {loadingFile && !fileContent ? (
+              <p className="skill-pkg-placeholder">正在读取文件…</p>
+            ) : fileError ? (
+              <p className="skill-pkg-error" role="alert">{fileError}</p>
+            ) : isPrimaryDoc && !rawView ? (
+              <div className="skill-pkg-markdown">
+                <ReactMarkdown
+                  skipHtml
+                  unwrapDisallowed
+                  allowedElements={ALLOWED_MARKDOWN_ELEMENTS}
+                  remarkPlugins={[[remarkGfm, { singleTilde: false }]]}
+                >
+                  {skill.instructions}
+                </ReactMarkdown>
+              </div>
+            ) : fileContent?.isBinary ? (
+              <div className="skill-pkg-binary">
+                <p className="skill-pkg-binary-title">二进制资源文件</p>
+                <p className="skill-pkg-binary-meta">
+                  {fileContent.relativePath} · {formatSkillFileSize(fileContent.size)}
+                </p>
+                {skill.source === "custom" && onReveal && (
+                  <Button variant="capsule" onClick={() => onReveal(skill.id)}>
+                    在访达中查看
+                  </Button>
+                )}
+              </div>
+            ) : fileContent && canRenderMarkdown && !rawView ? (
+              <div className="skill-pkg-markdown">
+                <ReactMarkdown
+                  skipHtml
+                  unwrapDisallowed
+                  allowedElements={ALLOWED_MARKDOWN_ELEMENTS}
+                  remarkPlugins={[[remarkGfm, { singleTilde: false }]]}
+                >
+                  {fileContent.content}
+                </ReactMarkdown>
+              </div>
+            ) : (
+              <pre className="skill-pkg-code">
+                <code>{fileContent?.content ?? ""}</code>
+              </pre>
+            )}
+
+            {fileContent && !fileContent.isBinary && fileContent.nextOffset !== null && (
+              <div className="skill-pkg-more">
+                <Button variant="text" disabled={loadingFile} onClick={() => { void handleLoadMore(); }}>
+                  {loadingFile ? "加载中…" : "加载更多"}
+                </Button>
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+    </Modal>
+  );
+}

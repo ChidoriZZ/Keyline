@@ -1,21 +1,45 @@
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        println!("cargo:rerun-if-changed=hosts-helper");
-        let process_energy = "src/extensions/system_utilities/macos/process_energy.c";
-        println!("cargo:rerun-if-changed={process_energy}");
+        println!("cargo:rerun-if-changed=src/context/pointer_color.m");
+        println!("cargo:rerun-if-changed=src/context/menu_cursor.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/notifications.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/permissions.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/qr_decode.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/screenshot.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/speech.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/webview_bridge.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/chrome_import.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/favicons.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/autostart.m");
+        println!("cargo:rerun-if-changed=src/platform/macos/video_poster.m");
         cc::Build::new()
-            .file(process_energy)
-            .compile("keyline_process_energy");
-        cc::Build::new()
-            .files([
-                "hosts-helper/client.m",
-                "hosts-helper/ipc.m",
-                "hosts-helper/service.m",
-            ])
+            .file("src/context/pointer_color.m")
+            .file("src/context/menu_cursor.m")
+            .file("src/platform/macos/notifications.m")
+            .file("src/platform/macos/permissions.m")
+            .file("src/platform/macos/qr_decode.m")
+            .file("src/platform/macos/screenshot.m")
+            .file("src/platform/macos/speech.m")
+            .file("src/platform/macos/webview_bridge.m")
+            .file("src/platform/macos/chrome_import.m")
+            .file("src/platform/macos/favicons.m")
+            .file("src/platform/macos/autostart.m")
+            .file("src/platform/macos/video_poster.m")
             .flag("-fobjc-arc")
             .flag("-mmacosx-version-min=13.0")
-            .compile("keyline_hosts_bridge");
-        for framework in ["Foundation", "Security", "ServiceManagement"] {
+            .compile("keyline_pointer_color");
+        println!("cargo:rustc-link-lib=sqlite3");
+        println!("cargo:rustc-link-lib=framework=CoreImage");
+        println!("cargo:rustc-link-lib=framework=ScreenCaptureKit");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
+        println!("cargo:rustc-link-lib=framework=UserNotifications");
+        println!("cargo:rustc-link-lib=framework=Speech");
+        println!("cargo:rustc-link-lib=framework=AVFoundation");
+        println!("cargo:rustc-link-lib=framework=CoreMedia");
+        println!("cargo:rustc-link-lib=framework=ApplicationServices");
+        println!("cargo:rustc-link-lib=framework=WebKit");
+        println!("cargo:rustc-link-lib=framework=ServiceManagement");
+        for framework in ["Foundation", "Security"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }

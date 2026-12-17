@@ -24,15 +24,25 @@ use objc2_foundation::{
 };
 
 use objc2_core_graphics::{CGBlendMode, CGContext, CGPath};
+use objc2_quartz_core::CAMediaTimingFunction;
 
-use super::{AppEntry, CONTEXT_SHADOW_INSET, LAUNCHER_SHADOW_INSET};
+use super::{AppEntry, ScreenRect, CONTEXT_SHADOW_INSET, LAUNCHER_SHADOW_INSET};
 
 mod dialogs;
+mod notifications;
 mod pinned_windows;
+mod speech;
 mod system_colors;
-pub(crate) use dialogs::{panel_confirm, run_panel_modal};
+pub(crate) use dialogs::run_panel_modal;
+pub(crate) use speech::{start_voice_dictation, stop_voice_dictation};
+pub(crate) use notifications::{
+    deliver_native_notification, deliver_native_notification_verified,
+    request_notification_permission, setup_notifications,
+};
 pub(crate) use pinned_windows::{install_pinned_window_shortcut, remove_pinned_window_shortcut, sync_pinned_window_levels};
-pub use system_colors::{observe_system_colors, read_system_colors, stop_observing_system_colors};
+pub use system_colors::{
+    observe_system_colors, read_system_colors, sample_screen_color, stop_observing_system_colors,
+};
 
 pub type FocusAnchor = i32;
 
@@ -51,15 +61,24 @@ impl PanelAppearance {
                 radius: 20.0,
                 ambient_blur: 15.0,
             }
+        } else if label == "launcher" {
+            Self {
+                inset: LAUNCHER_SHADOW_INSET,
+                radius: 18.0,
+                ambient_blur: 24.0,
+            }
+        } else if crate::launcher::pinned::is_pinned_shot_label(label) {
+            Self {
+                inset: 0.0,
+                radius: 10.0,
+                ambient_blur: 20.0,
+            }
         } else {
             Self {
-                // Standalone windows use the full native frame for resizing and sheets.
-                inset: if crate::launcher::pinned::is_pinned_label(label) {
-                    0.0
-                } else {
-                    LAUNCHER_SHADOW_INSET
-                },
-                radius: 28.0,
+                // Standalone windows (pinned tools, workspace, settings) use the full native
+                // macOS frame and native drop shadow with no transparent shadow gutter.
+                inset: 0.0,
+                radius: 0.0,
                 ambient_blur: 27.0,
             }
         }
@@ -170,6 +189,24 @@ fn attach_panel_shadow(
 
 pub fn configure_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     let window_label = window.label();
+    if crate::launcher::pinned::is_pinned_tool_label(window_label) {
+        let pointer = window.ns_window()?;
+        // Standalone tool windows use TitleBarStyle::Overlay with native macOS traffic lights,
+        // crisp system drop shadow, and an opaque surface so they stand out cleanly above other
+        // windows without replacing contentView.
+        unsafe {
+            let ns_window = &*pointer.cast::<NSWindow>();
+            let mut behavior =
+                ns_window.collectionBehavior() | NSWindowCollectionBehavior::FullScreenAuxiliary;
+            behavior.remove(NSWindowCollectionBehavior::Transient);
+            ns_window.setCollectionBehavior(behavior);
+            ns_window.setHidesOnDeactivate(false);
+            ns_window.setBackgroundColor(Some(&NSColor::textBackgroundColor()));
+            ns_window.setOpaque(true);
+            ns_window.setHasShadow(true);
+        }
+        return Ok(());
+    }
     let appearance = PanelAppearance::new(window_label);
     let radius = appearance.radius;
     let pointer = window.ns_window()?;
@@ -185,12 +222,25 @@ pub fn configure_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
             );
             behavior.insert(NSWindowCollectionBehavior::Stationary);
             window.setHidesOnDeactivate(false);
+        } else if matches!(window_label, "launcher" | "context") {
+            // Treat quick-dispatch and context overlays as transient auxiliary panels so
+            // they stay out of the Window menu, Dock window list, and Mission Control.
+            behavior.remove(NSWindowCollectionBehavior::Managed);
+            behavior.insert(
+                NSWindowCollectionBehavior::Transient | NSWindowCollectionBehavior::IgnoresCycle,
+            );
+            window.setExcludedFromWindowsMenu(true);
+            if window_label == "context" {
+                window.setAcceptsMouseMovedEvents(true);
+            }
         }
+        let is_pinned_shot = crate::launcher::pinned::is_pinned_shot_label(window_label);
         window.setCollectionBehavior(behavior);
         window.setOpaque(false);
         window.setBackgroundColor(Some(&NSColor::clearColor()));
-        // AppKit's shadow also strokes a dark rim around transparent windows.
-        window.setHasShadow(false);
+        // AppKit's shadow also strokes a dark rim around transparent glass panels,
+        // whereas borderless floating screenshot pins benefit from a crisp native drop shadow.
+        window.setHasShadow(is_pinned_shot);
 
         let Some(content) = window.contentView() else {
             return Ok(());
@@ -215,7 +265,12 @@ pub fn configure_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
             layer.setMasksToBounds(true);
         }
 
-        if desktop_material() == "liquid-glass" {
+        if window_label == "launcher" || is_pinned_shot {
+            // Launcher and pinned screenshots render directly without behind-window glass,
+            // keeping pixel-exact imagery and clean user-controlled opacity on pinned shots.
+            content.setFrame(frame);
+            shell.addSubview(&content);
+        } else if desktop_material() == "liquid-glass" {
             let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(marker), frame);
             glass.setStyle(NSGlassEffectViewStyle::Regular);
             glass.setCornerRadius(radius);
@@ -253,6 +308,7 @@ pub fn desktop_material() -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 pub fn configure_management_sidebar(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     let marker = MainThreadMarker::new().expect("window setup must run on the main thread");
     let pointer = window.ns_window()?;
@@ -296,6 +352,261 @@ pub fn configure_management_sidebar(window: &tauri::WebviewWindow) -> tauri::Res
     Ok(())
 }
 
+pub fn configure_workspace_glass(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let _marker = MainThreadMarker::new().expect("window setup must run on the main thread");
+    let pointer = window.ns_window()?;
+    // Keep the main workspace window strictly opaque so its chrome stays clean
+    // and consistent regardless of what wallpaper or window sits behind it.
+    let window = unsafe { &*pointer.cast::<NSWindow>() };
+    window.setBackgroundColor(Some(&NSColor::textBackgroundColor()));
+    window.setOpaque(true);
+    Ok(())
+}
+
+pub fn configure_desktop_pet_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let _marker = MainThreadMarker::new().expect("window setup must run on the main thread");
+    let pointer = window.ns_window()?;
+    unsafe {
+        let window = &*pointer.cast::<NSWindow>();
+        let mut behavior = window.collectionBehavior()
+            | NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::IgnoresCycle;
+        behavior.remove(
+            NSWindowCollectionBehavior::Managed | NSWindowCollectionBehavior::Transient,
+        );
+        window.setCollectionBehavior(behavior);
+        window.setOpaque(false);
+        window.setBackgroundColor(Some(&NSColor::clearColor()));
+        window.setHasShadow(false);
+        window.setHidesOnDeactivate(false);
+        window.setExcludedFromWindowsMenu(true);
+    }
+    Ok(())
+}
+
+pub fn set_desktop_pet_frame_atomic(
+    window: &tauri::WebviewWindow,
+    dx_logical: f64,
+    dy_top_down_logical: f64,
+    next_w_logical: f64,
+    next_h_logical: f64,
+) -> tauri::Result<()> {
+    let apply = move |win: &tauri::WebviewWindow| -> tauri::Result<()> {
+        let pointer = win.ns_window()?;
+        unsafe {
+            let ns_window = &*pointer.cast::<NSWindow>();
+            let old_frame = ns_window.frame();
+            let old_top = old_frame.origin.y + old_frame.size.height;
+            let new_origin_x = old_frame.origin.x + dx_logical;
+            let new_top = old_top - dy_top_down_logical;
+            let new_origin_y = new_top - next_h_logical;
+            let new_frame = NSRect::new(
+                NSPoint::new(new_origin_x, new_origin_y),
+                NSSize::new(next_w_logical, next_h_logical),
+            );
+            ns_window.setFrame_display(new_frame, true);
+        }
+        Ok(())
+    };
+    if MainThreadMarker::new().is_some() {
+        apply(window)
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let win = window.clone();
+        window.run_on_main_thread(move || {
+            let _ = tx.send(apply(&win));
+        })?;
+        rx.recv().unwrap_or(Ok(()))
+    }
+}
+
+extern "C" {
+    fn keyline_screenshot_attach_backdrop(ns_window_ptr: *mut std::ffi::c_void);
+    fn keyline_screenshot_cursor_screen(
+        cocoa_x: *mut f64,
+        cocoa_y: *mut f64,
+        quartz_x: *mut f64,
+        quartz_y: *mut f64,
+        width: *mut f64,
+        height: *mut f64,
+        scale: *mut f64,
+        display_id: *mut u32,
+    ) -> std::os::raw::c_int;
+    fn keyline_screenshot_capture_display(
+        display_id: u32,
+        quartz_x: f64,
+        quartz_y: f64,
+        width: f64,
+        height: f64,
+        scale: f64,
+    ) -> std::os::raw::c_int;
+    fn keyline_screenshot_present(
+        ns_window_ptr: *mut std::ffi::c_void,
+        cocoa_x: f64,
+        cocoa_y: f64,
+        width: f64,
+        height: f64,
+        scale: f64,
+    ) -> std::os::raw::c_int;
+    fn keyline_screenshot_dismiss(ns_window_ptr: *mut std::ffi::c_void);
+    fn keyline_screenshot_crop_png(
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        copy_to_clipboard: std::os::raw::c_int,
+        out_bytes: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> std::os::raw::c_int;
+    fn keyline_screenshot_free_bytes(ptr: *mut u8);
+}
+
+pub fn configure_screenshot_overlay(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let _marker = MainThreadMarker::new().expect("window setup must run on the main thread");
+    let pointer = window.ns_window()?;
+    unsafe {
+        keyline_screenshot_attach_backdrop(pointer);
+    }
+    Ok(())
+}
+
+pub fn cursor_screen_rect() -> Option<ScreenRect> {
+    let _marker = MainThreadMarker::new()?;
+    let mut cocoa_x = 0.0;
+    let mut cocoa_y = 0.0;
+    let mut quartz_x = 0.0;
+    let mut quartz_y = 0.0;
+    let mut width = 0.0;
+    let mut height = 0.0;
+    let mut scale = 1.0;
+    let mut display_id = 0u32;
+    let ok = unsafe {
+        keyline_screenshot_cursor_screen(
+            &mut cocoa_x,
+            &mut cocoa_y,
+            &mut quartz_x,
+            &mut quartz_y,
+            &mut width,
+            &mut height,
+            &mut scale,
+            &mut display_id,
+        )
+    };
+    if ok == 0 || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some(ScreenRect {
+        display_id,
+        quartz_x,
+        quartz_y,
+        cocoa_x,
+        cocoa_y,
+        width,
+        height,
+        scale,
+    })
+}
+
+pub fn capture_screenshot_display(rect: ScreenRect) -> bool {
+    unsafe {
+        keyline_screenshot_capture_display(
+            rect.display_id,
+            rect.quartz_x,
+            rect.quartz_y,
+            rect.width,
+            rect.height,
+            rect.scale,
+        ) != 0
+    }
+}
+
+pub fn screenshot_backdrop_base64() -> Option<String> {
+    // macOS renders the captured CGImage directly via a native NSImageView backdrop.
+    None
+}
+
+pub fn present_screenshot_overlay(
+    window: &tauri::WebviewWindow,
+    rect: ScreenRect,
+) -> tauri::Result<bool> {
+    let _marker = MainThreadMarker::new()
+        .ok_or_else(|| std::io::Error::other("screenshot overlay must be presented on the main thread"))?;
+    let pointer = window.ns_window()?;
+    let ok = unsafe {
+        keyline_screenshot_present(
+            pointer,
+            rect.cocoa_x,
+            rect.cocoa_y,
+            rect.width,
+            rect.height,
+            rect.scale,
+        )
+    };
+    Ok(ok != 0)
+}
+
+pub fn dismiss_screenshot_overlay(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let _marker = MainThreadMarker::new()
+        .ok_or_else(|| std::io::Error::other("screenshot overlay must be dismissed on the main thread"))?;
+    let pointer = window.ns_window()?;
+    unsafe {
+        keyline_screenshot_dismiss(pointer);
+    }
+    Ok(())
+}
+
+pub fn crop_screenshot_png(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    copy_to_clipboard: bool,
+    need_bytes: bool,
+) -> Result<Vec<u8>, String> {
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut len: usize = 0;
+    let ok = unsafe {
+        if need_bytes {
+            keyline_screenshot_crop_png(
+                x,
+                y,
+                w,
+                h,
+                if copy_to_clipboard { 1 } else { 0 },
+                &mut ptr,
+                &mut len,
+            )
+        } else {
+            keyline_screenshot_crop_png(
+                x,
+                y,
+                w,
+                h,
+                if copy_to_clipboard { 1 } else { 0 },
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        }
+    };
+    if ok == 0 {
+        if !ptr.is_null() {
+            unsafe { keyline_screenshot_free_bytes(ptr) };
+        }
+        return Err("裁切截屏区域失败。".into());
+    }
+    if !need_bytes {
+        return Ok(Vec::new());
+    }
+    if ptr.is_null() || len == 0 {
+        return Err("裁切后的图片为空。".into());
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
+    unsafe { keyline_screenshot_free_bytes(ptr) };
+    Ok(bytes)
+}
+
 pub fn reduce_panel_motion() -> bool {
     NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
@@ -332,6 +643,7 @@ pub fn show_context_menu(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     let native = unsafe { &*pointer.cast::<NSWindow>() };
     // Tauri's show() makes the window key on macOS. Ordering it directly
     // keeps the source application's focused window and text selection intact.
+    native.setAcceptsMouseMovedEvents(true);
     native.orderFrontRegardless();
     Ok(())
 }
@@ -340,14 +652,22 @@ pub fn focus_interactive_window(window: &tauri::WebviewWindow) -> tauri::Result<
     let marker = MainThreadMarker::new()
         .ok_or_else(|| std::io::Error::other("window must be focused on the main thread"))?;
     let pointer = window.ns_window()?;
-    let app = NSApplication::sharedApplication(marker);
-    if app.respondsToSelector(sel!(activate)) {
-        app.activate();
-    } else {
-        #[allow(deprecated)]
-        app.activateIgnoringOtherApps(true);
-    }
     let native = unsafe { &*pointer.cast::<NSWindow>() };
+    // Order and promote ONLY this target panel onto the active Space (including
+    // full-screen Spaces) before activating without ActivateAllWindows, so the
+    // primary Command Center window stays undisturbed behind the user's current app.
+    native.orderFrontRegardless();
+    native.makeMainWindow();
+    native.makeKeyAndOrderFront(None);
+    #[allow(deprecated)]
+    let activated = NSRunningApplication::currentApplication()
+        .activateWithOptions(NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+    if !activated {
+        let app = NSApplication::sharedApplication(marker);
+        if app.respondsToSelector(sel!(activate)) {
+            app.activate();
+        }
+    }
     native.makeKeyAndOrderFront(None);
     Ok(())
 }
@@ -408,6 +728,42 @@ pub fn set_panel_frame(
     Ok(())
 }
 
+pub fn animate_panel_frame(
+    window: &tauri::WebviewWindow,
+    origin: tauri::PhysicalPosition<i32>,
+    size: tauri::LogicalSize<f64>,
+    scale: f64,
+    duration: Duration,
+) -> tauri::Result<()> {
+    if reduce_panel_motion() || duration.is_zero() {
+        return set_panel_frame(window, origin, size, scale);
+    }
+    let marker = MainThreadMarker::new()
+        .ok_or_else(|| std::io::Error::other("panel frame must be set on the main thread"))?;
+    let Some(top_left) = cocoa_top_left(marker, origin.to_logical::<f64>(scale)) else {
+        return Ok(());
+    };
+    let pointer = window.ns_window()?;
+    let window = unsafe { &*pointer.cast::<NSWindow>() };
+    let frame = NSRect::new(
+        NSPoint::new(top_left.x, top_left.y - size.height),
+        NSSize::new(size.width, size.height),
+    );
+    if window.frame() != frame {
+        NSAnimationContext::beginGrouping();
+        let context = NSAnimationContext::currentContext();
+        context.setDuration(duration.as_secs_f64());
+        let timing = CAMediaTimingFunction::functionWithControlPoints(0.22, 1.0, 0.36, 1.0);
+        context.setTimingFunction(Some(&timing));
+        window.animator().setFrame_display(frame, true);
+        if let Some(shadow) = panel_shadow_window(window) {
+            shadow.animator().setFrame_display(frame, true);
+        }
+        NSAnimationContext::endGrouping();
+    }
+    Ok(())
+}
+
 pub fn set_panel_opacity(window: &tauri::WebviewWindow, opacity: f64) -> tauri::Result<()> {
     let _main_thread = MainThreadMarker::new()
         .ok_or_else(|| std::io::Error::other("panel opacity must be set on the main thread"))?;
@@ -458,6 +814,7 @@ fn app_icon(path: &NSString) -> Option<String> {
     Some(format!("data:image/png;base64,{encoded}"))
 }
 
+#[allow(dead_code)]
 pub(crate) fn application_icon(path: &Path) -> Option<String> {
     autoreleasepool(|_| app_icon(&NSString::from_str(path.to_str()?)))
 }
@@ -487,6 +844,16 @@ pub fn restore_focus(pid: FocusAnchor) {
         }
     }
     target.activateWithOptions(NSApplicationActivationOptions::empty());
+}
+
+extern "C" {
+    fn keyline_synthesize_paste() -> std::os::raw::c_int;
+}
+
+/// Synthesizes Cmd+V to paste clipboard contents into the active target app on macOS.
+/// Returns false gracefully if Accessibility permission is not granted.
+pub(crate) fn synthesize_paste() -> bool {
+    unsafe { keyline_synthesize_paste() != 0 }
 }
 
 pub fn list_apps() -> Result<Vec<AppEntry>, String> {
@@ -573,5 +940,218 @@ pub fn open_app(path: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err("macOS 无法打开这个应用。".into())
+    }
+}
+
+fn escape_mdfind_query(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '"' | '\'' | '*' | '?' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' | '\r' | '\0' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn mdfind_home_files(
+    home: &Path,
+    query: &str,
+    max_raw: usize,
+    max_kept: usize,
+    timeout: Duration,
+) -> Vec<PathBuf> {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+        sync::mpsc,
+        time::Instant,
+    };
+
+    let escaped = escape_mdfind_query(query);
+    if escaped.is_empty() {
+        return Vec::new();
+    }
+    let predicate = format!("kMDItemFSName == \"*{escaped}*\"cdw");
+    let Ok(mut child) = Command::new("/usr/bin/mdfind")
+        .arg("-onlyin")
+        .arg(home)
+        .arg(predicate)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Vec::new();
+    };
+
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut kept = Vec::new();
+    let mut raw_count = 0usize;
+    loop {
+        if raw_count >= max_raw || kept.len() >= max_kept {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match rx.recv_timeout(remaining) {
+            Ok(line) => {
+                raw_count += 1;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let candidate = PathBuf::from(trimmed);
+                if !super::is_noisy_local_path(&candidate, Some(home)) {
+                    kept.push(candidate);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    drop(rx);
+    let _ = child.kill();
+    let _ = child.wait();
+    kept
+}
+
+pub fn search_local_files(query: &str, limit: usize) -> Vec<super::LocalFileHit> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let mut candidates = mdfind_home_files(&home, trimmed, 180, 48, Duration::from_millis(500));
+    let shallow_roots = [
+        home.join("Desktop"),
+        home.join("Documents"),
+        home.join("Downloads"),
+    ];
+    let query_lower = trimmed.to_lowercase();
+    super::scan_shallow_dirs(&shallow_roots, &query_lower, 2, 2500, &mut candidates);
+    super::rank_and_dedupe_file_hits(candidates, Some(&home), trimmed, limit)
+}
+
+pub fn reveal_path(target: &Path) -> Result<(), String> {
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg("-R")
+        .arg(target)
+        .status()
+        .map_err(|error| format!("无法在访达中定位路径：{error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("无法在访达中定位该路径。".into())
+    }
+}
+
+pub fn run_system_action(action_id: &str) -> Result<(), String> {
+    match action_id {
+        "toggle_appearance" => {
+            let output = std::process::Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    "tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode",
+                ])
+                .output()
+                .map_err(|error| format!("无法执行外观切换：{error}"))?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err("无法切换深浅色模式，请在「系统设置 → 隐私与安全性 → 自动化」中允许 Keyline 控制「系统事件」。".into())
+            }
+        }
+        "lock_screen" => {
+            let status = std::process::Command::new("/usr/bin/pmset")
+                .arg("displaysleepnow")
+                .status()
+                .map_err(|error| format!("无法锁定屏幕：{error}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("无法锁定屏幕。".into())
+            }
+        }
+        "open_system_settings" => {
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg("x-apple.systempreferences:")
+                .status()
+                .map_err(|error| format!("无法打开系统设置：{error}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                open_app(Path::new("/System/Applications/System Settings.app"))
+            }
+        }
+        "open_trash" => {
+            let home = std::env::var_os("HOME").ok_or("无法定位用户目录。")?;
+            let trash = PathBuf::from(home).join(".Trash");
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg(&trash)
+                .status()
+                .map_err(|error| format!("无法打开废纸篓：{error}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err("无法打开废纸篓。".into())
+            }
+        }
+        _ => Err(format!("不支持的系统动作：{action_id}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_appearance_applies_shadow_inset_only_to_transient_panels() {
+        let launcher = PanelAppearance::new("launcher");
+        assert_eq!(launcher.inset, LAUNCHER_SHADOW_INSET);
+        assert_eq!(launcher.radius, 18.0);
+
+        let context = PanelAppearance::new("context");
+        assert_eq!(context.inset, CONTEXT_SHADOW_INSET);
+        assert_eq!(context.radius, 20.0);
+
+        let pinned = PanelAppearance::new("pinned-tool-6359e39a-06bc-4ebc-9c58-7abaade7d901");
+        assert_eq!(pinned.inset, 0.0);
+        assert_eq!(pinned.radius, 0.0);
+
+        let pinned_shot = PanelAppearance::new("pinned-shot-6359e39a-06bc-4ebc-9c58-7abaade7d901");
+        assert_eq!(pinned_shot.inset, 0.0);
+        assert_eq!(pinned_shot.radius, 10.0);
+
+        let workspace = PanelAppearance::new(crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL);
+        assert_eq!(workspace.inset, 0.0);
+        assert_eq!(workspace.radius, 0.0);
+
+        let settings = PanelAppearance::new("settings");
+        assert_eq!(settings.inset, 0.0);
+        assert_eq!(settings.radius, 0.0);
     }
 }

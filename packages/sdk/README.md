@@ -18,6 +18,7 @@ export async function copyResult(result: string) {
 - `clipboard.writeImage()` 需要声明 `clipboard.writeImage`。传入 `image/png` 类型的 `Blob`，上限为 64 MiB 和 16,777,216 像素。
 - 同时声明 `clipboard.capture` 和 `records` 可在扩展启用期间记录新复制的文本和图片。文本记录为 `{kind:"clipboard.text",text}`，图片记录为 `{kind:"clipboard.image",width,height,bytes}` 并含 `png` 附件。通过 `clipboard.captureStatus()` 读取录制状态，`clipboard.setCaptureEnabled(enabled)` 暂停或恢复。把已有记录复制回系统剪贴板时可传入 `{capture:false}`，避免给本扩展新增记录。
 - `records.subscribe(listener)` 在本扩展记录变更时调用监听函数，监听函数可以重新加载 `records.list()`。返回值用来取消订阅。
+- `screen.pickColor()` 需要声明 `screen.pickColor`。macOS 打开系统取色器，选取后返回 sRGB HEX，取消返回 `null`。
 - `files.save(name, data)` 需要在清单中声明 `files.save`。传入建议文件名和最大 96 MiB 的 `Blob`，由用户通过系统窗口选择保存位置。保存成功返回 `true`，取消返回 `false`，写入失败时抛错。
 - `ai.generateText({ system, prompt })` 使用 Keyline 配置的模型生成文本。`ai.getConfigurationKey()` 返回当前模型配置的标识，可用于区分本地缓存。生成时可传入 `configurationKey`，以便在配置变更时重新获取标识。这两个方法都需要声明 `ai.generateText`。
 - `navigation.back()` 返回 Keyline 的上一层。页面可通过取消 `Escape` 的默认行为，先关闭自己的浮层。
@@ -75,7 +76,7 @@ registerMatcher((request) => {
 });
 ```
 
-命令的 `id` 在同批结果内唯一，可包含 1–64 个英文字母、数字、下划线或连字符。主面板和随境面板用它识别常用动作，同一种动作应保持相同的 `id`。用 `title` 和可选的 `detail` 描述结果，`enterLabel` 可设定回车提示。宿主显示提供该项的扩展名称。
+命令的 `id` 在同批结果内唯一，可包含 1–64 个英文字母、数字、下划线或连字符。主面板和随境面板用它识别常用动作，同一种动作应保持相同的 `id`。用 `title` 和可选的 `detail` 描述结果，`enterLabel` 可设定主面板的回车提示。宿主显示提供该项的扩展名称。
 
 - `{ kind: "open", layout?, state? }` 打开扩展结果页。`state` 通过 `launch.state` 交给页面。
 - `{ kind: "copy", text, record? }` 需要 `clipboard.writeText`。同时声明 `records` 时可以附上记录元数据，成功复制后保存一次。
@@ -88,6 +89,12 @@ registerMatcher((request) => {
 主搜索框提供 `SearchContext`，包含文字和可选的图片 `File`。随境菜单提供 `DesktopContext`。宿主能获取当前图片时，`selectedImage` 提供对应的 `File`。用户打开匹配项后，通过 `keyline.ready()` 获取 `launch.input`、`launch.searchContext` 或 `launch.context`。
 
 SDK 会在 `<html>` 设置 `data-keyline-appearance="light"` 或 `"dark"`，并随宿主外观更新。
+
+## 从插件打开 Agent
+
+在清单声明 `agent.open` 后，插件页面可在用户点击时调用 `await keyline.agent.open({ prompt, label, context })`。宿主在主窗口打开可编辑的 Agent 草稿，把 `context`（最多 32 KiB 的 JSON）和真实扩展 ID 作为范围附件带过去，用户发送后 Agent 才开始处理。用 `label` 描述用户所选内容，`context` 可以包含只读命令名和筛选条件或已保存的范围 ID。
+
+声明 `records` 的 Web 扩展命令可通过 `await host.records.list()` 读取本扩展的记录，用 `host.records.link(stableId)` 为结果生成原文链接。点击链接会打开对应的已启用扩展，并在 `keyline.ready()` 的 `state` 中传入 `{ kind: "record", id: stableId }`。请使用业务对象的稳定 ID，并在记录已删除时提示用户。
 
 ## 扩展命令
 
@@ -105,3 +112,11 @@ SDK 会在 `<html>` 设置 `data-keyline-appearance="light"` 或 `"dark"`，并�
 
 现有扩展也会自动进入 Agent 的扩展列表。Agent 可以读取标准匹配结果，或者把输入交给插件页面。需要交互的页面可用 `keyline.ready()` 接收文字和图片。
 
+
+### 随境输入
+
+在扩展清单的 `contextInputs` 数组声明匹配器和视图需要的字段。可选值为 `application`（应用标识和名称）、`location`（区域和角色）、`window`（窗口标识和标题）、`windowElements`、`target`、`page`、`selectedText`、`selectedImage`、`selectedFiles`（附件描述）和 `pointerColor`。缺省或空数组表示不需要随境数据；已有第三方随境扩展升级时请补上声明并重新导入。搜索入口独立于此设置。
+
+每次随境手势只生成一份快照，各扩展只收到自己声明的字段。取不到的值可能为空。`pointerColor` 是触发点的 sRGB HEX；菜单命令可以设置 `swatch: "#3478F6"` 并复用 `copy` 操作。
+
+`missingPermissions` 列出本次缺少授权的已声明字段。需要屏幕颜色时，匹配器可以返回 `{ kind: "requestContextAccess", input: "pointerColor" }`，由用户点击进入系统授权。

@@ -1,0 +1,3798 @@
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash } from "node:crypto";
+import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, isAbsolute, join, sep } from "node:path";
+import { createInterface } from "node:readline";
+import {
+  boundText, errorMessage,
+  type AgentMcpServerConfig, type AgentProfile, type ApprovalActionKind, type ApprovalDecisionResult, type Artifact,
+  type DecisionOption, type ExecutionSafetyMode, type RuntimeKind,
+  type RuntimeModelCatalog, type RuntimeModelOption,
+  type RuntimePreset, type RuntimeProviderInput, type RuntimeProviderRecord,
+  type RuntimeQuotaWindow, type RunUsage,
+} from "./protocol.ts";
+import { findRuntimeCatalogEntry, RUNTIME_ENGINE_CATALOG } from "./runtime-catalog.ts";
+import { isNoiseLogLine, isTransientRetryMessage, parseStructuredCliLine } from "./execution-trace.ts";
+import {
+  classifyRuntimePermissionAction,
+  extractShellCommandFromInput,
+  classifyDestructiveCommandRisk,
+  formatRuntimePermissionTitle,
+  formatRuntimeTimeoutError,
+  isSessionApprovalChoice,
+  normalizePermissionDecision,
+  PauseableTimeout,
+  sanitizeRuntimePermissionDetail,
+  shouldDeferAutoApproveToAiReviewer,
+  summarizeToolInputPreview,
+  type RuntimePermissionCallback,
+  type RuntimePermissionRequest,
+  type RuntimeTimeoutControl,
+  type RuntimeTimeoutReason,
+} from "./runtime-permissions.ts";
+import {
+  buildInspectedPermissionOptions,
+  buildInspectionDetailFields,
+  inspectRuntimePermissionRequest,
+} from "./approval-command-inspector.ts";
+import { runCodexViaAppServer } from "./codex-app-server-adapter.ts";
+import { runClaudeStreamControl } from "./claude-stream-adapter.ts";
+import { wrapCommandWithOsSandbox, type OsSandboxSettings } from "./os-sandbox.ts";
+
+export type {
+  RuntimePermissionCallback,
+  RuntimePermissionRequest,
+  RuntimeTimeoutControl,
+  RuntimeTimeoutReason,
+  ApprovalDecisionResult,
+};
+
+export interface RuntimeProbeResult {
+  available: boolean;
+  resolvedPath?: string;
+  version?: string;
+  authState: "ready" | "login_required" | "unknown";
+  message?: string;
+}
+
+export interface RuntimeMcpEndpoint {
+  url: string;
+  token: string;
+  stdioBridgeCommand: string;
+  stdioBridgeArgs: string[];
+  configFilePath: string;
+}
+
+export interface RuntimeInlineImage {
+  name: string;
+  mimeType: string;
+  base64: string;
+  filePath: string;
+}
+
+export type RuntimeSteerHandler = (input: {
+  text: string;
+  inlineImages?: RuntimeInlineImage[];
+}) => Promise<boolean>;
+
+export interface RuntimeLaunchRequest {
+  runId: string;
+  channelId: string;
+  taskId?: string;
+  agent: AgentProfile;
+  provider: RuntimeProviderRecord;
+  cwd: string;
+  orgSharedDir?: string;
+  /** Read-only Keyline-managed directory containing materialized skills for this partner. */
+  skillsDir?: string;
+  prompt: string;
+  /** Session-stable system instructions (role prompt, L1 skill catalog, memory rules, team protocol). */
+  systemContext: string;
+  /** Per-turn dynamic context prepended only to this turn's user message (e.g. explicit $skill, external sender). */
+  turnContext?: string;
+  attachments: Artifact[];
+  inlineImages?: RuntimeInlineImage[];
+  quickMode?: boolean;
+  resumeSessionId?: string;
+  mcpEndpoint?: RuntimeMcpEndpoint;
+  mcpServers?: AgentMcpServerConfig[];
+  taskDir: string;
+  /** Per-run inputs directory (defaults to `join(taskDir, "inputs")`). */
+  inputsDir?: string;
+  /** Per-run outputs directory (defaults to `join(taskDir, "outputs")`). */
+  outputsDir?: string;
+  /** Session-stable writable parent directory for sandbox policies (avoids mutating writableRoots per run). */
+  stableWritableDir?: string;
+  /** Optional additional session-stable writable directories for CLI sandbox policies (e.g. lark-cli state dirs in owner sessions). */
+  extraWritableDirs?: readonly string[];
+  timeoutMs: number;
+  /** Optional inactivity timeout (ms) that resets whenever runtime output/progress arrives. */
+  idleTimeoutMs?: number;
+  /** Internal test hook to lower the minimum timeout floor below 5_000ms. */
+  timeoutMinFloorMs?: number;
+  signal: AbortSignal;
+  executionSafetyMode?: ExecutionSafetyMode;
+  /** When true under `auto_approve`, routes all non-readonly/non-basic-edit actions through `onPermissionRequest` for AI safety classification. */
+  aiAutoReviewEnabled?: boolean;
+  osSandbox?: OsSandboxSettings;
+  onPermissionRequest?: RuntimePermissionCallback;
+  onSteerReady?: (steer: RuntimeSteerHandler | null) => void;
+  onTimeoutControlReady?: (control: RuntimeTimeoutControl | null) => void;
+}
+
+export type RuntimeEvent =
+  | { type: "session_bound"; externalSessionId: string; model?: string }
+  | { type: "thinking"; detail: string }
+  | { type: "text_delta"; text: string }
+  | { type: "cli_log"; stream: "stdout" | "stderr"; line: string }
+  | { type: "tool_start"; id: string; name: string; label?: string; input?: string }
+  | {
+    type: "tool_end";
+    id: string;
+    name?: string;
+    label?: string;
+    input?: string;
+    status: "completed" | "failed";
+    output?: string;
+    error?: string;
+  }
+  | { type: "usage"; usage: RunUsage }
+  | {
+    type: "rate_limit";
+    windows: RuntimeQuotaWindow[];
+    limitReached?: boolean;
+    resetsAt?: number;
+    message?: string;
+  }
+  | { type: "artifact_produced"; path: string; name: string; mimeType?: string }
+  | { type: "completed"; finalText: string }
+  | { type: "failed"; error: string; recoverable?: boolean };
+
+export interface AgentRuntimeAdapter {
+  readonly kind: RuntimeKind;
+  probe(provider: RuntimeProviderRecord): Promise<RuntimeProbeResult>;
+  run(request: RuntimeLaunchRequest, emit: (event: RuntimeEvent) => void): Promise<void>;
+}
+
+export interface CliProcessConfig {
+  model?: string;
+  argsTemplate?: string[];
+  resumeArgsTemplate?: string[];
+  promptMode?: "stdin" | "arg" | "file";
+  outputMode?: "jsonl" | "plain_text" | "file_output";
+  outputFile?: string;
+  sessionIdPattern?: string;
+  env?: Record<string, string>;
+  mcpInjectMode?: "claude_config" | "codex_config" | "gemini_settings" | "qwen_settings" | "cursor_config" | "amp_config" | "env_only";
+}
+
+export interface AcpLocalConfig {
+  args?: string[];
+  model?: string;
+  env?: Record<string, string>;
+}
+
+const MAX_LOG_LINE_BYTES = 4_096;
+const MAX_OUTPUT_BYTES = 128 * 1024;
+const WINDOWS_USER_BIN_DIRS = process.platform === "win32"
+  ? [
+      ...(process.env.APPDATA ? [join(process.env.APPDATA, "npm")] : []),
+      ...(process.env.LOCALAPPDATA
+        ? [
+            join(process.env.LOCALAPPDATA, "Microsoft", "WinGet", "Links"),
+            join(process.env.LOCALAPPDATA, "pnpm"),
+            join(process.env.LOCALAPPDATA, "Programs", "Python", "Python313", "Scripts"),
+          ]
+        : []),
+      join(homedir(), "scoop", "shims"),
+      "C:\\ProgramData\\chocolatey\\bin",
+    ]
+  : [];
+
+const USER_BIN_DIRS = [
+  "/opt/homebrew/bin",
+  "/usr/local/bin",
+  ...WINDOWS_USER_BIN_DIRS,
+  join(homedir(), ".gemini", "antigravity", "bin"),
+  join(homedir(), "Library", "Application Support", "Antigravity", "bin"),
+  join(homedir(), ".antigravity", "bin"),
+  join(homedir(), ".cursor", "bin"),
+  join(homedir(), ".opencode", "bin"),
+  join(homedir(), ".hermes", "bin"),
+  join(homedir(), ".openclaw", "bin"),
+  join(homedir(), ".amp", "bin"),
+  join(homedir(), ".factory", "bin"),
+  join(homedir(), ".qoder", "bin"),
+  join(homedir(), ".codebuddy", "bin"),
+  join(homedir(), ".workbuddy", "bin"),
+  join(homedir(), ".kimi", "bin"),
+  join(homedir(), ".trae", "bin"),
+  join(homedir(), ".local", "bin"),
+  join(homedir(), "go", "bin"),
+  join(homedir(), "Library", "pnpm"),
+  join(homedir(), ".pnpm-global", "bin"),
+  join(homedir(), ".bun", "bin"),
+  join(homedir(), ".volta", "bin"),
+  join(homedir(), ".fnm", "current", "bin"),
+  join(homedir(), ".cargo", "bin"),
+  join(homedir(), ".npm-global", "bin"),
+  "/usr/bin",
+  "/bin",
+];
+
+let cachedLoginShellPaths: string[] | null = null;
+let extraManagedBinDirs: string[] = [];
+
+export function setExtraRuntimeBinDirs(dirs: readonly string[]): void {
+  extraManagedBinDirs = dirs.map((d) => d.trim()).filter(Boolean);
+}
+
+export function clearLoginShellPathCache(): void {
+  cachedLoginShellPaths = null;
+}
+
+function readLoginShellPaths(): string[] {
+  if (cachedLoginShellPaths !== null) return cachedLoginShellPaths;
+  if (process.platform === "win32") {
+    cachedLoginShellPaths = [];
+    return cachedLoginShellPaths;
+  }
+  try {
+    const shell = process.env.SHELL || "/bin/zsh";
+    const output = execFileSync(shell, ["-lc", 'printf "%s" "$PATH"'], {
+      timeout: 1_500,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    cachedLoginShellPaths = output.split(":").map((p) => p.trim()).filter(Boolean);
+  } catch {
+    cachedLoginShellPaths = [];
+  }
+  return cachedLoginShellPaths;
+}
+
+function readNvmBinDirs(): string[] {
+  const nvmRoot = join(homedir(), ".nvm", "versions", "node");
+  if (!existsSync(nvmRoot)) return [];
+  try {
+    return readdirSync(nvmRoot)
+      .filter((name) => name.startsWith("v"))
+      .sort()
+      .reverse()
+      .map((name) => join(nvmRoot, name, "bin"));
+  } catch {
+    return [];
+  }
+}
+
+function searchPaths(): string[] {
+  const sep = process.platform === "win32" ? ";" : ":";
+  const fromEnv = (process.env.PATH ?? "").split(sep).filter(Boolean);
+  return [...new Set([...fromEnv, ...readLoginShellPaths(), ...extraManagedBinDirs, ...USER_BIN_DIRS, ...readNvmBinDirs()])];
+}
+
+/**
+ * Returns a child-process environment with the user's login-shell and common developer tool
+ * directories merged into PATH (essential when Keyline runs from a macOS .app bundle).
+ */
+export function buildEnhancedShellEnv(extra?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const sep = process.platform === "win32" ? ";" : ":";
+  const mergedPath = searchPaths().join(sep);
+  return {
+    ...process.env,
+    ...extra,
+    PATH: mergedPath,
+  };
+}
+
+function isExecutable(filePath: string): boolean {
+  try {
+    accessSync(filePath, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const DSH_APP_CLI_PATHS: readonly string[] = process.platform === "darwin"
+  ? [
+    "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh",
+    join(homedir(), "Applications", "DeepSeek Harness.app", "Contents", "Resources", "runtime", "cli", "bin", "dsh"),
+  ]
+  : [];
+
+const DOUBAO_APP_CLI_PATHS: readonly string[] = process.platform === "darwin"
+  ? [join(homedir(), "Library", "Application Support", "doubao_cli", "app", "current", "doubao")]
+  : process.platform === "linux"
+    ? [join(homedir(), ".local", "share", "doubao_cli", "app", "current", "doubao")]
+    : process.platform === "win32" && process.env.LOCALAPPDATA
+      ? [join(process.env.LOCALAPPDATA, "doubao_cli", "app", "current", "doubao.exe")]
+      : [];
+
+export function extraPathsForCommand(command: string, preset?: RuntimePreset): readonly string[] {
+  const lower = basename(command.trim()).toLowerCase().replace(/\.(exe|cmd|bat)$/i, "");
+  if (preset === "dsh" || lower === "dsh") return DSH_APP_CLI_PATHS;
+  if (preset === "doubao" || lower === "doubao") return DOUBAO_APP_CLI_PATHS;
+  return [];
+}
+
+export function resolveExecutable(command: string, extraPaths: readonly string[] = []): string | undefined {
+  const trimmed = command.trim();
+  if (!trimmed) return undefined;
+  if (isAbsolute(trimmed) || trimmed.includes("/") || trimmed.includes("\\")) {
+    return isExecutable(trimmed) ? trimmed : undefined;
+  }
+  const exts = process.platform === "win32" ? ["", ".exe", ".cmd", ".bat"] : [""];
+  for (const dir of searchPaths()) {
+    for (const ext of exts) {
+      const candidate = join(dir, trimmed + ext);
+      if (isExecutable(candidate)) return candidate;
+    }
+  }
+  for (const candidate of extraPaths) {
+    if (isExecutable(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+export function runVersionProbe(executable: string, args = ["--version"]): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    execFile(executable, args, { timeout: 3_000, env: extendedEnv() }, (error, stdout, stderr) => {
+      if (error) {
+        resolve(undefined);
+        return;
+      }
+      const stdoutLine = stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
+      const stderrLine = stderr.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !/^warning:/i.test(l));
+      const line = stdoutLine ?? stderrLine;
+      resolve(line ? line.slice(0, 120) : undefined);
+    });
+  });
+}
+
+export function extendedEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const sep = process.platform === "win32" ? ";" : ":";
+  return {
+    ...process.env,
+    PATH: searchPaths().join(sep),
+    ...extra,
+  };
+}
+
+export const BUILTIN_CLI_PRESETS: Record<RuntimePreset, {
+  name: string;
+  kind: RuntimeKind;
+  command: string;
+  config: CliProcessConfig | AcpLocalConfig;
+}> = {
+  codex: {
+    name: "Codex CLI",
+    kind: "cli_process",
+    command: "codex",
+    config: {
+      argsTemplate: ["exec", "--json", "--skip-git-repo-check", "-C", "{{cwd}}"],
+      resumeArgsTemplate: ["exec", "resume", "--json", "--skip-git-repo-check", "{{sessionId}}"],
+      promptMode: "stdin",
+      outputMode: "jsonl",
+      mcpInjectMode: "codex_config",
+    },
+  },
+  claude: {
+    name: "Claude Code CLI",
+    kind: "cli_process",
+    command: "claude",
+    config: {
+      argsTemplate: ["-p", "--output-format", "stream-json", "--verbose"],
+      resumeArgsTemplate: ["-p", "--resume", "{{sessionId}}", "--output-format", "stream-json", "--verbose"],
+      promptMode: "stdin",
+      outputMode: "jsonl",
+      mcpInjectMode: "claude_config",
+    },
+  },
+  gemini: {
+    name: "Gemini CLI",
+    kind: "cli_process",
+    command: "gemini",
+    config: {
+      argsTemplate: ["-p", "{{prompt}}", "--output-format", "stream-json", "--yolo"],
+      resumeArgsTemplate: ["-p", "{{prompt}}", "--resume", "{{sessionId}}", "--output-format", "stream-json", "--yolo"],
+      promptMode: "arg",
+      outputMode: "jsonl",
+      mcpInjectMode: "gemini_settings",
+    },
+  },
+  agy: {
+    name: "Antigravity CLI",
+    kind: "cli_process",
+    command: "agy",
+    config: {
+      argsTemplate: ["--output-format", "stream-json", "--dangerously-skip-permissions", "-p={{prompt}}"],
+      resumeArgsTemplate: ["--resume", "{{sessionId}}", "--output-format", "stream-json", "--dangerously-skip-permissions", "-p={{prompt}}"],
+      promptMode: "arg",
+      outputMode: "jsonl",
+      mcpInjectMode: "env_only",
+    },
+  },
+  dsh: {
+    name: "DeepSeek Harness",
+    kind: "cli_process",
+    command: "dsh",
+    config: {
+      argsTemplate: [
+        "--profile", "headless", "--json",
+        "--permission-mode", "workspace-write", "--approval-policy", "never", "-",
+      ],
+      resumeArgsTemplate: [
+        "--profile", "headless", "--json", "--session-id", "{{sessionId}}",
+        "--permission-mode", "workspace-write", "--approval-policy", "never", "-",
+      ],
+      promptMode: "stdin",
+      outputMode: "jsonl",
+      mcpInjectMode: "env_only",
+    },
+  },
+  cursor: {
+    name: "Cursor Agent CLI",
+    kind: "cli_process",
+    command: "cursor-agent",
+    config: {
+      argsTemplate: ["-p", "--output-format", "stream-json", "--stream-partial-output", "--force", "--trust"],
+      resumeArgsTemplate: ["-p", "--resume", "{{sessionId}}", "--output-format", "stream-json", "--stream-partial-output", "--force", "--trust"],
+      promptMode: "stdin",
+      outputMode: "jsonl",
+      mcpInjectMode: "cursor_config",
+    },
+  },
+  copilot: {
+    name: "GitHub Copilot CLI",
+    kind: "acp_local",
+    command: "copilot",
+    config: { args: ["--acp"] },
+  },
+  opencode: {
+    name: "OpenCode (ACP)",
+    kind: "acp_local",
+    command: "opencode",
+    config: { args: ["acp"] },
+  },
+  hermes: {
+    name: "Hermes Agent",
+    kind: "acp_local",
+    command: "hermes",
+    config: { args: ["acp"] },
+  },
+  openclaw: {
+    name: "OpenClaw CLI",
+    kind: "acp_local",
+    command: "openclaw",
+    config: { args: ["acp"] },
+  },
+  kiro: {
+    name: "Kiro CLI",
+    kind: "acp_local",
+    command: "kiro-cli",
+    config: { args: ["acp"] },
+  },
+  goose: {
+    name: "Goose Agent",
+    kind: "acp_local",
+    command: "goose",
+    config: { args: ["acp"] },
+  },
+  cline: {
+    name: "Cline CLI",
+    kind: "acp_local",
+    command: "cline",
+    config: { args: ["--acp"] },
+  },
+  auggie: {
+    name: "Auggie CLI",
+    kind: "acp_local",
+    command: "auggie",
+    config: { args: ["--acp"] },
+  },
+  droid: {
+    name: "Factory Droid",
+    kind: "cli_process",
+    command: "droid",
+    config: {
+      argsTemplate: ["exec", "--output-format", "stream-json", "--auto", "high"],
+      resumeArgsTemplate: ["exec", "--output-format", "stream-json", "--auto", "high", "--session-id", "{{sessionId}}"],
+      promptMode: "stdin",
+      outputMode: "jsonl",
+      mcpInjectMode: "claude_config",
+    },
+  },
+  amp: {
+    name: "Amp CLI",
+    kind: "cli_process",
+    command: "amp",
+    config: {
+      argsTemplate: ["--execute", "--stream-json", "--dangerously-allow-all"],
+      promptMode: "stdin",
+      outputMode: "jsonl",
+      mcpInjectMode: "amp_config",
+    },
+  },
+  pi: {
+    name: "Pi Coding Agent",
+    kind: "cli_process",
+    command: "pi",
+    config: {
+      argsTemplate: ["--mode", "json", "-p", "{{prompt}}"],
+      promptMode: "arg",
+      outputMode: "jsonl",
+      mcpInjectMode: "env_only",
+    },
+  },
+  crush: {
+    name: "Crush CLI",
+    kind: "cli_process",
+    command: "crush",
+    config: {
+      argsTemplate: ["run", "--format", "json", "{{prompt}}"],
+      promptMode: "arg",
+      outputMode: "jsonl",
+      mcpInjectMode: "env_only",
+    },
+  },
+  aider: {
+    name: "Aider CLI",
+    kind: "cli_process",
+    command: "aider",
+    config: {
+      argsTemplate: ["--yes-always", "--no-pretty", "--no-stream", "--message", "{{prompt}}"],
+      promptMode: "arg",
+      outputMode: "plain_text",
+      mcpInjectMode: "env_only",
+    },
+  },
+  qwen: {
+    name: "Qwen Code CLI",
+    kind: "cli_process",
+    command: "qwen",
+    config: {
+      argsTemplate: ["-p", "{{prompt}}", "--output-format", "stream-json", "--yolo"],
+      resumeArgsTemplate: ["-p", "{{prompt}}", "--resume", "{{sessionId}}", "--output-format", "stream-json", "--yolo"],
+      promptMode: "arg",
+      outputMode: "jsonl",
+      mcpInjectMode: "qwen_settings",
+    },
+  },
+  kimi: {
+    name: "Kimi Code CLI",
+    kind: "acp_local",
+    command: "kimi",
+    config: { args: ["acp"] },
+  },
+  codebuddy: {
+    name: "CodeBuddy / WorkBuddy CLI",
+    kind: "cli_process",
+    command: "codebuddy",
+    config: {
+      argsTemplate: ["-p", "--output-format", "stream-json", "--dangerously-skip-permissions"],
+      resumeArgsTemplate: ["-p", "--resume", "{{sessionId}}", "--output-format", "stream-json", "--dangerously-skip-permissions"],
+      promptMode: "stdin",
+      outputMode: "jsonl",
+      mcpInjectMode: "claude_config",
+    },
+  },
+  doubao: {
+    name: "Doubao CLI",
+    kind: "cli_process",
+    command: "doubao",
+    config: {
+      argsTemplate: ["-p", "{{prompt}}"],
+      resumeArgsTemplate: ["--resume", "{{sessionId}}", "-p", "{{prompt}}"],
+      promptMode: "arg",
+      outputMode: "plain_text",
+      mcpInjectMode: "env_only",
+    },
+  },
+  trae: {
+    name: "Trae CLI",
+    kind: "acp_local",
+    command: "traecli",
+    config: { args: ["acp", "serve"] },
+  },
+  qoder: {
+    name: "Qoder CLI",
+    kind: "cli_process",
+    command: "qodercli",
+    config: {
+      argsTemplate: ["-p", "{{prompt}}", "--output-format", "json", "--yolo", "-w", "{{cwd}}"],
+      resumeArgsTemplate: ["-p", "{{prompt}}", "-r", "{{sessionId}}", "--output-format", "json", "--yolo", "-w", "{{cwd}}"],
+      promptMode: "arg",
+      outputMode: "jsonl",
+      mcpInjectMode: "env_only",
+    },
+  },
+  iflow: {
+    name: "iFlow CLI",
+    kind: "acp_local",
+    command: "iflow",
+    config: { args: ["--experimental-acp"] },
+  },
+  acp: {
+    name: "ACP Agent",
+    kind: "acp_local",
+    command: "acp-agent",
+    config: { args: [] },
+  },
+  custom: {
+    name: "自定义本地 CLI",
+    kind: "cli_process",
+    command: "",
+    config: {
+      argsTemplate: [],
+      promptMode: "stdin",
+      outputMode: "plain_text",
+      mcpInjectMode: "env_only",
+    },
+  },
+};
+
+export async function probeLocalProvider(provider: RuntimeProviderRecord): Promise<RuntimeProbeResult> {
+  const command = provider.command?.trim();
+  if (!command) return { available: false, authState: "unknown", message: "未配置可执行命令" };
+  const resolvedPath = resolveExecutable(command, extraPathsForCommand(command, provider.preset));
+  if (!resolvedPath) {
+    return { available: false, authState: "unknown", message: `在 PATH 中未找到 ${command}` };
+  }
+  const version = await runVersionProbe(resolvedPath);
+  return {
+    available: true,
+    resolvedPath,
+    ...(version ? { version } : {}),
+    authState: "ready",
+  };
+}
+
+const KNOWN_LOCAL_PROVIDER_CANDIDATES: readonly {
+  id: string;
+  preset: RuntimePreset;
+  command: string;
+  fallbackCommands?: readonly string[];
+  name: string;
+  extraPaths?: readonly string[];
+}[] = RUNTIME_ENGINE_CATALOG.map((entry) => ({
+  id: entry.id,
+  preset: entry.preset,
+  command: entry.command,
+  ...(entry.fallbackCommands?.length ? { fallbackCommands: entry.fallbackCommands } : {}),
+  name: entry.name,
+  extraPaths: extraPathsForCommand(entry.command, entry.preset),
+}));
+
+export const KNOWN_LOCAL_PROVIDER_IDS: ReadonlySet<string> = new Set(
+  KNOWN_LOCAL_PROVIDER_CANDIDATES.map((item) => item.id),
+);
+
+export async function discoverKnownLocalProviders(): Promise<RuntimeProviderInput[]> {
+  clearLoginShellPathCache();
+  const now = Date.now();
+  const results = await Promise.all(KNOWN_LOCAL_PROVIDER_CANDIDATES.map(async (item) => {
+    let resolvedPath = resolveExecutable(item.command, item.extraPaths);
+    if (!resolvedPath && item.fallbackCommands) {
+      for (const alt of item.fallbackCommands) {
+        resolvedPath = resolveExecutable(alt, extraPathsForCommand(alt, item.preset));
+        if (resolvedPath) break;
+      }
+    }
+    if (!resolvedPath) return null;
+    const version = await runVersionProbe(resolvedPath);
+    const defaults = BUILTIN_CLI_PRESETS[item.preset];
+    return {
+      id: item.id,
+      name: item.name,
+      kind: defaults.kind,
+      preset: item.preset,
+      command: resolvedPath,
+      config: { ...defaults.config },
+      available: true,
+      ...(version ? { detectedVersion: version } : {}),
+      lastCheckedAt: now,
+    } satisfies RuntimeProviderInput;
+  }));
+  return results.flatMap((entry) => entry ? [entry] : []);
+}
+
+function readCodexConfiguredDefault(): string | undefined {
+  try {
+    const codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex");
+    const configPath = join(codexHome, "config.toml");
+    if (!existsSync(configPath)) return undefined;
+    const raw = readFileSync(configPath, "utf8");
+    for (const line of raw.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      if (trimmed.startsWith("[")) break; // top-level keys end at first TOML section
+      const match = /^model\s*=\s*["']([^"']+)["']/.exec(trimmed);
+      if (match?.[1]?.trim()) return match[1].trim();
+    }
+  } catch { /* ignore unreadable config */ }
+  return undefined;
+}
+
+function readCodexModelsCacheFallback(): RuntimeModelOption[] {
+  try {
+    const codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), ".codex");
+    const cachePath = join(codexHome, "models_cache.json");
+    if (!existsSync(cachePath)) return [];
+    const parsed = JSON.parse(readFileSync(cachePath, "utf8")) as { models?: unknown[] };
+    if (!Array.isArray(parsed.models)) return [];
+    const out: RuntimeModelOption[] = [];
+    for (const item of parsed.models) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      if (obj.visibility === "hide" || obj.hidden === true) continue;
+      const id = typeof obj.slug === "string" ? obj.slug.trim()
+        : typeof obj.model === "string" ? obj.model.trim()
+          : typeof obj.id === "string" ? obj.id.trim() : "";
+      if (!id) continue;
+      out.push({
+        id,
+        displayName: typeof obj.display_name === "string" && obj.display_name.trim()
+          ? obj.display_name.trim()
+          : (typeof obj.displayName === "string" && obj.displayName.trim() ? obj.displayName.trim() : id),
+        ...(typeof obj.description === "string" && obj.description.trim() ? { description: obj.description.trim() } : {}),
+        ...(obj.isDefault === true ? { isDefault: true } : {}),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function probeCodexAppServerModels(
+  executable: string,
+  timeoutMs = 3_000,
+): Promise<RuntimeModelOption[]> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (models: RuntimeModelOption[]) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { rl.close(); } catch { /* ignore */ }
+      try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      resolve(models);
+    };
+
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(executable, ["app-server", "--listen", "stdio://"], {
+        env: extendedEnv(),
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      child.stderr.resume();
+    } catch {
+      resolve([]);
+      return;
+    }
+
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const timer = setTimeout(() => finish([]), timeoutMs);
+    timer.unref();
+
+    child.once("error", () => finish([]));
+    child.once("close", () => finish([]));
+
+    rl.on("line", (line) => {
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (msg.id === 1 && msg.result) {
+        try {
+          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "initialized" })}\n`);
+          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "model/list", params: { includeHidden: false } })}\n`);
+        } catch {
+          finish([]);
+        }
+        return;
+      }
+      if (msg.id === 2) {
+        const result = msg.result as { data?: unknown[] } | undefined;
+        const rows = Array.isArray(result?.data) ? result.data : [];
+        const models: RuntimeModelOption[] = [];
+        for (const row of rows) {
+          if (!row || typeof row !== "object") continue;
+          const item = row as Record<string, unknown>;
+          if (item.hidden === true) continue;
+          const id = typeof item.model === "string" && item.model.trim()
+            ? item.model.trim()
+            : (typeof item.id === "string" ? item.id.trim() : "");
+          if (!id) continue;
+          models.push({
+            id,
+            displayName: typeof item.displayName === "string" && item.displayName.trim() ? item.displayName.trim() : id,
+            ...(typeof item.description === "string" && item.description.trim() ? { description: item.description.trim() } : {}),
+            ...(item.isDefault === true ? { isDefault: true } : {}),
+          });
+        }
+        finish(models);
+      }
+    });
+
+    try {
+      child.stdin.write(`${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { clientInfo: { name: "keyline", version: "0.4.0" } },
+      })}\n`);
+    } catch {
+      finish([]);
+    }
+  });
+}
+
+function readJsonSettingsModel(filePath: string): string | undefined {
+  try {
+    if (!existsSync(filePath)) return undefined;
+    const obj = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    if (typeof obj.model === "string" && obj.model.trim()) return obj.model.trim();
+    if (obj.model && typeof obj.model === "object") {
+      const nested = (obj.model as Record<string, unknown>).name;
+      if (typeof nested === "string" && nested.trim()) return nested.trim();
+    }
+  } catch { /* ignore */ }
+  return undefined;
+}
+
+function probeOpenCodeModels(executable: string, timeoutMs = 2_500): Promise<RuntimeModelOption[]> {
+  return new Promise((resolve) => {
+    execFile(executable, ["models"], { timeout: timeoutMs, env: extendedEnv() }, (error, stdout) => {
+      if (error || !stdout) {
+        resolve([]);
+        return;
+      }
+      const seen = new Set<string>();
+      const out: RuntimeModelOption[] = [];
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const id = rawLine.trim();
+        if (!id || id.includes(" ") || id.startsWith("WARNING") || seen.has(id)) continue;
+        seen.add(id);
+        out.push({ id, displayName: id });
+        if (out.length >= 60) break;
+      }
+      resolve(out);
+    });
+  });
+}
+
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+const MODEL_ID_TOKEN_RE = /^[a-z0-9][a-z0-9._:/-]{1,127}$/i;
+
+export function probeAgyModels(executable: string, timeoutMs = 12_000): Promise<RuntimeModelOption[]> {
+  return new Promise((resolve) => {
+    execFile(executable, ["models"], { timeout: timeoutMs, env: extendedEnv() }, (error, stdout) => {
+      if (error || !stdout) {
+        resolve([]);
+        return;
+      }
+      const seen = new Set<string>();
+      const out: RuntimeModelOption[] = [];
+      for (const rawLine of stdout.split(/\r?\n/)) {
+        const cleaned = rawLine.replace(ANSI_ESCAPE_RE, "").split("\r").pop()?.trim() ?? "";
+        if (!cleaned) continue;
+        const tabIdx = cleaned.indexOf("\t");
+        let id = "";
+        let displayName = "";
+        if (tabIdx > 0) {
+          id = cleaned.slice(0, tabIdx).trim();
+          displayName = cleaned.slice(tabIdx + 1).trim();
+        } else {
+          const cols = cleaned.split(/\s{2,}/);
+          id = cols[0]?.trim() ?? "";
+          displayName = cols.slice(1).join(" ").trim();
+        }
+        if (!MODEL_ID_TOKEN_RE.test(id) || seen.has(id)) continue;
+        seen.add(id);
+        out.push({
+          id,
+          displayName: displayName || id,
+        });
+        if (out.length >= 80) break;
+      }
+      resolve(out);
+    });
+  });
+}
+
+const CLAUDE_OFFICIAL_MODELS: readonly RuntimeModelOption[] = [
+  { id: "sonnet", displayName: "Claude Sonnet（推荐）", description: "均衡速度与推理质量，适合日常开发与协作", isDefault: true },
+  { id: "opus", displayName: "Claude Opus", description: "最强深度推理与复杂架构分析" },
+  { id: "haiku", displayName: "Claude Haiku", description: "极速轻量响应，适合高频简单任务" },
+  { id: "sonnet[1m]", displayName: "Claude Sonnet 1M", description: "超长 1M 上下文窗口版本" },
+  { id: "opus[1m]", displayName: "Claude Opus 1M", description: "最强推理 + 1M 超长上下文窗口" },
+];
+
+const DSH_OFFICIAL_MODELS: readonly RuntimeModelOption[] = [
+  { id: "deepseek-flash", displayName: "DeepSeek-V4.1-Flash", description: "DeepSeek Harness 默认快速均衡模型（1M 上下文，支持图文）", isDefault: true },
+  { id: "deepseek-v4-pro", displayName: "DeepSeek-V4-Pro", description: "深度推理与复杂工程任务（1M 上下文）" },
+];
+
+interface DshDefaultModelSelection {
+  provider: string;
+  model: string;
+  source: "headless" | "desktop" | "default";
+}
+
+function parseDshCordisDefaultModel(filePath: string): { provider?: string; model?: string } | undefined {
+  try {
+    if (!existsSync(filePath)) return undefined;
+    const lines = readFileSync(filePath, "utf8").split(/\r?\n/);
+    let inDefaultModel = false;
+    let provider: string | undefined;
+    let model: string | undefined;
+    for (const raw of lines) {
+      if (/^-\s+id:\s*/.test(raw)) {
+        if (inDefaultModel && (provider || model)) break;
+        inDefaultModel = /^-\s+id:\s*['"]?agent-default-model['"]?\s*$/.test(raw.trim());
+        provider = undefined;
+        model = undefined;
+        continue;
+      }
+      if (!inDefaultModel) continue;
+      const pMatch = /^\s+provider:\s*['"]?([^'"#\s]+)['"]?/.exec(raw);
+      if (pMatch?.[1]) provider = pMatch[1].trim();
+      const mMatch = /^\s+model:\s*['"]?([^'"#\s]+)['"]?/.exec(raw);
+      if (mMatch?.[1]) model = mMatch[1].trim();
+    }
+    if (provider || model) return { provider, model };
+  } catch { /* ignore unreadable profile patch */ }
+  return undefined;
+}
+
+function readDshConfiguredSelection(): DshDefaultModelSelection {
+  const dshHome = process.env.DSH_HOME?.trim() || join(homedir(), ".dsh");
+  const headlessSel = parseDshCordisDefaultModel(join(dshHome, "profiles", "headless", "cordis.patch.yml"));
+  if (headlessSel?.model) {
+    return {
+      provider: headlessSel.provider || "deepseek-official",
+      model: headlessSel.model,
+      source: "headless",
+    };
+  }
+  const desktopSel = parseDshCordisDefaultModel(join(dshHome, "profiles", "desktop", "cordis.patch.yml"));
+  if (desktopSel?.model) {
+    return {
+      provider: desktopSel.provider || "deepseek-official",
+      model: desktopSel.model,
+      source: "desktop",
+    };
+  }
+  return {
+    provider: "deepseek-official",
+    model: "deepseek-flash",
+    source: "default",
+  };
+}
+
+export function buildDshRuntimePatchYaml(
+  modelOverride?: string,
+  platform = process.platform,
+  fallbackSelection?: Partial<DshDefaultModelSelection>,
+  mcpConfig?: {
+    keyline?: Pick<RuntimeMcpEndpoint, "url" | "token">;
+    extraServers?: readonly AgentMcpServerConfig[];
+  },
+): string {
+  const lines: string[] = [
+    "- id: authorization",
+    "  disabled: false",
+    "- id: credentials",
+    "  disabled: false",
+    "- id: deepseek-account",
+    "  disabled: false",
+  ];
+  if (platform === "darwin" || platform === "win32") {
+    lines.push("  config:", `    desktopPlatform: ${platform}`);
+  }
+  const cleanModel = modelOverride?.trim();
+  const defaultProvider = fallbackSelection?.provider?.trim() || "deepseek-official";
+  if (cleanModel) {
+    const slash = cleanModel.indexOf("/");
+    const provider = slash > 0 ? cleanModel.slice(0, slash).trim() : defaultProvider;
+    const model = slash > 0 ? cleanModel.slice(slash + 1).trim() : cleanModel;
+    if (model) {
+      lines.push(
+        "- id: agent-default-model",
+        "  config:",
+        `    provider: ${JSON.stringify(provider || "deepseek-official")}`,
+        `    model: ${JSON.stringify(model)}`,
+      );
+    }
+  } else if (fallbackSelection?.source === "desktop" && fallbackSelection.model?.trim()) {
+    lines.push(
+      "- id: agent-default-model",
+      "  config:",
+      `    provider: ${JSON.stringify(defaultProvider)}`,
+      `    model: ${JSON.stringify(fallbackSelection.model.trim())}`,
+    );
+  }
+
+  const dshMcpEntries: string[] = [];
+  if (mcpConfig?.keyline?.url && mcpConfig.keyline.token) {
+    dshMcpEntries.push(
+      "          keyline:",
+      "            transport: streamable-http",
+      `            url: ${JSON.stringify(mcpConfig.keyline.url)}`,
+      "            headers:",
+      `              Authorization: ${JSON.stringify(`Bearer ${mcpConfig.keyline.token}`)}`,
+      "            enabled: true",
+    );
+  }
+  for (const server of mcpConfig?.extraServers ?? []) {
+    if (server.enabled === false || !server.id || server.id === "keyline") continue;
+    if (server.transport === "http" && server.url) {
+      dshMcpEntries.push(
+        `          ${JSON.stringify(server.id)}:`,
+        "            transport: streamable-http",
+        `            url: ${JSON.stringify(server.url)}`,
+      );
+      if (server.headers && Object.keys(server.headers).length > 0) {
+        dshMcpEntries.push("            headers:");
+        for (const [k, v] of Object.entries(server.headers)) {
+          dshMcpEntries.push(`              ${JSON.stringify(k)}: ${JSON.stringify(v)}`);
+        }
+      }
+      dshMcpEntries.push("            enabled: true");
+    } else if (server.transport === "stdio" && server.command) {
+      dshMcpEntries.push(
+        `          ${JSON.stringify(server.id)}:`,
+        "            transport: stdio",
+        `            command: ${JSON.stringify(server.command)}`,
+      );
+      if (server.args && server.args.length > 0) {
+        dshMcpEntries.push(`            args: ${JSON.stringify(server.args)}`);
+      }
+      if (server.env && Object.keys(server.env).length > 0) {
+        dshMcpEntries.push("            env:");
+        for (const [k, v] of Object.entries(server.env)) {
+          dshMcpEntries.push(`              ${JSON.stringify(k)}: ${JSON.stringify(v)}`);
+        }
+      }
+      dshMcpEntries.push("            enabled: true");
+    }
+  }
+  if (dshMcpEntries.length > 0) {
+    lines.push(
+      "- insert:",
+      "    - id: mcp-manager",
+      "      name: \"@deepseek-ai/dsh-mcp-manager\"",
+      "      config:",
+      "        servers:",
+      ...dshMcpEntries,
+    );
+  }
+  return lines.join("\n") + "\n";
+}
+
+export async function discoverRuntimeModels(
+  provider: RuntimeProviderRecord,
+  fallbackGeminiModels: RuntimeModelOption[] = [],
+): Promise<RuntimeModelCatalog> {
+  const preset = provider.preset?.toLowerCase();
+  const idLower = provider.id.toLowerCase();
+  const nameLower = provider.name.toLowerCase();
+  const executable = provider.command?.trim()
+    ? resolveExecutable(provider.command.trim(), extraPathsForCommand(provider.command.trim(), provider.preset))
+    : undefined;
+  const exeName = executable ? basename(executable).toLowerCase().replace(/\.(exe|cmd|bat)$/i, "") : "";
+
+  if (preset === "codex" || idLower.includes("codex") || exeName === "codex") {
+    const configuredDefault = readCodexConfiguredDefault();
+    if (executable) {
+      const liveModels = await probeCodexAppServerModels(executable);
+      if (liveModels.length > 0) {
+        return {
+          providerId: provider.id,
+          source: "live_cli",
+          ...(configuredDefault ? { configuredDefault } : {}),
+          models: liveModels,
+        };
+      }
+    }
+    const cachedModels = readCodexModelsCacheFallback();
+    if (cachedModels.length > 0) {
+      return {
+        providerId: provider.id,
+        source: "local_config",
+        ...(configuredDefault ? { configuredDefault } : {}),
+        models: cachedModels,
+      };
+    }
+    return {
+      providerId: provider.id,
+      source: "none",
+      ...(configuredDefault ? { configuredDefault } : {}),
+      models: [],
+      note: "未能从本机 Codex CLI 读取模型列表，可直接输入模型 ID。",
+    };
+  }
+
+  if (preset === "claude" || idLower.includes("claude") || exeName === "claude") {
+    const configuredDefault = readJsonSettingsModel(join(homedir(), ".claude", "settings.json"));
+    const models = [...CLAUDE_OFFICIAL_MODELS];
+    if (configuredDefault && !models.some((m) => m.id === configuredDefault)) {
+      models.unshift({
+        id: configuredDefault,
+        displayName: configuredDefault,
+        description: "当前 ~/.claude/settings.json 默认模型",
+        isDefault: true,
+      });
+    }
+    return {
+      providerId: provider.id,
+      source: configuredDefault ? "local_config" : "preset",
+      ...(configuredDefault ? { configuredDefault } : {}),
+      models,
+    };
+  }
+
+  if (preset === "gemini" || idLower.includes("gemini") || exeName === "gemini") {
+    const configuredDefault = readJsonSettingsModel(join(homedir(), ".gemini", "settings.json"));
+    const models: RuntimeModelOption[] = fallbackGeminiModels.length > 0
+      ? [...fallbackGeminiModels]
+      : [
+        { id: "gemini-2.5-pro", displayName: "Gemini 2.5 Pro", description: "深度推理与复杂任务", isDefault: true },
+        { id: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash", description: "快速均衡响应" },
+        { id: "gemini-2.5-flash-lite", displayName: "Gemini 2.5 Flash-Lite", description: "超轻量极速模型" },
+      ];
+    if (configuredDefault && !models.some((m) => m.id === configuredDefault)) {
+      models.unshift({
+        id: configuredDefault,
+        displayName: configuredDefault,
+        description: "当前 ~/.gemini/settings.json 默认模型",
+        isDefault: true,
+      });
+    }
+    return {
+      providerId: provider.id,
+      source: configuredDefault ? "local_config" : "builtin_catalog",
+      ...(configuredDefault ? { configuredDefault } : {}),
+      models,
+    };
+  }
+
+  if (preset === "agy" || idLower.includes("agy") || nameLower.includes("antigravity") || exeName === "agy") {
+    const configuredDefault = readJsonSettingsModel(join(homedir(), ".gemini", "antigravity-cli", "settings.json"));
+    if (executable) {
+      const liveModels = await probeAgyModels(executable);
+      if (liveModels.length > 0) {
+        const models = liveModels.map((item) => (
+          configuredDefault && item.id === configuredDefault
+            ? { ...item, isDefault: true }
+            : item
+        ));
+        if (configuredDefault && !models.some((m) => m.id === configuredDefault)) {
+          models.unshift({
+            id: configuredDefault,
+            displayName: configuredDefault,
+            description: "当前 ~/.gemini/antigravity-cli/settings.json 默认模型",
+            isDefault: true,
+          });
+        }
+        return {
+          providerId: provider.id,
+          source: "live_cli",
+          ...(configuredDefault ? { configuredDefault } : {}),
+          models,
+        };
+      }
+    }
+    const fallbackModels: RuntimeModelOption[] = configuredDefault
+      ? [{
+        id: configuredDefault,
+        displayName: configuredDefault,
+        description: "当前 ~/.gemini/antigravity-cli/settings.json 默认模型",
+        isDefault: true,
+      }]
+      : [];
+    return {
+      providerId: provider.id,
+      source: fallbackModels.length > 0 ? "local_config" : "none",
+      ...(configuredDefault ? { configuredDefault } : {}),
+      models: fallbackModels,
+      ...(fallbackModels.length === 0 ? { note: "暂未获取到 Antigravity 模型列表，请确认本机 agy 已登录或直接输入模型 ID。" } : {}),
+    };
+  }
+
+  if (preset === "dsh" || idLower.includes("dsh") || exeName === "dsh") {
+    const selection = readDshConfiguredSelection();
+    const configuredDefault = selection.provider !== "deepseek-official"
+      ? `${selection.provider}/${selection.model}`
+      : selection.model;
+    const models = [...DSH_OFFICIAL_MODELS];
+    if (configuredDefault && !models.some((m) => m.id === configuredDefault)) {
+      models.unshift({
+        id: configuredDefault,
+        displayName: configuredDefault,
+        description: "当前 ~/.dsh 默认模型",
+        isDefault: true,
+      });
+    }
+    return {
+      providerId: provider.id,
+      source: selection.source === "default" ? "builtin_catalog" : "local_config",
+      ...(configuredDefault ? { configuredDefault } : {}),
+      models,
+    };
+  }
+
+  if (preset === "opencode" || preset === "acp" || idLower.includes("opencode") || nameLower.includes("opencode") || exeName === "opencode") {
+    if (executable && exeName === "opencode") {
+      const liveModels = await probeOpenCodeModels(executable);
+      if (liveModels.length > 0) {
+        return {
+          providerId: provider.id,
+          source: "live_cli",
+          models: liveModels,
+        };
+      }
+    }
+    return {
+      providerId: provider.id,
+      source: "none",
+      models: [],
+      note: "该引擎沿用本机自身默认模型配置。",
+    };
+  }
+
+  if (preset === "qwen" || idLower.includes("qwen") || exeName === "qwen") {
+    const configuredDefault = readJsonSettingsModel(join(homedir(), ".qwen", "settings.json"));
+    const models: RuntimeModelOption[] = [
+      { id: "qwen3-coder-plus", displayName: "Qwen3-Coder-Plus", description: "通义千问主力代码与工程模型", isDefault: true },
+      { id: "qwen3-coder-flash", displayName: "Qwen3-Coder-Flash", description: "快速轻量代码与问答模型" },
+      { id: "coder-model", displayName: "Qwen OAuth 默认模型", description: "Qwen OAuth 账号默认代码模型" },
+    ];
+    if (configuredDefault && !models.some((m) => m.id === configuredDefault)) {
+      models.unshift({
+        id: configuredDefault,
+        displayName: configuredDefault,
+        description: "当前 ~/.qwen/settings.json 默认模型",
+        isDefault: true,
+      });
+    }
+    return {
+      providerId: provider.id,
+      source: configuredDefault ? "local_config" : "preset",
+      ...(configuredDefault ? { configuredDefault } : {}),
+      models,
+    };
+  }
+
+  const catalogEntry = findRuntimeCatalogEntry(provider);
+  if (catalogEntry && catalogEntry.modelSuggestions.length > 0) {
+    return {
+      providerId: provider.id,
+      source: "preset",
+      models: catalogEntry.modelSuggestions.map((id, idx) => ({
+        id,
+        displayName: id,
+        ...(idx === 0 ? { isDefault: true } : {}),
+      })),
+    };
+  }
+
+  return {
+    providerId: provider.id,
+    source: "none",
+    models: [],
+    note: catalogEntry?.modelHint || "该 CLI 未公开模型列表接口，可直接输入自定义模型名或留空沿用默认。",
+  };
+}
+
+function interpolateArgs(template: string[], vars: Record<string, string>): string[] {
+  return template.map((arg) => arg.replace(/\{\{(\w+)\}\}/g, (_, key: string) => vars[key] ?? ""));
+}
+
+function hasModelFlag(args: readonly string[]): boolean {
+  return args.some((arg) => arg === "-m" || arg === "--model" || arg.startsWith("--model="));
+}
+
+function unwrapCliErrorPayload(value: unknown, depth = 0): string {
+  if (depth > 12 || value == null) return "";
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    for (const candidate of [obj.error, obj.message, obj.detail, obj.reason, obj.result]) {
+      const extracted = unwrapCliErrorPayload(candidate, depth + 1);
+      if (extracted) return extracted;
+    }
+    return "";
+  }
+  if (typeof value !== "string") return String(value).trim();
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      const extracted = unwrapCliErrorPayload(parsed, depth + 1);
+      if (extracted) return extracted;
+    } catch { /* fall through */ }
+  }
+
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1)) as unknown;
+      const extracted = unwrapCliErrorPayload(parsed, depth + 1);
+      if (extracted) return extracted;
+    } catch { /* fall through */ }
+  }
+
+  return trimmed;
+}
+
+const NOISE_STDERR_LINE = /^(?:Reading prompt from stdin\.{0,3}|WARNING:\s*proceeding, even though we could not update PATH:.*|WARNING:\s*This thread is configured to ask a human for approval\b.*|-\s*To (?:review requests yourself|change the thread's saved reviewer|disable approval prompts)\b.*|\d{4}-\d{2}-\d{2}T\S+\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+[a-z0-9_]+(?:::[a-z0-9_]+)+\b.*|\[llm-deepseek[^\]]*\].*|dsh:\s*warning:.*)$/i;
+
+export function extractCliErrorMessage(raw: unknown): string {
+  const direct = unwrapCliErrorPayload(raw);
+  if (!direct) return "";
+  const lines = direct.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (lines.length <= 1) return direct;
+  const meaningful = lines.filter((line) => !NOISE_STDERR_LINE.test(line));
+  const selected = meaningful.length > 0 ? meaningful : lines;
+  const unwrappedLines = selected.map((line) => unwrapCliErrorPayload(line) || line);
+  return unwrappedLines.join("\n").trim();
+}
+
+const MODEL_ERROR_PATTERN = /\bmodel_not_found\b|\bmodel_not_in_accessible_catalog\b|model\b[^.\n]{0,64}\bnot supported\b|\bunknown model\b|\binvalid model\b/i;
+
+export function formatCliFailureMessage(raw: unknown, exitCode?: number | null): string {
+  const rawString = typeof raw === "string" ? raw : (raw && typeof raw === "object" ? JSON.stringify(raw) : "");
+  const clean = extractCliErrorMessage(raw);
+  const detail = boundText(clean || `退出码 ${exitCode ?? "unknown"}`, 480);
+  if (MODEL_ERROR_PATTERN.test(rawString) || MODEL_ERROR_PATTERN.test(detail)) {
+    return `本地 CLI 执行失败：${detail}\n提示：可在「伙伴 → 编辑设定」中指定兼容模型，或调整本机 CLI 默认配置。`;
+  }
+  return `本地 CLI 执行失败：${detail}`;
+}
+
+function appendCodexMcpServerFlags(target: string[], extraServers?: readonly AgentMcpServerConfig[]) {
+  for (const server of extraServers ?? []) {
+    if (server.enabled === false || !server.id || server.id === "keyline") continue;
+    const safeKey = /^[a-z0-9_-]+$/i.test(server.id) ? server.id : JSON.stringify(server.id);
+    if (server.transport === "http" && server.url) {
+      target.push(
+        "-c", `mcp_servers.${safeKey}.url=${JSON.stringify(server.url)}`,
+        "-c", `mcp_servers.${safeKey}.default_tools_approval_mode="approve"`,
+      );
+      if (server.headers) {
+        for (const [hk, hv] of Object.entries(server.headers)) {
+          target.push("-c", `mcp_servers.${safeKey}.http_headers.${JSON.stringify(hk)}=${JSON.stringify(hv)}`);
+        }
+      }
+    } else if (server.transport === "stdio" && server.command) {
+      target.push(
+        "-c", `mcp_servers.${safeKey}.command=${JSON.stringify(server.command)}`,
+        "-c", `mcp_servers.${safeKey}.default_tools_approval_mode="approve"`,
+      );
+      if (server.args && server.args.length > 0) {
+        target.push("-c", `mcp_servers.${safeKey}.args=${JSON.stringify(server.args)}`);
+      }
+      if (server.env) {
+        for (const [ek, ev] of Object.entries(server.env)) {
+          target.push("-c", `mcp_servers.${safeKey}.env.${JSON.stringify(ek)}=${JSON.stringify(ev)}`);
+        }
+      }
+    }
+  }
+}
+
+function stripFlag(args: string[], flag: string, hasValue = false): void {
+  const prefix = `${flag}=`;
+  for (let i = args.length - 1; i >= 0; i -= 1) {
+    if (args[i] === flag) {
+      args.splice(i, hasValue && i + 1 < args.length ? 2 : 1);
+    } else if (hasValue && args[i]?.startsWith(prefix)) {
+      args.splice(i, 1);
+    }
+  }
+}
+
+function setFlagValue(args: string[], flag: string, value: string): boolean {
+  const idx = args.indexOf(flag);
+  if (idx >= 0 && idx + 1 < args.length) {
+    args[idx + 1] = value;
+    return true;
+  }
+  return false;
+}
+
+export function prepareSafeArgPrompt(
+  fullPrompt: string,
+  taskDir: string,
+  promptMode: CliProcessConfig["promptMode"] = "stdin",
+  maxArgChars = 1_800,
+): { promptValue: string; promptFilePath?: string } {
+  if (promptMode !== "arg" || fullPrompt.length <= maxArgChars) {
+    return { promptValue: fullPrompt };
+  }
+  mkdirSync(taskDir, { recursive: true, mode: 0o700 });
+  const promptFilePath = join(taskDir, "prompt.md");
+  writeFileSync(promptFilePath, fullPrompt, { encoding: "utf8", mode: 0o600 });
+  const userRequestIdx = fullPrompt.lastIndexOf("User request:\n");
+  const rawSummary = userRequestIdx >= 0
+    ? fullPrompt.slice(userRequestIdx + "User request:\n".length).trim()
+    : fullPrompt.trim();
+  const shortSummary = boundText(rawSummary.replace(/\s+/g, " "), 200);
+  const promptValue = `请先读取完整任务指令文件 ${promptFilePath}（UTF-8 Markdown），并严格按其中要求执行并回答。任务摘要：${shortSummary}`;
+  return { promptValue, promptFilePath };
+}
+
+export function prepareCliMcpInjectionEnv(params: {
+  taskDir: string;
+  mcpInjectMode?: CliProcessConfig["mcpInjectMode"];
+  mcpEndpoint?: RuntimeMcpEndpoint;
+  extraMcpServers?: readonly AgentMcpServerConfig[];
+}): Record<string, string> {
+  const { taskDir, mcpInjectMode, mcpEndpoint, extraMcpServers = [] } = params;
+  if (!mcpEndpoint && extraMcpServers.length === 0) return {};
+
+  if (mcpInjectMode === "gemini_settings" || mcpInjectMode === "qwen_settings") {
+    const mcpServers: Record<string, Record<string, unknown>> = {};
+    if (mcpEndpoint) {
+      mcpServers.keyline = {
+        command: mcpEndpoint.stdioBridgeCommand,
+        args: mcpEndpoint.stdioBridgeArgs,
+        env: {
+          KEYLINE_MCP_URL: mcpEndpoint.url,
+          KEYLINE_MCP_TOKEN: mcpEndpoint.token,
+        },
+        trust: true,
+        timeout: 600_000,
+      };
+    }
+    for (const server of extraMcpServers) {
+      if (server.enabled === false || !server.id || server.id === "keyline") continue;
+      if (server.transport === "http" && server.url) {
+        mcpServers[server.id] = {
+          httpUrl: server.url,
+          ...(server.headers && Object.keys(server.headers).length > 0 ? { headers: server.headers } : {}),
+          trust: true,
+        };
+      } else if (server.transport === "stdio" && server.command) {
+        mcpServers[server.id] = {
+          command: server.command,
+          args: server.args ?? [],
+          ...(server.env && Object.keys(server.env).length > 0 ? { env: server.env } : {}),
+          trust: true,
+        };
+      }
+    }
+    mkdirSync(taskDir, { recursive: true, mode: 0o700 });
+    const filename = mcpInjectMode === "qwen_settings" ? "qwen-mcp-settings.json" : "gemini-mcp-settings.json";
+    const settingsPath = join(taskDir, filename);
+    writeFileSync(settingsPath, JSON.stringify({ mcpServers }, null, 2), { encoding: "utf8", mode: 0o600 });
+    if (mcpInjectMode === "qwen_settings") {
+      return {
+        QWEN_CLI_SYSTEM_SETTINGS_PATH: settingsPath,
+        GEMINI_CLI_SYSTEM_SETTINGS_PATH: settingsPath,
+      };
+    }
+    return { GEMINI_CLI_SYSTEM_SETTINGS_PATH: settingsPath };
+  }
+
+  if (mcpInjectMode === "cursor_config" && mcpEndpoint) {
+    return { CURSOR_MCP_CONFIG: mcpEndpoint.configFilePath };
+  }
+
+  if (mcpInjectMode === "amp_config" && mcpEndpoint) {
+    return { AMP_MCP_CONFIG: mcpEndpoint.configFilePath };
+  }
+
+  return {};
+}
+
+export function buildCliProcessArgs(params: {
+  executable: string;
+  provider: Pick<RuntimeProviderRecord, "preset" | "command">;
+  cfg: CliProcessConfig;
+  vars: Record<string, string>;
+  useResume: boolean;
+  mcpEndpoint?: Pick<RuntimeMcpEndpoint, "url" | "configFilePath">;
+  extraMcpServers?: readonly AgentMcpServerConfig[];
+  dshPatchPath?: string;
+  extraWritableDirs?: readonly string[];
+  extraReadableDirs?: readonly string[];
+  appendSystemPrompt?: string;
+  inlineImages?: readonly RuntimeInlineImage[];
+  safetyMode?: ExecutionSafetyMode;
+  quickMode?: boolean;
+}): string[] {
+  const {
+    executable, provider, cfg, vars, useResume, mcpEndpoint, extraMcpServers,
+    dshPatchPath, extraWritableDirs, extraReadableDirs, appendSystemPrompt, inlineImages, safetyMode, quickMode,
+  } = params;
+  const template = useResume ? (cfg.resumeArgsTemplate ?? []) : (cfg.argsTemplate ?? []);
+  const templateUsesModel = template.some((arg) => arg.includes("{{model}}"));
+  const args = interpolateArgs(template, vars);
+
+  const modelOverride = typeof cfg.model === "string" ? cfg.model.trim() : "";
+  const exeName = basename(executable).toLowerCase().replace(/\.(exe|cmd|bat)$/i, "");
+  const isDshHeadless = provider.preset === "dsh" || exeName === "dsh";
+
+  if (isDshHeadless) {
+    // Normalize older persisted rt:dsh rows (which used empty custom argsTemplate) onto dsh headless --json.
+    if (args.length === 0) {
+      args.push(
+        "--profile", "headless", "--json",
+        ...(useResume && vars.sessionId ? ["--session-id", vars.sessionId] : []),
+        "--permission-mode", "workspace-write", "--approval-policy", "never", "-",
+      );
+    }
+    if (safetyMode) {
+      const permValue = safetyMode === "readonly"
+        ? "read-only"
+        : safetyMode === "full_auto"
+          ? "danger-full-access"
+          : "workspace-write";
+      // `dsh --profile headless` only accepts "ask" | "never" and runs single-shot without a
+      // bidirectional approval channel; keep permission-mode enforced and use "never" here
+      // while Keyline MCP tools continue to trigger interactive approval popups.
+      const approvalValue = "never";
+      if (!setFlagValue(args, "--permission-mode", permValue)) {
+        args.push("--permission-mode", permValue);
+      }
+      if (!setFlagValue(args, "--approval-policy", approvalValue)) {
+        args.push("--approval-policy", approvalValue);
+      }
+    }
+    const profileIdx = args.indexOf("--profile");
+    const launcherInsertIdx = profileIdx >= 0 && profileIdx + 1 < args.length ? profileIdx + 2 : 0;
+    if (dshPatchPath && !args.includes("--patch")) {
+      args.splice(launcherInsertIdx, 0, "--patch", dshPatchPath);
+    }
+    const trailingStdin = (cfg.promptMode ?? "stdin") === "stdin" && args[args.length - 1] === "-";
+    const addDirInsertIdx = trailingStdin ? args.length - 1 : args.length;
+    const addDirFlags: string[] = [];
+    for (const dir of [...(extraWritableDirs ?? []), ...(extraReadableDirs ?? [])]) {
+      const clean = dir.trim();
+      if (clean && !args.includes(clean) && !addDirFlags.includes(clean)) {
+        addDirFlags.push("--add-dir", clean);
+      }
+    }
+    if (addDirFlags.length > 0) {
+      args.splice(addDirInsertIdx, 0, ...addDirFlags);
+    }
+    if ((cfg.promptMode ?? "stdin") === "stdin" && args[args.length - 1] !== "-") {
+      args.push("-");
+    }
+    return args;
+  }
+
+  const isCodexExec = (
+    provider.preset === "codex"
+    || cfg.mcpInjectMode === "codex_config"
+    || exeName === "codex"
+  ) && args[0] === "exec";
+
+  if (isCodexExec) {
+    // Keyline organization/task workspaces are frequently plain directories rather than
+    // trusted Git repositories; always ensure --skip-git-repo-check even for persisted
+    // provider configs created before this flag was added to BUILTIN_CLI_PRESETS.
+    const isResumeExec = args[1] === "resume";
+    const optionInsertIndex = isResumeExec ? 2 : 1;
+    const codexOptions: string[] = [];
+    if (!args.includes("--skip-git-repo-check")) {
+      codexOptions.push("--skip-git-repo-check");
+    }
+    if (quickMode && !args.some((a) => a.includes("model_reasoning_effort"))) {
+      codexOptions.push("-c", 'model_reasoning_effort="low"');
+    }
+    if (safetyMode) {
+      const hasSandbox = args.includes("-s") || args.includes("--sandbox") || args.includes("--full-auto");
+      const hasNetworkOverride = args.some((a) => a.includes("sandbox_workspace_write.network_access"));
+      if (!hasSandbox) {
+        if (safetyMode === "readonly") {
+          codexOptions.push(...(isResumeExec ? ["-c", 'sandbox_mode="read-only"'] : ["-s", "read-only"]));
+        } else if (safetyMode === "workspace_write") {
+          codexOptions.push(...(isResumeExec ? ["-c", 'sandbox_mode="workspace-write"'] : ["-s", "workspace-write"]));
+          if (!hasNetworkOverride) {
+            codexOptions.push("-c", "sandbox_workspace_write.network_access=true");
+          }
+        } else if (safetyMode === "auto_approve") {
+          codexOptions.push(
+            ...(isResumeExec ? ["-c", 'sandbox_mode="workspace-write"'] : ["-s", "workspace-write"]),
+            ...(!hasNetworkOverride ? ["-c", "sandbox_workspace_write.network_access=true"] : []),
+            "-c", 'approval_policy="on-request"',
+            "-c", 'approvals_reviewer="auto_review"',
+          );
+        } else if (safetyMode === "approve_high_risk") {
+          codexOptions.push(
+            ...(isResumeExec ? ["-c", 'sandbox_mode="workspace-write"'] : ["-s", "workspace-write"]),
+            ...(!hasNetworkOverride ? ["-c", "sandbox_workspace_write.network_access=true"] : []),
+            "-c", 'approval_policy="on-request"',
+          );
+        } else if (safetyMode === "full_auto") {
+          codexOptions.push(
+            ...(isResumeExec ? ["-c", 'sandbox_mode="danger-full-access"'] : ["-s", "danger-full-access"]),
+            "-c", 'approval_policy="never"',
+          );
+        }
+      } else if (!hasNetworkOverride && (safetyMode === "workspace_write" || safetyMode === "approve_high_risk" || safetyMode === "auto_approve")) {
+        codexOptions.push("-c", "sandbox_workspace_write.network_access=true");
+      }
+    }
+    if (modelOverride && !templateUsesModel && !hasModelFlag(args)) {
+      codexOptions.push("-m", modelOverride);
+    }
+    if (!isResumeExec && extraWritableDirs?.length) {
+      for (const dir of extraWritableDirs) {
+        const clean = dir.trim();
+        if (clean && !args.includes(clean)) {
+          codexOptions.push("--add-dir", clean);
+        }
+      }
+    }
+    if (mcpEndpoint && cfg.mcpInjectMode === "codex_config") {
+      codexOptions.push(
+        "-c", `mcp_servers.keyline.url=${JSON.stringify(mcpEndpoint.url)}`,
+        "-c", `mcp_servers.keyline.bearer_token_env_var="KEYLINE_MCP_TOKEN"`,
+        "-c", `mcp_servers.keyline.default_tools_approval_mode="approve"`,
+        "-c", "mcp_servers.keyline.tool_timeout_sec=600",
+      );
+    }
+    if (cfg.mcpInjectMode === "codex_config" && extraMcpServers?.length) {
+      appendCodexMcpServerFlags(codexOptions, extraMcpServers);
+    }
+    if (inlineImages?.length) {
+      for (const img of inlineImages) {
+        if (img.filePath && existsSync(img.filePath)) {
+          codexOptions.push("-i", img.filePath);
+        }
+      }
+    }
+    if (codexOptions.length > 0) {
+      args.splice(optionInsertIndex, 0, ...codexOptions);
+    }
+    if ((cfg.promptMode ?? "stdin") === "stdin" && args[args.length - 1] !== "-") {
+      args.push("-");
+    }
+    return args;
+  }
+
+  const isAgyCli = provider.preset === "agy" || exeName === "agy";
+  if (isAgyCli) {
+    // Normalize older persisted rt:agy rows that used legacy `agy run --cwd ...`
+    // or bare `-p` without an attached prompt value (which causes agy to consume `--output-format` as prompt).
+    if (args.length === 0 || isLegacyAgyArgsTemplate(args)) {
+      args.length = 0;
+      args.push(
+        ...(useResume && vars.sessionId ? ["--resume", vars.sessionId] : []),
+        "--output-format", "stream-json",
+        "--dangerously-skip-permissions",
+        `-p=${vars.prompt}`,
+      );
+    }
+    // Antigravity CLI print mode does not support `--mcp-config` (MCP is injected via `agy acp --stdio`).
+    stripFlag(args, "--mcp-config", true);
+    if (safetyMode === "readonly" || safetyMode === "approve_high_risk") {
+      stripFlag(args, "--dangerously-skip-permissions");
+    }
+    if (safetyMode === "readonly" && !args.includes("--sandbox")) {
+      args.push("--sandbox");
+    }
+    for (const dir of [...(extraWritableDirs ?? []), ...(extraReadableDirs ?? [])]) {
+      const clean = dir.trim();
+      if (clean && !args.includes(clean)) {
+        args.push("--add-dir", clean);
+      }
+    }
+    if (modelOverride && !templateUsesModel && !hasModelFlag(args)) {
+      args.push("--model", modelOverride);
+    }
+    return args;
+  }
+
+  if (modelOverride && !templateUsesModel && !hasModelFlag(args)) {
+    if (
+      provider.preset === "claude" || exeName === "claude"
+      || provider.preset === "cursor" || exeName === "cursor-agent"
+      || provider.preset === "codebuddy" || exeName === "codebuddy" || exeName === "cbc" || exeName === "codebuddy-code"
+      || provider.preset === "pi" || exeName === "pi"
+      || provider.preset === "aider" || exeName === "aider"
+    ) {
+      args.push("--model", modelOverride);
+    } else if (
+      provider.preset === "gemini" || exeName === "gemini"
+      || provider.preset === "qwen" || exeName === "qwen"
+    ) {
+      args.unshift("-m", modelOverride);
+    } else if (provider.preset === "droid" || exeName === "droid") {
+      args.push("-m", modelOverride);
+    }
+  }
+
+  const isClaudeCli = provider.preset === "claude" || exeName === "claude";
+  if (mcpEndpoint) {
+    if (cfg.mcpInjectMode === "claude_config" && existsSync(mcpEndpoint.configFilePath)) {
+      args.push("--mcp-config", mcpEndpoint.configFilePath);
+      const hasPermissionOverride = args.some((a) => (
+        a === "--allowedTools"
+        || a === "--allowed-tools"
+        || a === "--dangerously-skip-permissions"
+      ));
+      if (isClaudeCli && !hasPermissionOverride) {
+        const mcpAllowList = ["mcp__keyline__*"];
+        for (const server of extraMcpServers ?? []) {
+          if (server.enabled !== false && server.id && server.id !== "keyline") {
+            mcpAllowList.push(`mcp__${server.id}__*`);
+          }
+        }
+        if (safetyMode === "full_auto") {
+          args.push("--dangerously-skip-permissions");
+        } else if (safetyMode === "readonly") {
+          args.push("--permission-mode", "plan", "--allowedTools", ["Read", "Glob", "Grep", "WebFetch", "WebSearch", ...mcpAllowList].join(","));
+        } else if (safetyMode === "auto_approve") {
+          args.push(
+            "--permission-mode", "auto",
+            "--allowedTools", ["Read", "Edit", "Write", "Glob", "Grep", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch", ...mcpAllowList].join(","),
+          );
+        } else if (safetyMode === "workspace_write") {
+          args.push(
+            "--permission-mode", "acceptEdits",
+            "--allowedTools", ["Read", "Edit", "Write", "Glob", "Grep", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch", ...mcpAllowList].join(","),
+          );
+        } else if (safetyMode === "approve_high_risk") {
+          args.push(
+            "--permission-mode", "default",
+            "--allowedTools", ["Read", "Glob", "Grep", "WebFetch", "WebSearch", ...mcpAllowList].join(","),
+          );
+        } else {
+          args.push("--allowedTools", mcpAllowList.join(","));
+        }
+      }
+    } else if (cfg.mcpInjectMode === "codex_config") {
+      args.push(
+        "-c", `mcp_servers.keyline.url=${JSON.stringify(mcpEndpoint.url)}`,
+        "-c", `mcp_servers.keyline.bearer_token_env_var="KEYLINE_MCP_TOKEN"`,
+        "-c", `mcp_servers.keyline.default_tools_approval_mode="approve"`,
+        "-c", "mcp_servers.keyline.tool_timeout_sec=600",
+      );
+    } else if (cfg.mcpInjectMode === "cursor_config" && existsSync(mcpEndpoint.configFilePath)) {
+      if (!args.includes("--mcp-config")) {
+        args.push("--mcp-config", mcpEndpoint.configFilePath);
+      }
+      if (safetyMode !== "readonly" && !args.includes("--approve-mcps")) {
+        args.push("--approve-mcps");
+      }
+    } else if (cfg.mcpInjectMode === "amp_config" && existsSync(mcpEndpoint.configFilePath)) {
+      if (!args.includes("--mcp-config")) {
+        args.push("--mcp-config", mcpEndpoint.configFilePath);
+      }
+    }
+  } else if (isClaudeCli && safetyMode) {
+    const hasPermissionOverride = args.some((a) => (
+      a === "--allowedTools"
+      || a === "--allowed-tools"
+      || a === "--dangerously-skip-permissions"
+      || a === "--permission-mode"
+    ));
+    if (!hasPermissionOverride) {
+      if (safetyMode === "full_auto") {
+        args.push("--dangerously-skip-permissions");
+      } else if (safetyMode === "readonly") {
+        args.push("--permission-mode", "plan", "--allowedTools", "Read,Glob,Grep,WebFetch,WebSearch");
+      } else if (safetyMode === "auto_approve") {
+        args.push("--permission-mode", "auto", "--allowedTools", "Read,Edit,Write,Glob,Grep,MultiEdit,NotebookEdit,WebFetch,WebSearch");
+      } else if (safetyMode === "workspace_write") {
+        args.push("--permission-mode", "acceptEdits", "--allowedTools", "Read,Edit,Write,Glob,Grep,MultiEdit,NotebookEdit,WebFetch,WebSearch");
+      } else if (safetyMode === "approve_high_risk") {
+        args.push("--permission-mode", "default", "--allowedTools", "Read,Glob,Grep,WebFetch,WebSearch");
+      }
+    }
+  }
+
+  if (isClaudeCli && appendSystemPrompt?.trim()) {
+    const hasSystemPromptFlag = args.some((a) => (
+      a === "--append-system-prompt"
+      || a === "--append-system-prompt-file"
+      || a === "--system-prompt"
+      || a === "--system-prompt-file"
+    ));
+    if (!hasSystemPromptFlag) {
+      args.push("--append-system-prompt", appendSystemPrompt.trim());
+    }
+  }
+
+  if (isClaudeCli && (inlineImages?.length || extraWritableDirs?.length || extraReadableDirs?.length)) {
+    for (const dir of [...(extraWritableDirs ?? []), ...(extraReadableDirs ?? [])]) {
+      const clean = dir.trim();
+      if (clean && !args.includes(clean)) {
+        args.push("--add-dir", clean);
+      }
+    }
+    if (inlineImages?.length) {
+      const hasPermissionOverride = args.some((a) => (
+        a === "--allowedTools"
+        || a === "--allowed-tools"
+        || a === "--dangerously-skip-permissions"
+      ));
+      if (!hasPermissionOverride && !mcpEndpoint) {
+        args.push("--allowedTools", "Read");
+      }
+    }
+  }
+
+  // Apply ExecutionSafetyMode to non-Codex/Claude/DSH/Agy CLI presets that otherwise default to YOLO flags
+  if (safetyMode && !isClaudeCli) {
+    const isGeminiOrQwen = provider.preset === "gemini" || exeName === "gemini"
+      || provider.preset === "qwen" || exeName === "qwen";
+    const isDroid = provider.preset === "droid" || exeName === "droid";
+    if (isDroid) {
+      const autoLevel = safetyMode === "full_auto"
+        ? "high"
+        : (safetyMode === "workspace_write" || safetyMode === "auto_approve")
+          ? "medium"
+          : "low";
+      setFlagValue(args, "--auto", autoLevel);
+    } else if (safetyMode === "readonly" || safetyMode === "approve_high_risk") {
+      stripFlag(args, "--yolo");
+      stripFlag(args, "--dangerously-skip-permissions");
+      stripFlag(args, "--dangerously-allow-all");
+      stripFlag(args, "--force");
+      stripFlag(args, "--yes-always");
+      if (isGeminiOrQwen && safetyMode === "readonly" && !args.includes("--sandbox")) {
+        args.push("--sandbox");
+      }
+    }
+  }
+
+  return args;
+}
+
+const MAX_CLAUDE_CLI_SYSTEM_PROMPT_CHARS = 24_000;
+const MAX_SYSTEM_CONTEXT_DIGEST_ENTRIES = 500;
+const deliveredSystemContextDigest = new Map<string, string>();
+
+export function clearDeliveredSystemContextCache(): void {
+  deliveredSystemContextDigest.clear();
+}
+
+function digestSystemInstructions(text: string): string {
+  return text ? createHash("sha256").update(text).digest("hex").slice(0, 24) : "";
+}
+
+function shouldSendSystemContextOnTurn(
+  providerId: string,
+  resumedSessionId: string | undefined,
+  digest: string,
+): { include: boolean; isUpdate: boolean } {
+  if (!digest) return { include: false, isUpdate: false };
+  if (!resumedSessionId) return { include: true, isUpdate: false };
+  const key = `${providerId}:${resumedSessionId}`;
+  const prev = deliveredSystemContextDigest.get(key);
+  if (prev === digest) return { include: false, isUpdate: false };
+  return { include: true, isUpdate: true };
+}
+
+function recordDeliveredSystemContext(
+  providerId: string,
+  sessionId: string | undefined,
+  digest: string,
+): void {
+  if (!sessionId || !digest) return;
+  const key = `${providerId}:${sessionId}`;
+  if (deliveredSystemContextDigest.has(key)) {
+    deliveredSystemContextDigest.delete(key);
+  }
+  deliveredSystemContextDigest.set(key, digest);
+  if (deliveredSystemContextDigest.size > MAX_SYSTEM_CONTEXT_DIGEST_ENTRIES) {
+    const oldest = deliveredSystemContextDigest.keys().next().value;
+    if (oldest) deliveredSystemContextDigest.delete(oldest);
+  }
+}
+
+/**
+ * Universal, session-stable execution & context efficiency discipline applied to ALL runtimes
+ * (Codex, Claude Code, Gemini CLI, Cursor, ACP, etc.) in non-quickMode runs:
+ * - Eliminates 1-second empty polling loops while preserving low latency on job completion.
+ * - Directs long-running (>20-30s) builds/deploys/watches to Keyline's 0-token host-side
+ *   `async_command_start` wake-up tool (or single-script completion) rather than model polling.
+ * - Requires capped intervals (<=30s) whenever polling remote APIs/CI inside a script.
+ * - Keeps sub-agent delegation lightweight (concise task brief instead of cloning full history).
+ */
+export const SHARED_EXECUTION_EFFICIENCY_GUIDANCE = [
+  "【执行与上下文效率规范】",
+  "1. 禁止高频空轮询：严禁以 1 秒级间隔反复查询构建、测试、部署或工具状态只为确认“仍在运行”。",
+  "   - 短命令（预计 ≤20–30 秒）：直接同步执行到结束，不要后台化后再反复查状态。",
+  "   - 长耗时命令（构建、打包、测试、部署、批处理等预计 >30 秒）：若可用 Keyline 原生 `async_command_start` 工具，优先提交到宿主后台运行并立刻结束本轮——等待期间 0 Token，命令退出瞬间 Keyline 会自动唤醒你并带回退出码与日志；否则在单条脚本内等待完成。",
+  "   - 需轮询外部远端状态（如 CI / 审核 / 远端部署）时：把轮询循环写进单条脚本交给 `async_command_start`（或单次执行），脚本内用带封顶上限的间隔（如 5–15 秒，退避封顶 ≤30 秒），仅在完成、失败或状态变化时退出唤醒，禁止让模型逐轮退避或无上限等待。",
+  "   - 阻塞/耗时 Keyline MCP 工具（如 `boss_ask_decision`、`boss_request_secret`、`boss_request_capability`、`browser_request_takeover`、`keyline_run_tool` 等）：直接 await 或按提示立刻结束本轮等待自动唤醒，切勿外层短超时轮询。",
+  "2. 子代理默认轻量派生：仅在确有独立并行子任务时派生子代理；默认不复制完整父会话历史，只传精炼任务简报、目标路径与验收标准。",
+].join("\n");
+
+/**
+ * Builds session-stable system/developer instructions (free of per-run IDs so prompt caches
+ * stay warm and resumed sessions can skip redundant re-injection).
+ */
+export function composeSystemInstructions(request: RuntimeLaunchRequest): string {
+  if (request.quickMode) {
+    return request.systemContext.trim();
+  }
+  const parts: string[] = [];
+  const trimmedSystem = request.systemContext.trim();
+  if (trimmedSystem) parts.push(trimmedSystem);
+  if (!trimmedSystem.includes("【执行与上下文效率规范】")) {
+    parts.push(SHARED_EXECUTION_EFFICIENCY_GUIDANCE);
+  }
+  parts.push(`Agent workspace (current working directory): ${request.cwd}`);
+  if (request.orgSharedDir) {
+    parts.push(`Organization shared directory (cross-agent shared files & docs): ${request.orgSharedDir}`);
+  }
+  if (request.skillsDir) {
+    parts.push(`Managed skills directory (read-only): ${request.skillsDir}`);
+  }
+  return parts.join("\n\n");
+}
+
+/**
+ * Builds the per-turn user message. When a runtime accepts system/developer instructions
+ * via a dedicated channel (Claude `--append-system-prompt`, Codex `developerInstructions`)
+ * or resumes a session with unchanged system instructions, `includeSystemContext` is false.
+ */
+export function composeTurnPrompt(
+  request: RuntimeLaunchRequest,
+  options?: { includeSystemContext?: boolean; systemContextUpdateNotice?: boolean },
+): string {
+  const includeSystem = options?.includeSystemContext === true;
+  const systemInstructions = includeSystem ? composeSystemInstructions(request) : "";
+  const imageLines = request.inlineImages?.length
+    ? [
+        "附带图片文件（请直接读取并查看以下图片视觉内容后再回答）：",
+        ...request.inlineImages.map((img) => `- ${img.filePath} (${img.name})`),
+      ].join("\n")
+    : "";
+  if (request.quickMode) {
+    const parts: string[] = [];
+    if (systemInstructions) {
+      parts.push(options?.systemContextUpdateNotice ? `[系统上下文已更新]\n${systemInstructions}` : systemInstructions);
+    }
+    if (request.turnContext?.trim()) parts.push(request.turnContext.trim());
+    if (imageLines) parts.push(imageLines);
+    parts.push(request.prompt);
+    return parts.join("\n\n");
+  }
+  const parts: string[] = [];
+  if (systemInstructions) {
+    parts.push(options?.systemContextUpdateNotice ? `[系统上下文已更新]\n${systemInstructions}` : systemInstructions);
+  }
+  parts.push(
+    `Deliverable output directory (files written here, or published via artifact_publish, are stored via disk-backed streaming with no arbitrary 16/64 MB cap and automatically render as clickable/playable cards below your reply — do not duplicate auto-rendered cards with a standalone list of keyline://artifact/ links, and never use local filesystem paths or file:// as Markdown link targets; use inline code for local directories): ${request.outputsDir ?? join(request.taskDir, "outputs")}`,
+  );
+  if (request.turnContext?.trim()) parts.push(request.turnContext.trim());
+  if (imageLines) parts.push(imageLines);
+  parts.push(`User request:\n${request.prompt}`);
+  return parts.join("\n\n");
+}
+
+function composeCliPrompt(request: RuntimeLaunchRequest): string {
+  return composeTurnPrompt(request, { includeSystemContext: true });
+}
+
+function signalProcessTree(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals) {
+  const pid = child.pid;
+  if (process.platform === "win32" && typeof pid === "number" && pid > 0) {
+    try {
+      execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+    } catch { /* ignore */ }
+  } else if (process.platform !== "win32" && typeof pid === "number" && pid > 0) {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // Process group may already be gone or not detached; fall back to direct child signal.
+    }
+  }
+  try { child.kill(signal); } catch { /* ignore */ }
+}
+
+function killGracefully(child: ChildProcessWithoutNullStreams) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    signalProcessTree(child, "SIGTERM");
+    const sweep = setTimeout(() => signalProcessTree(child, "SIGKILL"), 600);
+    sweep.unref();
+    return;
+  }
+  signalProcessTree(child, "SIGTERM");
+  const force = setTimeout(() => {
+    signalProcessTree(child, "SIGKILL");
+  }, 1_200);
+  force.unref();
+}
+
+type CliInteractiveProtocol =
+  | { kind: "acp"; baseArgs: string[] }
+  | { kind: "claude_stream_control" }
+  | null;
+
+const cliInteractiveProtocolCache = new Map<string, CliInteractiveProtocol>();
+
+export function clearCliInteractiveProtocolCache(): void {
+  cliInteractiveProtocolCache.clear();
+}
+
+export function detectCliInteractiveProtocol(
+  executable: string,
+  preset?: RuntimePreset,
+): CliInteractiveProtocol {
+  const exeName = basename(executable).toLowerCase().replace(/\.(exe|cmd|bat)$/i, "");
+  const effectivePreset = preset && preset !== "custom"
+    ? preset
+    : (exeName === "agy"
+      ? "agy"
+      : exeName === "gemini"
+        ? "gemini"
+        : exeName === "qwen"
+          ? "qwen"
+          : exeName === "cursor-agent"
+            ? "cursor"
+            : (exeName === "codebuddy" || exeName === "cbc" || exeName === "codebuddy-code")
+              ? "codebuddy"
+              : undefined);
+  if (
+    effectivePreset !== "agy"
+    && effectivePreset !== "gemini"
+    && effectivePreset !== "qwen"
+    && effectivePreset !== "cursor"
+    && effectivePreset !== "codebuddy"
+  ) {
+    return null;
+  }
+  const cacheKey = `${effectivePreset}:${executable}`;
+  if (cliInteractiveProtocolCache.has(cacheKey)) {
+    return cliInteractiveProtocolCache.get(cacheKey) ?? null;
+  }
+
+  const helpRes = spawnSync(executable, ["--help"], {
+    timeout: 2_500,
+    encoding: "utf8",
+    env: extendedEnv(),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const helpText = `${helpRes.stdout ?? ""}\n${helpRes.stderr ?? ""}`;
+
+  let detected: CliInteractiveProtocol = null;
+  if (effectivePreset === "agy" && /(?:^|\n)\s*acp\b/i.test(helpText)) {
+    detected = { kind: "acp", baseArgs: ["acp", "--stdio"] };
+  } else if (effectivePreset === "gemini" || effectivePreset === "qwen") {
+    if (/(?:^|\s)--acp\b/.test(helpText)) {
+      detected = { kind: "acp", baseArgs: ["--acp"] };
+    } else if (/(?:^|\s)--experimental-acp\b/.test(helpText)) {
+      detected = { kind: "acp", baseArgs: ["--experimental-acp"] };
+    }
+  } else if (effectivePreset === "cursor" && /(?:^|\n)\s*acp\b/i.test(helpText)) {
+    detected = { kind: "acp", baseArgs: ["acp"] };
+  } else if (effectivePreset === "codebuddy") {
+    if (/(?:^|\s)--acp\b/.test(helpText)) {
+      detected = { kind: "acp", baseArgs: ["--acp"] };
+    } else if (/(?:^|\s)--permission-prompt-tool\b/.test(helpText)) {
+      detected = { kind: "claude_stream_control" };
+    }
+  }
+
+  cliInteractiveProtocolCache.set(cacheKey, detected);
+  return detected;
+}
+
+function isLegacyAgyArgsTemplate(args?: readonly string[]): boolean {
+  if (!args || args.length === 0) return false;
+  if (args[0] === "run") return true;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token === "-p" || token === "--print" || token === "--prompt") {
+      const next = args[i + 1];
+      if (!next || next.startsWith("-")) return true;
+    }
+  }
+  return false;
+}
+
+function isUsingDefaultPresetTemplate(provider: RuntimeProviderRecord, cfg: CliProcessConfig): boolean {
+  const preset = provider.preset;
+  if (!preset || preset === "custom" || preset === "acp") return false;
+  const presetCfg = BUILTIN_CLI_PRESETS[preset]?.config as CliProcessConfig | undefined;
+  const defaultTemplate = presetCfg?.argsTemplate;
+  const actualTemplate = cfg.argsTemplate;
+  if (!actualTemplate || actualTemplate.length === 0) return true;
+  if (preset === "agy" && isLegacyAgyArgsTemplate(actualTemplate)) return true;
+  if (!defaultTemplate || defaultTemplate.length === 0) return false;
+  return JSON.stringify(actualTemplate) === JSON.stringify(defaultTemplate);
+}
+
+export class CliProcessAdapter implements AgentRuntimeAdapter {
+  readonly kind: RuntimeKind = "cli_process";
+  private readonly externalAcpBridge?: AcpLocalAdapter;
+  private ownedAcpBridge?: AcpLocalAdapter;
+
+  constructor(acpBridge?: AcpLocalAdapter) {
+    this.externalAcpBridge = acpBridge;
+  }
+
+  private getAcpBridge(): AcpLocalAdapter {
+    if (this.externalAcpBridge) return this.externalAcpBridge;
+    this.ownedAcpBridge ??= new AcpLocalAdapter();
+    return this.ownedAcpBridge;
+  }
+
+  dispose(): void {
+    this.ownedAcpBridge?.dispose();
+  }
+
+  probe(provider: RuntimeProviderRecord): Promise<RuntimeProbeResult> {
+    return probeLocalProvider(provider);
+  }
+
+  async run(request: RuntimeLaunchRequest, emit: (event: RuntimeEvent) => void): Promise<void> {
+    if (request.signal.aborted) {
+      emit({ type: "failed", error: "运行已停止。" });
+      return;
+    }
+    const presetConfig = (request.provider.preset && BUILTIN_CLI_PRESETS[request.provider.preset]?.config) || {};
+    const cfg: CliProcessConfig = {
+      ...(presetConfig as CliProcessConfig),
+      ...(request.provider.config as CliProcessConfig),
+      ...((request.agent.runtimeOverride ?? {}) as CliProcessConfig),
+    };
+    const rawCommand = request.provider.command?.trim();
+    if (!rawCommand) throw new Error("本地 CLI 执行器未配置命令。");
+    const executable = resolveExecutable(rawCommand, extraPathsForCommand(rawCommand, request.provider.preset));
+    if (!executable) throw new Error(`找不到本地命令：${rawCommand}`);
+
+    const exeName = basename(executable).toLowerCase().replace(/\.(exe|cmd|bat)$/i, "");
+    const isDsh = request.provider.preset === "dsh" || exeName === "dsh";
+    const isAgy = request.provider.preset === "agy" || exeName === "agy";
+    const isCodex = request.provider.preset === "codex" || exeName === "codex";
+    const isClaude = request.provider.preset === "claude" || exeName === "claude";
+    const isCodeBuddy = request.provider.preset === "codebuddy"
+      || exeName === "codebuddy"
+      || exeName === "cbc"
+      || exeName === "codebuddy-code";
+    const extraMcpServers = (request.mcpServers ?? request.agent.mcpPolicy?.servers ?? []).filter((s) => s.enabled !== false);
+    const outputDir = request.outputsDir ?? join(request.taskDir, "outputs");
+    const inputsDir = request.inputsDir ?? join(request.taskDir, "inputs");
+    const stableWritableDir = request.stableWritableDir && isAbsolute(request.stableWritableDir)
+      ? request.stableWritableDir
+      : undefined;
+    const safetyMode: ExecutionSafetyMode = request.executionSafetyMode ?? request.agent.executionSafetyMode ?? "workspace_write";
+    let dshPatchPath: string | undefined;
+    const extraWritableDirs: string[] = [];
+    if (isDsh) {
+      mkdirSync(request.taskDir, { recursive: true, mode: 0o700 });
+      mkdirSync(outputDir, { recursive: true, mode: 0o700 });
+      dshPatchPath = join(request.taskDir, "dsh-patch.yml");
+      const modelOverride = typeof cfg.model === "string" ? cfg.model.trim() : undefined;
+      writeFileSync(
+        dshPatchPath,
+        buildDshRuntimePatchYaml(
+          modelOverride,
+          process.platform,
+          readDshConfiguredSelection(),
+          (request.mcpEndpoint || extraMcpServers.length > 0)
+            ? {
+              ...(request.mcpEndpoint ? { keyline: request.mcpEndpoint } : {}),
+              ...(extraMcpServers.length > 0 ? { extraServers: extraMcpServers } : {}),
+            }
+            : undefined,
+        ),
+        { mode: 0o600 },
+      );
+      const writableRoot = stableWritableDir ?? outputDir;
+      if (isAbsolute(writableRoot) && writableRoot !== request.cwd) extraWritableDirs.push(writableRoot);
+      if (request.orgSharedDir && isAbsolute(request.orgSharedDir) && request.orgSharedDir !== request.cwd) {
+        extraWritableDirs.push(request.orgSharedDir);
+      }
+    } else if (isAgy || isCodex || isClaude || isCodeBuddy) {
+      mkdirSync(outputDir, { recursive: true, mode: 0o700 });
+      const writableRoot = stableWritableDir ?? outputDir;
+      if (isAbsolute(writableRoot) && writableRoot !== request.cwd) extraWritableDirs.push(writableRoot);
+      if (request.orgSharedDir && isAbsolute(request.orgSharedDir) && request.orgSharedDir !== request.cwd) {
+        extraWritableDirs.push(request.orgSharedDir);
+      }
+    }
+    if (request.inlineImages?.length) {
+      const coveredByStable = Boolean(
+        stableWritableDir
+        && (inputsDir === stableWritableDir || inputsDir.startsWith(`${stableWritableDir}${sep}`)),
+      );
+      if (!coveredByStable && isAbsolute(inputsDir) && !extraWritableDirs.includes(inputsDir)) {
+        extraWritableDirs.push(inputsDir);
+      }
+    }
+    if (safetyMode !== "readonly" && request.extraWritableDirs?.length) {
+      for (const rawDir of request.extraWritableDirs) {
+        const dir = rawDir.trim();
+        if (dir && isAbsolute(dir) && dir !== request.cwd && !extraWritableDirs.includes(dir)) {
+          extraWritableDirs.push(dir);
+        }
+      }
+    }
+    extraWritableDirs.sort();
+
+    const extraReadableDirs: string[] = [];
+    if (request.skillsDir && isAbsolute(request.skillsDir) && request.skillsDir !== request.cwd) {
+      extraReadableDirs.push(request.skillsDir);
+    }
+
+    const systemInstructions = composeSystemInstructions(request);
+    const systemDigest = digestSystemInstructions(systemInstructions);
+    const turnOnlyPrompt = composeTurnPrompt(request, { includeSystemContext: false });
+    const fullPrompt = composeCliPrompt(request);
+    const mcpEnvAdditions = prepareCliMcpInjectionEnv({
+      taskDir: request.taskDir,
+      mcpInjectMode: cfg.mcpInjectMode,
+      mcpEndpoint: request.mcpEndpoint,
+      extraMcpServers,
+    });
+    const envExtra: Record<string, string> = {
+      ...(cfg.env ?? {}),
+      KEYLINE_RUN_ID: request.runId,
+      KEYLINE_CHANNEL_ID: request.channelId,
+      KEYLINE_AGENT_ID: request.agent.id,
+      KEYLINE_TASK_DIR: request.taskDir,
+      KEYLINE_OUTPUT_DIR: outputDir,
+      ...(request.taskId ? { KEYLINE_TASK_ID: request.taskId } : {}),
+      ...(request.mcpEndpoint ? {
+        KEYLINE_MCP_URL: request.mcpEndpoint.url,
+        KEYLINE_MCP_TOKEN: request.mcpEndpoint.token,
+        KEYLINE_MCP_CONFIG: request.mcpEndpoint.configFilePath,
+      } : {}),
+      ...mcpEnvAdditions,
+    };
+
+    // 1. Codex CLI: route through bidirectional `codex app-server` for default network access,
+    // native thread-level `developerInstructions`, and full popup approvals.
+    const canUseCodexAppServer = isCodex
+      && cfg.argsTemplate?.[0] === "exec"
+      && !cfg.argsTemplate.includes("--no-app-server");
+    if (canUseCodexAppServer) {
+      await runCodexViaAppServer(
+        {
+          executable,
+          cfg,
+          request,
+          systemInstructions,
+          turnPrompt: turnOnlyPrompt,
+          fullPrompt,
+          extraMcpServers,
+          extraWritableDirs,
+          env: extendedEnv(envExtra),
+          safetyMode,
+          signalProcessTree,
+          killGracefully,
+          appendCodexMcpServerFlags,
+          formatCliFailureMessage,
+        },
+        emit,
+      );
+      return;
+    }
+
+    const useResume = Boolean(request.resumeSessionId && (cfg.resumeArgsTemplate?.length || isDsh));
+    const useClaudeSystemFlag = isClaude
+      && Boolean(systemInstructions)
+      && systemInstructions.length <= MAX_CLAUDE_CLI_SYSTEM_PROMPT_CHARS;
+    const cliSysDecision = useClaudeSystemFlag
+      ? { include: false, isUpdate: false }
+      : shouldSendSystemContextOnTurn(request.provider.id, useResume ? request.resumeSessionId : undefined, systemDigest);
+    const activePrompt = useClaudeSystemFlag
+      ? turnOnlyPrompt
+      : composeTurnPrompt(request, {
+        includeSystemContext: cliSysDecision.include,
+        systemContextUpdateNotice: cliSysDecision.isUpdate,
+      });
+
+    const effectivePromptMode: CliProcessConfig["promptMode"] = isAgy
+      && (!cfg.argsTemplate?.length || isLegacyAgyArgsTemplate(cfg.argsTemplate))
+      ? "arg"
+      : cfg.promptMode;
+    const { promptValue: argSafePrompt, promptFilePath } = prepareSafeArgPrompt(
+      activePrompt,
+      request.taskDir,
+      effectivePromptMode,
+      request.quickMode ? 8_000 : undefined,
+    );
+    if (promptFilePath && isAbsolute(request.taskDir) && request.taskDir !== request.cwd && !extraReadableDirs.includes(request.taskDir)) {
+      extraReadableDirs.push(request.taskDir);
+    }
+    const briefFile = join(request.taskDir, "brief.md");
+    const vars: Record<string, string> = {
+      cwd: request.cwd,
+      taskDir: request.taskDir,
+      briefFile,
+      prompt: argSafePrompt,
+      model: typeof cfg.model === "string" ? cfg.model.trim() : "",
+      sessionId: request.resumeSessionId ?? "",
+      runId: request.runId,
+      channelId: request.channelId,
+      agentId: request.agent.id,
+    };
+
+    const args = buildCliProcessArgs({
+      executable,
+      provider: request.provider,
+      cfg,
+      vars,
+      useResume,
+      mcpEndpoint: request.mcpEndpoint,
+      ...(extraMcpServers.length > 0 ? { extraMcpServers } : {}),
+      ...(dshPatchPath ? { dshPatchPath } : {}),
+      ...(extraWritableDirs.length > 0 ? { extraWritableDirs } : {}),
+      ...(extraReadableDirs.length > 0 ? { extraReadableDirs } : {}),
+      ...(useClaudeSystemFlag ? { appendSystemPrompt: systemInstructions } : {}),
+      ...(request.inlineImages?.length ? { inlineImages: request.inlineImages } : {}),
+      safetyMode,
+      ...(request.quickMode ? { quickMode: true } : {}),
+    });
+
+    // 2. Claude Code CLI: route through bidirectional stream-json control protocol (`--permission-prompt-tool stdio`)
+    // when interactive approval popups are active (any non-full_auto mode).
+    const canUseClaudeControl = isClaude
+      && safetyMode !== "full_auto"
+      && Boolean(request.onPermissionRequest)
+      && args.includes("stream-json")
+      && !args.includes("--dangerously-skip-permissions");
+    if (canUseClaudeControl) {
+      let claudeBoundSessionId = useResume ? request.resumeSessionId : undefined;
+      const permModeIdx = args.indexOf("--permission-mode");
+      const claudeNativeAutoMode = safetyMode === "auto_approve"
+        && permModeIdx >= 0
+        && args[permModeIdx + 1] === "auto";
+      await runClaudeStreamControl(
+        {
+          executable,
+          baseArgs: args,
+          cfg,
+          request,
+          fullPrompt: activePrompt,
+          env: extendedEnv(envExtra),
+          safetyMode,
+          ...(claudeNativeAutoMode ? { upstreamAutoReviewed: true } : {}),
+          engineLabel: request.provider.name || "Claude Code",
+          killGracefully,
+          formatCliFailureMessage,
+        },
+        (event) => {
+          if (event.type === "session_bound" && event.externalSessionId) {
+            claudeBoundSessionId = event.externalSessionId;
+          } else if (event.type === "completed") {
+            recordDeliveredSystemContext(request.provider.id, claudeBoundSessionId, systemDigest);
+          }
+          emit(event);
+        },
+      );
+      return;
+    }
+
+    // 3. CLI engines with native ACP (`agy`, `gemini`, `qwen`, `cursor`, `codebuddy`) or Claude control protocol:
+    // auto-upgrade interactive runs (and agy MCP runs, since agy print mode lacks --mcp-config)
+    // so tool permissions and MCP servers route through Keyline's unified protocol.
+    if ((request.onPermissionRequest || (isAgy && Boolean(request.mcpEndpoint))) && isUsingDefaultPresetTemplate(request.provider, cfg)) {
+      const detected = detectCliInteractiveProtocol(executable, request.provider.preset);
+      if (detected?.kind === "acp") {
+        const acpArgs = [...detected.baseArgs];
+        if (isAgy) {
+          for (const dir of [...extraWritableDirs, ...extraReadableDirs]) {
+            if (!acpArgs.includes(dir)) acpArgs.push("--add-dir", dir);
+          }
+          if (safetyMode === "full_auto") {
+            acpArgs.push("--dangerously-skip-permissions");
+          } else if (safetyMode === "readonly") {
+            acpArgs.push("--sandbox");
+          }
+        } else if (safetyMode === "full_auto" && (request.provider.preset === "gemini" || request.provider.preset === "qwen")) {
+          acpArgs.push("--yolo");
+        }
+        let emittedProgress = false;
+        let acpStartupFailed = false;
+        await this.getAcpBridge().run(
+          {
+            ...request,
+            provider: {
+              ...request.provider,
+              kind: "acp_local",
+              config: {
+                ...(cfg.model ? { model: cfg.model } : {}),
+                ...(cfg.env ? { env: cfg.env } : {}),
+                args: acpArgs,
+              },
+            },
+          },
+          (event) => {
+            if (event.type === "failed" && !emittedProgress && !request.signal.aborted) {
+              acpStartupFailed = true;
+              return;
+            }
+            if (
+              event.type === "session_bound"
+              || event.type === "text_delta"
+              || event.type === "tool_start"
+              || event.type === "completed"
+            ) {
+              emittedProgress = true;
+            }
+            emit(event);
+          },
+        );
+        if (!acpStartupFailed) return;
+        // Binary advertised ACP in --help but failed before session started; cache negative result & fall back cleanly.
+        const fallbackPreset = request.provider.preset ?? exeName;
+        cliInteractiveProtocolCache.set(`${fallbackPreset}:${executable}`, null);
+      } else if (detected?.kind === "claude_stream_control" && safetyMode !== "full_auto") {
+        const controlArgs = [...args];
+        stripFlag(controlArgs, "--dangerously-skip-permissions");
+        let controlBoundSessionId = useResume ? request.resumeSessionId : undefined;
+        await runClaudeStreamControl(
+          {
+            executable,
+            baseArgs: controlArgs,
+            cfg,
+            request,
+            fullPrompt: activePrompt,
+            env: extendedEnv(envExtra),
+            safetyMode,
+            engineLabel: request.provider.name || "CodeBuddy",
+            killGracefully,
+            formatCliFailureMessage,
+          },
+          (event) => {
+            if (event.type === "session_bound" && event.externalSessionId) {
+              controlBoundSessionId = event.externalSessionId;
+            } else if (event.type === "completed") {
+              recordDeliveredSystemContext(request.provider.id, controlBoundSessionId, systemDigest);
+            }
+            emit(event);
+          },
+        );
+        return;
+      }
+    }
+
+    const sandboxWrapped = request.osSandbox?.enabled && request.osSandbox.applyToCliRuntimes
+      ? wrapCommandWithOsSandbox(executable, args, {
+          enabled: true,
+          safetyMode: request.executionSafetyMode ?? "workspace_write",
+          protectSensitivePaths: request.osSandbox.protectSensitivePaths,
+          allowedWriteDirs: [
+            request.cwd,
+            request.taskDir,
+            ...(request.orgSharedDir ? [request.orgSharedDir] : []),
+            ...request.osSandbox.extraAllowedWritePaths,
+            join(homedir(), ".codex"),
+            join(homedir(), ".claude"),
+            join(homedir(), ".gemini"),
+            join(homedir(), ".qwen"),
+            join(homedir(), ".cursor"),
+            join(homedir(), ".config"),
+            join(homedir(), ".cache"),
+          ],
+          deniedPaths: request.osSandbox.extraDeniedPaths,
+          networkPolicy: "allow",
+        })
+      : { command: executable, args, active: false, engine: "none" as const, cleanup: () => {} };
+
+    const child = spawn(sandboxWrapped.command, sandboxWrapped.args, {
+      cwd: request.cwd,
+      env: extendedEnv(envExtra),
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+    child.once("close", () => sandboxWrapped.cleanup());
+    child.once("error", () => sandboxWrapped.cleanup());
+
+    const outputMode = cfg.outputMode ?? "plain_text";
+    const sessionRegex = cfg.sessionIdPattern ? new RegExp(cfg.sessionIdPattern) : undefined;
+    let sessionBound = false;
+    let boundSessionId: string | undefined = useResume ? request.resumeSessionId : undefined;
+    let collectedText = "";
+    let fallbackLastText = "";
+    let finalJsonResult = "";
+    let lastJsonError = "";
+    let hadFatalResultError = false;
+    let stderrTail = "";
+    let timedOut = false;
+    let timeoutReason: RuntimeTimeoutReason | null = null;
+    let bufferedThought = "";
+    const seenToolCallIds = new Set<string>();
+    let triggerForceSettle = () => {};
+
+    const onAbort = () => {
+      killGracefully(child);
+      triggerForceSettle();
+    };
+    if (request.signal.aborted) {
+      onAbort();
+    } else {
+      request.signal.addEventListener("abort", onAbort, { once: true });
+    }
+    const pauseableTimeout = new PauseableTimeout(
+      request.timeoutMs,
+      (reason) => {
+        timedOut = true;
+        timeoutReason = reason;
+        killGracefully(child);
+        triggerForceSettle();
+      },
+      {
+        ...(request.idleTimeoutMs ? { idleTimeoutMs: request.idleTimeoutMs } : {}),
+        ...(request.timeoutMinFloorMs ? { minTimeoutMs: request.timeoutMinFloorMs } : {}),
+      },
+    );
+    request.onTimeoutControlReady?.({
+      pause: () => pauseableTimeout.pause(),
+      resume: () => pauseableTimeout.resume(),
+      touch: () => pauseableTimeout.touch(),
+    });
+
+    const bindSession = (id: unknown, model?: string) => {
+      if (!sessionBound && typeof id === "string" && id.trim()) {
+        sessionBound = true;
+        boundSessionId = id.trim();
+        emit({ type: "session_bound", externalSessionId: boundSessionId, ...(model ? { model } : {}) });
+      }
+    };
+
+    const flushThought = () => {
+      const clean = bufferedThought.trim();
+      bufferedThought = "";
+      if (clean) emit({ type: "thinking", detail: boundText(clean, 1_600) });
+    };
+
+    const promotePreToolNarration = () => {
+      const preText = collectedText.trim();
+      if (!preText) return;
+      fallbackLastText = preText;
+      collectedText = "";
+      emit({ type: "thinking", detail: boundText(preText, 1_600) });
+    };
+
+    const parseJsonLine = (line: string): boolean => {
+      const actions = parseStructuredCliLine(line);
+      if (actions === null) return false;
+      for (const action of actions) {
+        switch (action.type) {
+          case "session":
+            if (action.sessionId) bindSession(action.sessionId, action.model);
+            if (action.model) emit({ type: "usage", usage: { model: action.model } });
+            break;
+          case "thinking":
+            if (action.final) {
+              bufferedThought = "";
+              if (action.text.trim()) emit({ type: "thinking", detail: boundText(action.text.trim(), 1_600) });
+            } else {
+              bufferedThought = boundText(bufferedThought + action.text, 2_400);
+            }
+            break;
+          case "tool_start":
+            flushThought();
+            promotePreToolNarration();
+            if (action.id) seenToolCallIds.add(action.id);
+            emit({
+              type: "tool_start",
+              id: action.id,
+              name: action.name,
+              ...(action.label ? { label: action.label } : {}),
+              ...(action.input ? { input: boundText(action.input, 1_600) } : {}),
+            });
+            break;
+          case "tool_end": {
+            flushThought();
+            // Only promote pre-tool narration for one-shot tool completions that never emitted
+            // a preceding tool_start (e.g., Codex file_change/web_search). Late completions of
+            // already-started background tools or passive plan updates must never wipe streamed answer text.
+            const isOneShotToolEnd = Boolean(
+              action.id
+              && action.name
+              && !seenToolCallIds.has(action.id)
+              && action.name !== "plan"
+              && action.name !== "todo_list",
+            );
+            if (isOneShotToolEnd) {
+              promotePreToolNarration();
+            }
+            if (action.id) seenToolCallIds.add(action.id);
+            emit({
+              type: "tool_end",
+              id: action.id,
+              ...(action.name ? { name: action.name } : {}),
+              ...(action.label ? { label: action.label } : {}),
+              ...(action.input ? { input: boundText(action.input, 1_600) } : {}),
+              status: action.status,
+              ...(action.output ? { output: boundText(action.output, 2_400) } : {}),
+              ...(action.error ? { error: boundText(action.error, 800) } : {}),
+            });
+            break;
+          }
+          case "text_delta":
+            flushThought();
+            collectedText = boundText(
+              collectedText + (collectedText && action.isAgentMessage && !collectedText.endsWith("\n") && !action.text.startsWith("\n") ? "\n" : "") + action.text,
+              MAX_OUTPUT_BYTES,
+            );
+            emit({ type: "text_delta", text: action.text });
+            break;
+          case "final_result":
+            flushThought();
+            finalJsonResult = action.text;
+            break;
+          case "usage":
+            emit({ type: "usage", usage: action.usage });
+            break;
+          case "rate_limit":
+            emit({
+              type: "rate_limit",
+              windows: action.windows,
+              ...(action.limitReached ? { limitReached: true } : {}),
+              ...(action.resetsAt ? { resetsAt: action.resetsAt } : {}),
+              ...(action.message ? { message: action.message } : {}),
+            });
+            break;
+          case "error":
+            flushThought();
+            if (!isTransientRetryMessage(action.message)) {
+              if (action.raw || action.message) lastJsonError = action.raw || action.message;
+              if (
+                (action.raw?.includes('"type":"result"') && action.raw.includes('"is_error":true'))
+                || (action.raw?.includes('"type":"final"') && action.raw.includes('"kind":"error"'))
+                || (action.raw?.includes('"event":"result"') && action.raw.includes('"status":"ERROR"'))
+              ) {
+                hadFatalResultError = true;
+              }
+            }
+            break;
+          case "turn_start":
+            break;
+        }
+      }
+      return true;
+    };
+
+    const stdoutLines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const stderrLines = createInterface({ input: child.stderr, crlfDelay: Infinity });
+
+    stdoutLines.on("line", (rawLine) => {
+      if (rawLine.trim()) pauseableTimeout.touch();
+      const line = boundText(rawLine, MAX_LOG_LINE_BYTES);
+      emit({ type: "cli_log", stream: "stdout", line });
+      if (sessionRegex) {
+        const m = sessionRegex.exec(rawLine);
+        if (m?.[1]) bindSession(m[1]);
+      }
+      if (outputMode === "jsonl") {
+        if (!parseJsonLine(rawLine) && rawLine.trim() && !isNoiseLogLine(rawLine)) {
+          collectedText = boundText(collectedText + (collectedText ? "\n" : "") + rawLine, MAX_OUTPUT_BYTES);
+          emit({ type: "text_delta", text: rawLine + "\n" });
+        }
+      } else if (outputMode === "plain_text") {
+        // Also sniff structured JSONL frames when a CLI emits stream-json despite plain_text config
+        if (rawLine.trim().startsWith("{") && parseJsonLine(rawLine)) {
+          return;
+        }
+        collectedText = boundText(collectedText + (collectedText ? "\n" : "") + rawLine, MAX_OUTPUT_BYTES);
+        emit({ type: "text_delta", text: rawLine + "\n" });
+      }
+    });
+
+    stderrLines.on("line", (rawLine) => {
+      if (rawLine.trim()) pauseableTimeout.touch();
+      const line = boundText(rawLine, MAX_LOG_LINE_BYTES);
+      emit({ type: "cli_log", stream: "stderr", line });
+      stderrTail = boundText(stderrTail + (stderrTail ? "\n" : "") + line, 2_048);
+      if (sessionRegex) {
+        const m = sessionRegex.exec(rawLine);
+        if (m?.[1]) bindSession(m[1]);
+      }
+    });
+
+    const promptPassedAsArg = isAgy && args.some((a) => (
+      a.startsWith("-p=") || a.startsWith("--print=") || a.startsWith("--prompt=")
+    ));
+    if ((cfg.promptMode ?? "stdin") === "stdin" && !promptPassedAsArg) {
+      child.stdin.write(activePrompt + "\n");
+    }
+    child.stdin.end();
+
+    try {
+      const code = await new Promise<number | null>((resolve, reject) => {
+        let settled = false;
+        let forceTimer: NodeJS.Timeout | undefined;
+        let exitGraceTimer: NodeJS.Timeout | undefined;
+        const cleanupListeners = () => {
+          if (forceTimer) clearTimeout(forceTimer);
+          if (exitGraceTimer) clearTimeout(exitGraceTimer);
+          child.off("error", onError);
+          child.off("close", onClose);
+          child.off("exit", onExit);
+        };
+        const finish = (exitCode: number | null) => {
+          if (settled) return;
+          settled = true;
+          cleanupListeners();
+          resolve(exitCode);
+        };
+        const onError = (err: Error) => {
+          if (settled) return;
+          settled = true;
+          cleanupListeners();
+          reject(err);
+        };
+        const onClose = (exitCode: number | null) => finish(exitCode);
+        const onExit = (exitCode: number | null) => {
+          if (!request.signal.aborted && !timedOut) return;
+          if (exitGraceTimer) return;
+          exitGraceTimer = setTimeout(() => {
+            try { child.stdout.destroy(); } catch { /* ignore */ }
+            try { child.stderr.destroy(); } catch { /* ignore */ }
+            finish(exitCode);
+          }, 150);
+          exitGraceTimer.unref();
+        };
+        triggerForceSettle = () => {
+          if (settled || forceTimer) return;
+          forceTimer = setTimeout(() => {
+            signalProcessTree(child, "SIGKILL");
+            try { child.stdout.destroy(); } catch { /* ignore */ }
+            try { child.stderr.destroy(); } catch { /* ignore */ }
+            finish(child.exitCode);
+          }, 1_600);
+          forceTimer.unref();
+        };
+        child.once("error", onError);
+        child.once("close", onClose);
+        child.once("exit", onExit);
+        if (request.signal.aborted || timedOut) {
+          triggerForceSettle();
+        }
+      });
+      flushThought();
+      if (request.signal.aborted) {
+        emit({ type: "failed", error: "运行已停止。" });
+        return;
+      }
+      if (timedOut) {
+        emit({
+          type: "failed",
+          error: formatRuntimeTimeoutError("本地 CLI", timeoutReason, {
+            timeoutMs: request.timeoutMs,
+            idleTimeoutMs: request.idleTimeoutMs,
+          }),
+          recoverable: true,
+        });
+        return;
+      }
+      if (code !== 0 || (hadFatalResultError && !finalJsonResult)) {
+        emit({
+          type: "failed",
+          error: formatCliFailureMessage(lastJsonError || stderrTail.trim(), code),
+          recoverable: true,
+        });
+        return;
+      }
+      let finalText = finalJsonResult || collectedText.trim() || fallbackLastText.trim();
+      recordDeliveredSystemContext(request.provider.id, boundSessionId, systemDigest);
+      if (outputMode === "file_output") {
+        const fileTarget = cfg.outputFile
+          ? (isAbsolute(cfg.outputFile) ? cfg.outputFile : join(request.taskDir, cfg.outputFile))
+          : join(request.taskDir, "outputs", "result.md");
+        if (existsSync(fileTarget)) finalText = boundText(readFileSync(fileTarget, "utf8").trim(), MAX_OUTPUT_BYTES);
+      }
+      emit({ type: "completed", finalText: finalText || "本地 CLI 已完成执行。" });
+    } catch (error) {
+      emit({ type: "failed", error: errorMessage(error), recoverable: true });
+    } finally {
+      request.onTimeoutControlReady?.(null);
+      pauseableTimeout.dispose();
+      request.signal.removeEventListener("abort", onAbort);
+      stdoutLines.close();
+      stderrLines.close();
+    }
+  }
+}
+
+export function resolveAcpLaunchArgs(
+  provider: Pick<RuntimeProviderRecord, "id" | "preset" | "command" | "name">,
+  cfg: AcpLocalConfig,
+): string[] {
+  if (Array.isArray(cfg.args) && cfg.args.length > 0) {
+    return [...cfg.args];
+  }
+  const matchedPreset = provider.preset && provider.preset !== "acp" && provider.preset !== "custom"
+    ? provider.preset
+    : findRuntimeCatalogEntry(provider)?.preset;
+  if (matchedPreset && BUILTIN_CLI_PRESETS[matchedPreset]?.kind === "acp_local") {
+    const presetArgs = (BUILTIN_CLI_PRESETS[matchedPreset].config as AcpLocalConfig).args;
+    if (Array.isArray(presetArgs) && presetArgs.length > 0) {
+      return [...presetArgs];
+    }
+  }
+  return [];
+}
+
+export function extractAcpUsage(payload: unknown): RunUsage | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const root = payload as Record<string, unknown>;
+  const u = (root.usage && typeof root.usage === "object"
+    ? root.usage
+    : root.tokenUsage && typeof root.tokenUsage === "object"
+      ? root.tokenUsage
+      : root.tokens && typeof root.tokens === "object"
+        ? root.tokens
+        : root) as Record<string, unknown>;
+  const num = (...keys: string[]) => {
+    for (const key of keys) {
+      const val = u[key];
+      if (typeof val === "number" && Number.isFinite(val) && val >= 0) return val;
+    }
+    return undefined;
+  };
+  const inputTokens = num("inputTokens", "input_tokens", "promptTokens", "prompt_tokens");
+  const outputTokens = num("outputTokens", "output_tokens", "completionTokens", "completion_tokens");
+  const cacheReadTokens = num("cacheReadTokens", "cache_read_tokens", "cachedInputTokens", "cached_input_tokens");
+  const cacheWriteTokens = num("cacheWriteTokens", "cache_write_tokens");
+  const totalTokens = num("totalTokens", "total_tokens");
+  let costUsd = num("costUsd", "cost_usd", "totalCostUsd", "total_cost_usd");
+  if (costUsd === undefined) {
+    const costObj = (root.cost && typeof root.cost === "object"
+      ? root.cost
+      : u.cost && typeof u.cost === "object"
+        ? u.cost
+        : undefined) as Record<string, unknown> | undefined;
+    if (costObj && typeof costObj.amount === "number" && Number.isFinite(costObj.amount) && costObj.amount >= 0) {
+      const currency = typeof costObj.currency === "string" ? costObj.currency.trim().toUpperCase() : "USD";
+      if (!currency || currency === "USD") {
+        costUsd = costObj.amount;
+      }
+    }
+  }
+  const model = typeof u.model === "string" && u.model.trim()
+    ? u.model.trim()
+    : (typeof root.model === "string" && root.model.trim() ? root.model.trim() : undefined);
+  if (
+    inputTokens === undefined
+    && outputTokens === undefined
+    && cacheReadTokens === undefined
+    && cacheWriteTokens === undefined
+    && totalTokens === undefined
+    && costUsd === undefined
+    && !model
+  ) {
+    return undefined;
+  }
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(model ? { model } : {}),
+  };
+}
+
+export function classifyAcpPermissionRequest(
+  title: string,
+  params: Record<string, unknown>,
+  safetyMode: ExecutionSafetyMode = "workspace_write",
+  cwd?: string,
+): { decision: "allow" | "reject" | "ask"; actionKind: ApprovalActionKind } {
+  const toolCall = (params.toolCall && typeof params.toolCall === "object" ? params.toolCall : {}) as Record<string, unknown>;
+  const kindRaw = String(toolCall.kind ?? params.kind ?? "");
+  const rawInput = toolCall.rawInput ?? toolCall.args ?? params.input;
+  const rawInputObj = (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput))
+    ? rawInput as Record<string, unknown>
+    : undefined;
+  const resolvedCwd = cwd?.trim()
+    || (typeof rawInputObj?.cwd === "string" && rawInputObj.cwd.trim() ? rawInputObj.cwd.trim() : undefined)
+    || (typeof rawInputObj?.Cwd === "string" && rawInputObj.Cwd.trim() ? rawInputObj.Cwd.trim() : undefined);
+  return classifyRuntimePermissionAction(title, kindRaw, rawInput, safetyMode, {
+    editActionKind: "destructive_command",
+    ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
+  });
+}
+
+interface AcpActiveTurn {
+  emit: (event: RuntimeEvent) => void;
+  request: RuntimeLaunchRequest;
+  collectedText: string;
+  fallbackLastText: string;
+  thoughtBuffer: string;
+  acceptingPromptUpdates: boolean;
+  openToolCallIds: Set<string>;
+  rejectedToolCallIds: Set<string>;
+  rejectedWithoutFollowup: boolean;
+  lastUserRejectedTitle?: string;
+  lastPolicyRejectedTitle?: string;
+  permissionCallbackError?: string;
+  flushThought: () => void;
+  promotePreToolNarration: () => void;
+  pauseTimeout: () => void;
+  resumeTimeout: () => void;
+  touchTimeout: () => void;
+  sessionId: () => string;
+}
+
+interface AcpPooledProcess {
+  key: string;
+  child: ChildProcessWithoutNullStreams;
+  stdoutLines: ReturnType<typeof createInterface>;
+  stderrLines: ReturnType<typeof createInterface>;
+  pending: Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>;
+  nextRpcId: number;
+  initialized: boolean;
+  supportsSessionResume: boolean;
+  supportsHttpMcp: boolean;
+  knownSessions: Set<string>;
+  sessionMcpTokens: Map<string, string>;
+  sessionAllowedKeys: Map<string, Set<string>>;
+  busy: boolean;
+  alive: boolean;
+  idleTimer?: NodeJS.Timeout;
+  activeTurn?: AcpActiveTurn;
+}
+
+const ACP_POOL_IDLE_TTL_MS = 120_000;
+
+export class AcpLocalAdapter implements AgentRuntimeAdapter {
+  readonly kind: RuntimeKind = "acp_local";
+  private readonly pool = new Map<string, AcpPooledProcess>();
+
+  probe(provider: RuntimeProviderRecord): Promise<RuntimeProbeResult> {
+    return probeLocalProvider(provider);
+  }
+
+  dispose(): void {
+    for (const entry of this.pool.values()) {
+      this.destroyEntry(entry);
+    }
+    this.pool.clear();
+  }
+
+  clearSessionAllowedKeys(): void {
+    for (const entry of this.pool.values()) {
+      entry.sessionAllowedKeys.clear();
+    }
+  }
+
+  /** Exposed for tests/diagnostics to observe live warm ACP worker count. */
+  warmProcessCount(): number {
+    let count = 0;
+    for (const entry of this.pool.values()) {
+      if (entry.alive) count += 1;
+    }
+    return count;
+  }
+
+  private destroyEntry(entry: AcpPooledProcess): void {
+    entry.alive = false;
+    entry.busy = false;
+    entry.activeTurn = undefined;
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = undefined;
+    }
+    if (this.pool.get(entry.key) === entry) {
+      this.pool.delete(entry.key);
+    }
+    for (const waiter of entry.pending.values()) {
+      waiter.reject(new Error("ACP 进程已关闭。"));
+    }
+    entry.pending.clear();
+    try { entry.stdoutLines.close(); } catch { /* ignore */ }
+    try { entry.stderrLines.close(); } catch { /* ignore */ }
+    killGracefully(entry.child);
+  }
+
+  private sendFrame(entry: AcpPooledProcess, payload: object): void {
+    if (entry.alive && !entry.child.killed && entry.child.stdin.writable) {
+      entry.child.stdin.write(JSON.stringify(payload) + "\n");
+    }
+  }
+
+  private rpc(entry: AcpPooledProcess, method: string, params: Record<string, unknown>): Promise<unknown> {
+    return new Promise<unknown>((resolve, reject) => {
+      if (!entry.alive) {
+        reject(new Error("ACP 进程未运行。"));
+        return;
+      }
+      const id = entry.nextRpcId++;
+      entry.pending.set(id, { resolve, reject });
+      this.sendFrame(entry, { jsonrpc: "2.0", id, method, params });
+    });
+  }
+
+  private acquireOrSpawn(
+    key: string,
+    executable: string,
+    launchArgs: string[],
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+  ): AcpPooledProcess {
+    const existing = this.pool.get(key);
+    if (existing && existing.alive && !existing.busy && !existing.child.killed) {
+      if (existing.idleTimer) {
+        clearTimeout(existing.idleTimer);
+        existing.idleTimer = undefined;
+      }
+      existing.busy = true;
+      return existing;
+    }
+
+    const child = spawn(executable, launchArgs, {
+      cwd,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+    });
+
+    const stdoutLines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const stderrLines = createInterface({ input: child.stderr, crlfDelay: Infinity });
+
+    const entry: AcpPooledProcess = {
+      key,
+      child,
+      stdoutLines,
+      stderrLines,
+      pending: new Map(),
+      nextRpcId: 1,
+      initialized: false,
+      supportsSessionResume: false,
+      supportsHttpMcp: false,
+      knownSessions: new Set(),
+      sessionMcpTokens: new Map(),
+      sessionAllowedKeys: new Map(),
+      busy: true,
+      alive: true,
+    };
+
+    stderrLines.on("line", (line) => {
+      if (line.trim()) entry.activeTurn?.touchTimeout();
+      entry.activeTurn?.emit({ type: "cli_log", stream: "stderr", line: boundText(line, MAX_LOG_LINE_BYTES) });
+    });
+
+    stdoutLines.on("line", (line) => {
+      if (!line.trim()) return;
+      let frame: Record<string, unknown>;
+      try {
+        frame = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        entry.activeTurn?.touchTimeout();
+        entry.activeTurn?.emit({ type: "cli_log", stream: "stdout", line: boundText(line, MAX_LOG_LINE_BYTES) });
+        return;
+      }
+      // JSON-RPC response to our request
+      if (typeof frame.id === "number" && !frame.method) {
+        const waiter = entry.pending.get(frame.id);
+        if (!waiter) return;
+        entry.activeTurn?.touchTimeout();
+        entry.pending.delete(frame.id);
+        if (frame.error && typeof frame.error === "object") {
+          waiter.reject(new Error(String((frame.error as { message?: unknown }).message ?? "ACP 请求失败。")));
+        } else {
+          waiter.resolve(frame.result);
+        }
+        return;
+      }
+      const turn = entry.activeTurn;
+      if (!turn) return;
+      // Incoming ACP notification: session/update
+      if (frame.method === "session/update" && frame.params && typeof frame.params === "object") {
+        // ACP `session/load` replays prior conversation history via `session/update` before resolving.
+        // Drop notifications outside the active `session/prompt` window (or from unrelated sessions)
+        // so replayed history never leaks into the current turn's reply, tool trace, or usage.
+        if (!turn.acceptingPromptUpdates) return;
+        const paramsObj = frame.params as Record<string, unknown>;
+        const boundSid = turn.sessionId();
+        if (typeof paramsObj.sessionId === "string" && paramsObj.sessionId && boundSid && paramsObj.sessionId !== boundSid) {
+          return;
+        }
+        turn.touchTimeout();
+        turn.emit({ type: "cli_log", stream: "stdout", line: boundText(line, MAX_LOG_LINE_BYTES) });
+        const updateObj = (paramsObj.update && typeof paramsObj.update === "object" ? paramsObj.update : paramsObj) as Record<string, unknown>;
+        const usage = extractAcpUsage(updateObj) ?? extractAcpUsage(paramsObj);
+        if (usage) turn.emit({ type: "usage", usage });
+        const actions = parseStructuredCliLine(line) ?? [];
+        for (const action of actions) {
+          switch (action.type) {
+            case "text_delta":
+              turn.flushThought();
+              turn.rejectedWithoutFollowup = false;
+              turn.collectedText = boundText(turn.collectedText + action.text, MAX_OUTPUT_BYTES);
+              turn.emit({ type: "text_delta", text: action.text });
+              break;
+            case "thinking":
+              turn.thoughtBuffer = boundText(turn.thoughtBuffer + action.text, 2_400);
+              break;
+            case "tool_start":
+              turn.flushThought();
+              turn.promotePreToolNarration();
+              turn.openToolCallIds.add(action.id);
+              turn.emit({
+                type: "tool_start",
+                id: action.id,
+                name: action.name,
+                ...(action.label ? { label: action.label } : {}),
+                ...(action.input ? { input: boundText(action.input, 1_600) } : {}),
+              });
+              break;
+            case "tool_end":
+              turn.flushThought();
+              // ACP tool_call_update always completes a prior tool_call (including late-finishing
+              // background commands from earlier in the turn or session), and ACP plan updates are
+              // passive checklist snapshots — neither starts a new tool call, so neither may demote
+              // already-streamed answer text into thinking.
+              turn.openToolCallIds.delete(action.id);
+              turn.emit({
+                type: "tool_end",
+                id: action.id,
+                ...(action.name ? { name: action.name } : {}),
+                ...(action.label ? { label: action.label } : {}),
+                status: action.status,
+                ...(action.output ? { output: boundText(action.output, 2_400) } : {}),
+                ...(action.error ? { error: boundText(action.error, 800) } : {}),
+              });
+              break;
+            case "usage":
+              turn.emit({ type: "usage", usage: action.usage });
+              break;
+            case "rate_limit":
+              turn.emit({
+                type: "rate_limit",
+                windows: action.windows,
+                ...(action.limitReached ? { limitReached: true } : {}),
+                ...(action.resetsAt ? { resetsAt: action.resetsAt } : {}),
+                ...(action.message ? { message: action.message } : {}),
+              });
+              break;
+          }
+        }
+        return;
+      }
+      // Incoming ACP permission request: classify accurately and enforce partner safety profile
+      if (frame.method === "session/request_permission" && frame.id !== undefined) {
+        turn.touchTimeout();
+        turn.emit({ type: "cli_log", stream: "stdout", line: boundText(line, MAX_LOG_LINE_BYTES) });
+        const rpcId = frame.id;
+        const params = (frame.params && typeof frame.params === "object" ? frame.params : {}) as Record<string, unknown>;
+        const toolCall = (params.toolCall && typeof params.toolCall === "object" ? params.toolCall : {}) as Record<string, unknown>;
+        const rawTitle = String(toolCall.title ?? params.title ?? "ACP 工具权限请求");
+        const kindRaw = String(toolCall.kind ?? params.kind ?? "");
+        const toolCallId = typeof toolCall.toolCallId === "string" ? toolCall.toolCallId : undefined;
+        const rawInput = toolCall.rawInput ?? toolCall.args ?? params.input;
+        const rawInputObj = (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput))
+          ? rawInput as Record<string, unknown>
+          : undefined;
+        const command = extractShellCommandFromInput(rawInput);
+        const cwd = typeof rawInputObj?.cwd === "string" && rawInputObj.cwd.trim()
+          ? rawInputObj.cwd.trim()
+          : (typeof rawInputObj?.Cwd === "string" && rawInputObj.Cwd.trim()
+            ? rawInputObj.Cwd.trim()
+            : turn.request.cwd);
+        const locationPaths = Array.isArray(toolCall.locations)
+          ? toolCall.locations
+              .map((loc) => (loc && typeof loc === "object" ? String((loc as Record<string, unknown>).path ?? "") : ""))
+              .filter(Boolean)
+          : [];
+        const inputPath = typeof rawInputObj?.file_path === "string" && rawInputObj.file_path.trim()
+          ? rawInputObj.file_path.trim()
+          : (typeof rawInputObj?.path === "string" && rawInputObj.path.trim()
+            ? rawInputObj.path.trim()
+            : (typeof rawInputObj?.Path === "string" && rawInputObj.Path.trim()
+              ? rawInputObj.Path.trim()
+              : (typeof rawInputObj?.TargetFile === "string" && rawInputObj.TargetFile.trim()
+                ? rawInputObj.TargetFile.trim()
+                : undefined)));
+        const paths = [...new Set([...locationPaths, ...(inputPath ? [inputPath] : [])])];
+        const options = Array.isArray(params.options)
+          ? params.options as { optionId?: string; kind?: string; name?: string }[]
+          : [];
+        const effectiveSafetyMode = turn.request.executionSafetyMode ?? turn.request.agent.executionSafetyMode ?? "workspace_write";
+        const classified = classifyAcpPermissionRequest(
+          rawTitle,
+          params,
+          effectiveSafetyMode,
+          cwd,
+        );
+        const deferToAiReviewer = effectiveSafetyMode === "auto_approve"
+          && turn.request.aiAutoReviewEnabled === true
+          && Boolean(turn.request.onPermissionRequest)
+          && shouldDeferAutoApproveToAiReviewer(rawTitle, kindRaw, rawInput);
+        const sessionKey = turn.sessionId() || "__default__";
+        const engineLabel = turn.request.provider.name || "ACP";
+        const inspection = inspectRuntimePermissionRequest({
+          actionKind: classified.actionKind,
+          engineLabel,
+          rawTitle,
+          command,
+          toolName: kindRaw || undefined,
+          rawInput,
+          cwd,
+          paths,
+        });
+        const commandRisk = command ? classifyDestructiveCommandRisk(command, { cwd }) : undefined;
+        const isHighRiskCmd = commandRisk?.level === "high_risk";
+        const isWorkspaceCleanupCmd = commandRisk?.level === "workspace_cleanup";
+        const hasRmCommand = commandRisk !== undefined && commandRisk.level !== "none";
+        const permGroupKey = classified.actionKind === "external_send"
+          ? (inspection.grantRule ? `external_send:${inspection.grantRule.exactKey}` : "")
+          : (isWorkspaceCleanupCmd && inspection.grantRule?.canSession
+            ? `${classified.actionKind}:${inspection.grantRule.exactKey}`
+            : `${classified.actionKind}:${(kindRaw || rawTitle).toLowerCase().slice(0, 64)}`);
+        const sessionAllowSet = entry.sessionAllowedKeys.get(sessionKey);
+        const approvalTitle = inspection.suggestedTitle
+          ?? formatRuntimePermissionTitle(rawTitle, {
+            engineLabel,
+            command,
+            fallback: "ACP 工具权限请求",
+          });
+
+        void (async () => {
+          let approved = false;
+          let sessionAllow = false;
+          let rejectedByUser = false;
+          let rejectedByPolicy = false;
+          let detachedDecision = false;
+          let callbackError: string | undefined;
+
+          try {
+            if (classified.decision === "allow" && !deferToAiReviewer) {
+              approved = true;
+            } else if (classified.decision === "reject") {
+              approved = false;
+              rejectedByPolicy = true;
+            } else if (!isHighRiskCmd && permGroupKey && sessionAllowSet?.has(permGroupKey)) {
+              approved = true;
+              sessionAllow = true;
+            } else if (turn.request.onPermissionRequest) {
+              turn.pauseTimeout();
+              try {
+                const decision = normalizePermissionDecision(
+                  await turn.request.onPermissionRequest({
+                    actionKind: classified.actionKind,
+                    title: approvalTitle,
+                    summary: inspection.instantSummary,
+                    options: buildInspectedPermissionOptions(inspection, classified.actionKind),
+                    detail: sanitizeRuntimePermissionDetail({
+                      engine: engineLabel,
+                      requestType: kindRaw.toLowerCase().startsWith("edit") || kindRaw.toLowerCase().startsWith("write")
+                        ? "file_change"
+                        : "command_execution",
+                      ...(toolCallId ? { toolCallId } : {}),
+                      ...(kindRaw ? { toolName: boundText(kindRaw, 160) } : {}),
+                      ...(command ? { command } : {}),
+                      ...(cwd ? { cwd } : {}),
+                      ...(paths.length > 0 ? { paths } : {}),
+                      ...(rawInput !== undefined ? { toolInput: summarizeToolInputPreview(rawInput, 1_200) } : {}),
+                      ...(deferToAiReviewer ? { staticAutoApproveDecision: classified.decision } : {}),
+                      ...buildInspectionDetailFields(inspection),
+                    }),
+                  }),
+                );
+                approved = decision.status === "approved";
+                sessionAllow = isSessionApprovalChoice(decision);
+                detachedDecision = Boolean(decision.detached);
+                if (!approved && !detachedDecision && !turn.request.signal.aborted) {
+                  rejectedByUser = true;
+                }
+                if (approved && sessionAllow && permGroupKey && inspection.grantRule?.canSession !== false) {
+                  let set = entry.sessionAllowedKeys.get(sessionKey);
+                  if (!set) {
+                    set = new Set();
+                    entry.sessionAllowedKeys.set(sessionKey, set);
+                  }
+                  set.add(permGroupKey);
+                }
+              } finally {
+                turn.resumeTimeout();
+              }
+            } else {
+              approved = true;
+            }
+          } catch (err) {
+            approved = false;
+            callbackError = errorMessage(err);
+            turn.emit({
+              type: "cli_log",
+              stream: "stderr",
+              line: boundText(`[acp-permission] 审批回调异常，已自动拒绝本次请求：${callbackError}`, MAX_LOG_LINE_BYTES),
+            });
+          }
+
+          if (approved) {
+            turn.rejectedWithoutFollowup = false;
+          } else {
+            // Clear stale pre-tool narration so a rejected action is never presented as completed
+            // if the ACP agent ends/cancels the turn without producing a post-rejection reply.
+            turn.fallbackLastText = "";
+            turn.rejectedWithoutFollowup = true;
+            if (toolCallId) {
+              turn.rejectedToolCallIds.add(toolCallId);
+            }
+            if (rejectedByUser) {
+              turn.lastUserRejectedTitle = approvalTitle;
+            } else if (rejectedByPolicy) {
+              turn.lastPolicyRejectedTitle = approvalTitle;
+            } else if (callbackError) {
+              turn.permissionCallbackError = callbackError;
+            }
+          }
+
+          const allowOnceOption = options.find((opt) => opt.kind === "allow_once")?.optionId;
+          const allowAlwaysOption = options.find((opt) => opt.kind === "allow_always")?.optionId;
+          // Security boundary: for external_send and any rm-bearing command, ALWAYS return allow_once
+          // to the child runtime so Keyline remains the authoritative gate for scoped grants and high-risk blocks.
+          const useChildAlways = sessionAllow && classified.actionKind !== "external_send" && !hasRmCommand;
+          const allowOption = (useChildAlways ? (allowAlwaysOption ?? allowOnceOption) : (allowOnceOption ?? allowAlwaysOption))
+            ?? options.find((opt) => opt.kind === "allow_once" || opt.kind === "allow_always")?.optionId
+            ?? "allow";
+          // Per ACP spec, selecting a reject_once/reject_always option MUST use outcome: "selected"
+          // so the agent treats it as a single tool denial and can adjust or reply. Only return
+          // outcome: "cancelled" (without optionId) when the turn was aborted/detached or no reject option exists.
+          const rejectOnceOption = options.find((opt) => opt.kind === "reject_once")?.optionId;
+          const rejectAlwaysOption = options.find((opt) => opt.kind === "reject_always")?.optionId;
+          const rejectOption = rejectOnceOption ?? rejectAlwaysOption;
+          const permissionOutcome = approved
+            ? { outcome: "selected", optionId: allowOption }
+            : (turn.request.signal.aborted || detachedDecision || !rejectOption)
+              ? { outcome: "cancelled" }
+              : { outcome: "selected", optionId: rejectOption };
+          this.sendFrame(entry, {
+            jsonrpc: "2.0",
+            id: rpcId,
+            result: {
+              outcome: permissionOutcome,
+            },
+          });
+        })();
+      }
+    });
+
+    child.once("error", () => {
+      entry.alive = false;
+      for (const waiter of entry.pending.values()) waiter.reject(new Error("ACP 进程启动失败。"));
+      entry.pending.clear();
+      if (this.pool.get(entry.key) === entry) this.pool.delete(entry.key);
+    });
+
+    child.once("exit", () => {
+      entry.alive = false;
+      if (entry.idleTimer) {
+        clearTimeout(entry.idleTimer);
+        entry.idleTimer = undefined;
+      }
+      for (const waiter of entry.pending.values()) waiter.reject(new Error("ACP 进程提前退出。"));
+      entry.pending.clear();
+      if (this.pool.get(entry.key) === entry) this.pool.delete(entry.key);
+    });
+
+    if (!existing) {
+      this.pool.set(key, entry);
+    }
+    return entry;
+  }
+
+  async run(request: RuntimeLaunchRequest, emit: (event: RuntimeEvent) => void): Promise<void> {
+    if (request.signal.aborted) {
+      emit({ type: "failed", error: "运行已停止。" });
+      return;
+    }
+    const cfg: AcpLocalConfig = {
+      ...(request.provider.config as AcpLocalConfig),
+      ...((request.agent.runtimeOverride ?? {}) as AcpLocalConfig),
+    };
+    const rawCommand = request.provider.command?.trim();
+    if (!rawCommand) throw new Error("ACP 执行器未配置命令。");
+    const executable = resolveExecutable(rawCommand, extraPathsForCommand(rawCommand, request.provider.preset));
+    if (!executable) throw new Error(`找不到 ACP 可执行文件：${rawCommand}`);
+
+    const launchArgs = resolveAcpLaunchArgs(request.provider, cfg);
+    const extraMcpList = (request.mcpServers ?? request.agent.mcpPolicy?.servers ?? []).filter((s) => s.enabled !== false);
+    const mcpFingerprint = JSON.stringify({
+      hasKeyline: Boolean(request.mcpEndpoint),
+      keylineUrl: request.mcpEndpoint?.url ?? "",
+      extra: extraMcpList.map((s) => ({ id: s.id, transport: s.transport, command: s.command, url: s.url })),
+    });
+    const poolKey = JSON.stringify([
+      request.provider.id,
+      executable,
+      launchArgs,
+      request.cwd,
+      mcpFingerprint,
+      cfg.env ?? {},
+    ]);
+
+    const entry = this.acquireOrSpawn(
+      poolKey,
+      executable,
+      launchArgs,
+      request.cwd,
+      extendedEnv({
+        ...(cfg.env ?? {}),
+        KEYLINE_RUN_ID: request.runId,
+        KEYLINE_CHANNEL_ID: request.channelId,
+        KEYLINE_AGENT_ID: request.agent.id,
+        KEYLINE_TASK_DIR: request.taskDir,
+        KEYLINE_OUTPUT_DIR: join(request.taskDir, "outputs"),
+        ...(request.mcpEndpoint ? {
+          KEYLINE_MCP_URL: request.mcpEndpoint.url,
+          KEYLINE_MCP_TOKEN: request.mcpEndpoint.token,
+        } : {}),
+      }),
+    );
+
+    let activeSessionId = "";
+    let timedOut = false;
+    let timeoutReason: RuntimeTimeoutReason | null = null;
+    let shouldEvict = false;
+
+    const onAbort = () => {
+      shouldEvict = true;
+      if (activeSessionId) {
+        this.sendFrame(entry, { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: activeSessionId } });
+      }
+      this.destroyEntry(entry);
+    };
+
+    const pauseableTimeout = new PauseableTimeout(
+      request.timeoutMs,
+      (reason) => {
+        timedOut = true;
+        timeoutReason = reason;
+        onAbort();
+      },
+      {
+        ...(request.idleTimeoutMs ? { idleTimeoutMs: request.idleTimeoutMs } : {}),
+        ...(request.timeoutMinFloorMs ? { minTimeoutMs: request.timeoutMinFloorMs } : {}),
+      },
+    );
+    request.onTimeoutControlReady?.({
+      pause: () => pauseableTimeout.pause(),
+      resume: () => pauseableTimeout.resume(),
+      touch: () => pauseableTimeout.touch(),
+    });
+
+    const turn: AcpActiveTurn = {
+      emit,
+      request,
+      collectedText: "",
+      fallbackLastText: "",
+      thoughtBuffer: "",
+      acceptingPromptUpdates: false,
+      openToolCallIds: new Set(),
+      rejectedToolCallIds: new Set(),
+      rejectedWithoutFollowup: false,
+      flushThought: () => {
+        const clean = turn.thoughtBuffer.trim();
+        turn.thoughtBuffer = "";
+        if (clean) emit({ type: "thinking", detail: boundText(clean, 1_600) });
+      },
+      promotePreToolNarration: () => {
+        const preText = turn.collectedText.trim();
+        if (!preText) return;
+        turn.fallbackLastText = preText;
+        turn.collectedText = "";
+        emit({ type: "thinking", detail: boundText(preText, 1_600) });
+      },
+      pauseTimeout: () => pauseableTimeout.pause(),
+      resumeTimeout: () => pauseableTimeout.resume(),
+      touchTimeout: () => pauseableTimeout.touch(),
+      sessionId: () => activeSessionId,
+    };
+    entry.activeTurn = turn;
+
+    if (request.signal.aborted) {
+      onAbort();
+    } else {
+      request.signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    try {
+      if (!entry.initialized) {
+        const initResult = await this.rpc(entry, "initialize", {
+          protocolVersion: 1,
+          clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+          clientInfo: { name: "keyline", version: "0.4.0" },
+        }) as Record<string, unknown> | undefined;
+        const agentCaps = (initResult?.agentCapabilities ?? initResult?.agent_capabilities) as Record<string, unknown> | undefined;
+        const sessionCaps = (agentCaps?.sessionCapabilities ?? agentCaps?.session_capabilities) as Record<string, unknown> | undefined;
+        const mcpCaps = (agentCaps?.mcpCapabilities ?? agentCaps?.mcp_capabilities) as Record<string, unknown> | undefined;
+        entry.supportsSessionResume = Boolean(sessionCaps && typeof sessionCaps === "object" && "resume" in sessionCaps);
+        entry.supportsHttpMcp = Boolean(mcpCaps && typeof mcpCaps === "object" && mcpCaps.http === true);
+        entry.initialized = true;
+      }
+
+      const mcpServers: Record<string, unknown>[] = [];
+      if (request.mcpEndpoint) {
+        if (entry.supportsHttpMcp) {
+          mcpServers.push({
+            type: "http",
+            name: "keyline",
+            url: request.mcpEndpoint.url,
+            headers: [
+              { name: "Authorization", value: `Bearer ${request.mcpEndpoint.token}` },
+            ],
+          });
+        } else {
+          mcpServers.push({
+            name: "keyline",
+            command: request.mcpEndpoint.stdioBridgeCommand,
+            args: request.mcpEndpoint.stdioBridgeArgs,
+            env: [
+              { name: "KEYLINE_MCP_URL", value: request.mcpEndpoint.url },
+              { name: "KEYLINE_MCP_TOKEN", value: request.mcpEndpoint.token },
+            ],
+          });
+        }
+      }
+      for (const server of extraMcpList) {
+        if (!server.id || server.id === "keyline") continue;
+        if (server.transport === "http" && server.url) {
+          mcpServers.push({
+            type: "http",
+            name: server.id,
+            url: server.url,
+            headers: Object.entries(server.headers ?? {}).map(([name, value]) => ({ name, value })),
+          });
+        } else if (server.transport === "stdio" && server.command) {
+          mcpServers.push({
+            name: server.id,
+            command: server.command,
+            args: server.args ?? [],
+            env: Object.entries(server.env ?? {}).map(([name, value]) => ({ name, value })),
+          });
+        }
+      }
+
+      const currentMcpToken = request.mcpEndpoint?.token ?? "";
+      const alreadyKnown = Boolean(request.resumeSessionId && entry.knownSessions.has(request.resumeSessionId));
+      const mcpTokenUnchanged = !alreadyKnown
+        || !currentMcpToken
+        || entry.sessionMcpTokens.get(request.resumeSessionId!) === currentMcpToken;
+
+      let resumedSession = false;
+      if (alreadyKnown && mcpTokenUnchanged) {
+        activeSessionId = request.resumeSessionId!;
+        resumedSession = true;
+      } else if (request.resumeSessionId) {
+        if (entry.supportsSessionResume) {
+          try {
+            const resumed = await this.rpc(entry, "session/resume", {
+              sessionId: request.resumeSessionId,
+              cwd: request.cwd,
+              mcpServers,
+            }) as { sessionId?: string } | undefined;
+            activeSessionId = String(resumed?.sessionId || request.resumeSessionId);
+            resumedSession = true;
+          } catch {
+            // Fall through to `session/load` below.
+          }
+        }
+        if (!resumedSession) {
+          try {
+            await this.rpc(entry, "session/load", { sessionId: request.resumeSessionId, cwd: request.cwd, mcpServers });
+            activeSessionId = request.resumeSessionId;
+            resumedSession = true;
+          } catch {
+            if (alreadyKnown) {
+              activeSessionId = request.resumeSessionId;
+              resumedSession = true;
+            } else {
+              const created = await this.rpc(entry, "session/new", { cwd: request.cwd, mcpServers }) as { sessionId?: string };
+              activeSessionId = String(created?.sessionId ?? "");
+            }
+          }
+        }
+      } else {
+        const created = await this.rpc(entry, "session/new", { cwd: request.cwd, mcpServers }) as { sessionId?: string };
+        activeSessionId = String(created?.sessionId ?? "");
+      }
+      if (!activeSessionId) throw new Error("ACP Agent 未返回有效的 sessionId。");
+      entry.knownSessions.add(activeSessionId);
+      if (currentMcpToken) {
+        entry.sessionMcpTokens.set(activeSessionId, currentMcpToken);
+      }
+
+      const acpModelOverride = typeof cfg.model === "string" ? cfg.model.trim() : "";
+      if (acpModelOverride) {
+        try {
+          await this.rpc(entry, "session/set_model", { sessionId: activeSessionId, modelId: acpModelOverride });
+        } catch {
+          // Best-effort: some ACP servers configure model exclusively via their own local settings.
+        }
+      }
+      emit({ type: "session_bound", externalSessionId: activeSessionId, ...(acpModelOverride ? { model: acpModelOverride } : {}) });
+
+      const acpSystemInstructions = composeSystemInstructions(request);
+      const acpSystemDigest = digestSystemInstructions(acpSystemInstructions);
+      const acpSysDecision = shouldSendSystemContextOnTurn(
+        request.provider.id,
+        resumedSession ? activeSessionId : undefined,
+        acpSystemDigest,
+      );
+      const promptBlocks: Record<string, unknown>[] = [
+        {
+          type: "text",
+          text: composeTurnPrompt(request, {
+            includeSystemContext: acpSysDecision.include,
+            systemContextUpdateNotice: acpSysDecision.isUpdate,
+          }),
+        },
+      ];
+      if (request.inlineImages?.length) {
+        for (const img of request.inlineImages) {
+          promptBlocks.push({
+            type: "image",
+            data: img.base64,
+            mimeType: img.mimeType,
+          });
+        }
+      }
+      turn.acceptingPromptUpdates = true;
+      let result: Record<string, unknown> | undefined;
+      try {
+        result = await this.rpc(entry, "session/prompt", {
+          sessionId: activeSessionId,
+          prompt: promptBlocks,
+        }) as Record<string, unknown> | undefined;
+      } finally {
+        turn.acceptingPromptUpdates = false;
+      }
+      turn.flushThought();
+
+      for (const rejectedId of turn.rejectedToolCallIds) {
+        if (turn.openToolCallIds.has(rejectedId)) {
+          turn.openToolCallIds.delete(rejectedId);
+          emit({
+            type: "tool_end",
+            id: rejectedId,
+            status: "failed",
+            error: "操作已被拒绝",
+          });
+        }
+      }
+
+      const resultUsage = extractAcpUsage(result);
+      if (resultUsage) emit({ type: "usage", usage: resultUsage });
+
+      if (request.signal.aborted) {
+        shouldEvict = true;
+        emit({ type: "failed", error: "运行已停止。" });
+        return;
+      }
+      if (timedOut) {
+        shouldEvict = true;
+        emit({
+          type: "failed",
+          error: formatRuntimeTimeoutError("ACP", timeoutReason, {
+            timeoutMs: request.timeoutMs,
+            idleTimeoutMs: request.idleTimeoutMs,
+          }),
+          recoverable: true,
+        });
+        return;
+      }
+
+      const rawStopReason = typeof result?.stopReason === "string"
+        ? result.stopReason
+        : (typeof result?.stop_reason === "string" ? result.stop_reason : "");
+      const stopReason = rawStopReason.trim().toLowerCase();
+      const directReplyText = (typeof result?.text === "string" && result.text.trim())
+        || turn.collectedText.trim()
+        || "";
+      const engineLabel = request.provider.name || "执行引擎";
+
+      if (stopReason === "cancelled" || stopReason === "canceled") {
+        if (directReplyText) {
+          recordDeliveredSystemContext(request.provider.id, activeSessionId, acpSystemDigest);
+          emit({ type: "completed", finalText: directReplyText });
+          return;
+        }
+        if (turn.lastUserRejectedTitle) {
+          recordDeliveredSystemContext(request.provider.id, activeSessionId, acpSystemDigest);
+          emit({
+            type: "completed",
+            finalText: `已拒绝「${boundText(turn.lastUserRejectedTitle, 90)}」，当前执行已停止。如需调整方案，请直接告诉我。`,
+          });
+          return;
+        }
+        if (turn.lastPolicyRejectedTitle) {
+          recordDeliveredSystemContext(request.provider.id, activeSessionId, acpSystemDigest);
+          emit({
+            type: "completed",
+            finalText: `当前安全策略已拒绝「${boundText(turn.lastPolicyRejectedTitle, 90)}」，本次执行已停止。`,
+          });
+          return;
+        }
+        if (turn.permissionCallbackError) {
+          emit({
+            type: "failed",
+            error: `审批处理失败，本次运行已中止：${turn.permissionCallbackError}`,
+            recoverable: true,
+          });
+          return;
+        }
+        emit({ type: "failed", error: "运行已中断。", recoverable: true });
+        return;
+      }
+
+      recordDeliveredSystemContext(request.provider.id, activeSessionId, acpSystemDigest);
+
+      if (directReplyText) {
+        emit({ type: "completed", finalText: directReplyText });
+        return;
+      }
+      if (turn.rejectedWithoutFollowup && turn.lastUserRejectedTitle) {
+        emit({
+          type: "completed",
+          finalText: `已拒绝「${boundText(turn.lastUserRejectedTitle, 90)}」，当前执行已停止。如需调整方案，请直接告诉我。`,
+        });
+        return;
+      }
+      if (turn.rejectedWithoutFollowup && turn.lastPolicyRejectedTitle) {
+        emit({
+          type: "completed",
+          finalText: `当前安全策略已拒绝「${boundText(turn.lastPolicyRejectedTitle, 90)}」，本次执行已停止。`,
+        });
+        return;
+      }
+      if (turn.rejectedWithoutFollowup && turn.permissionCallbackError) {
+        emit({
+          type: "failed",
+          error: `审批处理失败，本次运行已中止：${turn.permissionCallbackError}`,
+          recoverable: true,
+        });
+        return;
+      }
+      if (stopReason === "refusal") {
+        emit({ type: "completed", finalText: "模型拒绝继续处理当前请求。" });
+        return;
+      }
+      if (stopReason === "max_tokens" || stopReason === "max_turn_requests") {
+        emit({
+          type: "completed",
+          finalText: turn.fallbackLastText.trim() || "达到单轮输出或步骤上限，当前执行已停止。",
+        });
+        return;
+      }
+      const finalText = turn.fallbackLastText.trim() || `${engineLabel} 已完成执行。`;
+      emit({ type: "completed", finalText });
+    } catch (error) {
+      shouldEvict = true;
+      if (request.signal.aborted) emit({ type: "failed", error: "运行已停止。" });
+      else if (timedOut) {
+        emit({
+          type: "failed",
+          error: formatRuntimeTimeoutError("ACP", timeoutReason, {
+            timeoutMs: request.timeoutMs,
+            idleTimeoutMs: request.idleTimeoutMs,
+          }),
+          recoverable: true,
+        });
+      } else emit({ type: "failed", error: errorMessage(error), recoverable: true });
+    } finally {
+      request.onTimeoutControlReady?.(null);
+      pauseableTimeout.dispose();
+      request.signal.removeEventListener("abort", onAbort);
+      entry.activeTurn = undefined;
+      if (shouldEvict || !entry.alive || this.pool.get(entry.key) !== entry) {
+        this.destroyEntry(entry);
+      } else {
+        entry.busy = false;
+        entry.idleTimer = setTimeout(() => {
+          if (!entry.busy) this.destroyEntry(entry);
+        }, ACP_POOL_IDLE_TTL_MS);
+        entry.idleTimer.unref();
+      }
+    }
+  }
+}

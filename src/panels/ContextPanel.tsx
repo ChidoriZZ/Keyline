@@ -1,102 +1,448 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { executeRaycastCommand, menuCommandId, raycastMenuCommand, type PackageCommand, type PackageViewCommand,
-  type RaycastMenuCommand } from "../extensions/commands";
-import { ExtensionIcon } from "../extensions/ExtensionIcon";
-import { ContextViewNavigation } from "../extensions/ExtensionViewHeader";
-import { contextRegisteredActions, loadRegisteredExtensions, matchCommands, type RegisteredExtension } from "../extensions/registry";
-import { ExtensionView } from "../extensions/raycast/ExtensionView";
-import { closeExtensionSession } from "../extensions/raycast/session";
-import type { ExtensionCommand, OpenView, ViewAction } from "../extensions/raycast/types";
-import type { JsonValue } from "../../packages/sdk/index.js";
-import { ShortcutKeys } from "../shared/ShortcutKeys";
-import { AgentGlyph } from "./AgentGlyph";
-import { readContextSelection, type ContextHandoffTarget, type ContextSnapshot } from "./context-handoff";
-import { contextPreferenceScopes, createCommandUse, keepCommandOrder, rankCommands, useCommandPreferences,
-  type CommandUse } from "../shared/command-preferences";
+import { memo, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import remend from "remend";
+
+const CONTEXT_REMARK_PLUGINS = [remarkGfm];
+
+const ContextInlineMarkdown = memo(function ContextInlineMarkdown({
+  output,
+  streaming,
+}: {
+  output: string;
+  streaming: boolean;
+}) {
+  return (
+    <Markdown remarkPlugins={CONTEXT_REMARK_PLUGINS}>
+      {streaming ? remend(output) : output}
+    </Markdown>
+  );
+});
+import type { AgentProfile, QuickAction, TaskProject, ToolRegistryRecord, ToolRunResult } from "../../packages/agent/protocol.ts";
+import {
+  effectiveToolScopeMode,
+  matchProjectFromDesktopContext,
+  selectPlaybooksForFlash,
+  selectToolsForContextPanel,
+} from "../shared/capability-scope";
+import { detectContextResources } from "../shared/agent-context-routing";
+import {
+  buildBackgroundTaskPayload,
+  formatBackgroundTaskContextBadge,
+  getBackgroundTaskPlaceholder,
+  partitionContextPartners,
+  shouldAutoSendPartnerHandoff,
+} from "../shared/context-panel-model";
+import {
+  selectInlineContextActions,
+  type InlineContextQuickAction,
+} from "../shared/context-quick-actions";
+import { inspectClipboardPreview } from "../shared/quick-tools";
+import { bytesToBase64, openPinnedToolWindow, toolSupportsA2UIPanel } from "../shared/tool-launcher";
+import { matchBuiltinContextToolTriggers, type BuiltinContextToolTrigger } from "../shared/tool-triggers";
+import { useImeCompositionGuard } from "../shared/useImeGuard";
+import { usePlatformCapabilities } from "../shared/platform-capabilities";
+import { PermissionPromptBanner } from "../shared/PermissionPromptBanner";
+import { detectSystemPermissionFromMessage } from "../shared/system-permissions";
+import { PartnerAvatar } from "./PartnerAvatar";
+import type { ContextHandoffTarget, ContextSnapshot } from "./context-handoff";
 import "./context.css";
 
-const agentChoice = "context-agent";
-
 type MenuKey = "Escape" | "ArrowDown" | "ArrowUp" | "Enter";
+type MenuPointer = { contextId: string; position: { x: number; y: number } | null };
+
+interface QuickStreamEvent {
+  streamId: string;
+  actionId?: string;
+  agentId?: string;
+  agentName?: string;
+  type: "delta" | "done" | "error" | "aborted";
+  delta?: string;
+  text?: string;
+  error?: string;
+}
+
+interface InlineRunHistoryTurn {
+  role: "user" | "assistant";
+  content: string;
+}
+
+interface InlineRunState {
+  action: InlineContextQuickAction;
+  streamId: string;
+  agentId?: string;
+  agentName?: string;
+  createdTaskId?: string;
+  status: "running" | "streaming" | "done" | "error";
+  output: string;
+  customPrompt?: string;
+  history: InlineRunHistoryTurn[];
+  copied?: boolean;
+  notice?: string;
+}
+
+interface BackgroundTaskComposerState {
+  action: InlineContextQuickAction;
+  instruction: string;
+  ownerAgentId: string;
+  submitting: boolean;
+  error: string;
+}
 
 function errorMessage(error: unknown) {
-  return typeof error === "string" ? error : "操作失败，请重试。";
+  return typeof error === "string" ? error : error instanceof Error ? error.message : "操作失败，请重试。";
 }
+
+function quickTweakSuggestions(action: InlineContextQuickAction): readonly string[] {
+  if (action.id === "explain_error" || action.id === "improve_code") {
+    return ["给完整代码", "再简短点", "补充排查步骤"];
+  }
+  if (action.id === "translate" || action.id === "translate_image") {
+    return ["翻成英文", "更地道口语", "对照原句"];
+  }
+  if (action.id === "ocr_image") {
+    return ["整理成表格", "提炼要点", "翻译成中文"];
+  }
+  return ["更精炼", "更专业", "列出要点"];
+}
+
+function renderPlaybookPrompt(template: string, selectedText: string): string {
+  const clean = selectedText.trim();
+  if (/\{\{\s*input\s*\}\}/i.test(template)) {
+    return template.replace(/\{\{\s*input\s*\}\}/gi, clean);
+  }
+  const vars = [...template.matchAll(/\{\{([^{}]+)\}\}/g)].map((m) => m[1]!.trim()).filter(Boolean);
+  if (vars.length === 1 && clean) {
+    return template.replace(/\{\{[^{}]+\}\}/g, clean);
+  }
+  return template.replace(/\{\{\s*input\s*\}\}/gi, "").trim();
+}
+
+function ShortcutMenuGlyph({ action }: { action: InlineContextQuickAction }) {
+  const accepts = action.playbook?.acceptsInput;
+  const isImage = accepts === "image"
+    || action.id === "ocr_image"
+    || action.id === "translate_image"
+    || action.id === "explain_image";
+  const isFile = accepts === "file" || action.id === "summarize_file";
+  const isFolder = accepts === "folder" || action.id === "summarize_folder";
+  if (isImage) {
+    return (
+      <span className="context-menu-badge" data-kind="image" aria-hidden="true">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="2.2" y="2.8" width="11.6" height="10.4" rx="2" />
+          <circle cx="5.8" cy="6.3" r="1.1" />
+          <path d="m2.8 11.4 3.1-2.8 2.4 2.1 2.2-2.2 2.7 2.9" />
+        </svg>
+      </span>
+    );
+  }
+  if (isFile) {
+    return (
+      <span className="context-menu-badge" data-kind="file" aria-hidden="true">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M4.2 2.2h4.9l2.9 2.9v8.7a1.2 1.2 0 0 1-1.2 1.2H4.2A1.2 1.2 0 0 1 3 13.8V3.4a1.2 1.2 0 0 1 1.2-1.2Z" />
+          <path d="M9 2.2v3h3" />
+          <path d="M5.5 8.5h5M5.5 11.2h3.4" />
+        </svg>
+      </span>
+    );
+  }
+  if (isFolder) {
+    return (
+      <span className="context-menu-badge" data-kind="folder" aria-hidden="true">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2.2 4.2a1.4 1.4 0 0 1 1.4-1.4h2.9l1.3 1.4h4.6a1.4 1.4 0 0 1 1.4 1.4v6.2a1.4 1.4 0 0 1-1.4 1.4H3.6a1.4 1.4 0 0 1-1.4-1.4V4.2Z" />
+        </svg>
+      </span>
+    );
+  }
+  return (
+    <span className="context-menu-badge" data-kind="text" aria-hidden="true">/</span>
+  );
+}
+
+function ToolMenuGlyph() {
+  return (
+    <span className="context-menu-badge" data-kind="tool" aria-hidden="true">
+      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+        <path d="m8 2.2 1.4 3.5 3.6 1.3-3.6 1.4L8 12l-1.4-3.6L3 7l3.6-1.3L8 2.2Z" />
+      </svg>
+    </span>
+  );
+}
+
+function ContextResourceBadgeGlyph({ kind }: { kind: "folder" | "file" | "image" | "text" }) {
+  if (kind === "image") {
+    return (
+      <span className="context-menu-badge" data-kind="image" aria-hidden="true">
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="2.2" y="2.8" width="11.6" height="10.4" rx="2" />
+          <circle cx="5.8" cy="6.3" r="1.1" />
+          <path d="m2.8 11.4 3.1-2.8 2.4 2.1 2.2-2.2 2.7 2.9" />
+        </svg>
+      </span>
+    );
+  }
+  if (kind === "file") {
+    return (
+      <span className="context-menu-badge" data-kind="file" aria-hidden="true">
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M4.2 2.2h4.9l2.9 2.9v8.7a1.2 1.2 0 0 1-1.2 1.2H4.2A1.2 1.2 0 0 1 3 13.8V3.4a1.2 1.2 0 0 1 1.2-1.2Z" />
+          <path d="M9 2.2v3h3" />
+          <path d="M5.5 8.5h5M5.5 11.2h3.4" />
+        </svg>
+      </span>
+    );
+  }
+  if (kind === "folder") {
+    return (
+      <span className="context-menu-badge" data-kind="folder" aria-hidden="true">
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2.2 4.2a1.4 1.4 0 0 1 1.4-1.4h2.9l1.3 1.4h4.6a1.4 1.4 0 0 1 1.4 1.4v6.2a1.4 1.4 0 0 1-1.4 1.4H3.6a1.4 1.4 0 0 1-1.4-1.4V4.2Z" />
+        </svg>
+      </span>
+    );
+  }
+  return (
+    <span className="context-menu-badge" data-kind="text" aria-hidden="true">/</span>
+  );
+}
+
+function BackgroundTaskMenuGlyph() {
+  return (
+    <span className="context-menu-badge" data-kind="task" aria-hidden="true">
+      <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M9.1 2.2 4.3 8.8h3.6l-.9 5 4.7-6.6H8.1l1-5Z" />
+      </svg>
+    </span>
+  );
+}
+
+type UnifiedContextMenuItem =
+  | {
+      id: string;
+      kind: "shortcut";
+      title: string;
+      action: InlineContextQuickAction;
+      shortcutIndex?: number;
+      partnerHint?: string;
+      projectBadge?: { name: string; color: string };
+      dividerBefore?: boolean;
+    }
+  | {
+      id: string;
+      kind: "instant_copy";
+      title: string;
+      copyText: string;
+      swatch?: string;
+      dividerBefore?: boolean;
+    }
+  | {
+      id: string;
+      kind: "builtin_tool";
+      title: string;
+      trigger: BuiltinContextToolTrigger;
+      dividerBefore?: boolean;
+    }
+  | {
+      id: string;
+      kind: "micro_tool";
+      title: string;
+      tool: ToolRegistryRecord;
+      projectBadge?: { name: string; color: string };
+      dividerBefore?: boolean;
+    }
+  | {
+      id: string;
+      kind: "partner";
+      title: string;
+      agent: AgentProfile;
+      isDefault: boolean;
+      isSubPartner?: boolean;
+      roleHint?: string;
+      dividerBefore?: boolean;
+    }
+  | {
+      id: string;
+      kind: "background_task";
+      title: string;
+      action: InlineContextQuickAction;
+      dividerBefore?: boolean;
+    };
 
 export function ContextPanel() {
   const [snapshot, setSnapshot] = useState<ContextSnapshot | null>(null);
-  const [commands, setCommands] = useState<ExtensionCommand[]>([]);
-  const [registeredActions, setRegisteredActions] = useState<PackageCommand[]>([]);
-  const [registeredView, setRegisteredView] = useState<PackageViewCommand | null>(null);
-  const [view, setView] = useState<OpenView | null>(null);
+  const [agents, setAgents] = useState<AgentProfile[]>([]);
+  const [defaultAgentId, setDefaultAgentId] = useState<string>("");
+  const [partnersExpanded, setPartnersExpanded] = useState(false);
+  const [playbooks, setPlaybooks] = useState<QuickAction[]>([]);
+  const [playbooksLoaded, setPlaybooksLoaded] = useState(false);
+  const [microTools, setMicroTools] = useState<ToolRegistryRecord[]>([]);
+  const [projects, setProjects] = useState<TaskProject[]>([]);
+  const [instantCopied, setInstantCopied] = useState(false);
+  const [activeOrgLabel, setActiveOrgLabel] = useState<string>("");
+  const [orgCount, setOrgCount] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{ id: string; text: string }>();
   const [error, setError] = useState("");
-  const [handoffError, setHandoffError] = useState("");
   const [loading, setLoading] = useState(true);
   const [activeId, setActiveId] = useState<string>();
-  const [lockedOrder, setLockedOrder] = useState<string[]>();
+  const [inlineRun, setInlineRun] = useState<InlineRunState | null>(null);
+  const [bgTaskComposer, setBgTaskComposer] = useState<BackgroundTaskComposerState | null>(null);
+  const [tweakText, setTweakText] = useState("");
+
   const panel = useRef<HTMLElement>(null);
+  const panelHeader = useRef<HTMLElement>(null);
+  const actionList = useRef<HTMLDivElement>(null);
+  const actionItems = useRef<HTMLDivElement>(null);
+  const inlineBodyRef = useRef<HTMLDivElement>(null);
+  const tweakInputRef = useRef<HTMLInputElement>(null);
+  const bgTaskInputRef = useRef<HTMLTextAreaElement>(null);
+  const passiveHoverEl = useRef<HTMLElement | null>(null);
+  const pointer = useRef<MenuPointer | null>(null);
   const generation = useRef(0);
   const pending = useRef(false);
-  const { history, refresh: refreshPreferences, record: recordUse, beginDetail, stopDetail,
-    detailReady, currentDetail, recordDetail } = useCommandPreferences();
-  const showingDetail = view !== null || registeredView !== null;
+  const activeStreamIdRef = useRef<string | null>(null);
+  const tweakIme = useImeCompositionGuard();
+  const bgTaskIme = useImeCompositionGuard();
+  const caps = usePlatformCapabilities();
+  const isMac = caps.platform === "macos" || navigator.platform.toLowerCase().includes("mac");
+
+  const abortActiveStream = () => {
+    const sid = activeStreamIdRef.current;
+    if (!sid) return;
+    activeStreamIdRef.current = null;
+    void invoke("agent_workspace_rpc", {
+      method: "context_quick_abort",
+      args: { streamId: sid },
+    }).catch(() => {});
+  };
+
   const onPassiveKey = useEffectEvent(({ contextId, key }: { contextId: string; key: MenuKey }) => {
-    if (!showingDetail && contextId === snapshot?.contextId) handleMenuKey(key);
+    if (contextId === snapshot?.contextId) handleMenuKey(key);
+  });
+  const onPassivePointer = useEffectEvent((event: MenuPointer) => {
+    if (snapshot && event.contextId !== snapshot.contextId) return;
+    trackPointer(event);
+  });
+  const onQuickStream = useEffectEvent((payload: QuickStreamEvent) => {
+    if (!payload?.streamId || payload.streamId !== activeStreamIdRef.current) return;
+    if (payload.type === "delta" && typeof payload.text === "string") {
+      setInlineRun((prev) => {
+        if (!prev || prev.streamId !== payload.streamId) return prev;
+        return {
+          ...prev,
+          ...(payload.agentId ? { agentId: payload.agentId } : {}),
+          ...(payload.agentName ? { agentName: payload.agentName } : {}),
+          status: "streaming",
+          output: payload.text!,
+          copied: false,
+          notice: undefined,
+        };
+      });
+      requestAnimationFrame(() => {
+        const el = inlineBodyRef.current;
+        if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 96) {
+          el.scrollTop = el.scrollHeight;
+        }
+      });
+    } else if (payload.type === "done" && typeof payload.text === "string") {
+      activeStreamIdRef.current = null;
+      setInlineRun((prev) => {
+        if (!prev || prev.streamId !== payload.streamId) return prev;
+        return {
+          ...prev,
+          ...(payload.agentId ? { agentId: payload.agentId } : {}),
+          ...(payload.agentName ? { agentName: payload.agentName } : {}),
+          status: "done",
+          output: payload.text!.trim() || prev.output || "未生成可用内容。",
+        };
+      });
+    } else if (payload.type === "aborted") {
+      activeStreamIdRef.current = null;
+      setInlineRun((prev) => {
+        if (!prev || prev.streamId !== payload.streamId) return prev;
+        const partial = payload.text?.trim() || prev.output;
+        return partial
+          ? {
+              ...prev,
+              ...(payload.agentId ? { agentId: payload.agentId } : {}),
+              ...(payload.agentName ? { agentName: payload.agentName } : {}),
+              status: "done",
+              output: partial,
+              notice: "已停止生成",
+            }
+          : null;
+      });
+    } else if (payload.type === "error") {
+      activeStreamIdRef.current = null;
+      setInlineRun((prev) => {
+        if (!prev || prev.streamId !== payload.streamId) return prev;
+        return {
+          ...prev,
+          ...(payload.agentId ? { agentId: payload.agentId } : {}),
+          ...(payload.agentName ? { agentName: payload.agentName } : {}),
+          status: "error",
+          output: payload.error || "操作失败，请重试。",
+        };
+      });
+    }
   });
 
   useEffect(() => {
     let mounted = true;
-    let matching: AbortController | undefined;
-    let registrations: Promise<RegisteredExtension[]> | undefined;
     const listeners: UnlistenFn[] = [];
-    const keep = (unlisten: UnlistenFn) => mounted ? listeners.push(unlisten) : unlisten();
-    const invalidateRegistrations = () => { registrations = undefined; };
+    const keep = (unlisten: UnlistenFn) => (mounted ? listeners.push(unlisten) : unlisten());
     const clear = () => {
-      matching?.abort();
-      stopDetail();
+      abortActiveStream();
       ++generation.current;
       pending.current = false;
       setBusy(false);
       setSnapshot(null);
-      setCommands([]);
-      setRegisteredActions([]);
-      setView(null);
-      setFeedback(undefined);
       setError("");
-      setHandoffError("");
+      setInlineRun(null);
+      setBgTaskComposer(null);
+      setTweakText("");
+      setInstantCopied(false);
+      pointer.current = null;
+      if (passiveHoverEl.current) {
+        passiveHoverEl.current.removeAttribute("data-passive-hover");
+        passiveHoverEl.current = null;
+      }
       setActiveId(undefined);
-      setLockedOrder(undefined);
-      setRegisteredView(null);
+      setPartnersExpanded(false);
     };
+
     async function readContext() {
       clear();
       setLoading(true);
       const request = generation.current;
-      const controller = new AbortController();
-      matching = controller;
       const isCurrent = () => mounted && generation.current === request;
       try {
         const next = await invoke<ContextSnapshot | null>("context_snapshot");
         if (!isCurrent() || !next) return;
         setSnapshot(next);
-        registrations ??= loadRegisteredExtensions();
-        await Promise.allSettled([
-          refreshPreferences(),
-          invoke<ExtensionCommand[]>("context_actions").then(
-            (commands) => { if (isCurrent()) setCommands(commands); },
-            (failure: unknown) => { if (isCurrent()) setError(errorMessage(failure)); },
-          ),
-          Promise.all([registrations, readContextSelection(next)]).then(([extensions, context]) => {
-            if (!isCurrent()) return;
-            return matchCommands(extensions, { kind: "context", input: context }, (matches) => {
-              if (isCurrent()) setRegisteredActions(contextRegisteredActions(extensions, context, matches));
-            }, controller.signal);
-          }),
+        const [agentList, quickActionList, routingSnap, orgList, toolList, projectList] = await Promise.all([
+          invoke<AgentProfile[]>("agent_workspace_rpc", { method: "agents_list", args: {} }).catch(() => []),
+          invoke<QuickAction[]>("agent_workspace_rpc", { method: "quick_actions_list", args: {} }).catch(() => []),
+          invoke<{ orgName?: string; resolvedDefaultAgentId?: string | null }>("agent_workspace_rpc", { method: "quick_action_routing_get", args: {} }).catch(() => null),
+          invoke<unknown[]>("agent_workspace_rpc", { method: "organizations_list", args: {} }).catch(() => []),
+          invoke<ToolRegistryRecord[]>("agent_workspace_rpc", { method: "tools_list", args: {} }).catch(() => []),
+          invoke<TaskProject[]>("agent_workspace_rpc", { method: "projects_list", args: { includeArchived: true } }).catch(() => []),
         ]);
+        if (!isCurrent()) return;
+        if (Array.isArray(agentList)) setAgents(agentList);
+        if (Array.isArray(quickActionList)) {
+          setPlaybooks(quickActionList);
+          setPlaybooksLoaded(true);
+        }
+        if (Array.isArray(toolList)) setMicroTools(toolList.filter((t) => t.enabled && t.showInLauncher));
+        if (Array.isArray(projectList)) setProjects(projectList);
+        setDefaultAgentId(routingSnap?.resolvedDefaultAgentId?.trim() || "");
+        setActiveOrgLabel(routingSnap?.orgName?.trim() || "");
+        setOrgCount(Array.isArray(orgList) ? orgList.length : 0);
       } catch (failure) {
         if (isCurrent()) setError(errorMessage(failure));
       } finally {
@@ -107,271 +453,1397 @@ export function ContextPanel() {
         }
       }
     }
+
     void Promise.all([
       listen("context-opened", () => { void readContext(); }).then(keep),
       listen("context-closed", clear).then(keep),
       listen<{ contextId: string; key: MenuKey }>("context-menu-key", ({ payload }) => onPassiveKey(payload)).then(keep),
-      listen("keyline-extensions-changed", invalidateRegistrations).then(keep),
-      listen("ai-config-changed", invalidateRegistrations).then(keep),
-    ]).then(() => { if (mounted) return readContext(); }).catch((failure: unknown) => {
+      listen<MenuPointer>("context-menu-pointer", ({ payload }) => onPassivePointer(payload)).then(keep),
+      listen<QuickStreamEvent>("quick-stream", ({ payload }) => onQuickStream(payload)).then(keep),
+    ]).then(() => {
+      if (mounted && !document.hidden) return readContext();
+    }).catch((failure: unknown) => {
       if (mounted) {
         setLoading(false);
         setError(errorMessage(failure));
       }
     });
+
     return () => {
       mounted = false;
-      matching?.abort();
+      abortActiveStream();
       listeners.forEach((unlisten) => unlisten());
     };
-  }, [refreshPreferences, stopDetail]);
+  }, []);
 
-  useEffect(() => {
-    if (!showingDetail && document.hasFocus()) panel.current?.focus();
-  }, [showingDetail]);
+  const detected = useMemo(() => {
+    if (!snapshot) return { resources: [], fileExtensions: [], summary: "" };
+    return detectContextResources(snapshot);
+  }, [snapshot]);
+
+  const { defaultAgent, otherAgents } = useMemo(
+    () => partitionContextPartners(agents, defaultAgentId),
+    [agents, defaultAgentId],
+  );
+
+  const agentsById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
+
+  const matchedDesktopProject = useMemo(() => {
+    if (!snapshot || projects.length === 0) return null;
+    return matchProjectFromDesktopContext(
+      {
+        appName: snapshot.appName,
+        appId: snapshot.appId,
+        windowTitle: snapshot.window?.title,
+        pageUrl: snapshot.page?.url,
+        pageTitle: snapshot.page?.title,
+        selectedFolderPaths: snapshot.selectedFolders?.map((f) => f.path),
+      },
+      projects,
+    );
+  }, [projects, snapshot]);
+
+  const activeProjectId = matchedDesktopProject?.project.id ?? null;
+
+  const scopedPlaybooks = useMemo(
+    () => selectPlaybooksForFlash(playbooks, projects, {
+      activeProjectId,
+      appName: snapshot?.appName,
+      appId: snapshot?.appId,
+      pageUrl: snapshot?.page?.url,
+    }),
+    [activeProjectId, playbooks, projects, snapshot?.appId, snapshot?.appName, snapshot?.page?.url],
+  );
+
+  const inlineActions = useMemo(
+    () => (snapshot
+      ? selectInlineContextActions(detected.resources, snapshot.selectedText, {
+          hasImage: Boolean(snapshot.selectedImage),
+          hasFiles: Boolean(snapshot.selectedFiles?.length),
+          hasFolders: Boolean(snapshot.selectedFolders?.length),
+          fileExtensions: detected.fileExtensions,
+          playbooks: scopedPlaybooks,
+          strictBuiltins: playbooksLoaded,
+          activeProjectId,
+          appName: snapshot.appName,
+          appId: snapshot.appId,
+          pageUrl: snapshot.page?.url,
+        })
+      : []),
+    [activeProjectId, detected.fileExtensions, detected.resources, snapshot, scopedPlaybooks, playbooksLoaded],
+  );
+  const shortcutActions = useMemo(
+    () => inlineActions.filter((a) => a.kind === "inline_ai" || a.kind === "playbook_ai"),
+    [inlineActions],
+  );
+  const backgroundTaskAction = useMemo(
+    () => inlineActions.find((a) => a.kind === "background_task") ?? null,
+    [inlineActions],
+  );
+
+  // 0-Token Instant Local Detection on highlighted text (color / math / timestamp / JSON)
+  const instantSuggestion = useMemo(() => {
+    const raw = snapshot?.selectedText?.trim();
+    if (!raw) return null;
+    const hit = inspectClipboardPreview({ sequence: 0, kind: "text", text: raw });
+    if (hit && (hit.kind === "color" || hit.kind === "math" || hit.kind === "timestamp" || hit.kind === "json") && hit.copyText) {
+      return hit;
+    }
+    return null;
+  }, [snapshot?.selectedText]);
+
+  // 0-Token Official Built-in A2UI Triggers (content-aware: JSON / URL / QR screenshot / Diff)
+  const builtinToolTriggers = useMemo(() => {
+    if (!snapshot) return [];
+    const enabledBuiltinIds = new Set(
+      microTools.filter((t) => t.enabled && t.sourceKind === "builtin").map((t) => t.id),
+    );
+    return matchBuiltinContextToolTriggers({
+      selectedText: snapshot.selectedText,
+      hasImage: Boolean(snapshot.selectedImage),
+      enabledBuiltinIds,
+    });
+  }, [microTools, snapshot]);
+
+  // Local Micro-Tools compatible with highlighted content OR active desktop project
+  const matchedMicroTools = useMemo(() => {
+    if (!snapshot || microTools.length === 0) return [];
+    const customTools = selectToolsForContextPanel(microTools, projects, {
+      activeProjectId,
+      appName: snapshot.appName,
+      appId: snapshot.appId,
+      pageUrl: snapshot.page?.url,
+    }).filter((t) => t.sourceKind !== "builtin");
+    if (customTools.length === 0) return [];
+    const hasText = Boolean(snapshot.selectedText?.trim());
+    const hasFiles = Boolean(snapshot.selectedFiles?.length);
+    const hasFolders = Boolean(snapshot.selectedFolders?.length);
+    const textLower = (snapshot.selectedText ?? "").toLowerCase();
+    return customTools.filter((tool) => {
+      if (tool.contextRules?.enabled === false) return false;
+      const mode = effectiveToolScopeMode(tool);
+      const isProjectMatchedTool = Boolean(
+        activeProjectId && (mode === "project_bound" || tool.projectId === activeProjectId),
+      );
+      if (tool.contextRules?.resources?.length) {
+        if (!tool.contextRules.resources.some((r) => detected.resources.includes(r))) return false;
+      }
+      if (tool.contextRules?.keywords?.length && hasText) {
+        if (!tool.contextRules.keywords.some((kw) => textLower.includes(kw.toLowerCase()))) return false;
+      }
+      // Project-scoped or multi-project A2UI tools surface directly when inside that project's desktop context
+      if (isProjectMatchedTool && toolSupportsA2UIPanel(tool)) {
+        return true;
+      }
+      if (!hasText && !hasFiles && !hasFolders) return false;
+      const props = (tool.inputSchema?.properties ?? {}) as Record<string, { type?: string }>;
+      const keys = Object.keys(props);
+      if (keys.length === 0) return hasText || isProjectMatchedTool;
+      if (hasText && keys.some((k) => /^(?:text|input|content|json|code|query|raw|source)$/i.test(k) || props[k]?.type === "string")) {
+        return true;
+      }
+      if ((hasFiles || hasFolders) && keys.some((k) => /^(?:path|filepath|file|dir|folder)$/i.test(k))) {
+        return true;
+      }
+      return false;
+    }).slice(0, 3);
+  }, [activeProjectId, detected.resources, microTools, projects, snapshot]);
+
+  const menuItems = useMemo<UnifiedContextMenuItem[]>(() => {
+    const items: UnifiedContextMenuItem[] = [];
+    const matchedProj = matchedDesktopProject?.project;
+
+    // 1) Unified quick shortcuts (matched project shortcuts first, then built-in + global custom)
+    shortcutActions.forEach((act, idx) => {
+      const boundAgent = act.playbook?.agentId ? agentsById.get(act.playbook.agentId) : undefined;
+      const partnerHint = boundAgent && boundAgent.id !== defaultAgent?.id ? boundAgent.name : undefined;
+      const isMatchedProjectShortcut = Boolean(matchedProj && act.playbook?.projectId === matchedProj.id);
+      items.push({
+        id: act.id,
+        kind: "shortcut",
+        title: act.label,
+        action: act,
+        ...(idx < 4 ? { shortcutIndex: idx } : {}),
+        ...(partnerHint ? { partnerHint } : {}),
+        ...(isMatchedProjectShortcut && matchedProj ? { projectBadge: { name: matchedProj.name, color: matchedProj.color } } : {}),
+      });
+    });
+
+    // 2) Instant local copy & matching local tools
+    let toolSectionStarted = false;
+    const markToolDivider = () => {
+      if (toolSectionStarted) return false;
+      toolSectionStarted = true;
+      return items.length > 0;
+    };
+    if (instantSuggestion?.copyText) {
+      items.push({
+        id: "instant:local-copy",
+        kind: "instant_copy",
+        title: instantSuggestion.title,
+        copyText: instantSuggestion.copyText,
+        ...(instantSuggestion.swatch ? { swatch: instantSuggestion.swatch } : {}),
+        dividerBefore: markToolDivider(),
+      });
+    }
+    for (const trigger of builtinToolTriggers) {
+      items.push({
+        id: trigger.id,
+        kind: "builtin_tool",
+        title: trigger.label,
+        trigger,
+        dividerBefore: markToolDivider(),
+      });
+    }
+    for (const tool of matchedMicroTools) {
+      const mode = effectiveToolScopeMode(tool);
+      const isMatchedProjectTool = Boolean(
+        matchedProj && (mode === "project_bound" || tool.projectId === matchedProj.id),
+      );
+      items.push({
+        id: `microtool:${tool.id}`,
+        kind: "micro_tool",
+        title: tool.title,
+        tool,
+        ...(isMatchedProjectTool && matchedProj ? { projectBadge: { name: matchedProj.name, color: matchedProj.color } } : {}),
+        dividerBefore: markToolDivider(),
+      });
+    }
+
+    // 3) Default partner (collapsible other partners) + Background task
+    let partnerSectionStarted = false;
+    const markPartnerDivider = () => {
+      if (partnerSectionStarted) return false;
+      partnerSectionStarted = true;
+      return items.length > 0;
+    };
+    if (detected.resources.length > 0 && defaultAgent) {
+      items.push({
+        id: `ctx-agent:${defaultAgent.id}`,
+        kind: "partner",
+        title: `交给 ${defaultAgent.name}`,
+        agent: defaultAgent,
+        isDefault: true,
+        dividerBefore: markPartnerDivider(),
+      });
+      if (partnersExpanded) {
+        for (const agent of otherAgents) {
+          const roleHint = agent.roleTitle?.trim();
+          items.push({
+            id: `ctx-agent:${agent.id}`,
+            kind: "partner",
+            title: agent.name,
+            agent,
+            isDefault: false,
+            isSubPartner: true,
+            ...(roleHint && roleHint !== agent.name && roleHint.length <= 14 ? { roleHint } : {}),
+          });
+        }
+      }
+    }
+    if (backgroundTaskAction) {
+      items.push({
+        id: backgroundTaskAction.id,
+        kind: "background_task",
+        title: "转为后台任务",
+        action: backgroundTaskAction,
+        dividerBefore: markPartnerDivider(),
+      });
+    }
+
+    return items;
+  }, [
+    shortcutActions,
+    agentsById,
+    defaultAgent,
+    otherAgents,
+    partnersExpanded,
+    instantSuggestion,
+    builtinToolTriggers,
+    matchedMicroTools,
+    matchedDesktopProject,
+    detected.resources.length,
+    backgroundTaskAction,
+  ]);
+
+  const activePartners = useMemo(
+    () => (defaultAgent ? [defaultAgent, ...otherAgents] : otherAgents),
+    [defaultAgent, otherAgents],
+  );
+  const bgTaskContextBadge = useMemo(
+    () => (snapshot ? formatBackgroundTaskContextBadge(snapshot) : null),
+    [snapshot],
+  );
+  const inDetailView = Boolean(inlineRun || bgTaskComposer);
+
+  const choices = useMemo(() => menuItems.map((m) => m.id), [menuItems]);
+  const count = choices.length;
+  const active = choices.indexOf(activeId ?? "");
+  const enterTarget = Math.max(0, active);
+
+  const lastHeightSyncSigRef = useRef("");
+  const pointerRafRef = useRef(0);
 
   useLayoutEffect(() => {
     if (!snapshot) return;
-    const resize = (height: number | null) => {
-      void invoke("set_context_panel_height", { height }).catch(() => {});
+    lastHeightSyncSigRef.current = "";
+    const resize = (height: number | null, actionBounds: number[] | null) => {
+      const sig = `${snapshot.contextId}|${height ?? ""}|${actionBounds ? actionBounds.map((n) => Math.round(n)).join(",") : ""}`;
+      if (sig === lastHeightSyncSigRef.current) return;
+      lastHeightSyncSigRef.current = sig;
+      void invoke("set_context_panel_height", { contextId: snapshot.contextId, height, actionBounds }).catch(() => {});
     };
-    if (showingDetail) {
-      resize(null);
-      return;
-    }
     const menu = panel.current;
     if (!menu) return;
 
-    let previousHeight = 0;
     const fit = () => {
-      // Layout height excludes the panel's opening scale animation.
-      const height = menu.offsetHeight;
-      if (height > 0 && height !== previousHeight) {
-        previousHeight = height;
-        resize(height);
+      const list = actionList.current;
+      const items = actionItems.current;
+      let bounds: number[] | null = null;
+      if (inDetailView) {
+        bounds = [8, 8, Math.max(0, menu.clientWidth - 16), Math.max(0, menu.clientHeight - 16)];
+      } else if (list && items) {
+        list.toggleAttribute("data-overlay-scrollbar", list.scrollHeight > list.clientHeight && list.clientWidth === list.offsetWidth);
+        if (items.querySelector("button[data-choice]:enabled")) {
+          const menuRect = menu.getBoundingClientRect();
+          const r = list.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            bounds = [r.left - menuRect.left, r.top - menuRect.top, r.width, r.height];
+          }
+        }
       }
+      if (menu.offsetHeight > 0) resize(menu.offsetHeight, bounds);
     };
-    const observer = new ResizeObserver(fit);
-    observer.observe(menu);
     fit();
-    return () => observer.disconnect();
-  }, [snapshot, showingDetail]);
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      if (frame !== 0) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        fit();
+      });
+    });
+    observer.observe(menu);
+    if (panelHeader.current) observer.observe(panelHeader.current);
+    if (actionList.current) observer.observe(actionList.current);
+    if (actionItems.current) observer.observe(actionItems.current);
+    return () => {
+      observer.disconnect();
+      if (frame !== 0) cancelAnimationFrame(frame);
+    };
+  }, [
+    snapshot,
+    busy,
+    menuItems.length,
+    partnersExpanded,
+    loading,
+    inDetailView,
+    inlineRun?.status,
+    bgTaskComposer?.error,
+    bgTaskComposer?.submitting,
+  ]);
 
-  useEffect(() => {
-    if (!feedback) return;
-    const timer = window.setTimeout(() => setFeedback(undefined), 1600);
-    return () => window.clearTimeout(timer);
-  }, [feedback]);
-
-  const candidates = useMemo(() => [...registeredActions, ...commands.map((command) => raycastMenuCommand(command, "context"))],
-    [registeredActions, commands]);
-  const scopes = useMemo(() => snapshot ? contextPreferenceScopes(snapshot, candidates, registeredActions, !loading) : [],
-    [snapshot, candidates, registeredActions, loading]);
-  const actions = useMemo(() => lockedOrder ? keepCommandOrder(candidates, lockedOrder) : rankCommands(candidates, scopes, history),
-    [candidates, lockedOrder, scopes, history]);
-  const canAskAgent = Boolean(snapshot && (snapshot.selectedText?.trim() || snapshot.selectedImage || snapshot.selectedFiles?.length));
-  const choices = canAskAgent ? [...actions.map(menuCommandId), agentChoice] : actions.map(menuCommandId);
-  const count = choices.length;
-  const active = Math.max(0, choices.indexOf(activeId ?? ""));
-
-  useLayoutEffect(() => {
-    if (!lockedOrder) return;
-    const visible = actions.map(menuCommandId);
-    if (visible.length !== lockedOrder.length || visible.some((id, index) => id !== lockedOrder[index])) {
-      setLockedOrder(visible);
+  function setPassiveHoverTarget(next: HTMLElement | null) {
+    if (passiveHoverEl.current === next) return;
+    if (passiveHoverEl.current) {
+      passiveHoverEl.current.removeAttribute("data-passive-hover");
     }
-  }, [actions, lockedOrder]);
-
-  function lockOrder() {
-    if (!lockedOrder && count > 0) setLockedOrder(actions.map(menuCommandId));
+    if (next) {
+      next.setAttribute("data-passive-hover", "true");
+    }
+    passiveHoverEl.current = next;
   }
 
-  async function action(work: (isCurrent: () => boolean) => Promise<void>) {
+  function syncPointerChoice() {
+    const last = pointer.current;
+    if (!last || last.contextId !== snapshot?.contextId || !panel.current) {
+      setPassiveHoverTarget(null);
+      return;
+    }
+    const pos = last.position;
+    const hit = pos ? document.elementFromPoint(pos.x, pos.y) : null;
+    if (inDetailView) {
+      setActiveId(undefined);
+      const btn = hit?.closest<HTMLButtonElement>("button:enabled");
+      setPassiveHoverTarget(btn && panel.current.contains(btn) ? btn : null);
+      return;
+    }
+    const toggleBtn = hit?.closest<HTMLButtonElement>("button.context-partner-toggle:enabled");
+    if (toggleBtn && panel.current.contains(toggleBtn)) {
+      setPassiveHoverTarget(toggleBtn);
+      setActiveId(undefined);
+      return;
+    }
+    setPassiveHoverTarget(null);
+    const row = hit?.closest<HTMLButtonElement>("button[data-choice]:enabled");
+    const choice = row && panel.current.contains(row) ? row.dataset.choice : undefined;
+    setActiveId(choice);
+  }
+
+  function trackPointer(event: MenuPointer) {
+    pointer.current = event;
+    if (pointerRafRef.current === 0) {
+      pointerRafRef.current = requestAnimationFrame(() => {
+        pointerRafRef.current = 0;
+        refreshPointerChoice();
+      });
+    }
+  }
+
+  useEffect(() => () => {
+    if (pointerRafRef.current !== 0) {
+      cancelAnimationFrame(pointerRafRef.current);
+      pointerRafRef.current = 0;
+    }
+  }, []);
+
+  const refreshPointerChoice = useEffectEvent(syncPointerChoice);
+  useLayoutEffect(() => {
+    refreshPointerChoice();
+  }, [snapshot, menuItems, partnersExpanded, busy, inDetailView]);
+
+  function focusChoice(id: string) {
+    pointer.current = null;
+    setActiveId(id);
+  }
+
+  function transfer(target: ContextHandoffTarget) {
+    return invoke<void>("open_context_in_launcher", { contextId: snapshot?.contextId, target });
+  }
+
+  function handoffToAgent(agent: AgentProfile, draftOnly = false) {
     if (pending.current || !snapshot) return;
     pending.current = true;
     const request = generation.current;
     const isCurrent = () => generation.current === request;
     setBusy(true);
     setError("");
-    setFeedback(undefined);
-    try {
-      await work(isCurrent);
-    } catch (failure) {
+    const customTemplate = agent.contextRules?.promptTemplate?.trim();
+    const cleanText = snapshot.selectedText?.trim() ?? "";
+    const promptText = customTemplate
+      ? renderPlaybookPrompt(customTemplate, cleanText)
+      : undefined;
+    void transfer({
+      kind: "agent",
+      agentId: agent.id,
+      ...(promptText ? { promptText } : {}),
+      sendImmediately: shouldAutoSendPartnerHandoff(agent, draftOnly),
+    }).catch((failure: unknown) => {
       if (isCurrent()) setError(errorMessage(failure));
-    } finally {
+    }).finally(() => {
       if (isCurrent()) {
         pending.current = false;
         setBusy(false);
       }
-    }
-  }
-
-  function run(command: ExtensionCommand, viewAction?: ViewAction, entry?: RaycastMenuCommand, selection?: CommandUse) {
-    if (!snapshot) return;
-    const existingUse = currentDetail();
-    void action(async (isCurrent) => {
-      const result = await executeRaycastCommand(command, { surface: "context", action: viewAction, openView: view });
-      if (viewAction && !result.view?.result.confirmation) recordUse(existingUse);
-      else if (!result.view) recordUse(selection);
-      if (result.view && entry && isCurrent()) {
-        try {
-          await invoke("focus_context_detail", { contextId: snapshot.contextId });
-        } catch (failure) {
-          await closeExtensionSession(result.view.session).catch(() => {});
-          throw failure;
-        }
-      }
-      if (!isCurrent()) {
-        if (result.view) await closeExtensionSession(result.view.session);
-        return;
-      }
-      if (result.view) {
-        setView(result.view);
-        if (entry) {
-          beginDetail(selection);
-          detailReady();
-        }
-      } else if (result.message && entry) {
-        setFeedback({ id: menuCommandId(entry), text: result.message });
-      }
     });
   }
 
-  function activate(index: number, deliberate: boolean) {
-    if (pending.current || !snapshot) return;
-    const selected = actions[index];
-    if (canAskAgent && index === actions.length) {
-      void action(() => invoke("open_context_in_launcher", {
-        contextId: snapshot.contextId, target: { kind: "agent" } satisfies ContextHandoffTarget,
-      }));
+  function executeMenuItem(item: UnifiedContextMenuItem, draftOnly = false) {
+    if (busy || pending.current) return;
+    switch (item.kind) {
+      case "shortcut":
+        void runInlineAction(item.action);
+        break;
+      case "background_task":
+        openBackgroundTaskComposer(item.action);
+        break;
+      case "instant_copy":
+        void invoke("copy_text", { text: item.copyText })
+          .then(() => {
+            setInstantCopied(true);
+            window.setTimeout(() => setInstantCopied(false), 1200);
+          })
+          .catch(() => {});
+        break;
+      case "builtin_tool":
+        void runBuiltinContextTrigger(item.trigger);
+        break;
+      case "micro_tool":
+        void runContextMicroTool(item.tool);
+        break;
+      case "partner":
+        handoffToAgent(item.agent, draftOnly);
+        break;
+    }
+  }
+
+  function activate(index: number, draftOnly = false) {
+    const item = menuItems[index];
+    if (!item) return;
+    executeMenuItem(item, draftOnly);
+  }
+
+  async function runBuiltinContextTrigger(trigger: BuiltinContextToolTrigger) {
+    if (!snapshot) return;
+    setError("");
+    try {
+      if (trigger.kind === "qr_decode") {
+        const img = snapshot.selectedImage;
+        if (!img) return;
+        const raw = await invoke<ArrayBuffer>("context_image", { id: img.id });
+        const bytes = new Uint8Array(raw).slice(0, 12 * 1024 * 1024);
+        await openPinnedToolWindow({
+          toolId: "keyline.qr-code",
+          initialInput: {
+            mode: "decode",
+            imageBase64: bytesToBase64(bytes),
+            imageMime: img.type || "image/png",
+            imageName: img.name || "闪派截图.png",
+          },
+        });
+      } else {
+        await openPinnedToolWindow({
+          toolId: trigger.toolId,
+          initialInput: trigger.initialInput,
+        });
+      }
+      dismiss();
+    } catch (failure) {
+      setError(errorMessage(failure));
+    }
+  }
+
+  async function runContextMicroTool(tool: ToolRegistryRecord) {
+    if (!snapshot) return;
+    const selectedText = snapshot.selectedText?.trim() ?? "";
+    const firstFile = snapshot.selectedFiles?.[0];
+    const props = (tool.inputSchema?.properties ?? {}) as Record<string, { type?: string }>;
+    const input: Record<string, unknown> = {};
+    const textKey = Object.keys(props).find((k) => /^(?:text|input|content|json|code|query|raw|source)$/i.test(k))
+      ?? Object.keys(props).find((k) => props[k]?.type === "string");
+    if (selectedText) {
+      if (textKey) input[textKey] = selectedText;
+      else input.text = selectedText;
+    }
+    if (firstFile?.name) {
+      input.fileName = firstFile.name;
+    }
+    const effectiveProjectId = effectiveToolScopeMode(tool) === "project_bound"
+      ? (matchedDesktopProject?.project.id ?? undefined)
+      : (tool.projectId ?? undefined);
+
+    if (toolSupportsA2UIPanel(tool)) {
+      setError("");
+      try {
+        const matchedProj = effectiveProjectId ? projects.find((p) => p.id === effectiveProjectId) : undefined;
+        await openPinnedToolWindow({
+          toolId: tool.id,
+          title: matchedProj ? `${matchedProj.name} · ${tool.title}` : tool.title,
+          initialInput: input,
+          ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
+        });
+        dismiss();
+      } catch (failure) {
+        setError(errorMessage(failure));
+      }
       return;
     }
-    if (!selected) return;
-    lockOrder();
-    const selection = createCommandUse(selected, scopes, actions.length, deliberate);
-    if ("run" in selected) {
-      void action(async (isCurrent) => {
-        const text = await selected.run();
-        recordUse(selection);
-        if (isCurrent() && text) setFeedback({ id: menuCommandId(selected), text });
+
+    abortActiveStream();
+    const request = generation.current;
+    const isCurrent = () => generation.current === request;
+    const streamId = crypto.randomUUID();
+    const syntheticAction: InlineContextQuickAction = {
+      id: `microtool:${tool.id}`,
+      label: tool.title,
+      kind: "inline_ai",
+      replaceable: Boolean(selectedText),
+    };
+    setError("");
+    setTweakText("");
+    void invoke("focus_context_detail", { contextId: snapshot.contextId }).catch(() => {});
+    setInlineRun({
+      action: syntheticAction,
+      streamId,
+      agentName: "本地微工具",
+      status: "running",
+      output: "",
+      history: [],
+    });
+
+    try {
+      const res = await invoke<ToolRunResult>("agent_workspace_rpc", {
+        method: "tool_run",
+        args: {
+          toolId: tool.id,
+          input,
+          actor: "human",
+          ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
+        },
       });
-    } else if ("open" in selected) {
-      void action(async (isCurrent) => {
-        await invoke("focus_context_detail", { contextId: snapshot.contextId });
-        if (!isCurrent()) return;
-        beginDetail(selection);
-        setRegisteredView(selected);
+      if (!isCurrent()) return;
+      const rendered = typeof res.output === "string"
+        ? res.output
+        : JSON.stringify(res.output, null, 2);
+      setInlineRun({
+        action: syntheticAction,
+        streamId,
+        agentName: `0 Token · ${res.durationMs}ms`,
+        status: "done",
+        output: rendered?.trim() || "执行完成（无文本输出）。",
+        history: [],
       });
-    } else {
-      run(selected.command, undefined, selected, selection);
+    } catch (failure) {
+      if (!isCurrent()) return;
+      setInlineRun({
+        action: syntheticAction,
+        streamId,
+        agentName: "0 Token · 本地微工具",
+        status: "error",
+        output: errorMessage(failure),
+        history: [],
+      });
     }
+  }
+
+  function openBackgroundTaskComposer(action: InlineContextQuickAction) {
+    if (!snapshot) return;
+    const selectedText = snapshot.selectedText?.trim() ?? "";
+    const hasImage = Boolean(snapshot.selectedImage);
+    const hasFiles = Boolean(snapshot.selectedFiles?.length);
+    const hasFolders = Boolean(snapshot.selectedFolders?.length);
+    if (!selectedText && !hasImage && !hasFiles && !hasFolders) return;
+
+    abortActiveStream();
+    setError("");
+    setTweakText("");
+    setInlineRun(null);
+    setBgTaskComposer({
+      action,
+      instruction: "",
+      ownerAgentId: defaultAgent?.id ?? activePartners[0]?.id ?? "",
+      submitting: false,
+      error: "",
+    });
+    requestAnimationFrame(() => bgTaskInputRef.current?.focus());
+    void invoke("focus_context_detail", { contextId: snapshot.contextId })
+      .then(() => {
+        requestAnimationFrame(() => bgTaskInputRef.current?.focus());
+      })
+      .catch(() => {});
+  }
+
+  async function submitBackgroundTask() {
+    if (!snapshot || !bgTaskComposer || bgTaskComposer.submitting) return;
+    const payload = buildBackgroundTaskPayload({
+      instruction: bgTaskComposer.instruction,
+      snapshot,
+      ownerAgentId: bgTaskComposer.ownerAgentId,
+    });
+    if (!payload) {
+      bgTaskInputRef.current?.focus();
+      return;
+    }
+
+    const request = generation.current;
+    const isCurrent = () => generation.current === request;
+    const action = bgTaskComposer.action;
+    setBgTaskComposer((prev) => (prev ? { ...prev, submitting: true, error: "" } : prev));
+    try {
+      const created = await invoke<{ id?: string; task?: { id?: string } }>("agent_workspace_rpc", {
+        method: "matter_create",
+        args: {
+          requestId: crypto.randomUUID(),
+          contextId: payload.contextId,
+          title: payload.title,
+          autoTitle: true,
+          text: payload.text,
+          ...(payload.ownerAgentId ? { ownerAgentId: payload.ownerAgentId } : {}),
+          ...(payload.attachments.length > 0 ? { attachments: payload.attachments } : {}),
+        },
+      });
+      if (!isCurrent()) return;
+      const createdTaskId = created?.id ?? created?.task?.id;
+      const ownerName = (payload.ownerAgentId ? agentsById.get(payload.ownerAgentId)?.name : undefined)
+        ?? defaultAgent?.name
+        ?? "伙伴";
+      setBgTaskComposer(null);
+      setInlineRun({
+        action,
+        streamId: crypto.randomUUID(),
+        agentName: ownerName,
+        ...(createdTaskId ? { createdTaskId } : {}),
+        status: "done",
+        history: [],
+        output: `已派发后台任务「${payload.title}」，${ownerName} 正在后台推进，完成后将通过系统通知与桌宠提醒你。`,
+      });
+    } catch (failure) {
+      if (!isCurrent()) return;
+      setBgTaskComposer((prev) => (prev ? { ...prev, submitting: false, error: errorMessage(failure) } : prev));
+    }
+  }
+
+  async function runInlineAction(action: InlineContextQuickAction) {
+    if (!snapshot) return;
+    if (action.kind === "background_task") {
+      openBackgroundTaskComposer(action);
+      return;
+    }
+    const selectedText = snapshot.selectedText?.trim() ?? "";
+    const hasImage = Boolean(snapshot.selectedImage);
+    const hasFiles = Boolean(snapshot.selectedFiles?.length);
+    const hasFolders = Boolean(snapshot.selectedFolders?.length);
+    if (!selectedText && !hasImage && !hasFiles && !hasFolders) return;
+
+    abortActiveStream();
+    const request = generation.current;
+    const isCurrent = () => generation.current === request;
+    const streamId = crypto.randomUUID();
+
+    setError("");
+    setTweakText("");
+    setBgTaskComposer(null);
+    void invoke("focus_context_detail", { contextId: snapshot.contextId }).catch(() => {});
+
+    const customPrompt = action.kind === "playbook_ai" && action.playbook?.promptTemplate
+      ? renderPlaybookPrompt(action.playbook.promptTemplate, selectedText)
+      : undefined;
+
+    activeStreamIdRef.current = streamId;
+    setInlineRun({
+      action,
+      streamId,
+      status: "running",
+      output: "",
+      customPrompt,
+      history: [],
+    });
+
+    try {
+      const playbookAgentId = action.playbook?.agentId || undefined;
+      const res = await invoke<{ result: string; aborted?: boolean; agentId?: string; agentName?: string }>("agent_workspace_rpc", {
+        method: "context_quick_run",
+        args: {
+          streamId,
+          contextId: snapshot.contextId,
+          actionId: action.kind === "playbook_ai" ? "playbook" : action.id,
+          ...(playbookAgentId ? { agentId: playbookAgentId } : {}),
+          ...(selectedText ? { text: selectedText } : {}),
+          ...(customPrompt ? { customPrompt } : {}),
+          ...(snapshot.appName ? { appName: snapshot.appName } : {}),
+        },
+      });
+      if (!isCurrent()) return;
+      if (activeStreamIdRef.current === streamId) activeStreamIdRef.current = null;
+      if (res?.aborted) return;
+      setInlineRun((prev) => {
+        if (!prev || prev.streamId !== streamId) return prev;
+        return {
+          ...prev,
+          ...(res?.agentId ? { agentId: res.agentId } : {}),
+          ...(res?.agentName ? { agentName: res.agentName } : {}),
+          status: "done",
+          output: res?.result?.trim() || prev.output || "未生成可用内容。",
+        };
+      });
+    } catch (failure) {
+      if (!isCurrent()) return;
+      if (activeStreamIdRef.current === streamId) activeStreamIdRef.current = null;
+      setInlineRun((prev) => {
+        if (!prev || prev.streamId !== streamId) return prev;
+        return {
+          ...prev,
+          status: "error",
+          output: errorMessage(failure),
+        };
+      });
+    }
+  }
+
+  async function runInlineTweak(instructionRaw: string) {
+    const instruction = instructionRaw.trim();
+    if (!snapshot || !inlineRun || !instruction || inlineRun.status === "running" || inlineRun.status === "streaming") {
+      return;
+    }
+    const previousOutput = inlineRun.output.trim();
+    if (!previousOutput) return;
+
+    abortActiveStream();
+    const request = generation.current;
+    const isCurrent = () => generation.current === request;
+    const streamId = crypto.randomUUID();
+    const nextHistory: InlineRunHistoryTurn[] = [
+      ...inlineRun.history,
+      { role: "assistant", content: previousOutput },
+    ];
+    const selectedText = snapshot.selectedText?.trim() ?? "";
+
+    setError("");
+    setTweakText("");
+    activeStreamIdRef.current = streamId;
+    setInlineRun({
+      ...inlineRun,
+      streamId,
+      status: "running",
+      output: "",
+      history: nextHistory,
+      copied: false,
+      notice: `按「${instruction.slice(0, 16)}」微调中…`,
+    });
+
+    try {
+      const res = await invoke<{ result: string; aborted?: boolean; agentId?: string; agentName?: string }>("agent_workspace_rpc", {
+        method: "context_quick_run",
+        args: {
+          streamId,
+          contextId: snapshot.contextId,
+          actionId: inlineRun.action.kind === "playbook_ai" ? "playbook" : inlineRun.action.id,
+          ...(inlineRun.agentId ? { agentId: inlineRun.agentId } : {}),
+          ...(selectedText ? { text: selectedText } : {}),
+          ...(inlineRun.customPrompt ? { customPrompt: inlineRun.customPrompt } : {}),
+          ...(snapshot.appName ? { appName: snapshot.appName } : {}),
+          followUp: {
+            previousOutput,
+            instruction,
+            history: nextHistory,
+          },
+        },
+      });
+      if (!isCurrent()) return;
+      if (activeStreamIdRef.current === streamId) activeStreamIdRef.current = null;
+      if (res?.aborted) return;
+      setInlineRun((prev) => {
+        if (!prev || prev.streamId !== streamId) return prev;
+        return {
+          ...prev,
+          ...(res?.agentId ? { agentId: res.agentId } : {}),
+          ...(res?.agentName ? { agentName: res.agentName } : {}),
+          status: "done",
+          output: res?.result?.trim() || prev.output || "未生成可用内容。",
+          history: [...nextHistory, { role: "user", content: instruction }],
+          notice: undefined,
+        };
+      });
+    } catch (failure) {
+      if (!isCurrent()) return;
+      if (activeStreamIdRef.current === streamId) activeStreamIdRef.current = null;
+      setInlineRun((prev) => {
+        if (!prev || prev.streamId !== streamId) return prev;
+        return {
+          ...prev,
+          status: "error",
+          output: errorMessage(failure),
+          notice: undefined,
+        };
+      });
+    }
+  }
+
+  async function handleCopyInlineResult() {
+    if (!inlineRun?.output) return;
+    try {
+      await invoke("copy_text", { text: inlineRun.output });
+      setInlineRun((prev) => (prev ? { ...prev, copied: true, notice: "已复制到剪贴板" } : prev));
+    } catch (failure) {
+      setError(errorMessage(failure));
+    }
+  }
+
+  async function handleReplaceSelection() {
+    if (!inlineRun?.output) return;
+    if (!caps.replaceSelection) {
+      try {
+        await invoke("copy_text", { text: inlineRun.output });
+        setInlineRun((prev) => (prev ? { ...prev, copied: true, notice: "已复制到剪贴板，请直接粘贴替换" } : prev));
+      } catch (failure) {
+        setError(errorMessage(failure));
+      }
+      return;
+    }
+    try {
+      const pasted = await invoke<boolean>("context_replace_selection", { text: inlineRun.output });
+      if (!pasted) {
+        setInlineRun((prev) => (prev ? { ...prev, copied: true, notice: "已复制（开启辅助功能权限可自动替换）" } : prev));
+      }
+    } catch (failure) {
+      setError(errorMessage(failure));
+    }
+  }
+
+  function handleContinueInDesk() {
+    if (!inlineRun || !snapshot) return;
+    abortActiveStream();
+    const orig = snapshot.selectedText?.trim()
+      ? `\n\n【原文】\n${snapshot.selectedText}`
+      : "";
+    const promptText = `刚才通过「${inlineRun.action.label}」处理了当前内容，请继续帮我深化或完善：${orig}\n\n【当前结果】\n${inlineRun.output}`;
+    const pbAgentId = inlineRun.action.playbook?.agentId;
+    const scopedPbAgentId = pbAgentId && agents.some((a) => !a.archived && a.id === pbAgentId)
+      ? pbAgentId
+      : undefined;
+    void transfer({
+      kind: "agent",
+      ...(scopedPbAgentId ? { agentId: scopedPbAgentId } : {}),
+      promptText,
+      sendImmediately: false,
+    }).catch((failure) => setError(errorMessage(failure)));
   }
 
   function dismiss() {
+    abortActiveStream();
     void invoke("dismiss_context").catch((failure: unknown) => { setError(errorMessage(failure)); });
-  }
-
-  function openLauncher(capture?: () => JsonValue | undefined | Promise<JsonValue | undefined>) {
-    if (!snapshot) return;
-    const selection = currentDetail();
-    void action(async (isCurrent) => {
-      setHandoffError("");
-      try {
-        let target: ContextHandoffTarget;
-        if (registeredView) target = { kind: "registered", command: registeredView.open, state: await capture?.() };
-        else if (view) target = { kind: "raycast", view };
-        else return;
-        if (isCurrent()) {
-          await invoke("open_context_in_launcher", { contextId: snapshot.contextId, target });
-          recordUse(selection);
-        }
-      } catch (failure) {
-        if (isCurrent()) setHandoffError(errorMessage(failure));
-      }
-    });
   }
 
   function handleMenuKey(key: MenuKey, repeat = false) {
     if (key === "Escape") {
-      if (!repeat) dismiss();
-    } else if (key === "ArrowDown" || key === "ArrowUp") {
+      if (!repeat) {
+        if (bgTaskComposer) {
+          if (!bgTaskComposer.submitting) {
+            setBgTaskComposer(null);
+          }
+        } else if (inlineRun) {
+          if (inlineRun.status === "running" || inlineRun.status === "streaming") {
+            abortActiveStream();
+          } else {
+            setInlineRun(null);
+            setTweakText("");
+          }
+        } else {
+          dismiss();
+        }
+      }
+      return true;
+    }
+    if (inDetailView) return false;
+    if (key === "ArrowDown" || key === "ArrowUp") {
       if (!count || pending.current) return false;
-      lockOrder();
-      const step = key === "ArrowDown" ? 1 : -1;
-      const next = (active + step + count) % count;
-      setActiveId(choices[next]);
-      if (document.hasFocus()) document.getElementById(`context-action-${next}`)?.focus();
+      const next = key === "ArrowDown" ? (active + 1) % count
+        : active <= 0 ? count - 1 : active - 1;
+      focusChoice(choices[next]);
+      const row = document.getElementById(`context-action-${next}`);
+      if (document.hasFocus()) row?.focus({ preventScroll: true });
+      row?.scrollIntoView({ block: "nearest" });
     } else if (key === "Enter" && !repeat) {
-      activate(active, activeId !== undefined);
+      activate(enterTarget, false);
     }
     return true;
   }
 
   function keyDown(event: KeyboardEvent<HTMLElement>) {
+    const target = event.target as HTMLElement | null;
+    const inTextInput = Boolean(target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA"));
     const { key } = event;
-    if (key === "Escape" || key === "ArrowDown" || key === "ArrowUp"
-      || (key === "Enter" && event.target === panel.current)) {
+    const mod = isMac ? event.metaKey : event.ctrlKey;
+    if (inlineRun && inlineRun.status === "done" && inlineRun.action.kind !== "background_task" && mod && key === "Enter") {
+      event.preventDefault();
+      handleContinueInDesk();
+      return;
+    }
+    if (inTextInput && key !== "Escape") return;
+    if (!inDetailView && !event.metaKey && !event.ctrlKey && !event.altKey && !busy && /^[1-4]$/.test(key)) {
+      const quickIdx = Number(key) - 1;
+      const quickAct = shortcutActions[quickIdx];
+      if (quickAct) {
+        event.preventDefault();
+        void runInlineAction(quickAct);
+        return;
+      }
+    }
+    if (!inDetailView && (key === "ArrowRight" || key === "ArrowLeft") && otherAgents.length > 0) {
+      const current = menuItems[active];
+      if (current?.kind === "partner" && current.isDefault) {
+        event.preventDefault();
+        setPartnersExpanded(key === "ArrowRight");
+        return;
+      }
+    }
+    if (key === "Escape" || key === "ArrowDown" || key === "ArrowUp" || key === "Enter") {
       if (handleMenuKey(key, event.repeat)) event.preventDefault();
     }
   }
 
-  const navigation = { openLauncher, disabled: busy || !snapshot, error: handoffError };
+  const isInlineStreaming = inlineRun?.status === "running" || inlineRun?.status === "streaming";
+  const canTweakInline = Boolean(
+    inlineRun
+    && inlineRun.status === "done"
+    && inlineRun.action.kind !== "background_task"
+    && !inlineRun.action.id.startsWith("microtool:")
+    && inlineRun.output.trim(),
+  );
 
-  if (registeredView) {
-    return <ContextViewNavigation value={navigation}>
-      {registeredView.render({ surface: "context", onReady: detailReady,
-        onUse: recordDetail, onBack: () => {
-        if (!pending.current) {
-          stopDetail();
-          setRegisteredView(null);
-        }
-      } })}
-    </ContextViewNavigation>;
-  }
-  if (view) {
-    return <ContextViewNavigation value={navigation}>
-      <ExtensionView view={view} busy={busy} error={error}
-        onBack={() => {
-          stopDetail();
-          void action(async (isCurrent) => {
-            await closeExtensionSession(view.session);
-            if (isCurrent()) setView(null);
-          });
-        }}
-        onAction={(request) => run(view.command, request)}
-        onCancelConfirmation={() => setView((current) => current && ({
-          ...current, result: { ...current.result, confirmation: undefined },
-        }))} />
-    </ContextViewNavigation>;
-  }
+  const handleTweakSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!tweakText.trim()) return;
+    void runInlineTweak(tweakText);
+  };
 
   return (
-    <main ref={panel} tabIndex={-1} className="launcher context-panel" aria-label="随境操作" onKeyDown={keyDown}>
-      <header className="context-panel-heading">随境操作</header>
-      <div className="context-actions" aria-busy={loading || busy}>
-        {actions.map((action, index) => (
-            <button id={`context-action-${index}`} key={menuCommandId(action)} data-active={active === index} disabled={busy}
-              onPointerMove={(event) => { if (event.pointerType === "mouse" && !event.buttons) lockOrder(); }}
-              onFocus={() => { lockOrder(); setActiveId(menuCommandId(action)); }}
-              onClick={(event) => activate(index, event.detail > 0 || activeId !== undefined)}>
-              <span className="context-action-icon" aria-hidden="true">
-                <ExtensionIcon dataUrl={action.iconDataUrl} />
-              </span>
-              <span className="context-action-title" title={action.detail}>{action.name}</span>
-              <small aria-live="polite">{feedback?.id === menuCommandId(action) ? feedback.text : action.location}</small>
+    <main
+      ref={panel}
+      tabIndex={-1}
+      className="launcher context-panel"
+      data-inline-result={inDetailView || undefined}
+      aria-label="闪派菜单"
+      onKeyDown={keyDown}
+      onPointerMove={(event) => {
+        if (snapshot && event.pointerType === "mouse") {
+          trackPointer({ contextId: snapshot.contextId, position: { x: event.clientX, y: event.clientY } });
+        }
+      }}
+      onPointerLeave={() => { if (snapshot) trackPointer({ contextId: snapshot.contextId, position: null }); }}
+    >
+      {bgTaskComposer ? (
+        <form
+          className="context-inline-result"
+          aria-label="新建后台任务"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitBackgroundTask();
+          }}
+        >
+          <header className="context-inline-head">
+            <button
+              type="button"
+              className="context-inline-back"
+              disabled={bgTaskComposer.submitting}
+              onClick={() => setBgTaskComposer(null)}
+            >
+              ← 返回
             </button>
-        ))}
-        {canAskAgent && <button id={`context-action-${actions.length}`} data-active={active === actions.length} disabled={busy}
-          onFocus={() => { lockOrder(); setActiveId(agentChoice); }}
-          onClick={() => activate(actions.length, true)}>
-          <span className="context-action-icon"><AgentGlyph size={18} /></span>
-          <span className="context-action-title">Agent</span>
-          <small>Keyline</small>
-        </button>}
-        {!count && <p className="context-empty" role="status">{loading ? "正在读取当前位置…" : "当前位置没有可用操作。"}</p>}
-      </div>
-      {error && <p className="context-message error-text" role="alert">{error}</p>}
-      {count > 0 && <div className="context-enter-hint">{actions[active]?.enterLabel ?? "打开草稿"} <ShortcutKeys keys={["↵"]} /></div>}
+            <span className="context-inline-title">转为后台任务</span>
+          </header>
+
+          <div className="context-bg-body">
+            {bgTaskContextBadge && (
+              <div className="context-bg-context" title={bgTaskContextBadge.label}>
+                <ContextResourceBadgeGlyph kind={bgTaskContextBadge.kind} />
+                <span className="context-bg-context-label">{bgTaskContextBadge.label}</span>
+              </div>
+            )}
+            <textarea
+              ref={bgTaskInputRef}
+              className="context-bg-input"
+              rows={3}
+              value={bgTaskComposer.instruction}
+              disabled={bgTaskComposer.submitting}
+              placeholder={snapshot ? getBackgroundTaskPlaceholder(snapshot) : "说说希望后台怎么处理…"}
+              aria-label="后台任务处理要求"
+              onCompositionStart={bgTaskIme.onCompositionStart}
+              onCompositionEnd={bgTaskIme.onCompositionEnd}
+              onBlur={bgTaskIme.onBlur}
+              onChange={(e) => {
+                const value = e.target.value;
+                setBgTaskComposer((prev) => (prev ? { ...prev, instruction: value, error: "" } : prev));
+              }}
+              onKeyDown={(e) => {
+                if (bgTaskIme.shouldIgnoreKeyDown(e, { keys: ["Enter"] })) return;
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void submitBackgroundTask();
+                }
+              }}
+            />
+            {bgTaskComposer.error && (
+              <div className="context-inline-error" role="alert">{bgTaskComposer.error}</div>
+            )}
+          </div>
+
+          <footer className="context-inline-footer context-bg-footer">
+            <label className="context-bg-owner">
+              <span>交给</span>
+              {activePartners.length > 1 ? (
+                <select
+                  className="context-bg-owner-select"
+                  aria-label="选择负责伙伴"
+                  disabled={bgTaskComposer.submitting}
+                  value={bgTaskComposer.ownerAgentId || activePartners[0]?.id || ""}
+                  onChange={(e) => {
+                    const ownerAgentId = e.target.value;
+                    setBgTaskComposer((prev) => (prev ? { ...prev, ownerAgentId } : prev));
+                  }}
+                >
+                  {activePartners.map((agent) => (
+                    <option key={agent.id} value={agent.id}>{agent.name}</option>
+                  ))}
+                </select>
+              ) : (
+                <span className="context-bg-owner-static">
+                  {activePartners[0]?.name ?? defaultAgent?.name ?? "默认伙伴"}
+                </span>
+              )}
+            </label>
+            <button
+              type="submit"
+              className="context-inline-btn is-primary"
+              disabled={!bgTaskComposer.instruction.trim() || bgTaskComposer.submitting}
+            >
+              {bgTaskComposer.submitting ? "派发中…" : "派发任务 ↵"}
+            </button>
+          </footer>
+        </form>
+      ) : inlineRun ? (
+        <section className="context-inline-result" aria-label={`闪派快办：${inlineRun.action.label}`}>
+          <header className="context-inline-head">
+            <button
+              type="button"
+              className="context-inline-back"
+              onClick={() => {
+                abortActiveStream();
+                setInlineRun(null);
+                setTweakText("");
+              }}
+            >
+              ← 返回
+            </button>
+            <span className="context-inline-title">
+              {inlineRun.action.label}{inlineRun.agentName ? ` · ${inlineRun.agentName}` : ""}
+            </span>
+            {inlineRun.notice && detectSystemPermissionFromMessage(inlineRun.notice) ? (
+              <PermissionPromptBanner
+                variant="compact"
+                kind={detectSystemPermissionFromMessage(inlineRun.notice)!}
+                title="已复制 · 开启辅助功能可自动替换"
+                onDismiss={() => setInlineRun((prev) => (prev ? { ...prev, notice: undefined } : prev))}
+              />
+            ) : inlineRun.notice ? (
+              <span className="context-inline-notice">{inlineRun.notice}</span>
+            ) : null}
+            {isInlineStreaming && (
+              <button
+                type="button"
+                className="context-inline-stop"
+                onClick={abortActiveStream}
+              >
+                停止
+              </button>
+            )}
+          </header>
+
+          <div ref={inlineBodyRef} className="context-inline-body">
+            {inlineRun.status === "running" && !inlineRun.output ? (
+              <div className="context-inline-loading" role="status">
+                <span className="context-inline-thinking-dot" aria-hidden="true" />
+                <span>正在处理…</span>
+              </div>
+            ) : inlineRun.status === "error" ? (
+              <div className="context-inline-error">{inlineRun.output}</div>
+            ) : (
+              <div className="context-inline-output">
+                <ContextInlineMarkdown
+                  output={inlineRun.output}
+                  streaming={inlineRun.status === "streaming"}
+                />
+                {inlineRun.status === "streaming" && <span className="context-inline-cursor" aria-hidden="true" />}
+              </div>
+            )}
+          </div>
+
+          {canTweakInline && (
+            <div className="context-inline-tweak">
+              <div className="context-inline-tweak-chips" role="group" aria-label="快捷微调">
+                {quickTweakSuggestions(inlineRun.action).map((chip) => (
+                  <button
+                    key={chip}
+                    type="button"
+                    className="context-inline-tweak-chip"
+                    onClick={() => { void runInlineTweak(chip); }}
+                  >
+                    {chip}
+                  </button>
+                ))}
+              </div>
+              <form className="context-inline-tweak-form" onSubmit={handleTweakSubmit}>
+                <input
+                  ref={tweakInputRef}
+                  type="text"
+                  className="context-inline-tweak-input"
+                  value={tweakText}
+                  placeholder="再改一句，回车原地微调…"
+                  aria-label="继续微调结果"
+                  onCompositionStart={tweakIme.onCompositionStart}
+                  onCompositionEnd={tweakIme.onCompositionEnd}
+                  onBlur={tweakIme.onBlur}
+                  onKeyDown={(e) => {
+                    tweakIme.shouldIgnoreKeyDown(e, { keys: ["Enter"] });
+                  }}
+                  onChange={(e) => setTweakText(e.target.value)}
+                />
+                <button
+                  type="submit"
+                  className="context-inline-tweak-send"
+                  disabled={!tweakText.trim()}
+                >
+                  微调
+                </button>
+              </form>
+            </div>
+          )}
+
+          {inlineRun.status === "done" && (
+            <footer className="context-inline-footer">
+              {inlineRun.action.replaceable && caps.replaceSelection && (
+                <button
+                  type="button"
+                  className="context-inline-btn is-primary"
+                  onClick={() => { void handleReplaceSelection(); }}
+                >
+                  替换原文
+                </button>
+              )}
+              {inlineRun.action.kind !== "background_task" && (
+                <button
+                  type="button"
+                  className={`context-inline-btn${!caps.replaceSelection && inlineRun.action.replaceable ? " is-primary" : ""}`}
+                  onClick={() => { void handleCopyInlineResult(); }}
+                >
+                  {inlineRun.copied ? "已复制" : "复制"}
+                </button>
+              )}
+              {inlineRun.action.kind !== "background_task" ? (
+                <button
+                  type="button"
+                  className="context-inline-btn"
+                  title={`继续深聊 (${isMac ? "⌘↵" : "Ctrl+↵"})`}
+                  onClick={handleContinueInDesk}
+                >
+                  继续深聊 {isMac ? "⌘↵" : "Ctrl+↵"}
+                </button>
+              ) : (
+                <>
+                  {inlineRun.createdTaskId && (
+                    <button
+                      type="button"
+                      className="context-inline-btn"
+                      onClick={() => {
+                        const taskId = inlineRun.createdTaskId;
+                        dismiss();
+                        void invoke("agent_workspace_open", {
+                          target: { section: "tasks", taskId },
+                        }).catch(() => {});
+                      }}
+                    >
+                      查看任务
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="context-inline-btn is-primary"
+                    onClick={dismiss}
+                  >
+                    好的
+                  </button>
+                </>
+              )}
+            </footer>
+          )}
+        </section>
+      ) : (
+        <>
+          <header ref={panelHeader} className="context-panel-head">
+            <span className="context-panel-heading">
+              {detected.summary ? `闪派 · ${detected.summary}` : "闪派"}
+              {matchedDesktopProject ? ` · ${matchedDesktopProject.project.name}` : ""}
+              {orgCount > 1 && activeOrgLabel ? ` · ${activeOrgLabel}` : ""}
+            </span>
+          </header>
+
+          <div ref={actionList} className="context-actions" aria-busy={loading || busy} onScroll={syncPointerChoice}>
+            <div ref={actionItems} className="context-action-items">
+              {menuItems.map((item, index) => {
+                const isActive = active === index;
+                const isDefaultPartnerWithOthers = item.kind === "partner" && item.isDefault && otherAgents.length > 0;
+
+                const iconNode = item.kind === "shortcut" ? (
+                  <ShortcutMenuGlyph action={item.action} />
+                ) : item.kind === "instant_copy" ? (
+                  item.swatch ? (
+                    <span className="context-menu-swatch" style={{ background: item.swatch }} aria-hidden="true" />
+                  ) : (
+                    <ToolMenuGlyph />
+                  )
+                ) : item.kind === "builtin_tool" || item.kind === "micro_tool" ? (
+                  <ToolMenuGlyph />
+                ) : item.kind === "background_task" ? (
+                  <BackgroundTaskMenuGlyph />
+                ) : (
+                  <PartnerAvatar
+                    agent={item.agent}
+                    size="xs"
+                    fallbackLabel={item.agent.name.slice(0, 1)}
+                  />
+                );
+
+                const trailingNode = item.kind === "shortcut" ? (
+                  item.projectBadge ? (
+                    <span className="context-menu-trailing" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span style={{ width: 6, height: 6, borderRadius: "50%", background: item.projectBadge.color, flexShrink: 0 }} aria-hidden="true" />
+                      <span>{item.projectBadge.name}</span>
+                    </span>
+                  ) : item.partnerHint ? (
+                    <span className="context-menu-trailing">{item.partnerHint}</span>
+                  ) : item.shortcutIndex !== undefined ? (
+                    <kbd className="context-menu-kbd" aria-hidden="true">{item.shortcutIndex + 1}</kbd>
+                  ) : null
+                ) : item.kind === "instant_copy" ? (
+                  <span className="context-menu-trailing" data-ok={instantCopied || undefined}>
+                    {instantCopied ? "已复制" : "复制"}
+                  </span>
+                ) : item.kind === "builtin_tool" ? (
+                  <span className="context-menu-trailing">工具</span>
+                ) : item.kind === "micro_tool" ? (
+                  item.projectBadge ? (
+                    <span className="context-menu-trailing" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span style={{ width: 6, height: 6, borderRadius: "50%", background: item.projectBadge.color, flexShrink: 0 }} aria-hidden="true" />
+                      <span>{item.projectBadge.name}</span>
+                    </span>
+                  ) : (
+                    <span className="context-menu-trailing">工具</span>
+                  )
+                ) : item.kind === "background_task" ? (
+                  <span className="context-menu-trailing">填写要求</span>
+                ) : item.kind === "partner" && !item.isDefault && item.roleHint ? (
+                  <span className="context-menu-trailing">{item.roleHint}</span>
+                ) : null;
+
+                return (
+                  <div key={item.id}>
+                    {item.dividerBefore && <div className="context-divider" aria-hidden="true" />}
+                    <div
+                      className="context-menu-row-wrap"
+                      data-active={isActive || undefined}
+                      data-sub-row={(item.kind === "partner" && item.isSubPartner) || undefined}
+                    >
+                      <button
+                        id={`context-action-${index}`}
+                        type="button"
+                        className="context-menu-row"
+                        data-choice={item.id}
+                        disabled={busy}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onFocus={() => focusChoice(item.id)}
+                        onClick={(e) => executeMenuItem(item, e.shiftKey)}
+                      >
+                        <span className="context-menu-icon">{iconNode}</span>
+                        <span className="context-menu-title">{item.title}</span>
+                        {!isDefaultPartnerWithOthers && trailingNode}
+                      </button>
+                      {isDefaultPartnerWithOthers && (
+                        <button
+                          type="button"
+                          className="context-partner-toggle"
+                          aria-expanded={partnersExpanded}
+                          aria-label={partnersExpanded ? "收起其他伙伴" : `展开其他 ${otherAgents.length} 位伙伴`}
+                          disabled={busy}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPartnersExpanded((v) => !v);
+                          }}
+                        >
+                          <span>{partnersExpanded ? "收起" : `其他 ${otherAgents.length}`}</span>
+                          <svg
+                            width="10"
+                            height="10"
+                            viewBox="0 0 12 12"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.6"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            style={{ transform: partnersExpanded ? "rotate(90deg)" : undefined, transition: "transform 120ms ease" }}
+                            aria-hidden="true"
+                          >
+                            <path d="m4.3 2.5 3.5 3.5-3.5 3.5" />
+                          </svg>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              {!loading && menuItems.length === 0 && (
+                agents.some((a) => !a.archived) ? (
+                  <div className="context-empty">
+                    <span>
+                      {detected.resources.length === 0
+                        ? "未检测到选中的文本、图片、文件或文件夹"
+                        : "暂无可用操作"}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="context-empty" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span>尚未创建伙伴</span>
+                    <button
+                      type="button"
+                      className="context-inline-btn is-primary"
+                      onClick={() => {
+                        dismiss();
+                        void invoke("agent_workspace_open", { target: { section: "chat" } }).catch(() => {});
+                      }}
+                    >
+                      前往创建 →
+                    </button>
+                  </div>
+                )
+              )}
+            </div>
+          </div>
+          {error && <p className="context-message" role="alert">{error}</p>}
+        </>
+      )}
     </main>
   );
 }

@@ -1,0 +1,2805 @@
+import { randomUUID } from "node:crypto";
+import {
+  DEFAULT_CHANNEL_ID, boundText,
+  type ApprovalDecisionResult, type ApprovalRequest, type ApprovalRequestInput, type ApprovalStatus,
+  type BackgroundTask, type DecisionOption, type DecisionQuestionKind, type DecisionReversibility,
+  type MatterInstructionDeliveryMode, type MatterPhase,
+  type MatterSummary, type MatterXray, type ReviewVerdict, type SecretFulfilledMeta, type Send, type TaskReview,
+} from "./protocol.ts";
+import { inferDecisionQuestionKind, normalizeStructuredDecisionOptions } from "./autonomy-protocol.ts";
+import {
+  buildIndependentVerifyUserPrompt,
+  type IndependentVerifyCheckedDoc,
+  type IndependentVerifyCheckedPath,
+} from "./independent-verify.ts";
+import type { AgentStore } from "./store.ts";
+import {
+  buildMatterRelayChain,
+  computeMatterRelayWaveState,
+  findRelayInfoForTask,
+  formatRelayHopGuidance,
+  isRelayTaskRequestId,
+  MATTER_RELAY_INTENT_LABELS,
+  resolveMatterRelayContextMode,
+  type MatterContextMode,
+  type MatterRelayIntent,
+  type MatterRelayWaveState,
+} from "./matter-relay.ts";
+import { buildLedgerDecisionFromApproval, reconcileLedgerAfterTurn } from "./matter-ledger.ts";
+import { formatSecretGuidanceMarkdown } from "./approval-links.ts";
+import { extractReadableSummary } from "./text-sanitize.ts";
+
+export interface OrchestratorCallbacks {
+  onStateChange: (channelId: string) => void;
+  scheduleTick: () => void;
+  isRunActive?: (runId: string) => boolean;
+  stopActiveRecoveries?: (
+    rootTaskId: string,
+    reason: string,
+    opts?: { failedTaskId?: string; excludeTaskId?: string },
+  ) => number;
+  getActiveAsyncCommandsForMatter?: (rootTaskId: string) => Array<{ jobId: string; label: string }>;
+  getActiveWakeupWatchesForMatter?: (rootTaskId: string) => Array<{ watchId: string; label: string; kind: string }>;
+  onMatterCompletedForWatchers?: (completedMatterId: string) => void;
+  onApprovalCreated?: (approval: ApprovalRequest) => void;
+  onApprovalResolved?: (approval: ApprovalRequest, meta?: { source?: "desktop" | "mobile"; resumedLiveRun?: boolean }) => void;
+  onSubtaskCompleted?: (params: { rootTaskId: string; subtask: BackgroundTask; resultText: string }) => void;
+  onMatterDelivered?: (matter: MatterSummary) => void;
+}
+
+const CROSS_TURN_RESUMABLE_APPROVAL_KINDS = new Set<ApprovalRequest["actionKind"]>([
+  "owner_escalation",
+  "browser_takeover",
+  "secret_input",
+  "capability_grant",
+]);
+
+const DEFAULT_ESCALATION_OPTIONS: DecisionOption[] = [
+  { id: "retry", label: "补充要求后重试", description: "保留当前负责人与分工，重新执行阻塞步骤", tone: "primary", recommended: true },
+  { id: "reassign", label: "更换伙伴重做", description: "由牵头负责人或备用伙伴接手该步骤", tone: "default" },
+  { id: "skip", label: "跳过此步骤继续", description: "跳过当前阻塞项并放行下游依赖任务", tone: "default" },
+  { id: "cancel", label: "终止此事项", description: "停止推进并保留已完成阶段的成果", tone: "destructive" },
+];
+
+export class TeamOrchestrator {
+  private readonly store: AgentStore;
+  private readonly callbacks: OrchestratorCallbacks;
+  private closed = false;
+  private readonly pendingApprovals = new Map<string, {
+    runId?: string;
+    actionKind: ApprovalRequest["actionKind"];
+    detached?: boolean;
+    resolve: (decision: ApprovalDecisionResult) => void;
+  }>();
+
+  constructor(store: AgentStore, callbacks: OrchestratorCallbacks) {
+    this.store = store;
+    this.callbacks = callbacks;
+  }
+
+  requestApprovalDecision(
+    input: ApprovalRequestInput,
+    signal?: AbortSignal,
+    onCreated?: (approval: ApprovalRequest) => void,
+  ): Promise<ApprovalDecisionResult> {
+    const actionUrl = typeof input.detail?.actionUrl === "string" && input.detail.actionUrl.trim()
+      ? input.detail.actionUrl.trim()
+      : undefined;
+    const actionLabel = typeof input.detail?.actionLabel === "string" && input.detail.actionLabel.trim()
+      ? input.detail.actionLabel.trim()
+      : undefined;
+    const isDirectSecretGuidance = input.actionKind === "secret_input"
+      && !input.rootTaskId
+      && Boolean(input.runId && this.store.hasRun(input.runId));
+    const directSecretGuidanceBody = isDirectSecretGuidance
+      ? formatSecretGuidanceMarkdown({
+          title: input.title,
+          summary: input.summary,
+          actionUrl,
+          actionLabel,
+          includeTitle: true,
+        })
+      : "";
+    const directGuidanceMessageId = directSecretGuidanceBody ? randomUUID() : undefined;
+
+    const approvalInput: ApprovalRequestInput = directGuidanceMessageId
+      ? {
+          ...input,
+          detail: {
+            ...(input.detail ?? {}),
+            guidanceMessageId: directGuidanceMessageId,
+          },
+        }
+      : input;
+
+    const approval = this.store.workspace.createApproval(approvalInput);
+    onCreated?.(approval);
+    if (approval.actionKind === "secret_input") {
+      if (approval.rootTaskId) {
+        const matterGuidanceBody = formatSecretGuidanceMarkdown({
+          summary: approval.summary,
+          actionUrl,
+          actionLabel,
+        });
+        if (matterGuidanceBody) {
+          try {
+            this.store.workspace.sendMail({
+              channelId: approval.channelId,
+              rootTaskId: approval.rootTaskId,
+              taskId: approval.taskId ?? approval.rootTaskId,
+              fromAgentId: approval.agentId,
+              kind: "status",
+              subject: approval.title,
+              body: matterGuidanceBody,
+              metadata: {
+                guidanceForApprovalId: approval.id,
+                actionKind: "secret_input",
+                ...(actionUrl ? { actionUrl } : {}),
+                ...(actionLabel ? { actionLabel } : {}),
+              },
+            });
+          } catch {
+            // Best-effort guidance delivery; never block the secret approval itself.
+          }
+        }
+      } else if (directGuidanceMessageId && approval.runId && directSecretGuidanceBody) {
+        try {
+          this.store.saveAssistant(approval.runId, directGuidanceMessageId, directSecretGuidanceBody);
+        } catch {
+          // Best-effort guidance delivery; never block the secret approval itself.
+        }
+      }
+    }
+    if (approval.rootTaskId) {
+      this.store.updateMatterMeta(approval.rootTaskId, {
+        matterPhase: "needs_boss",
+        disposition: "needs_action",
+        lastDeliveredAt: Date.now(),
+        waitingMeta: null,
+        bossSummary: approval.actionKind === "secret_input"
+          ? `待安全配置：${boundText(approval.title, 120)}`
+          : approval.actionKind === "capability_grant"
+            ? `待授权开通：${boundText(approval.title, 120)}`
+            : approval.actionKind === "browser_takeover"
+              ? `等待网页接管：${boundText(approval.title.replace(/^网页需要你接管[:：]\s*/, ""), 120)}`
+              : `待你拍板：${boundText(approval.title, 120)}`,
+      });
+    }
+    this.callbacks.onStateChange(input.channelId);
+    this.callbacks.onApprovalCreated?.(approval);
+    return new Promise<ApprovalDecisionResult>((resolve) => {
+      const cleanup = () => {
+        this.pendingApprovals.delete(approval.id);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        try {
+          const expired = this.store.workspace.resolveApproval(approval.id, "expired", "运行已取消。");
+          this.callbacks.onApprovalResolved?.(expired, { source: "desktop" });
+        } catch { /* already decided */ }
+        this.callbacks.onStateChange(input.channelId);
+        resolve({ status: "rejected", note: "运行已取消。" });
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.pendingApprovals.set(approval.id, {
+        runId: approval.runId,
+        actionKind: approval.actionKind,
+        detached: false,
+        resolve: (decision) => {
+          cleanup();
+          resolve(decision);
+        },
+      });
+    });
+  }
+
+  hasWaiter(approvalId: string): boolean {
+    return this.pendingApprovals.has(approvalId);
+  }
+
+  hasLiveWaiter(approvalId: string): boolean {
+    const waiter = this.pendingApprovals.get(approvalId);
+    if (!waiter || waiter.detached) return false;
+    if (waiter.runId && this.callbacks.isRunActive && !this.callbacks.isRunActive(waiter.runId)) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Called when a runtime run finishes so pending approval waiters tied to that run never
+   * masquerade as a live blocked run after the child process has already exited.
+   */
+  onRunEnded(runId: string, status: "completed" | "failed" | "stopped" | "interrupted") {
+    if (!runId) return;
+    const matched: Array<[string, { runId?: string; actionKind: ApprovalRequest["actionKind"]; detached?: boolean; resolve: (decision: ApprovalDecisionResult) => void }]> = [];
+    for (const entry of this.pendingApprovals.entries()) {
+      if (entry[1].runId === runId) matched.push(entry);
+    }
+    if (matched.length === 0) return;
+
+    const at = Date.now();
+    for (const [approvalId, waiter] of matched) {
+      if (status !== "stopped" && CROSS_TURN_RESUMABLE_APPROVAL_KINDS.has(waiter.actionKind)) {
+        // Keep the approval pending so the user can finish logging in / entering secrets / granting capabilities;
+        // resolving it later will see `detached = true` and trigger a fresh continuation turn.
+        waiter.detached = true;
+        continue;
+      }
+      const note = status === "stopped" ? "运行已停止。" : "原运行已结束。";
+      try {
+        const expired = this.store.workspace.resolveApproval(approvalId, "expired", note, at);
+        this.callbacks.onApprovalResolved?.(expired, { source: "desktop", resumedLiveRun: false });
+      } catch { /* already resolved */ }
+      waiter.resolve({ status: "rejected", detached: true, note });
+    }
+  }
+
+  requestApproval(input: ApprovalRequestInput, signal?: AbortSignal): Promise<"approved" | "rejected"> {
+    return this.requestApprovalDecision(input, signal).then((decision) => decision.status);
+  }
+
+  resolveApproval(
+    approvalId: string,
+    status: Exclude<ApprovalStatus, "pending">,
+    note?: string,
+    chosenOptionId?: string,
+    source: "desktop" | "mobile" = "desktop",
+    extra?: {
+      rememberedPreference?: { scope: string; key: string; value: string };
+      secretFulfilled?: SecretFulfilledMeta;
+    },
+  ): ApprovalRequest {
+    const resolved = this.store.workspace.resolveApproval(approvalId, status, note, Date.now(), chosenOptionId);
+    const waiter = this.pendingApprovals.get(resolved.id);
+    const isLiveWaiter = Boolean(
+      waiter
+      && !waiter.detached
+      && (!resolved.runId || !this.callbacks.isRunActive || this.callbacks.isRunActive(resolved.runId)),
+    );
+    if (waiter) {
+      waiter.resolve({
+        status: status === "approved" ? "approved" : "rejected",
+        ...(resolved.chosenOptionId ? { chosenOptionId: resolved.chosenOptionId } : {}),
+        ...(resolved.decisionNote ? { note: resolved.decisionNote } : {}),
+        ...(!isLiveWaiter ? { detached: true } : {}),
+        ...(extra?.rememberedPreference ? { rememberedPreference: extra.rememberedPreference } : {}),
+        ...(extra?.secretFulfilled ? { secretFulfilled: extra.secretFulfilled } : {}),
+      });
+    }
+
+    if (resolved.rootTaskId) {
+      if (status === "approved" || status === "rejected") {
+        const decEntry = buildLedgerDecisionFromApproval(resolved);
+        if (decEntry) {
+          try {
+            this.store.patchMatterWorkingLedger(
+              resolved.rootTaskId,
+              { addDecisions: [decEntry] },
+              {
+                source: "auto",
+                sourceTaskId: resolved.taskId ?? resolved.rootTaskId,
+                now: Date.now(),
+              },
+            );
+          } catch {
+            // Non-fatal: decision capture into working ledger should never block approval flow
+          }
+        }
+      }
+      if (isLiveWaiter && resolved.actionKind !== "owner_escalation") {
+        // Live runtime / tool permission / blind secret / browser takeover decision: resume the paused
+        // turn without mutating or cancelling the parent Matter as if it were an owner escalation decision.
+        const remaining = this.store.workspace.listApprovals({
+          rootTaskId: resolved.rootTaskId,
+          status: "pending",
+          limit: 1,
+        });
+        if (remaining.length === 0) {
+          const isSecret = resolved.actionKind === "secret_input";
+          const isCapability = resolved.actionKind === "capability_grant";
+          const isBrowserTakeover = resolved.actionKind === "browser_takeover";
+          this.store.updateMatterMeta(resolved.rootTaskId, {
+            matterPhase: "running",
+            disposition: "in_progress",
+            waitingMeta: null,
+            bossSummary: status === "approved"
+              ? (isSecret
+                ? `已安全保存「${boundText(resolved.title, 90)}」，继续执行中`
+                : isCapability
+                  ? `已开通「${boundText(resolved.title, 90)}」，正在加载能力并继续执行`
+                  : isBrowserTakeover
+                    ? "已完成网页接管，伙伴正在继续执行"
+                    : `已批准「${boundText(resolved.title, 90)}」，继续执行中`)
+              : (isSecret
+                ? `已取消「${boundText(resolved.title, 90)}」配置，伙伴正在调整`
+                : isCapability
+                  ? `暂未开通「${boundText(resolved.title, 90)}」，伙伴已停止操作`
+                  : isBrowserTakeover
+                    ? "已停止当前网页操作，伙伴正在调整"
+                    : `已拒绝「${boundText(resolved.title, 90)}」，伙伴正在调整执行方案`),
+          });
+        }
+      } else {
+        this.handleMatterDecisionResolved(resolved, status, note, chosenOptionId, extra?.rememberedPreference);
+      }
+    }
+
+    this.callbacks.onStateChange(resolved.channelId);
+    this.callbacks.onApprovalResolved?.(resolved, { source, resumedLiveRun: isLiveWaiter });
+    return resolved;
+  }
+
+  cancelPendingApprovalsForMatter(rootTaskId: string): boolean {
+    const pending = this.store.workspace.listApprovals({ status: "pending", limit: 100 })
+      .filter((ap) => ap.rootTaskId === rootTaskId || ap.taskId === rootTaskId);
+    if (pending.length === 0) return false;
+    const at = Date.now();
+    for (const ap of pending) {
+      try {
+        const expired = this.store.workspace.resolveApproval(ap.id, "expired", "任务已停止。", at);
+        this.callbacks.onApprovalResolved?.(expired, { source: "desktop" });
+      } catch { /* already resolved */ }
+      const waiter = this.pendingApprovals.get(ap.id);
+      if (waiter) waiter.resolve({ status: "rejected", note: "任务已停止。" });
+    }
+    return true;
+  }
+
+  private resolveContinuationAssignee(preferredAgentId: string | undefined, fallbackOwnerId: string): string {
+    if (preferredAgentId) {
+      const found = this.store.workspace.findAgent(preferredAgentId);
+      if (found && !found.archived) return found.id;
+    }
+    return fallbackOwnerId;
+  }
+
+  private buildMatterContinuationContext(rootId: string, matter: BackgroundTask) {
+    const existingFollowups = this.store.listFollowupsForMatter(rootId, false);
+    const latestCompletedFollowup = [...existingFollowups]
+      .reverse()
+      .find((f) => f.status === "completed" && f.result?.text?.trim());
+    const previousConclusion = latestCompletedFollowup?.result?.text?.trim() || matter.result?.text?.trim() || "";
+    const docs = this.store.workspace.listDocuments({ rootTaskId: rootId });
+    return { previousConclusion, docs };
+  }
+
+  private finalizeDetachedApprovalPause(rootId: string, summary: string) {
+    const remaining = this.store.workspace.listApprovals({ rootTaskId: rootId, status: "pending", limit: 1 });
+    if (remaining.length > 0 || this.store.hasActiveMatterWork(rootId)) return;
+    const now = Date.now();
+    this.store.updateMatterMeta(rootId, {
+      matterPhase: "completed",
+      disposition: "needs_action",
+      lastDeliveredAt: now,
+      waitingMeta: null,
+      closedAt: null,
+      bossSummary: summary,
+    });
+  }
+
+  private handleMatterDecisionResolved(
+    resolved: ApprovalRequest,
+    status: Exclude<ApprovalStatus, "pending">,
+    note?: string,
+    chosenOptionId?: string,
+    rememberedPreference?: { scope: string; key: string; value: string },
+  ) {
+    const rootId = resolved.rootTaskId!;
+    const matter = this.store.background.findTask(rootId);
+    if (!matter) return;
+    const ownerAgentId = matter.ownerAgentId ?? matter.assigneeAgentId ?? this.store.workspace.getSecretaryAgent().id;
+    const targetAgentId = this.resolveContinuationAssignee(resolved.agentId, ownerAgentId);
+    const choice = chosenOptionId?.trim()
+      || (status === "rejected" && resolved.actionKind === "owner_escalation" ? "cancel" : "retry");
+    const chosenLabel = resolved.options?.find((o) => o.id === choice)?.label ?? (status === "approved" ? "批准继续" : "驳回/终止");
+
+    this.store.workspace.sendMail({
+      channelId: resolved.channelId,
+      taskId: resolved.taskId ?? rootId,
+      rootTaskId: rootId,
+      toAgentId: targetAgentId,
+      kind: "boss_instruction",
+      subject: `老板已拍板：${chosenLabel}`,
+      body: [
+        `针对决策卡「${resolved.title}」，老板选择了「${chosenLabel}」(${choice})。`,
+        ...(note?.trim() ? [`老板补充说明：${note.trim()}`] : []),
+      ].join("\n"),
+      metadata: {
+        approvalId: resolved.id,
+        status,
+        chosenOptionId: choice,
+        chosenLabel,
+        decisionTitle: resolved.title,
+        ...(note?.trim() ? { decisionNote: note.trim() } : {}),
+      },
+    });
+
+    // Detached interactive approvals (`browser_takeover`, `secret_input`, `capability_grant`):
+    // When the originating run already exited before the user completed the step, approving must
+    // automatically kick off a continuation run, while cancelling must NOT cancel the entire Matter.
+    if (
+      resolved.actionKind === "browser_takeover"
+      || resolved.actionKind === "secret_input"
+      || resolved.actionKind === "capability_grant"
+    ) {
+      const approved = status === "approved" && choice !== "cancel";
+      if (!approved) {
+        const pausedSummary = resolved.actionKind === "browser_takeover"
+          ? (note?.trim() ? `已停止当前网页操作：${boundText(note.trim(), 100)}` : "已停止当前网页操作，可补充指示继续或结案")
+          : resolved.actionKind === "secret_input"
+            ? `已取消「${boundText(resolved.title, 90)}」配置，可补充指示继续或结案`
+            : `暂未开通「${boundText(resolved.title, 90)}」，可补充指示或调整方案`;
+        this.finalizeDetachedApprovalPause(rootId, pausedSummary);
+        return;
+      }
+
+      const detail = resolved.detail ?? {};
+      const tabId = typeof detail.tabId === "string" && detail.tabId.trim() ? detail.tabId.trim() : undefined;
+      const tabUrl = typeof detail.url === "string" && detail.url.trim() ? detail.url.trim() : undefined;
+      const tabTitle = typeof detail.title === "string" && detail.title.trim() ? detail.title.trim() : undefined;
+      const reasonLabel = typeof detail.reasonLabel === "string" && detail.reasonLabel.trim() ? detail.reasonLabel.trim() : undefined;
+
+      const bossSummary = resolved.actionKind === "browser_takeover"
+        ? (note?.trim()
+          ? `已完成网页接管（${boundText(note.trim(), 90)}），伙伴正在继续执行`
+          : "已完成网页接管，伙伴正在继续执行")
+        : resolved.actionKind === "secret_input"
+          ? `已安全保存「${boundText(resolved.title, 90)}」，伙伴正在继续执行`
+          : `已开通「${boundText(resolved.title, 90)}」，伙伴正在继续执行`;
+
+      if (resolved.taskId && resolved.taskId !== rootId) {
+        const target = this.store.background.findTask(resolved.taskId);
+        if (target && target.taskKind === "subtask" && (target.status === "failed" || target.status === "stopped" || target.status === "interrupted")) {
+          this.cancelOrStopRecoveries(rootId, bossSummary, { failedTaskId: target.id });
+          const feedback = resolved.actionKind === "browser_takeover"
+            ? [
+                `用户已在内置浏览器完成人工接管（「${resolved.title}」）并点击「已完成，交还伙伴继续」。`,
+                ...(tabId ? [`关联页签：${tabId}${tabUrl ? `（${tabUrl}）` : ""}`] : []),
+                ...(note?.trim() ? [`用户补充说明：${note.trim()}`] : []),
+                `第一步请先调用 browser_snapshot 确认最新登录态与页面内容，再直接继续完成剩余操作。`,
+              ].join("\n")
+            : [
+                `${bossSummary}。`,
+                ...(note?.trim() ? [`用户补充说明：${note.trim()}`] : []),
+                `请直接承接最新状态继续执行。`,
+              ].join("\n");
+          this.store.requeueTaskWithFeedback(target.id, feedback);
+          this.store.updateMatterMeta(rootId, {
+            recoveryAttempts: 0,
+            matterPhase: "running",
+            disposition: "in_progress",
+            waitingMeta: null,
+            closedAt: null,
+            bossSummary,
+          });
+          this.callbacks.scheduleTick();
+          return;
+        }
+      }
+
+      const { previousConclusion, docs } = this.buildMatterContinuationContext(rootId, matter);
+      const continuationPrompt = resolved.actionKind === "browser_takeover"
+        ? [
+            `用户已完成你在内置浏览器中发起的人工接管请求（「${resolved.title}」），并点击了「已完成，交还伙伴继续」。`,
+            ...(reasonLabel ? [`- 接管类型：${reasonLabel}`] : []),
+            ...(resolved.summary?.trim() ? [`- 原接管说明：${resolved.summary.trim()}`] : []),
+            ...(tabId ? [`- 浏览器页签 tabId：${tabId}`] : []),
+            ...(tabUrl ? [`- 发起接管时页面：${tabTitle ? `${tabTitle}（${tabUrl}）` : tabUrl}`] : []),
+            ...(note?.trim() ? [`- 用户补充说明：${note.trim()}`] : []),
+            `---`,
+            `原始任务要求：\n${boundText(matter.text, 2_000)}`,
+            ...(previousConclusion ? [`上一轮进展摘要：\n${boundText(previousConclusion, 2_400)}`] : []),
+            ...(docs.length > 0
+              ? [`当前任务关联文档：\n${docs.map((d) => `- ${d.title}（docKey: ${d.docKey}, kind: ${d.kind}, status: ${d.status}）`).join("\n")}`]
+              : []),
+            `请立即继续执行任务：**第一步必须先调用 \`browser_snapshot\`（优先使用 ${tabId ? `tabId: "${tabId}"` : "当前任务页签"}；若该页签已关闭则调用 \`browser_list_tabs\` 或重新打开）确认最新登录态与页面内容**，然后直接承接后续步骤并完成交付；切勿重复发起已完成的登录/接管请求，也不要仅作口头说明就结束本轮。`,
+          ].join("\n\n")
+        : resolved.actionKind === "secret_input"
+          ? [
+              `用户已通过 Keyline 机密盲填卡完成「${resolved.title}」的安全配置，凭据已安全保存并按配置注入（切勿再次索要该凭据）。`,
+              ...(resolved.summary?.trim() ? [`- 原配置说明：${resolved.summary.trim()}`] : []),
+              `---`,
+              `原始任务要求：\n${boundText(matter.text, 2_000)}`,
+              ...(previousConclusion ? [`上一轮进展摘要：\n${boundText(previousConclusion, 2_400)}`] : []),
+              `请直接承接最新凭据配置继续完成剩余步骤并输出最终交付。`,
+            ].join("\n\n")
+          : [
+              `用户已批准开通「${resolved.title}」权限，新能力已在当前会话生效。`,
+              ...(resolved.summary?.trim() ? [`- 原申请说明：${resolved.summary.trim()}`] : []),
+              ...(note?.trim() ? [`- 用户补充说明：${note.trim()}`] : []),
+              `---`,
+              `原始任务要求：\n${boundText(matter.text, 2_000)}`,
+              ...(previousConclusion ? [`上一轮进展摘要：\n${boundText(previousConclusion, 2_400)}`] : []),
+              `请直接使用新开通的能力继续完成剩余步骤并输出最终交付。`,
+            ].join("\n\n");
+
+      const prefix = resolved.actionKind === "browser_takeover"
+        ? "takeover"
+        : resolved.actionKind === "secret_input"
+          ? "secret"
+          : "capability";
+      const titlePrefix = resolved.actionKind === "browser_takeover"
+        ? "承接网页接管"
+        : resolved.actionKind === "secret_input"
+          ? "承接安全配置"
+          : "承接权限开通";
+
+      this.store.createBackgroundTask({
+        ...(matter.orgId ? { orgId: matter.orgId } : {}),
+        requestId: `${prefix}:${resolved.id}`,
+        title: `${titlePrefix}：${resolved.title}`,
+        text: continuationPrompt,
+        channelId: resolved.channelId,
+        assigneeAgentId: targetAgentId,
+        parentTaskId: rootId,
+        rootTaskId: rootId,
+        taskKind: "followup",
+        workspaceMode: matter.workspaceMode ?? "isolated_dir",
+        ...(matter.workspacePath ? { workspacePath: matter.workspacePath } : {}),
+        priority: (matter.priority ?? 0) + 6,
+      });
+
+      this.store.updateMatterMeta(rootId, {
+        recoveryAttempts: 0,
+        matterPhase: "running",
+        disposition: "in_progress",
+        waitingMeta: null,
+        closedAt: null,
+        bossSummary,
+      });
+      this.callbacks.scheduleTick();
+      return;
+    }
+
+    if (choice === "cancel") {
+      const closedAt = Date.now();
+      this.cancelOrStopRecoveries(rootId, "事项已终止");
+      this.store.updateMatterMeta(rootId, {
+        matterPhase: "cancelled",
+        disposition: "closed",
+        closedAt,
+        waitingMeta: null,
+        status: "stopped",
+        finishedAt: closedAt,
+        bossSummary: note?.trim() ? `已终止：${boundText(note.trim(), 120)}` : "已按你的决定终止该事项",
+      });
+      this.wakeDependentMatters(rootId);
+      return;
+    }
+
+    if (choice === "skip" && resolved.taskId && resolved.taskId !== rootId) {
+      this.cancelOrStopRecoveries(rootId, "已按老板决定跳过该步骤", { failedTaskId: resolved.taskId });
+      this.store.skipBackgroundTask(resolved.taskId, note?.trim() || "已按老板决定跳过该步骤");
+      this.store.updateMatterMeta(rootId, {
+        recoveryAttempts: 0,
+        matterPhase: "running",
+        disposition: "in_progress",
+        waitingMeta: null,
+        bossSummary: "已跳过阻塞步骤，继续推进剩余协作",
+      });
+      this.syncMatterAfterSubtaskProgress(rootId, "已跳过阻塞步骤");
+      this.callbacks.scheduleTick();
+      return;
+    }
+
+    if (choice === "reassign" && resolved.taskId && resolved.taskId !== rootId) {
+      this.cancelOrStopRecoveries(rootId, "已按老板决定改派执行伙伴", { failedTaskId: resolved.taskId });
+      const target = this.store.background.findTask(resolved.taskId);
+      if (target && target.status !== "running") {
+        const fallbackId = typeof resolved.detail?.fallbackAgentId === "string" && resolved.detail.fallbackAgentId
+          ? resolved.detail.fallbackAgentId
+          : (target.assigneeAgentId !== ownerAgentId ? ownerAgentId : "agent:coder");
+        let nextAssignee = ownerAgentId;
+        try {
+          nextAssignee = this.store.workspace.getAgent(fallbackId).id;
+        } catch {
+          nextAssignee = ownerAgentId;
+        }
+        this.store.reassignBackgroundTask(
+          resolved.taskId,
+          nextAssignee,
+          `老板拍板更换执行人继续处理。${note?.trim() ? `补充说明：${note.trim()}` : ""}`,
+        );
+      }
+      this.store.updateMatterMeta(rootId, {
+        recoveryAttempts: 0,
+        matterPhase: "running",
+        disposition: "in_progress",
+        waitingMeta: null,
+        bossSummary: "已更换执行伙伴并重启该步骤",
+      });
+      this.callbacks.scheduleTick();
+      return;
+    }
+
+    // Default ("retry" or standard approval): reset recovery budget and resume work.
+    this.store.updateMatterMeta(rootId, {
+      recoveryAttempts: 0,
+      matterPhase: "running",
+      disposition: "in_progress",
+      waitingMeta: null,
+      bossSummary: note?.trim()
+        ? `已按你的指示继续推进：${boundText(note.trim(), 110)}`
+        : `已收到你的拍板（${chosenLabel}），负责人正在继续推进`,
+    });
+    if (resolved.taskId) {
+      const target = this.store.background.findTask(resolved.taskId);
+      if (target && (target.status === "failed" || target.status === "stopped" || target.status === "interrupted")) {
+        this.cancelOrStopRecoveries(rootId, "已按老板决定重试该步骤", { failedTaskId: target.id });
+        const feedback = [
+          `老板已拍板（${chosenLabel}），请继续执行并解决此前阻塞。`,
+          ...(note?.trim() ? [`老板补充说明：${note.trim()}`] : []),
+        ].join("\n");
+        this.store.requeueTaskWithFeedback(target.id, feedback);
+        this.callbacks.scheduleTick();
+        return;
+      }
+    }
+    // When an agent escalated mid-run (so the target task is already completed or wrapping up),
+    // automatically enqueue a serialized follow-up turn carrying the Boss's exact decision so execution never stalls.
+    if (resolved.actionKind === "owner_escalation") {
+      const docs = this.store.workspace.listDocuments({ rootTaskId: rootId });
+      const recentDigest = this.buildRecentGroupTurnsDigest(rootId, matter);
+      const decisionPrompt = [
+        `针对任务「${matter.title}」（rootTaskId: ${rootId}）的决策卡「${resolved.title}」，老板已拍板：`,
+        `- 老板选择：${chosenLabel}（optionId: ${choice}）`,
+        ...(note?.trim() ? [`- 老板补充说明：${note.trim()}`] : []),
+        ...(rememberedPreference
+          ? [`- 老板已勾选「记住此偏好」（${rememberedPreference.key}: ${rememberedPreference.value}），后续同类情况请直接按此推进，无需再次请示。`]
+          : []),
+        `---`,
+        `原始任务要求：\n${boundText(matter.text, 2_000)}`,
+        ...(recentDigest
+          ? [`近期任务群聊进展与双方意见摘要：\n${boundText(recentDigest, 3_000)}`]
+          : []),
+        ...(docs.length > 0
+          ? [`当前任务关联文档：\n${docs.map((d) => `- ${d.title}（docKey: ${d.docKey}, kind: ${d.kind}, status: ${d.status}）`).join("\n")}`]
+          : []),
+        `请直接承接老板拍板结果继续推进剩余步骤，切勿重复创建已建好的伙伴或重做已完成步骤；如需再次等待老板提供外部信息，请调用 team_escalate_to_boss 后立刻结束本轮。`,
+      ].join("\n\n");
+      this.store.createBackgroundTask({
+        ...(matter.orgId ? { orgId: matter.orgId } : {}),
+        ...(matter.projectId ? { projectId: matter.projectId } : {}),
+        requestId: `decision:${resolved.id}`,
+        title: `承接拍板：${resolved.title}`,
+        text: decisionPrompt,
+        channelId: resolved.channelId,
+        assigneeAgentId: ownerAgentId,
+        parentTaskId: rootId,
+        rootTaskId: rootId,
+        taskKind: "followup",
+        workspaceMode: matter.workspaceMode ?? "isolated_dir",
+        ...(matter.workspacePath ? { workspacePath: matter.workspacePath } : {}),
+        priority: (matter.priority ?? 0) + 5,
+      });
+    }
+    this.callbacks.scheduleTick();
+  }
+
+  /**
+   * Collect recent completed turns across lead followups, subtasks, and independent reviews
+   * so every subsequent group-chat reply sees what other participating partners just said.
+   */
+  private buildRecentGroupTurnsDigest(rootId: string, matter: BackgroundTask): string {
+    const followups = this.store.listFollowupsForMatter(rootId, false);
+    const subtasksAndReviews = this.store.listSubtasksForMatter(rootId, false);
+    const completedTurns: {
+      at: number;
+      speaker: string;
+      tag?: string;
+      text: string;
+    }[] = [];
+
+    const agentLabel = (id?: string) => {
+      if (!id) return "伙伴";
+      return this.store.workspace.findAgent(id)?.name ?? id;
+    };
+
+    for (const f of followups) {
+      if (f.status === "completed" && f.result?.text?.trim()) {
+        completedTurns.push({
+          at: f.finishedAt ?? f.updatedAt ?? f.createdAt,
+          speaker: agentLabel(f.assigneeAgentId ?? matter.ownerAgentId),
+          text: f.result.text.trim(),
+        });
+      }
+    }
+    for (const sub of subtasksAndReviews) {
+      if (sub.status === "completed" && sub.result?.text?.trim()) {
+        completedTurns.push({
+          at: sub.finishedAt ?? sub.updatedAt ?? sub.createdAt,
+          speaker: agentLabel(sub.assigneeAgentId),
+          tag: sub.taskKind === "review" ? "独立复核" : `子步骤：${sub.title}`,
+          text: sub.result.text.trim(),
+        });
+      }
+    }
+
+    completedTurns.sort((a, b) => a.at - b.at);
+    const recent = completedTurns.slice(-3);
+    if (recent.length === 0) {
+      return matter.result?.text?.trim() ? boundText(matter.result.text.trim(), 3_200) : "";
+    }
+    if (recent.length === 1) {
+      const only = recent[0]!;
+      const header = only.tag ? `【${only.speaker}（${only.tag}）】` : `【${only.speaker}】`;
+      return `${header}\n${boundText(only.text, 3_200)}`;
+    }
+    return recent.map((entry, idx) => {
+      const limit = idx === recent.length - 1 ? 2_200 : 1_100;
+      const header = entry.tag ? `【${entry.speaker}（${entry.tag}）】` : `【${entry.speaker}】`;
+      return `${header}\n${boundText(entry.text, limit)}`;
+    }).join("\n\n");
+  }
+
+  /**
+   * Boss sends an ad-hoc instruction / follow-up message to a Matter's Lead Owner (or @mentioned partner)
+   * from the Task detail pane.
+   */
+  instructMatter(
+    rootTaskId: string,
+    instruction: string,
+    attachments: Send["attachments"] = [],
+    options?: {
+      deliveryMode?: MatterInstructionDeliveryMode;
+      deferTick?: boolean;
+      priorityBoost?: number;
+      triggerMeta?: Record<string, unknown>;
+      assigneeAgentId?: string;
+      mentionedAgentIds?: readonly string[];
+      titlePrefix?: string;
+      requestId?: string;
+      promptLead?: string;
+      bossSummary?: string;
+    },
+  ) {
+    const cleanText = instruction.trim();
+    const safeAttachments = Array.isArray(attachments) ? attachments : [];
+    if (!cleanText && safeAttachments.length === 0) throw new Error("补充指示不能为空。");
+    const attachmentNames = safeAttachments
+      .map((att) => (typeof att === "string" ? att : "artifactId" in att ? att.artifactId : att.name))
+      .filter(Boolean);
+    const displayBody = cleanText
+      || (attachmentNames.length > 0 ? `附上 ${attachmentNames.join("、")}，请结合这些文件继续推进。` : "请结合附件继续推进。");
+    const target = this.store.background.task(rootTaskId);
+    const rootId = target.taskKind === "matter" ? target.id : (target.rootTaskId ?? target.id);
+    const matter = this.store.backgroundDetail(rootId, false).task;
+    const priorDisposition = matter.disposition;
+    const channelId = matter.channelId ?? DEFAULT_CHANNEL_ID;
+    const matterOwnerId = matter.ownerAgentId
+      || matter.assigneeAgentId
+      || this.store.workspace.getSecretaryAgent().id;
+    const ownerAgentId = options?.assigneeAgentId?.trim() || matterOwnerId;
+    const isInterveningPartner = ownerAgentId !== matterOwnerId;
+    const matterOwnerProfile = this.store.workspace.findAgent(matterOwnerId);
+    const assigneeProfile = isInterveningPartner
+      ? this.store.workspace.findAgent(ownerAgentId)
+      : matterOwnerProfile;
+    const matterOwnerName = matterOwnerProfile?.name ?? matterOwnerId;
+    const assigneeName = assigneeProfile?.name ?? ownerAgentId;
+
+    const previousConclusion = this.buildRecentGroupTurnsDigest(rootId, matter);
+    const docs = this.store.workspace.listDocuments({ rootTaskId: rootId });
+    const mentionedPeers = (options?.mentionedAgentIds ?? [])
+      .filter((id) => Boolean(id) && id !== ownerAgentId)
+      .map((id) => {
+        const ag = this.store.workspace.findAgent(id);
+        return ag ? `「${ag.name}」(agentId: ${ag.id})` : id;
+      });
+    const titlePrefix = options?.titlePrefix?.trim() || (isInterveningPartner ? `${assigneeName}介入` : "跟进响应");
+    const mailSubjectPrefix = options?.titlePrefix?.trim() || (isInterveningPartner ? `协作介入（${assigneeName}）` : "补充指示");
+
+    const promptSections = [
+      options?.promptLead?.trim() || (isInterveningPartner
+        ? `用户邀请你在任务「${matter.title}」（rootTaskId: ${rootId}，原负责人：${matterOwnerName}）中介入，协助完成以下具体事项：`
+        : `用户针对任务「${matter.title}」（rootTaskId: ${rootId}）发来新的跟进消息或补充要求：`),
+      displayBody,
+      ...(attachmentNames.length > 0 ? [`随本次消息附带的附件：${attachmentNames.join("、")}`] : []),
+      ...(mentionedPeers.length > 0 && !isInterveningPartner
+        ? [`【群聊协同提示】用户本条消息点名了多位伙伴：${mentionedPeers.join("、")}。请你作为任务负责人先做统筹拆解，并优先通过 \`team_plan_subtasks\`（或复核类诉求通过 \`independent_verify\`）积极邀请这些伙伴直接进群执行并发言，让用户能在对话流中直接看到各位伙伴的进展与回复。`]
+        : []),
+      `---`,
+      `原始任务要求：\n${boundText(matter.text, 2_400)}`,
+      ...(previousConclusion
+        ? [`上一轮交付结论摘要（含任务群聊近期发言）：\n${boundText(previousConclusion, 3_600)}`]
+        : []),
+      ...(docs.length > 0
+        ? [`当前任务关联文档：\n${docs.map((d) => `- ${d.title}（docKey: ${d.docKey}, kind: ${d.kind}, status: ${d.status}）`).join("\n")}`]
+        : []),
+      isInterveningPartner
+        ? `你是被用户叫来在本任务群聊中介入协助的伙伴（原任务负责人为「${matterOwnerName}」）。请基于上述任务背景、最新进展、工作区与文档，专注高质量完成用户交代给你的这一步，并在当前任务对话流中直接输出清晰的执行结果与回执；若因缺少 Keyline 宿主权限（如微工具与扩展 extensions、伙伴管理 partner_admin 等）无法按用户要求交付，必须第一时间调用 boss_request_capability 向主人弹出原生一键开通卡（严禁擅自降级改做独立 HTML 网页或源码 ZIP 压缩包）；若需要用户录入令牌、API Key、密码或钥匙串凭据，必须直接调用 boss_request_secret 在 Keyline 输入框上方弹出内置机密盲填卡（严禁打开 Terminal 终端、创建 .command/脚本弹窗或让用户手动开「钥匙串访问」）；如需更新计划或报告文档请调用 matter_doc_write。`
+        : `请你作为任务负责人响应用户的最新消息：动手前先快速对照「原始任务要求」与「当前任务概览」，若新消息明显偏离当前任务目标且需要多步执行、改代码或独立跟踪（而非同目标延伸、关联根因排查或简短顺口插问），先停手不动当前工作区，简短说明差异并给出含 \`splitMatter\` 主按钮与「就在本任务继续」次按钮的 \`\`\`a2ui 分流建议卡；若属于当前任务目标范围（或用户已明确要求在当前任务继续），则高效推进：遇到需要其他伙伴专长或外部通道的环节，积极调用 \`team_plan_subtasks\` / \`team_handoff(autoWake: true)\` / \`independent_verify\` 邀请对应伙伴直接进群执行并发言；纯属你自身主责的事项直接完成并输出完整回复；缺宿主权限第一时间调 \`boss_request_capability\`，需机密凭据直接调 \`boss_request_secret\`；失效子任务可用 \`team_skip_subtask\` 关闭；重要计划或报告写入 \`matter_doc_write\`。`,
+    ];
+
+    const followup = this.store.createBackgroundTask({
+      ...(matter.orgId ? { orgId: matter.orgId } : {}),
+      ...(matter.projectId ? { projectId: matter.projectId } : {}),
+      requestId: options?.requestId?.trim() || `boss-instruct:${rootId}:${randomUUID().slice(0, 8)}`,
+      title: `${titlePrefix}：${matter.title}`,
+      text: promptSections.join("\n\n"),
+      ...(safeAttachments.length > 0 ? { attachments: safeAttachments } : {}),
+      channelId,
+      assigneeAgentId: ownerAgentId,
+      parentTaskId: rootId,
+      rootTaskId: rootId,
+      taskKind: "followup",
+      workspaceMode: matter.workspaceMode ?? "isolated_dir",
+      ...(matter.workspacePath ? { workspacePath: matter.workspacePath } : {}),
+      priority: (matter.priority ?? 0) + 4 + (options?.priorityBoost ?? 0),
+    });
+
+    const followupArtifactIds = followup.attachmentIds ?? [];
+    const mailBody = followupArtifactIds.length > 0
+      ? (cleanText || displayBody)
+      : (attachmentNames.length > 0 && cleanText
+        ? `${cleanText}\n\n[附件：${attachmentNames.join("、")}]`
+        : displayBody);
+
+    this.store.workspace.sendMail({
+      channelId,
+      taskId: rootId,
+      rootTaskId: rootId,
+      toAgentId: ownerAgentId,
+      kind: "boss_instruction",
+      subject: `${mailSubjectPrefix}：${matter.title}`,
+      body: mailBody,
+      ...(followupArtifactIds.length > 0 ? { artifactIds: followupArtifactIds } : {}),
+      metadata: {
+        ...(options?.triggerMeta ?? {}),
+        followupTaskId: followup.id,
+        ...(priorDisposition === "closed" || priorDisposition === "waiting" ? { priorDisposition } : {}),
+        ...(isInterveningPartner ? { interveningAgentId: ownerAgentId } : {}),
+        ...(options?.deliveryMode ? { deliveryMode: options.deliveryMode } : {}),
+        ...(attachmentNames.length > 0 ? { attachmentNames } : {}),
+        ...(followupArtifactIds.length > 0 && !cleanText ? { emptyText: true } : {}),
+      },
+    }, followup.createdAt);
+
+    // If the root matter was previously interrupted/failed/stopped, cleanly close its stale
+    // interrupted status because this follow-up turn is now taking over execution on the Matter.
+    const supersedeStaleRoot = matter.status === "interrupted" || matter.status === "failed" || matter.status === "stopped";
+    this.store.updateMatterMeta(rootId, {
+      ...(supersedeStaleRoot ? { status: "completed" as const, error: null, finishedAt: matter.finishedAt ?? followup.createdAt } : {}),
+      matterPhase: "running",
+      disposition: "in_progress",
+      waitingMeta: null,
+      closedAt: null,
+      bossSummary: options?.bossSummary?.trim()
+        || (isInterveningPartner
+          ? `已请「${assigneeName}」介入：${boundText(displayBody, 90)}`
+          : `已收到你的指示：${boundText(displayBody, 100)}`),
+    });
+
+    if (!options?.deferTick) {
+      this.callbacks.onStateChange(channelId);
+      this.callbacks.scheduleTick();
+    }
+    return this.store.getMatterXray(rootId);
+  }
+
+  private cancelOrStopRecoveries(
+    rootTaskId: string,
+    reason: string,
+    opts?: { failedTaskId?: string; excludeTaskId?: string },
+  ): number {
+    if (this.callbacks.stopActiveRecoveries) {
+      return this.callbacks.stopActiveRecoveries(rootTaskId, reason, opts);
+    }
+    return this.store.cancelQueuedRecoveries(rootTaskId, reason, opts?.failedTaskId);
+  }
+
+  private addMatterCollaborators(rootTaskId: string, ...agentIds: (string | undefined)[]) {
+    const matter = this.store.background.findTask(rootTaskId);
+    if (!matter) return;
+    const ownerId = matter.ownerAgentId ?? matter.assigneeAgentId;
+    const merged = new Set(matter.collaboratorIds ?? []);
+    let changed = false;
+    for (const rawId of agentIds) {
+      const cleanId = rawId?.trim();
+      if (!cleanId || cleanId === ownerId) continue;
+      if (!merged.has(cleanId)) {
+        merged.add(cleanId);
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.store.updateMatterMeta(rootTaskId, { collaboratorIds: [...merged] });
+    }
+  }
+
+  getMatterRelayWaveState(rootTaskId: string): MatterRelayWaveState {
+    const matter = this.store.background.task(rootTaskId);
+    const channelId = matter.channelId ?? DEFAULT_CHANNEL_ID;
+    const channel = this.store.workspace.getChannel(channelId);
+    const mails = this.store.workspace.listMail({ rootTaskId: matter.id, limit: 200 });
+    return computeMatterRelayWaveState({
+      matter,
+      mails,
+      maxHops: channel.guardrails.maxHops,
+    });
+  }
+
+  /**
+   * First-class self-organizing turn relay inside a Matter group chat:
+   * passes context + turn ownership to another specialist partner (with per-wave hop budget,
+   * optional clean-context isolation, and optional `returnToAgentId` auto-callback).
+   */
+  dispatchMatterHandoff(params: {
+    channelId?: string;
+    rootTaskId: string;
+    sourceTaskId?: string;
+    fromAgentId: string;
+    toAgentId: string;
+    subject: string;
+    summary: string;
+    nextAction?: string;
+    intent: MatterRelayIntent;
+    contextMode?: MatterContextMode;
+    freshContext?: boolean;
+    returnToAgentId?: string;
+    artifactIds?: string[];
+    autoWake?: boolean;
+    autoReturn?: boolean;
+    deferTick?: boolean;
+  }) {
+    const target = this.store.background.task(params.rootTaskId);
+    const rootId = target.taskKind === "matter" ? target.id : (target.rootTaskId ?? target.id);
+    const matter = this.store.backgroundDetail(rootId, false).task;
+    const channelId = params.channelId?.trim() || matter.channelId || DEFAULT_CHANNEL_ID;
+    const fromAgent = this.store.workspace.getAgent(params.fromAgentId);
+    const toAgent = this.store.workspace.getAgent(params.toAgentId);
+    if (toAgent.archived) {
+      throw new Error(`目标伙伴「${toAgent.name}」已归档，无法接收交接。`);
+    }
+
+    const targetHasPriorRunInMatter = Boolean(
+      this.store.workspace.getActiveSession(channelId, toAgent.id, rootId)
+      || matter.assigneeAgentId === toAgent.id
+      || this.store.listSubtasksForMatter(rootId, false).some((s) => s.assigneeAgentId === toAgent.id)
+      || this.store.listFollowupsForMatter(rootId, false).some((f) => f.assigneeAgentId === toAgent.id),
+    );
+    const contextMode = resolveMatterRelayContextMode({
+      explicitContextMode: params.contextMode,
+      explicitFreshContext: params.freshContext,
+      intent: params.intent,
+      targetHasPriorRunInMatter,
+    });
+    const freshContext = contextMode === "clean";
+    if (toAgent.id === fromAgent.id && !freshContext) {
+      throw new Error("不能把球传给自己；如需以干净上下文重新独立审视请设置 contextMode='clean'，否则请直接推进或交给其他伙伴。");
+    }
+
+    const returnToAgent = params.returnToAgentId?.trim()
+      ? this.store.workspace.getAgent(params.returnToAgentId.trim())
+      : undefined;
+    if (returnToAgent?.archived) {
+      throw new Error(`指定的回传伙伴「${returnToAgent.name}」已归档，无法自动回传。`);
+    }
+    const effectiveReturnToId = returnToAgent && returnToAgent.id !== toAgent.id
+      ? returnToAgent.id
+      : undefined;
+
+    const autoWake = params.autoWake !== false;
+    const waveState = this.getMatterRelayWaveState(rootId);
+
+    if (autoWake && waveState.nextHop > waveState.maxHops) {
+      throw new Error(
+        `本轮协同接力已达上限（${waveState.usedHops}/${waveState.maxHops} 跳），不可继续传球。请直接收口交付当前共识结论，或调用 team_escalate_to_boss 将双方分歧与推荐方案交给老板拍板。`,
+      );
+    }
+
+    const hop = autoWake ? waveState.nextHop : 0;
+    const remainingHops = autoWake ? Math.max(0, waveState.maxHops - hop) : waveState.remainingHops;
+    const subject = params.subject.trim();
+    const summary = params.summary.trim();
+    const nextAction = params.nextAction?.trim() || undefined;
+    const artifactIds = Array.isArray(params.artifactIds) ? params.artifactIds.filter(Boolean) : [];
+    const intentLabel = MATTER_RELAY_INTENT_LABELS[params.intent];
+
+    let wokenTask: BackgroundTask | undefined;
+    if (autoWake) {
+      const docs = this.store.workspace.listDocuments({ rootTaskId: rootId, limit: 5 });
+      const waveMails = this.store.workspace.listMail({ rootTaskId: rootId, limit: 200 });
+      const relayChain = buildMatterRelayChain({
+        mails: waveMails,
+        waveId: waveState.waveId,
+        sourceTaskId: params.sourceTaskId,
+        currentFromAgentId: fromAgent.id,
+        currentToAgentId: toAgent.id,
+        resolveAgentName: (id) => this.store.workspace.findAgent(id)?.name ?? id,
+      });
+      const relayHeader = formatRelayHopGuidance({
+        hop,
+        maxHops: waveState.maxHops,
+        intent: params.intent,
+        fromAgentName: fromAgent.name,
+        fromAgentId: fromAgent.id,
+        toAgentId: toAgent.id,
+        relayChain,
+        ...(effectiveReturnToId ? { returnToAgentId: effectiveReturnToId, returnToAgentName: returnToAgent?.name } : {}),
+      });
+
+      let targetPrompt: string;
+      if (params.intent === "review") {
+        const reviewUserPrompt = buildIndependentVerifyUserPrompt({
+          objective: boundText(matter.text, 4_000) || matter.title,
+          deliverable: boundText(summary, 16_000),
+          ...(nextAction ? { focusPoints: boundText(nextAction, 2_000) } : {}),
+          documents: docs.slice(0, 3),
+        });
+        targetPrompt = [relayHeader, reviewUserPrompt].join("\n\n");
+      } else {
+        const omitPublicDigest = Boolean(
+          (params.contextMode === "clean" || params.freshContext === true)
+          && targetHasPriorRunInMatter,
+        );
+        const recentDigest = omitPublicDigest ? undefined : this.buildRecentGroupTurnsDigest(rootId, matter);
+        const sections = [
+          relayHeader,
+          `## 交接主题与内容\n主题：${subject}\n\n${summary}`,
+          ...(nextAction ? [`## 期望你完成的动作\n${nextAction}`] : []),
+          `---`,
+          `原始任务要求：\n${boundText(matter.text, 2_000)}`,
+          ...(recentDigest ? [`任务群聊近期发言摘要：\n${boundText(recentDigest, 3_600)}`] : []),
+          ...(docs.length > 0
+            ? [`当前任务关联文档：\n${docs.map((d) => `- ${d.title}（docKey: ${d.docKey}, kind: ${d.kind}, status: ${d.status}）`).join("\n")}`]
+            : []),
+        ];
+        targetPrompt = sections.join("\n\n");
+      }
+
+      const taskTitlePrefix = params.intent === "review"
+        ? "核查"
+        : params.intent === "revision"
+          ? "修改"
+          : params.intent === "report_back"
+            ? "汇报"
+            : "协助";
+      const isolateSession = freshContext && (
+        params.intent === "review"
+        || params.contextMode === "clean"
+        || params.freshContext === true
+      );
+      const requestId = `relay:${params.intent}${isolateSession ? ":fresh" : ""}:${randomUUID().slice(0, 8)}`;
+
+      wokenTask = this.store.createBackgroundTask({
+        ...(matter.orgId ? { orgId: matter.orgId } : {}),
+        ...(matter.projectId ? { projectId: matter.projectId } : {}),
+        requestId,
+        title: `${taskTitlePrefix}：${boundText(subject, 88)}`,
+        text: targetPrompt,
+        channelId,
+        assigneeAgentId: toAgent.id,
+        creatorAgentId: fromAgent.id,
+        parentTaskId: params.sourceTaskId ?? rootId,
+        rootTaskId: rootId,
+        taskKind: params.intent === "review" ? "review" : "subtask",
+        workspaceMode: matter.workspaceMode ?? "shared",
+        ...(matter.workspacePath ? { workspacePath: matter.workspacePath } : {}),
+        priority: (matter.priority ?? 0) + 5,
+      });
+    }
+
+    const mailBody = nextAction ? `${summary}\n\n下一步期望动作：${nextAction}` : summary;
+    const mail = this.store.workspace.sendMail({
+      channelId,
+      taskId: wokenTask?.id ?? params.sourceTaskId ?? rootId,
+      rootTaskId: rootId,
+      fromAgentId: fromAgent.id,
+      toAgentId: toAgent.id,
+      kind: params.intent === "review" ? "review_request" : "handoff",
+      subject,
+      body: mailBody,
+      artifactIds,
+      hopCount: hop,
+      metadata: {
+        ...(autoWake ? { matterRelay: true } : {}),
+        relayIntent: params.intent,
+        contextMode,
+        ...(autoWake ? { relayHop: hop, relayMaxHops: waveState.maxHops, relayWaveId: waveState.waveId } : {}),
+        relayFromAgentId: fromAgent.id,
+        relayToAgentId: toAgent.id,
+        ...(params.sourceTaskId ? { sourceTaskId: params.sourceTaskId } : {}),
+        ...(wokenTask ? { wokenTaskId: wokenTask.id } : {}),
+        ...(freshContext ? { freshContext: true } : {}),
+        ...(nextAction ? { nextAction } : {}),
+        ...(effectiveReturnToId ? { returnToAgentId: effectiveReturnToId } : {}),
+        ...(params.autoReturn ? { autoReturn: true } : {}),
+        ...(params.intent === "review" && wokenTask
+          ? { systemReviewDispatch: true, independentReview: true, reviewTaskId: wokenTask.id }
+          : {}),
+      },
+    }, wokenTask?.createdAt);
+
+    this.addMatterCollaborators(rootId, fromAgent.id, toAgent.id, effectiveReturnToId);
+
+    if (autoWake && wokenTask && matter.matterPhase !== "cancelled") {
+      const supersedeStaleRoot = matter.status === "interrupted" || matter.status === "failed" || matter.status === "stopped";
+      this.store.updateMatterMeta(rootId, {
+        ...(supersedeStaleRoot ? { status: "completed" as const, error: null, finishedAt: matter.finishedAt ?? wokenTask.createdAt } : {}),
+        matterPhase: "running",
+        disposition: "in_progress",
+        waitingMeta: null,
+        closedAt: null,
+        bossSummary: params.autoReturn
+          ? `「${fromAgent.name}」已交回「${toAgent.name}」继续处理`
+          : `「${toAgent.name}」正在处理：${boundText(subject, 80)}`,
+      });
+    }
+
+    if (!params.deferTick) {
+      this.callbacks.onStateChange(channelId);
+      if (autoWake) this.callbacks.scheduleTick();
+    }
+
+    const returnHint = effectiveReturnToId && returnToAgent
+      ? `对方完成后会自动回传给「${returnToAgent.name}」收尾。`
+      : "";
+    return {
+      ok: true,
+      mail,
+      ...(wokenTask ? { wokenTaskId: wokenTask.id } : {}),
+      relayIntent: params.intent,
+      contextMode,
+      hopCount: hop,
+      maxHops: waveState.maxHops,
+      remainingHops,
+      ...(effectiveReturnToId ? { returnToAgentId: effectiveReturnToId } : {}),
+      message: autoWake
+        ? `已将球权传给「${toAgent.name}」（${intentLabel} · 第 ${hop}/${waveState.maxHops} 跳，剩余 ${remainingHops} 跳）。${returnHint}无需等待，请简短告知用户并立即结束本轮，由对方直接在群聊中推进并发言。`
+        : `已记录向「${toAgent.name}」的交接信息（未唤醒）。`,
+    };
+  }
+
+  /**
+   * Dispatch a visible, clean-context independent review turn (`taskKind: "review"`) into the
+   * Matter's group-chat stream so the reviewer partner joins under their own avatar & name,
+   * executes with their normal capabilities (unless `readOnly: true` is explicitly requested),
+   * and posts structured findings directly in the thread.
+   */
+  dispatchMatterReview(params: {
+    rootTaskId: string;
+    sourceTaskId?: string;
+    reviewerAgentId: string;
+    reviewerProviderId?: string;
+    requestedBy: "boss" | "agent";
+    callerAgentId?: string;
+    returnToAgentId?: string;
+    objective?: string;
+    deliverable?: string;
+    focusPoints?: string;
+    targetPaths?: readonly IndependentVerifyCheckedPath[];
+    documentIds?: readonly string[];
+    readOnly?: boolean;
+    rawUserText?: string;
+    attachments?: Send["attachments"];
+    triggerMeta?: Record<string, unknown>;
+    deferTick?: boolean;
+  }): {
+    reviewTask: BackgroundTask;
+    xray: MatterXray;
+    checkedDocuments: IndependentVerifyCheckedDoc[];
+    checkedPaths: string[];
+    hopCount?: number;
+    maxHops?: number;
+    remainingHops?: number;
+  } {
+    const target = this.store.background.task(params.rootTaskId);
+    const rootId = target.taskKind === "matter" ? target.id : (target.rootTaskId ?? target.id);
+    const matter = this.store.backgroundDetail(rootId, false).task;
+    const channelId = matter.channelId ?? DEFAULT_CHANNEL_ID;
+    const reviewer = this.store.workspace.getAgent(params.reviewerAgentId);
+    if (reviewer.archived) {
+      throw new Error(`指定的复核伙伴「${reviewer.name}」已归档，无法执行复核。`);
+    }
+
+    const returnToAgent = params.returnToAgentId?.trim()
+      ? this.store.workspace.getAgent(params.returnToAgentId.trim())
+      : undefined;
+    if (returnToAgent?.archived) {
+      throw new Error(`指定的回传伙伴「${returnToAgent.name}」已归档，无法自动回传。`);
+    }
+    const effectiveReturnToId = returnToAgent && returnToAgent.id !== reviewer.id
+      ? returnToAgent.id
+      : undefined;
+
+    const waveState = this.getMatterRelayWaveState(rootId);
+    if (params.requestedBy === "agent" && waveState.nextHop > waveState.maxHops) {
+      throw new Error(
+        `本轮协同接力已达上限（${waveState.usedHops}/${waveState.maxHops} 跳），不可继续发起复核接力。请直接收口交付当前共识结论，或调用 team_escalate_to_boss 将双方分歧交给老板拍板。`,
+      );
+    }
+    const relayHop = params.requestedBy === "agent" ? waveState.nextHop : undefined;
+    const remainingHops = relayHop !== undefined ? Math.max(0, waveState.maxHops - relayHop) : waveState.maxHops;
+
+    const loadedDocs = params.documentIds && params.documentIds.length > 0
+      ? params.documentIds.map((docId) => this.store.workspace.getDocument(docId))
+      : this.store.workspace.listDocuments({ rootTaskId: rootId, limit: 3 });
+    const checkedPaths = params.targetPaths ? [...params.targetPaths] : [];
+
+    let effectiveDeliverable = params.deliverable?.trim() || undefined;
+    if (!effectiveDeliverable) {
+      const digest = this.buildRecentGroupTurnsDigest(rootId, matter);
+      if (digest) effectiveDeliverable = boundText(digest, 16_000);
+    }
+
+    const objective = params.objective?.trim() || boundText(matter.text, 4_000) || matter.title;
+    const focusPoints = params.focusPoints?.trim() || undefined;
+    const baseReviewPrompt = buildIndependentVerifyUserPrompt({
+      objective,
+      deliverable: effectiveDeliverable,
+      focusPoints,
+      documents: loadedDocs,
+      checkedPaths,
+    });
+    const callerAgent = params.callerAgentId ? this.store.workspace.findAgent(params.callerAgentId) : undefined;
+    const reviewPrompt = relayHop !== undefined
+      ? [
+          formatRelayHopGuidance({
+            hop: relayHop,
+            maxHops: waveState.maxHops,
+            intent: "review",
+            fromAgentName: callerAgent?.name,
+            fromAgentId: params.callerAgentId,
+            ...(effectiveReturnToId ? { returnToAgentId: effectiveReturnToId, returnToAgentName: returnToAgent?.name } : {}),
+          }),
+          baseReviewPrompt,
+        ].join("\n\n")
+      : baseReviewPrompt;
+
+    const safeAttachments = Array.isArray(params.attachments) ? params.attachments : [];
+    const attachmentNames = safeAttachments
+      .map((att) => (typeof att === "string" ? att : "artifactId" in att ? att.artifactId : att.name))
+      .filter(Boolean);
+    const requestPrefix = params.requestedBy === "boss" ? "boss-review" : "independent-review";
+    const reviewTitle = `独立复核：${matter.title}`;
+
+    const reviewTask = this.store.createBackgroundTask({
+      ...(matter.orgId ? { orgId: matter.orgId } : {}),
+      ...(matter.projectId ? { projectId: matter.projectId } : {}),
+      requestId: `${requestPrefix}:${rootId}:${randomUUID().slice(0, 8)}`,
+      title: reviewTitle,
+      text: reviewPrompt,
+      ...(safeAttachments.length > 0 ? { attachments: safeAttachments } : {}),
+      channelId,
+      assigneeAgentId: reviewer.id,
+      ...(params.callerAgentId ? { creatorAgentId: params.callerAgentId } : {}),
+      parentTaskId: params.sourceTaskId ?? rootId,
+      rootTaskId: rootId,
+      taskKind: "review",
+      workspaceMode: matter.workspaceMode ?? "shared",
+      ...(matter.workspacePath ? { workspacePath: matter.workspacePath } : {}),
+      ...(params.readOnly === true ? { executionSafetyMode: "readonly" as const } : {}),
+      ...(params.reviewerProviderId?.trim() ? { runtimeProviderId: params.reviewerProviderId.trim() } : {}),
+      priority: (matter.priority ?? 0) + 5,
+    });
+
+    const reviewArtifactIds = reviewTask.attachmentIds ?? [];
+    if (params.requestedBy === "boss") {
+      const rawDisplay = params.rawUserText?.trim()
+        || (focusPoints ? `/review ${focusPoints}` : "/review");
+      const mailBody = reviewArtifactIds.length > 0
+        ? rawDisplay
+        : (attachmentNames.length > 0 && rawDisplay
+          ? `${rawDisplay}\n\n[附件：${attachmentNames.join("、")}]`
+          : rawDisplay);
+      this.store.workspace.sendMail({
+        channelId,
+        taskId: rootId,
+        rootTaskId: rootId,
+        toAgentId: reviewer.id,
+        kind: "boss_instruction",
+        subject: `独立复核（${reviewer.name}）：${matter.title}`,
+        body: mailBody,
+        ...(reviewArtifactIds.length > 0 ? { artifactIds: reviewArtifactIds } : {}),
+        metadata: {
+          ...(params.triggerMeta ?? {}),
+          reviewTaskId: reviewTask.id,
+          wokenTaskId: reviewTask.id,
+          interveningAgentId: reviewer.id,
+          reviewMode: true,
+          ...(attachmentNames.length > 0 ? { attachmentNames } : {}),
+        },
+      }, reviewTask.createdAt);
+    } else {
+      this.store.workspace.sendMail({
+        channelId,
+        taskId: reviewTask.id,
+        rootTaskId: rootId,
+        ...(params.callerAgentId ? { fromAgentId: params.callerAgentId } : {}),
+        toAgentId: reviewer.id,
+        kind: "review_request",
+        subject: `邀请「${reviewer.name}」进群独立复核`,
+        body: focusPoints || boundText(objective, 320),
+        hopCount: relayHop ?? 1,
+        metadata: {
+          matterRelay: true,
+          relayIntent: "review",
+          relayHop: relayHop ?? 1,
+          relayMaxHops: waveState.maxHops,
+          relayWaveId: waveState.waveId,
+          ...(params.callerAgentId ? { relayFromAgentId: params.callerAgentId } : {}),
+          relayToAgentId: reviewer.id,
+          ...(params.sourceTaskId ? { sourceTaskId: params.sourceTaskId } : {}),
+          wokenTaskId: reviewTask.id,
+          freshContext: true,
+          ...(effectiveReturnToId ? { returnToAgentId: effectiveReturnToId } : {}),
+          systemReviewDispatch: true,
+          independentReview: true,
+          reviewTaskId: reviewTask.id,
+        },
+      }, reviewTask.createdAt);
+    }
+
+    this.addMatterCollaborators(rootId, reviewer.id, params.callerAgentId, effectiveReturnToId);
+
+    const supersedeStaleRoot = matter.status === "interrupted" || matter.status === "failed" || matter.status === "stopped";
+    this.store.updateMatterMeta(rootId, {
+      ...(supersedeStaleRoot ? { status: "completed" as const, error: null, finishedAt: matter.finishedAt ?? reviewTask.createdAt } : {}),
+      matterPhase: "running",
+      disposition: "in_progress",
+      waitingMeta: null,
+      closedAt: null,
+      bossSummary: `「${reviewer.name}」正在处理${focusPoints ? `：${boundText(focusPoints, 80)}` : ""}`,
+    });
+
+    if (!params.deferTick) {
+      this.callbacks.onStateChange(channelId);
+      this.callbacks.scheduleTick();
+    }
+
+    return {
+      reviewTask,
+      xray: this.store.getMatterXray(rootId),
+      checkedDocuments: loadedDocs.map((d) => ({
+        id: d.id,
+        title: d.title,
+        kind: d.kind,
+        currentRevision: d.currentRevision,
+      })),
+      checkedPaths: checkedPaths.map((p) => p.resolved),
+      ...(relayHop !== undefined ? { hopCount: relayHop, maxHops: waveState.maxHops, remainingHops } : {}),
+    };
+  }
+
+  /**
+   * Retry a matter from the same workspace/context using a different runtime provider
+   * (and optionally another partner), preserving prior conversation turns for comparison.
+   */
+  retryMatterWithRuntime(params: {
+    rootTaskId: string;
+    runtimeProviderId?: string;
+    agentId?: string;
+    instruction?: string;
+    deferTick?: boolean;
+  }) {
+    const target = this.store.background.task(params.rootTaskId);
+    const rootId = target.taskKind === "matter" ? target.id : (target.rootTaskId ?? target.id);
+    const matter = this.store.backgroundDetail(rootId, false).task;
+    const channelId = matter.channelId ?? DEFAULT_CHANNEL_ID;
+    const assigneeAgentId = params.agentId?.trim()
+      ? this.store.workspace.getAgent(params.agentId.trim()).id
+      : (matter.ownerAgentId ?? matter.assigneeAgentId ?? this.store.workspace.getSecretaryAgent().id);
+    const targetProvider = params.runtimeProviderId?.trim()
+      ? this.store.workspace.getProvider(params.runtimeProviderId.trim())
+      : undefined;
+    const providerLabel = targetProvider?.name ?? "指定引擎";
+    const userNote = params.instruction?.trim();
+
+    const docs = this.store.workspace.listDocuments({ rootTaskId: rootId });
+    const promptSections = [
+      `用户要求换用「${providerLabel}」重新推进任务「${matter.title}」（rootTaskId: ${rootId}）。`,
+      ...(userNote ? [`用户补充要求：\n${userNote}`] : []),
+      `---`,
+      `原始任务要求：\n${boundText(matter.text, 3_600)}`,
+      ...(docs.length > 0
+        ? [`当前任务关联文档：\n${docs.map((d) => `- ${d.title}（docKey: ${d.docKey}, kind: ${d.kind}, status: ${d.status}）`).join("\n")}`]
+        : []),
+      `请基于当前工作区和原始需求独立思考并高质量完成交付；不要照搬上一轮有缺陷的方案，如需修改现有文件请先检查现状再动手。`,
+    ];
+
+    const followup = this.store.createBackgroundTask({
+      ...(matter.orgId ? { orgId: matter.orgId } : {}),
+      ...(matter.projectId ? { projectId: matter.projectId } : {}),
+      requestId: `retry-runtime:${rootId}:${randomUUID().slice(0, 8)}`,
+      title: `换引擎重做（${providerLabel}）：${matter.title}`,
+      text: promptSections.join("\n\n"),
+      channelId,
+      assigneeAgentId,
+      parentTaskId: rootId,
+      rootTaskId: rootId,
+      taskKind: "followup",
+      workspaceMode: matter.workspaceMode ?? "isolated_dir",
+      ...(matter.workspacePath ? { workspacePath: matter.workspacePath } : {}),
+      ...(targetProvider ? { runtimeProviderId: targetProvider.id } : {}),
+      priority: (matter.priority ?? 0) + 5,
+    });
+
+    const summaryLine = userNote
+      ? `换用「${providerLabel}」重做：${boundText(userNote, 120)}`
+      : `换用「${providerLabel}」基于同一上下文重新推进`;
+
+    this.store.workspace.sendMail({
+      channelId,
+      taskId: rootId,
+      rootTaskId: rootId,
+      toAgentId: assigneeAgentId,
+      kind: "boss_instruction",
+      subject: `换引擎重做（${providerLabel}）`,
+      body: summaryLine,
+      metadata: {
+        triggerKind: "retry_with_runtime",
+        followupTaskId: followup.id,
+        retryRuntimeProviderId: targetProvider?.id,
+        retryRuntimeName: providerLabel,
+        ...(userNote ? { customInstruction: userNote } : {}),
+      },
+    }, followup.createdAt);
+
+    const supersedeStaleRoot = matter.status === "interrupted" || matter.status === "failed" || matter.status === "stopped";
+    this.store.updateMatterMeta(rootId, {
+      ...(supersedeStaleRoot ? { status: "completed" as const, error: null, finishedAt: matter.finishedAt ?? followup.createdAt } : {}),
+      matterPhase: "running",
+      disposition: "in_progress",
+      waitingMeta: null,
+      closedAt: null,
+      bossSummary: boundText(summaryLine, 120),
+    });
+
+    if (!params.deferTick) {
+      this.callbacks.onStateChange(channelId);
+      this.callbacks.scheduleTick();
+    }
+    return this.store.getMatterXray(rootId);
+  }
+
+  /**
+   * Emit a structured Boss Decision Card when recovery is exhausted or owner explicitly escalates.
+   */
+  escalateMatterToBoss(params: {
+    rootTaskId: string;
+    taskId?: string;
+    ownerAgentId: string;
+    title: string;
+    summary: string;
+    attempted?: string[];
+    options?: DecisionOption[];
+    questionKind?: DecisionQuestionKind;
+    recommendation?: string;
+    reversibility?: DecisionReversibility;
+    preferenceKey?: string;
+    detail?: Record<string, unknown>;
+  }): ApprovalRequest {
+    const matter = this.store.background.task(params.rootTaskId);
+    const channelId = matter.channelId ?? DEFAULT_CHANNEL_ID;
+    const failedTask = params.taskId ? this.store.background.findTask(params.taskId) : undefined;
+
+    // Collect past recovery attempts from mailbox if not explicitly provided.
+    const attempted = params.attempted?.length
+      ? params.attempted
+      : this.store.workspace.listMail({ rootTaskId: matter.id, limit: 40 })
+          .filter((m) => m.kind === "failure_report" || m.kind === "recovery_action")
+          .slice(-5)
+          .map((m) => `${m.subject}：${boundText(m.body.replace(/\s+/g, " "), 140)}`);
+
+    const normalizedCustom = normalizeStructuredDecisionOptions(params.options, {
+      questionKind: params.questionKind,
+      inferRecommended: true,
+    });
+    const options = normalizedCustom.length > 0 ? normalizedCustom : DEFAULT_ESCALATION_OPTIONS;
+    const questionKind = inferDecisionQuestionKind(options, params.questionKind);
+    const recommendation = params.recommendation?.trim()
+      ? boundText(params.recommendation.replace(/\s+/g, " ").trim(), 220)
+      : undefined;
+    const preferenceKey = params.preferenceKey?.trim()
+      ? params.preferenceKey.trim().slice(0, 80)
+      : undefined;
+
+    const approval = this.store.workspace.createApproval({
+      channelId,
+      taskId: params.taskId ?? matter.id,
+      rootTaskId: matter.id,
+      ...(failedTask?.runId ? { runId: failedTask.runId } : {}),
+      agentId: params.ownerAgentId,
+      actionKind: "owner_escalation",
+      title: params.title,
+      summary: params.summary,
+      attempted,
+      options,
+      detail: {
+        rootTaskId: matter.id,
+        failedTaskId: params.taskId,
+        questionKind,
+        ...(recommendation ? { recommendation } : {}),
+        ...(params.reversibility ? { reversibility: params.reversibility } : {}),
+        ...(preferenceKey ? { preferenceKey } : {}),
+        ...(params.detail ?? {}),
+      },
+    });
+
+    this.store.workspace.sendMail({
+      channelId,
+      taskId: params.taskId ?? matter.id,
+      rootTaskId: matter.id,
+      fromAgentId: params.ownerAgentId,
+      kind: "escalation",
+      subject: `呈报老板拍板：${params.title}`,
+      body: params.summary,
+      metadata: { approvalId: approval.id, attempted, optionIds: options.map((o) => o.id) },
+    });
+
+    const now = Date.now();
+    this.store.updateMatterMeta(matter.id, {
+      matterPhase: "needs_boss",
+      disposition: "needs_action",
+      lastDeliveredAt: now,
+      waitingMeta: null,
+      bossSummary: `待你拍板：${boundText(params.summary || params.title, 120)}`,
+    });
+
+    this.callbacks.onStateChange(channelId);
+    this.callbacks.onApprovalCreated?.(approval);
+    return approval;
+  }
+
+  /**
+   * Owner Recovery Loop: catch subtask failures/timeouts/review escalations before bothering the Boss!
+   */
+  triggerOwnerRecovery(rootTaskId: string, failedTask: BackgroundTask, reason: string) {
+    const matter = this.store.background.findTask(rootTaskId);
+    if (!matter || matter.matterPhase === "cancelled") return;
+    const latestFailed = this.store.background.findTask(failedTask.id);
+    if (!latestFailed || (latestFailed.status !== "failed" && latestFailed.status !== "interrupted")) {
+      return;
+    }
+    // Supersede any stale queued/running recovery for the same failed subtask before recording the new attempt.
+    this.cancelOrStopRecoveries(matter.id, "已有更新一轮内部排查接管", { failedTaskId: latestFailed.id });
+    const channelId = matter.channelId ?? latestFailed.channelId ?? DEFAULT_CHANNEL_ID;
+    const ownerAgentId = matter.ownerAgentId ?? matter.assigneeAgentId ?? this.store.workspace.getSecretaryAgent().id;
+    const { attempts, maxAttempts, exceeded } = this.store.incrementMatterRecoveryAttempts(matter.id);
+
+    this.store.workspace.sendMail({
+      channelId,
+      taskId: latestFailed.id,
+      rootTaskId: matter.id,
+      fromAgentId: latestFailed.assigneeAgentId,
+      toAgentId: ownerAgentId,
+      kind: "failure_report",
+      subject: `子步骤执行受阻，正在排查恢复（第 ${attempts}/${maxAttempts} 次）：${latestFailed.title}`,
+      body: `子任务「${latestFailed.title}」（taskId: ${latestFailed.id}）未能顺利完成。\n原因：${reason}`,
+      metadata: { failedTaskId: latestFailed.id, attempt: attempts, maxAttempts, error: reason },
+    });
+
+    if (exceeded) {
+      const failedSubtaskTitle = latestFailed.id !== matter.id
+        && latestFailed.title.trim()
+        && latestFailed.title.trim() !== matter.title.trim()
+        ? latestFailed.title.trim()
+        : "";
+      this.escalateMatterToBoss({
+        rootTaskId: matter.id,
+        taskId: latestFailed.id,
+        ownerAgentId,
+        title: failedSubtaskTitle
+          ? `子步骤「${failedSubtaskTitle}」执行受阻，待你拍板`
+          : "执行受阻，待你拍板",
+        summary: `负责人已完成 ${maxAttempts} 次排查恢复仍未能自动解决。最后一次失败原因：${boundText(reason, 280)}`,
+      });
+      return;
+    }
+
+    this.store.updateMatterMeta(matter.id, {
+      matterPhase: "recovering",
+      bossSummary: `负责人正在排查「${boundText(latestFailed.title, 48)}」的异常并尝试恢复（${attempts}/${maxAttempts}）`,
+    });
+
+    const recoveryPrompt = [
+      `你是事项「${matter.title}」（rootTaskId: ${matter.id}）的牵头负责人，请内部排查并恢复以下受阻子任务（切勿直接向老板报错，当前为第 ${attempts}/${maxAttempts} 次自动排查恢复）：`,
+      `- 受阻子任务：${latestFailed.title}（taskId: ${latestFailed.id}）`,
+      `- 原执行伙伴：${latestFailed.assigneeAgentId ?? "未指定"}`,
+      `- 失败/阻塞原因：${reason}`,
+      `执行纪律：本轮仅做轻量调度排查，请先核实该子步骤最新状态（若已被重试、正在运行或已完成，直接结束本轮，切勿重复操作）；调用 team_retry_subtask / team_skip_subtask 后请立即结束本轮排查，严禁自己同时重做同一子步骤或重复发起 team_handoff / independent_verify。`,
+      `可用处理手段：`,
+      `1. 调用 team_retry_subtask（可补充更清晰的要求，或通过 reassignToAgentId 换一位更合适的伙伴重做）；`,
+      `2. 调用 team_plan_subtasks 调整拆解方案，或对已无需执行/已被取代的子步骤调用 team_skip_subtask 跳过关闭；`,
+      `3. 仅当确实需要老板提供业务决策或授权时，调用 team_escalate_to_boss 整理成 1 张带选项的决策卡呈报；若缺少 Keyline 宿主权限（如微工具 extensions、伙伴管理 partner_admin），调用 boss_request_capability 弹卡请老板一键开通（不要私自做降级替代品）；若是需要老板录入 API Key、令牌、密码等机密凭据，必须调用 boss_request_secret 弹出本机机密盲填卡（一次性/临时密码用 ephemeral_secret，持久密钥存对应目标；绝不让老板贴进聊天框或手动开钥匙串访问）。`,
+    ].join("\n");
+
+    this.store.createBackgroundTask({
+      requestId: `recovery:${latestFailed.id}:${attempts}:${randomUUID().slice(0, 8)}`,
+      title: `负责人内部排查：${latestFailed.title}`,
+      text: recoveryPrompt,
+      channelId,
+      assigneeAgentId: ownerAgentId,
+      creatorAgentId: latestFailed.assigneeAgentId,
+      parentTaskId: matter.id,
+      rootTaskId: matter.id,
+      taskKind: "recovery",
+      workspaceMode: "isolated_dir",
+      priority: (latestFailed.priority ?? 0) + 5,
+    });
+
+    this.callbacks.onStateChange(channelId);
+    this.callbacks.scheduleTick();
+  }
+
+  private syncMatterAfterSubtaskProgress(rootTaskId: string, latestNote: string) {
+    const updated = this.store.recomputeMatterProgress(rootTaskId);
+    if (!updated || updated.taskKind !== "matter") return;
+    if (updated.matterPhase === "cancelled") return;
+    const subtasks = this.store.listSubtasksForMatter(rootTaskId, false).filter((s) => s.taskKind === "subtask");
+    const pendingDecisions = this.store.workspace.listApprovals({ rootTaskId, status: "pending", limit: 1 });
+    if (pendingDecisions.length > 0) return;
+
+    const hasActiveFollowups = this.store.listFollowupsForMatter(rootTaskId, true)
+      .some((f) => f.status === "queued" || f.status === "running");
+    const hasActiveReviews = this.store.hasActiveReviews(rootTaskId);
+    const activeAsyncCommands = this.callbacks.getActiveAsyncCommandsForMatter?.(rootTaskId) ?? [];
+    const activeWakeupWatches = this.callbacks.getActiveWakeupWatchesForMatter?.(rootTaskId) ?? [];
+    const rootRunning = updated.status === "running";
+
+    if (
+      subtasks.length > 0
+      && subtasks.every((s) => s.status === "completed")
+      && !hasActiveFollowups
+      && !hasActiveReviews
+      && activeAsyncCommands.length === 0
+      && activeWakeupWatches.length === 0
+      && !rootRunning
+    ) {
+      this.cancelOrStopRecoveries(rootTaskId, "全部子步骤已完成，取消冗余排查");
+      const waveState = this.getMatterRelayWaveState(rootTaskId);
+      const plannedSubtasks = subtasks.filter(
+        (s) => !isRelayTaskRequestId(this.store.background.getTaskRequestId(s.id)),
+      );
+      const wavePlannedSubtasks = plannedSubtasks.filter((s) => s.createdAt >= waveState.waveStartedAt - 1_000);
+      const synthesisSubtasks = wavePlannedSubtasks.length > 0 ? wavePlannedSubtasks : plannedSubtasks;
+      const finalizeRequestId = waveState.waveId === rootTaskId
+        ? `finalize:${rootTaskId}`
+        : `finalize:${rootTaskId}:${waveState.waveId}`;
+      const alreadyFinalized = this.store.background.hasTaskByRequestId(finalizeRequestId);
+      const owner = updated.assigneeAgentId ? this.store.workspace.findAgent(updated.assigneeAgentId) : undefined;
+      const ownerProvider = owner?.runtimeProviderId
+        ? this.store.workspace.findProvider(owner.runtimeProviderId)
+        : undefined;
+
+      if (
+        synthesisSubtasks.length > 0
+        && owner
+        && ownerProvider?.available
+        && !alreadyFinalized
+        && updated.matterPhase !== "finalizing"
+        && updated.matterPhase !== "completed"
+      ) {
+        const subtaskDigest = synthesisSubtasks.map((sub, idx) => {
+          const assignee = sub.assigneeAgentId ? this.store.workspace.findAgent(sub.assigneeAgentId) : undefined;
+          const resultSummary = sub.result?.text?.trim() ? boundText(sub.result.text.trim(), 900) : "已完成（无额外文本摘要）";
+          return `${idx + 1}. 「${sub.title}」（负责人：${assignee?.name ?? sub.assigneeAgentId ?? "伙伴"}）\n${resultSummary}`;
+        }).join("\n\n");
+        const synthesisPrompt = [
+          `你负责的事项「${updated.title}」的全部 ${synthesisSubtasks.length} 项子步骤均已完成，现在进入最终收官汇总阶段（finalizing）。`,
+          `原始需求：\n${updated.text}`,
+          `各子步骤成果汇总：\n${subtaskDigest}`,
+          `请检查共享工作区中的交付物，整合全部子步骤成果，为用户输出一份结构清晰、可直接落地的最终完整交付报告（如有产物文件请明确指出路径）。`,
+        ].join("\n\n");
+        const channelId = updated.channelId ?? "channel:general";
+        this.store.updateMatterMeta(rootTaskId, {
+          matterPhase: "finalizing",
+          bossSummary: `全部 ${synthesisSubtasks.length} 项子步骤已完成，${owner.name} 正在汇总最终交付`,
+        });
+        this.store.workspace.sendMail({
+          channelId,
+          taskId: rootTaskId,
+          rootTaskId,
+          toAgentId: owner.id,
+          kind: "status",
+          subject: `进入最终汇总：${updated.title}`,
+          body: `全部 ${synthesisSubtasks.length} 项子步骤已完成（最近完成：${latestNote}），请汇总最终交付。`,
+          metadata: { systemNotice: "finalizing", subtaskCount: synthesisSubtasks.length, waveId: waveState.waveId },
+        });
+        this.store.createBackgroundTask({
+          ...(updated.orgId ? { orgId: updated.orgId } : {}),
+          ...(updated.projectId ? { projectId: updated.projectId } : {}),
+          requestId: finalizeRequestId,
+          title: `最终汇总交付：${updated.title}`,
+          text: synthesisPrompt,
+          channelId,
+          assigneeAgentId: owner.id,
+          creatorAgentId: owner.id,
+          parentTaskId: rootTaskId,
+          rootTaskId,
+          taskKind: "followup",
+          workspaceMode: updated.workspaceMode ?? "shared",
+          ...(updated.workspacePath ? { workspacePath: updated.workspacePath } : {}),
+          priority: (updated.priority ?? 0) + 10,
+        });
+        this.callbacks.onStateChange(channelId);
+        this.callbacks.scheduleTick();
+      } else {
+        this.finalizeMatterDelivery(rootTaskId, {
+          matterPhase: "completed",
+          status: "completed",
+          error: null,
+          finishedAt: updated.finishedAt ?? Date.now(),
+          summaryFallback: updated.matterPhase === "completed" && updated.bossSummary
+            ? updated.bossSummary
+            : boundText(latestNote || `全部 ${subtasks.length} 项步骤已完成并汇总交付`, 140),
+        });
+      }
+    } else if (subtasks.length > 0) {
+      const done = updated.progressDone ?? 0;
+      const total = updated.progressTotal ?? subtasks.length;
+      const hasActiveChildren = this.store.hasActiveChildWork(rootTaskId);
+      if (hasActiveChildren || rootRunning) {
+        if (
+          updated.matterPhase !== "needs_boss"
+          && updated.matterPhase !== "recovering"
+          && updated.matterPhase !== "finalizing"
+        ) {
+          this.store.updateMatterMeta(rootTaskId, {
+            matterPhase: "running",
+            disposition: "in_progress",
+            bossSummary: `已完成 ${done}/${total} 项步骤 · ${boundText(latestNote, 96)}`,
+          });
+        }
+      } else {
+        // Zero live/runnable tasks remain across the Matter tree. Never leave matterPhase stuck in 'running'.
+        const blocked = this.store.hasBlockedQueuedSubtask(rootTaskId);
+        if (blocked.blocked) {
+          const blockedPhase: MatterPhase = !blocked.hasFailed && blocked.hasInterrupted ? "interrupted" : "needs_boss";
+          this.finalizeMatterDelivery(rootTaskId, {
+            matterPhase: blockedPhase,
+            summaryFallback: `已完成 ${done}/${total} 项步骤，剩余步骤因前置异常暂未继续`,
+          });
+        } else if (updated.matterPhase !== "needs_boss" && updated.matterPhase !== "interrupted") {
+          this.finalizeMatterDelivery(rootTaskId, {
+            matterPhase: "completed",
+            ...(updated.status === "queued" ? { status: "completed" as const, finishedAt: Date.now() } : {}),
+            ...(updated.status === "completed" || updated.status === "queued" ? { error: null } : {}),
+            summaryFallback: updated.matterPhase === "completed" && updated.bossSummary
+              ? updated.bossSummary
+              : boundText(latestNote || `已完成 ${done}/${total} 项步骤并收尾`, 140),
+          });
+        }
+      }
+    }
+  }
+
+  /**
+   * Finalize a Matter turn when the ball returns to the user (delivered / interrupted / blocked):
+   * syncs explicit working ledger updates, extracts a crisp 1-line task-list summary from the
+   * reply, wakes dependent waiting matters, and notifies delivery hooks (including Overview Curator).
+   */
+  private finalizeMatterDelivery(
+    rootTaskId: string,
+    opts: {
+      resultText?: string;
+      summaryFallback?: string;
+      matterPhase: MatterPhase;
+      status?: BackgroundTask["status"];
+      error?: string | null;
+      finishedAt?: number;
+      runStartedAt?: number;
+      sourceTaskId?: string;
+    },
+  ) {
+    const now = Date.now();
+    const matter = this.store.background.findTask(rootTaskId);
+    if (!matter) return;
+
+    const turnTaskId = opts.sourceTaskId ?? rootTaskId;
+    const persistedLedger = matter.workingLedger;
+    const baseLedger = persistedLedger ?? this.store.getEffectiveMatterWorkingLedger(rootTaskId);
+    const agentPatchedInTurn = Boolean(
+      persistedLedger
+      && persistedLedger.turnDeltas.some((d) => d.taskId === turnTaskId && d.at >= (opts.runStartedAt ?? 0)),
+    );
+    const matterDocs = this.store.workspace.listDocuments({ rootTaskId });
+    const reconciledLedger = reconcileLedgerAfterTurn({
+      existing: baseLedger,
+      resultText: opts.resultText,
+      sourceTaskId: turnTaskId,
+      now,
+      agentPatchedInTurn,
+      documents: matterDocs,
+    });
+    const nextWorkingLedger = reconciledLedger.changed && reconciledLedger.ledger
+      ? (() => {
+          const { derived: _unused, ...clean } = reconciledLedger.ledger;
+          return clean;
+        })()
+      : undefined;
+
+    const bossSummary = extractReadableSummary(opts.resultText, 120)
+      || extractReadableSummary(opts.summaryFallback, 120)
+      || extractReadableSummary(matter.bossSummary, 120)
+      || (opts.matterPhase === "interrupted"
+        ? "应用关闭或重启导致本次运行中断，已有进展已保留"
+        : opts.matterPhase === "needs_boss"
+          ? "遇到关键决策或阻塞，等待你的确认"
+          : (matter.result?.artifacts?.length ? "本轮交付已完成并生成产物文件" : "本轮交付已完成"));
+
+    this.store.updateMatterMeta(rootTaskId, {
+      matterPhase: opts.matterPhase,
+      disposition: "needs_action",
+      lastDeliveredAt: now,
+      waitingMeta: null,
+      closedAt: null,
+      ...(nextWorkingLedger ? { workingLedger: nextWorkingLedger } : {}),
+      bossSummary,
+      ...(opts.status !== undefined ? { status: opts.status } : {}),
+      ...(opts.error !== undefined ? { error: opts.error } : {}),
+      ...(opts.finishedAt !== undefined ? { finishedAt: opts.finishedAt } : {}),
+    });
+
+    if (opts.matterPhase === "completed") {
+      this.wakeDependentMatters(rootTaskId);
+    }
+    try {
+      const updatedMatter = this.store.getMatterXray(rootTaskId).matter;
+      this.callbacks.onMatterDelivered?.(updatedMatter);
+    } catch {
+      // Non-fatal notification hook
+    }
+  }
+
+  /**
+   * Wake any `waiting` matters whose dependency list (`waitForMatterIds`) is now satisfied
+   * because `completedMatterId` was delivered (`needs_action`) or closed (`closed`).
+   */
+  wakeDependentMatters(completedMatterId: string): string[] {
+    try {
+      this.callbacks.onMatterCompletedForWatchers?.(completedMatterId);
+    } catch { /* non-fatal */ }
+    const waitingList = this.store.listWaitingMatters();
+    if (waitingList.length === 0) return [];
+    const wokenIds: string[] = [];
+    const now = Date.now();
+
+    for (const waitingMatter of waitingList) {
+      if (waitingMatter.id === completedMatterId) continue;
+      const meta = waitingMatter.waitingMeta;
+      const deps = meta?.waitForMatterIds ?? [];
+      if (!deps.includes(completedMatterId)) continue;
+
+      const depSummaries = deps.map((depId) => {
+        const depTask = this.store.background.findTask(depId);
+        if (!depTask) return { id: depId, title: depId, ready: true, state: "已删除或完成" };
+        const ready = depTask.disposition === "needs_action"
+          || depTask.disposition === "closed"
+          || depTask.matterPhase === "completed"
+          || depTask.matterPhase === "cancelled";
+        return {
+          id: depId,
+          title: depTask.title,
+          ready,
+          state: depTask.bossSummary || "已完成",
+        };
+      });
+
+      const satisfied = meta?.waitMode === "any"
+        ? depSummaries.some((d) => d.ready)
+        : depSummaries.every((d) => d.ready);
+      if (!satisfied) continue;
+
+      wokenIds.push(waitingMatter.id);
+      const depTitles = depSummaries.filter((d) => d.ready).map((d) => `「${d.title}」`).join("、");
+      const depContextLines = depSummaries
+        .filter((d) => d.ready)
+        .map((d) => `- 「${d.title}」：${d.state}`);
+
+      if (meta?.onWakeAction === "auto_resume") {
+        const instruction = [
+          meta.autoResumePrompt?.trim() || `前置等待的任务${depTitles}已完成，请结合最新结论自动继续推进本任务。`,
+          ...(depContextLines.length > 0 ? [`前置任务最新结论：\n${depContextLines.join("\n")}`] : []),
+        ].join("\n\n");
+        this.instructMatter(waitingMatter.id, instruction, [], {
+          triggerMeta: {
+            triggerKind: "auto_resume_dependency",
+            triggerLabel: `前置任务${depTitles}已完成，已自动续跑`,
+          },
+        });
+      } else {
+        const nextState = boundText(`你等待的任务${depTitles}已完成，可以继续推进`, 120);
+        this.store.updateMatterMeta(waitingMatter.id, {
+          disposition: "needs_action",
+          lastDeliveredAt: now,
+          waitingMeta: null,
+          bossSummary: nextState,
+        });
+        this.callbacks.onStateChange(waitingMatter.channelId ?? DEFAULT_CHANNEL_ID);
+      }
+    }
+    return wokenIds;
+  }
+
+  /**
+   * Wake any `waiting` matters whose scheduled `wakeAt` reminder timestamp has arrived.
+   */
+  wakeDueWaitingMatters(now = Date.now()): string[] {
+    const waitingList = this.store.listWaitingMatters();
+    if (waitingList.length === 0) return [];
+    const wokenIds: string[] = [];
+
+    for (const waitingMatter of waitingList) {
+      const meta = waitingMatter.waitingMeta;
+      if (!meta?.wakeAt || meta.wakeAt > now) continue;
+      wokenIds.push(waitingMatter.id);
+
+      if (meta.onWakeAction === "auto_resume") {
+        const prompt = meta.autoResumePrompt?.trim()
+          || (meta.reason?.trim()
+            ? `已到约定时间（备注：${meta.reason.trim()}），请继续推进本任务。`
+            : "已到约定时间，请继续推进本任务。");
+        this.instructMatter(waitingMatter.id, prompt, [], {
+          triggerMeta: {
+            triggerKind: "auto_resume_schedule",
+            triggerLabel: meta.reason?.trim()
+              ? `提醒到期（${meta.reason.trim()}），已自动续跑`
+              : "提醒到期，已自动续跑",
+          },
+        });
+      } else {
+        const nextState = meta.reason?.trim()
+          ? boundText(`提醒到期（${meta.reason.trim()}），可继续处理本任务`, 120)
+          : "已到约定提醒时间，可继续处理本任务";
+        this.store.updateMatterMeta(waitingMatter.id, {
+          disposition: "needs_action",
+          lastDeliveredAt: now,
+          waitingMeta: null,
+          bossSummary: nextState,
+        });
+        this.callbacks.onStateChange(waitingMatter.channelId ?? DEFAULT_CHANNEL_ID);
+      }
+    }
+    return wokenIds;
+  }
+
+  /**
+   * Select all runnable queued tasks whose DAG dependencies are met.
+   * Cross-task concurrency is uncapped across distinct Matters and partners;
+   * strict single-flight serialization is preserved per Matter (lead-owner turns).
+   */
+  selectRunnableTasks(
+    _activeCounts?: { total: number; byAgent: Record<string, number> },
+    _globalLimit?: number,
+  ): { task: BackgroundTask; attachments: string[] }[] {
+    const candidates = this.store.queuedBackgroundTasks(200);
+    const chosen: { task: BackgroundTask; attachments: string[] }[] = [];
+    const chosenMatterRoots = new Set<string>();
+
+    for (const candidate of candidates) {
+      if (!this.store.workspace.areDependenciesMet(candidate.task.id)) continue;
+      // Enforce strict single-flight execution for lead-owner turns (matter / followup / recovery)
+      // within the same Matter so root + follow-ups never race, duplicate agents, or fight over UI.
+      const kind = candidate.task.taskKind ?? "matter";
+      const isLeadTurn = kind === "matter" || kind === "followup" || kind === "recovery";
+      const rootKey = kind === "matter" ? candidate.task.id : (candidate.task.rootTaskId ?? candidate.task.id);
+      if (isLeadTurn && rootKey) {
+        if (chosenMatterRoots.has(rootKey) || this.store.hasActiveMatterTurn(rootKey)) continue;
+      }
+      if (isLeadTurn && rootKey) {
+        chosenMatterRoots.add(rootKey);
+      }
+      chosen.push(candidate);
+    }
+    return chosen;
+  }
+
+  private markMatterInterrupted(rootId: string, summary: string, _resultText?: string) {
+    const now = Date.now();
+    this.store.updateMatterMeta(rootId, {
+      matterPhase: "interrupted",
+      disposition: "needs_action",
+      lastDeliveredAt: now,
+      waitingMeta: null,
+      closedAt: null,
+      bossSummary: summary,
+    });
+  }
+
+  private markMatterTurnStopped(rootId: string, summary: string) {
+    const now = Date.now();
+    this.store.updateMatterMeta(rootId, {
+      matterPhase: "stopped",
+      disposition: "needs_action",
+      lastDeliveredAt: now,
+      lastViewedAt: now,
+      waitingMeta: null,
+      closedAt: null,
+      bossSummary: summary,
+    });
+  }
+
+  /**
+   * When a background task finishes:
+   * - On failure/interruption of a subtask -> route to Lead Owner Recovery Loop (never directly spam Boss!)
+   * - On completion with reviewer -> spawn review task (tagged taskKind='review', same rootTaskId)
+   * - On completion -> rollup parent Matter progress and wake downstream DAG dependents!
+   */
+  onTaskRunFinished(taskId: string, status: "completed" | "failed" | "stopped" | "interrupted", resultText: string) {
+    if (!this.store.background.findTask(taskId)) return;
+    const task = this.store.backgroundDetail(taskId, false).task;
+    const channelId = task.channelId ?? "channel:general";
+    const rootId = task.taskKind === "matter" ? task.id : (task.rootTaskId ?? task.id);
+    const isSubtask = task.taskKind === "subtask" && rootId !== task.id;
+    const isReview = task.taskKind === "review" && rootId !== task.id;
+    const isFollowup = task.taskKind === "followup" && rootId !== task.id;
+    const isRecovery = task.taskKind === "recovery";
+    const isMatter = task.taskKind === "matter" || rootId === task.id;
+
+    if (status !== "completed") {
+      if (status === "stopped") {
+        const existingRoot = this.store.background.findTask(rootId);
+        if (existingRoot?.matterPhase === "cancelled") {
+          // Explicit task termination already cancelled this Matter; never overwrite back to stopped/needs_action.
+          this.callbacks.onStateChange(channelId);
+          return;
+        }
+      }
+      if (status === "interrupted" && this.closed) {
+        if (isMatter) {
+          this.markMatterInterrupted(
+            task.id,
+            task.error || "应用关闭或重启导致任务中断，已有进展已保留，可继续运行",
+            resultText || task.result?.text,
+          );
+        } else {
+          const root = this.store.background.findTask(rootId);
+          if (root && root.matterPhase !== "completed" && root.matterPhase !== "cancelled") {
+            this.markMatterInterrupted(
+              root.id,
+              task.error || "应用关闭或重启导致步骤中断，已有进展已保留，可继续运行",
+              isFollowup ? (resultText || task.result?.text) : undefined,
+            );
+          }
+        }
+        return;
+      }
+      if (isSubtask && status === "interrupted") {
+        // An `interrupted` subtask comes from shutdown / planned update restart (not a business failure).
+        // Never trigger the owner failure recovery loop or emit a `failure_report` divider for it.
+        const root = this.store.background.findTask(rootId);
+        if (root && root.matterPhase !== "completed" && root.matterPhase !== "cancelled") {
+          const hasRunningSibling = this.store.listSubtasksForMatter(root.id, true)
+            .some((s) => s.id !== task.id && s.status === "running");
+          if (!hasRunningSibling) {
+            this.markMatterInterrupted(
+              root.id,
+              task.error || "应用关闭或重启导致步骤中断，已有进展已保留，可继续运行",
+            );
+          }
+        }
+        this.callbacks.onStateChange(channelId);
+        return;
+      }
+      if (isSubtask && status === "failed") {
+        // If this subtask already handed off to a live/completed downstream relay or review child
+        // during its run before exiting abnormally, the baton is already in flight — do NOT spawn
+        // an owner recovery loop that would retry the subtask and duplicate the downstream dispatch.
+        const runStartedAt = task.runId ? (this.store.getRunCreatedAt(task.runId) ?? task.createdAt) : task.createdAt;
+        if (this.store.hasDispatchedRelayChildSince(rootId, task.id, runStartedAt)) {
+          const matter = this.store.background.findTask(rootId);
+          if (matter && matter.matterPhase !== "cancelled") {
+            const hasLiveWork = this.store.hasActiveMatterWork(rootId, task.id);
+            const activeAsyncCommands = this.callbacks.getActiveAsyncCommandsForMatter?.(rootId) ?? [];
+            const activeWakeupWatches = this.callbacks.getActiveWakeupWatchesForMatter?.(rootId) ?? [];
+            if (hasLiveWork || activeAsyncCommands.length > 0 || activeWakeupWatches.length > 0) {
+              this.store.updateMatterMeta(rootId, {
+                matterPhase: "running",
+                disposition: "in_progress",
+              });
+            }
+          }
+          this.callbacks.onStateChange(channelId);
+          this.callbacks.scheduleTick();
+          return;
+        }
+        this.triggerOwnerRecovery(rootId, task, task.error || `任务状态异常（${status}）`);
+        return;
+      }
+      if (isSubtask && status === "stopped") {
+        const matter = this.store.background.findTask(rootId);
+        const pendingDecisions = this.store.workspace.listApprovals({ rootTaskId: rootId, status: "pending", limit: 1 });
+        const activeAsyncCommands = this.callbacks.getActiveAsyncCommandsForMatter?.(rootId) ?? [];
+        const activeWakeupWatches = this.callbacks.getActiveWakeupWatchesForMatter?.(rootId) ?? [];
+        if (
+          matter
+          && pendingDecisions.length === 0
+          && !this.store.hasActiveMatterWork(rootId, task.id)
+          && activeAsyncCommands.length === 0
+          && activeWakeupWatches.length === 0
+        ) {
+          if (matter.matterPhase && matter.matterPhase !== "completed" && matter.matterPhase !== "cancelled") {
+            this.markMatterTurnStopped(rootId, "已停止子步骤");
+          }
+        }
+        this.callbacks.onStateChange(channelId);
+        this.callbacks.scheduleTick();
+        return;
+      }
+      if (isReview) {
+        const matter = this.store.background.findTask(rootId);
+        const pendingDecisions = this.store.workspace.listApprovals({ rootTaskId: rootId, status: "pending", limit: 1 });
+        const hasLiveWork = this.store.hasActiveMatterWork(rootId, task.id);
+        const activeAsyncCommands = this.callbacks.getActiveAsyncCommandsForMatter?.(rootId) ?? [];
+        const activeWakeupWatches = this.callbacks.getActiveWakeupWatchesForMatter?.(rootId) ?? [];
+        if (matter && matter.matterPhase !== "cancelled" && pendingDecisions.length === 0 && !hasLiveWork && activeAsyncCommands.length === 0 && activeWakeupWatches.length === 0) {
+          const reviewerName = task.assigneeAgentId
+            ? (this.store.workspace.findAgent(task.assigneeAgentId)?.name ?? task.assigneeAgentId)
+            : "复核伙伴";
+          if (status === "stopped") {
+            this.markMatterTurnStopped(rootId, `已停止「${reviewerName}」的独立复核`);
+          } else if (status === "interrupted") {
+            this.markMatterInterrupted(
+              rootId,
+              task.error || `「${reviewerName}」的独立复核已中断，可点击重试`,
+              resultText || task.result?.text,
+            );
+          } else {
+            this.finalizeMatterDelivery(rootId, {
+              matterPhase: "completed",
+              summaryFallback: `「${reviewerName}」独立复核执行受阻：${boundText(task.error || "可重试或更换复核伙伴", 90)}`,
+              sourceTaskId: task.id,
+            });
+          }
+        }
+        this.callbacks.onStateChange(channelId);
+        this.callbacks.scheduleTick();
+        return;
+      }
+      if (isFollowup) {
+        const matter = this.store.background.findTask(rootId);
+        if (matter) {
+          const otherActive = this.store.hasActiveMatterWork(rootId, task.id);
+          const pendingDecisions = this.store.workspace.listApprovals({ rootTaskId: rootId, status: "pending", limit: 1 });
+          const activeAsyncCommands = this.callbacks.getActiveAsyncCommandsForMatter?.(rootId) ?? [];
+          const activeWakeupWatches = this.callbacks.getActiveWakeupWatchesForMatter?.(rootId) ?? [];
+          if (status === "stopped") {
+            if (pendingDecisions.length > 0) {
+              this.store.updateMatterMeta(rootId, {
+                matterPhase: "needs_boss",
+                disposition: "needs_action",
+              });
+            } else if (otherActive) {
+              const hasQueuedFollowup = this.store.listFollowupsForMatter(rootId, true)
+                .some((f) => f.id !== task.id && (f.status === "queued" || f.status === "running"));
+              this.store.updateMatterMeta(rootId, {
+                matterPhase: "running",
+                disposition: "in_progress",
+                ...(hasQueuedFollowup ? { bossSummary: "已切入你的最新补充要求，正在执行…" } : {}),
+              });
+            } else if (activeAsyncCommands.length > 0 || activeWakeupWatches.length > 0) {
+              this.store.updateMatterMeta(rootId, {
+                matterPhase: "running",
+                disposition: "in_progress",
+              });
+            } else {
+              this.markMatterTurnStopped(rootId, "已停止当前回复");
+            }
+          } else if (status === "interrupted") {
+            this.markMatterInterrupted(
+              rootId,
+              task.error || "跟进运行已中断，已有进展已保留，可继续运行",
+              resultText || task.result?.text,
+            );
+          } else {
+            if (pendingDecisions.length > 0) {
+              this.store.updateMatterMeta(rootId, {
+                matterPhase: "needs_boss",
+                disposition: "needs_action",
+              });
+            } else {
+              this.escalateMatterToBoss({
+                rootTaskId: rootId,
+                taskId: task.id,
+                ownerAgentId: matter.ownerAgentId ?? matter.assigneeAgentId ?? this.store.workspace.getSecretaryAgent().id,
+                title: "跟进执行受阻，待你拍板",
+                summary: task.error || `跟进响应未能顺利完成（${status}）`,
+              });
+              this.callbacks.scheduleTick();
+              return;
+            }
+          }
+        }
+        this.callbacks.onStateChange(channelId);
+        this.callbacks.scheduleTick();
+        return;
+      }
+      if (isRecovery && rootId !== task.id) {
+        const matter = this.store.background.findTask(rootId);
+        const hasLiveWork = this.store.hasActiveMatterWork(rootId, task.id);
+        const activeAsyncCommands = this.callbacks.getActiveAsyncCommandsForMatter?.(rootId) ?? [];
+        const activeWakeupWatches = this.callbacks.getActiveWakeupWatchesForMatter?.(rootId) ?? [];
+        const pendingDecisions = this.store.workspace.listApprovals({ rootTaskId: rootId, status: "pending", limit: 1 });
+        if (matter && status === "stopped") {
+          if (!hasLiveWork && activeAsyncCommands.length === 0 && activeWakeupWatches.length === 0 && pendingDecisions.length === 0 && matter.matterPhase === "recovering") {
+            this.markMatterTurnStopped(rootId, "已停止内部排查");
+          }
+          this.callbacks.onStateChange(channelId);
+          return;
+        }
+        if (matter && status === "interrupted") {
+          if (!hasLiveWork && matter.matterPhase !== "completed" && matter.matterPhase !== "cancelled") {
+            this.markMatterInterrupted(
+              rootId,
+              task.error || "内部排查运行已中断，已有进展已保留，可继续运行",
+            );
+          }
+          this.callbacks.onStateChange(channelId);
+          return;
+        }
+        if (matter && ((matter.recoveryAttempts ?? 0) >= (matter.maxRecoveryAttempts ?? 3) || !hasLiveWork)) {
+          this.escalateMatterToBoss({
+            rootTaskId: rootId,
+            taskId: task.id,
+            ownerAgentId: matter.ownerAgentId ?? matter.assigneeAgentId ?? this.store.workspace.getSecretaryAgent().id,
+            title: "负责人排查失败，待你拍板",
+            summary: task.error || "牵头负责人在排查恢复时执行受阻，请确认下一步方案。",
+          });
+        } else {
+          this.callbacks.onStateChange(channelId);
+        }
+        return;
+      }
+      if (isMatter) {
+        if (status === "stopped") {
+          const pendingDecisions = this.store.workspace.listApprovals({ rootTaskId: task.id, status: "pending", limit: 1 });
+          const hasPendingFollowup = this.store.listFollowupsForMatter(task.id, true)
+            .some((f) => f.status === "queued" || f.status === "running");
+          const hasOtherActiveWork = this.store.hasActiveMatterWork(task.id, task.id);
+          const activeAsyncCommands = this.callbacks.getActiveAsyncCommandsForMatter?.(task.id) ?? [];
+          const activeWakeupWatches = this.callbacks.getActiveWakeupWatchesForMatter?.(task.id) ?? [];
+          if (pendingDecisions.length > 0) {
+            this.store.updateMatterMeta(task.id, {
+              matterPhase: "needs_boss",
+              disposition: "needs_action",
+            });
+          } else if (hasPendingFollowup) {
+            this.store.updateMatterMeta(task.id, {
+              matterPhase: "running",
+              disposition: "in_progress",
+              bossSummary: "已切入你的最新补充要求，正在执行…",
+            });
+            this.callbacks.onStateChange(channelId);
+            this.callbacks.scheduleTick();
+            return;
+          } else if (hasOtherActiveWork || activeAsyncCommands.length > 0 || activeWakeupWatches.length > 0) {
+            this.store.updateMatterMeta(task.id, {
+              matterPhase: "running",
+              disposition: "in_progress",
+            });
+          } else {
+            this.markMatterTurnStopped(task.id, "已停止当前回复");
+          }
+        } else if (status === "interrupted") {
+          this.markMatterInterrupted(
+            task.id,
+            task.error || "应用关闭或重启导致任务中断，已有进展已保留，可继续运行",
+            resultText || task.result?.text,
+          );
+        } else {
+          const pendingDecisions = this.store.workspace.listApprovals({ rootTaskId: task.id, status: "pending", limit: 1 });
+          if (pendingDecisions.length > 0) {
+            this.store.updateMatterMeta(task.id, {
+              matterPhase: "needs_boss",
+              disposition: "needs_action",
+            });
+          } else {
+            this.escalateMatterToBoss({
+              rootTaskId: task.id,
+              taskId: task.id,
+              ownerAgentId: task.ownerAgentId ?? task.assigneeAgentId ?? this.store.workspace.getSecretaryAgent().id,
+              title: "执行受阻，待你拍板",
+              summary: task.error || `执行未能顺利完成（${status}）`,
+            });
+            return;
+          }
+        }
+        this.callbacks.onStateChange(channelId);
+        return;
+      }
+      this.callbacks.onStateChange(channelId);
+      return;
+    }
+
+    // Check if this completed task itself needs review (skip review/recovery/followup tasks).
+    if (
+      task.taskKind !== "review"
+      && task.taskKind !== "recovery"
+      && task.taskKind !== "followup"
+      && task.reviewerAgentId
+      && task.reviewerAgentId !== task.assigneeAgentId
+    ) {
+      const reviews = this.store.workspace.listReviews(task.id);
+      const latest = reviews.at(-1);
+      if (!latest || latest.verdict !== "approved") {
+        const review = this.store.workspace.createReview({
+          taskId: task.id,
+          reviewerAgentId: task.reviewerAgentId,
+        });
+        const reviewPrompt = [
+          `请审校任务「${task.title}」（taskId: ${task.id}，第 ${review.round} 轮，上限 ${task.maxReviewRounds ?? 3} 轮）。`,
+          `原始需求：\n${task.text}`,
+          `提交结果：\n${resultText}`,
+          `请通过 MCP 工具 team_submit_review 提交裁决（approved / changes_requested / escalated）。`,
+        ].join("\n\n");
+        this.store.workspace.sendMail({
+          channelId,
+          taskId: task.id,
+          rootTaskId: rootId,
+          fromAgentId: task.assigneeAgentId,
+          toAgentId: task.reviewerAgentId,
+          kind: "review_request",
+          subject: `待审校（第 ${review.round} 轮）：${task.title}`,
+          body: reviewPrompt,
+          hopCount: review.round,
+          metadata: { systemReviewDispatch: true, round: review.round, reviewId: review.id },
+        });
+        this.store.createBackgroundTask({
+          requestId: `review:${task.id}:round:${review.round}`,
+          title: `审校（第 ${review.round} 轮）：${task.title}`,
+          text: reviewPrompt,
+          channelId,
+          assigneeAgentId: task.reviewerAgentId,
+          creatorAgentId: task.assigneeAgentId,
+          parentTaskId: task.id,
+          rootTaskId: rootId,
+          taskKind: "review",
+          workspaceMode: task.workspacePath ? "shared" : "isolated_dir",
+          ...(task.workspacePath ? { workspacePath: task.workspacePath } : {}),
+          priority: (task.priority ?? 0) + 1,
+        });
+        this.callbacks.onStateChange(channelId);
+        this.callbacks.scheduleTick();
+        return;
+      }
+    }
+
+    // Roll up Matter progress cleanly.
+    if (isSubtask) {
+      const handledByRelay = this.maybeHandleRelayTurnCompletion(rootId, task, resultText);
+      if (!handledByRelay) {
+        this.syncMatterAfterSubtaskProgress(rootId, `已完成「${task.title}」`);
+      }
+      try {
+        this.callbacks.onSubtaskCompleted?.({ rootTaskId: rootId, subtask: task, resultText });
+      } catch {
+        // Non-fatal subtask completion hook
+      }
+    } else if (isMatter) {
+      const subtasks = this.store.listSubtasksForMatter(task.id, false).filter((s) => s.taskKind === "subtask");
+      const pendingDecisions = this.store.workspace.listApprovals({ rootTaskId: task.id, status: "pending", limit: 1 });
+      const hasLiveWork = this.store.hasActiveMatterWork(task.id, task.id);
+      const hasActiveRecovery = this.store.hasActiveRecovery(task.id, task.id);
+      const activeAsyncCommands = this.callbacks.getActiveAsyncCommandsForMatter?.(task.id) ?? [];
+      const activeWakeupWatches = this.callbacks.getActiveWakeupWatchesForMatter?.(task.id) ?? [];
+      this.store.recomputeMatterProgress(task.id);
+      if (pendingDecisions.length > 0) {
+        // Never overwrite an active Boss Decision Card back to running/completed when the escalating run wraps up.
+        this.store.updateMatterMeta(task.id, {
+          matterPhase: "needs_boss",
+          disposition: "needs_action",
+          lastDeliveredAt: Date.now(),
+        });
+      } else if (hasLiveWork) {
+        const done = subtasks.filter((s) => s.status === "completed").length;
+        const activeSubtasks = subtasks.filter((s) => s.status === "queued" || s.status === "running");
+        const hasPlannedActive = activeSubtasks.some(
+          (s) => !isRelayTaskRequestId(this.store.background.getTaskRequestId(s.id)),
+        );
+        const existingMatter = this.store.background.findTask(task.id);
+        this.store.updateMatterMeta(task.id, {
+          matterPhase: hasActiveRecovery && task.matterPhase === "recovering" ? "recovering" : "running",
+          disposition: "in_progress",
+          ...(hasPlannedActive && subtasks.length > 0
+            ? { bossSummary: `已拆分为 ${subtasks.length} 项协作步骤（已完成 ${done}/${subtasks.length}）` }
+            : existingMatter?.bossSummary
+              ? {}
+              : { bossSummary: "正在由协同伙伴继续推进" }),
+        });
+      } else if (activeAsyncCommands.length > 0) {
+        this.store.updateMatterMeta(task.id, {
+          matterPhase: "running",
+          disposition: "in_progress",
+          bossSummary: activeAsyncCommands.length === 1
+            ? `正在后台执行命令：${activeAsyncCommands[0]!.label}（完成后自动续跑）`
+            : `正在后台执行 ${activeAsyncCommands.length} 项命令（完成后自动续跑）`,
+        });
+      } else if (activeWakeupWatches.length > 0) {
+        this.store.updateMatterMeta(task.id, {
+          matterPhase: "running",
+          disposition: "in_progress",
+          bossSummary: activeWakeupWatches.length === 1
+            ? `等待唤醒中：${activeWakeupWatches[0]!.label}（命中后自动续跑）`
+            : `等待唤醒中（${activeWakeupWatches.length} 项监听，命中后自动续跑）`,
+        });
+      } else {
+        this.finalizeMatterDelivery(task.id, {
+          resultText,
+          matterPhase: "completed",
+          error: null,
+          runStartedAt: task.createdAt,
+          sourceTaskId: task.id,
+        });
+      }
+    } else if (isReview) {
+      this.maybeHandleRelayTurnCompletion(rootId, task, resultText, { treatAsReview: true });
+    } else if (isFollowup) {
+      const matter = this.store.background.findTask(rootId);
+      const pendingDecisions = this.store.workspace.listApprovals({ rootTaskId: rootId, status: "pending", limit: 1 });
+      if (matter && matter.matterPhase !== "cancelled" && pendingDecisions.length === 0) {
+        const hasLiveWork = this.store.hasActiveMatterWork(rootId, task.id);
+        const activeAsyncCommands = this.callbacks.getActiveAsyncCommandsForMatter?.(rootId) ?? [];
+        const activeWakeupWatches = this.callbacks.getActiveWakeupWatchesForMatter?.(rootId) ?? [];
+        const summaryLine = extractReadableSummary(resultText, 140) || "已完成跟进并更新交付";
+        if (!hasLiveWork && activeAsyncCommands.length === 0 && activeWakeupWatches.length === 0) {
+          this.finalizeMatterDelivery(rootId, {
+            resultText,
+            summaryFallback: summaryLine,
+            matterPhase: "completed",
+            ...(matter.status === "completed" ? { error: null } : {}),
+            runStartedAt: task.createdAt,
+            sourceTaskId: task.id,
+          });
+        } else {
+          const keepRelaySummary = Boolean(
+            hasLiveWork
+            && matter.bossSummary
+            && (
+              matter.bossSummary.includes("正在处理")
+              || matter.bossSummary.includes("已交回")
+              || matter.bossSummary.includes("接力")
+              || matter.bossSummary.includes("已邀请")
+            ),
+          );
+          this.store.updateMatterMeta(rootId, {
+            matterPhase: "running",
+            disposition: "in_progress",
+            ...(!keepRelaySummary
+              ? {
+                bossSummary: !hasLiveWork && activeAsyncCommands.length > 0
+                  ? (activeAsyncCommands.length === 1
+                    ? `正在后台执行命令：${activeAsyncCommands[0]!.label}（完成后自动续跑）`
+                    : `正在后台执行 ${activeAsyncCommands.length} 项命令（完成后自动续跑）`)
+                  : (!hasLiveWork && activeWakeupWatches.length > 0
+                    ? (activeWakeupWatches.length === 1
+                      ? `等待唤醒中：${activeWakeupWatches[0]!.label}（命中后自动续跑）`
+                      : `等待唤醒中（${activeWakeupWatches.length} 项监听，命中后自动续跑）`)
+                    : summaryLine),
+              }
+              : {}),
+          });
+        }
+      }
+    } else if (isRecovery && rootId !== task.id) {
+      const matter = this.store.background.findTask(rootId);
+      const pendingDecisions = this.store.workspace.listApprovals({ rootTaskId: rootId, status: "pending", limit: 1 });
+      if (matter && matter.matterPhase === "recovering" && pendingDecisions.length === 0) {
+        this.store.workspace.sendMail({
+          channelId,
+          taskId: task.id,
+          rootTaskId: rootId,
+          fromAgentId: task.assigneeAgentId,
+          kind: "recovery_action",
+          subject: `负责人排查完成：${task.title}`,
+          body: boundText(resultText || "已完成排查并调整后续步骤。", 2_000),
+        });
+        const hasLiveWork = this.store.hasActiveMatterWork(rootId, task.id);
+        const activeAsyncCommands = this.callbacks.getActiveAsyncCommandsForMatter?.(rootId) ?? [];
+        const activeWakeupWatches = this.callbacks.getActiveWakeupWatchesForMatter?.(rootId) ?? [];
+        const summaryLine = extractReadableSummary(resultText, 140) || "负责人已完成排查并恢复推进";
+        if (hasLiveWork || activeAsyncCommands.length > 0 || activeWakeupWatches.length > 0) {
+          this.store.updateMatterMeta(rootId, {
+            matterPhase: "running",
+            disposition: "in_progress",
+            bossSummary: !hasLiveWork && activeAsyncCommands.length > 0
+              ? (activeAsyncCommands.length === 1
+                ? `正在后台执行命令：${activeAsyncCommands[0]!.label}（完成后自动续跑）`
+                : `正在后台执行 ${activeAsyncCommands.length} 项命令（完成后自动续跑）`)
+              : (!hasLiveWork && activeWakeupWatches.length > 0
+                ? (activeWakeupWatches.length === 1
+                  ? `等待唤醒中：${activeWakeupWatches[0]!.label}（命中后自动续跑）`
+                  : `等待唤醒中（${activeWakeupWatches.length} 项监听，命中后自动续跑）`)
+                : summaryLine),
+          });
+        } else {
+          const blocked = this.store.hasBlockedQueuedSubtask(rootId);
+          if (blocked.blocked) {
+            this.escalateMatterToBoss({
+              rootTaskId: rootId,
+              taskId: task.id,
+              ownerAgentId: matter.ownerAgentId ?? matter.assigneeAgentId ?? this.store.workspace.getSecretaryAgent().id,
+              title: "排查后仍有步骤被前置异常阻塞，待你拍板",
+              summary: summaryLine,
+            });
+          } else {
+            this.finalizeMatterDelivery(rootId, {
+              resultText,
+              summaryFallback: summaryLine,
+              matterPhase: "completed",
+              ...(matter.status === "queued" ? { status: "completed" as const, finishedAt: Date.now() } : {}),
+              ...(matter.status === "completed" || matter.status === "queued" ? { error: null } : {}),
+              runStartedAt: task.createdAt,
+              sourceTaskId: task.id,
+            });
+          }
+        }
+      }
+    }
+
+    // Task completed without pending review — wake downstream DAG dependents.
+    this.callbacks.onStateChange(channelId);
+    this.callbacks.scheduleTick();
+  }
+
+  /**
+   * Process a reviewer's verdict:
+   * - approved: mark review approved, update Matter progress, and wake downstream DAG tasks
+   * - changes_requested: if below maxReviewRounds, re-queue assignee task with review notes;
+   * - escalated: if subtask of a Matter, route through Owner Recovery Loop first!
+   *   If standalone top-level task, preserve direct escalation marking.
+   */
+  submitReview(args: {
+    taskId: string;
+    reviewerAgentId: string;
+    verdict: Exclude<ReviewVerdict, "pending">;
+    summary: string;
+    issues: string[];
+  }): { review: TaskReview; action: "approved" | "requeued" | "escalated" } {
+    const task = this.store.backgroundDetail(args.taskId, false).task;
+    const channelId = task.channelId ?? "channel:general";
+    const rootId = task.taskKind === "matter" ? task.id : (task.rootTaskId ?? task.id);
+    const existing = this.store.workspace.listReviews(task.id).find((r) => r.verdict === "pending");
+    const reviewRecord = existing ?? this.store.workspace.createReview({
+      taskId: task.id,
+      reviewerAgentId: args.reviewerAgentId,
+    });
+    const decided = this.store.workspace.decideReview(reviewRecord.id, args.verdict, args.summary, args.issues);
+
+    if (decided.verdict === "approved") {
+      this.store.workspace.sendMail({
+        channelId,
+        taskId: task.id,
+        rootTaskId: rootId,
+        fromAgentId: args.reviewerAgentId,
+        toAgentId: task.assigneeAgentId,
+        kind: "review_verdict",
+        subject: `审校通过：${task.title}`,
+        body: decided.summary || "审校已通过。",
+        hopCount: decided.round,
+        metadata: { reviewId: decided.id, round: decided.round, verdict: decided.verdict },
+      });
+      if (task.taskKind === "subtask" && rootId !== task.id) {
+        this.syncMatterAfterSubtaskProgress(rootId, `审校通过「${task.title}」`);
+      } else if (task.taskKind === "matter") {
+        this.finalizeMatterDelivery(task.id, {
+          summaryFallback: boundText(decided.summary || "已通过质量审校并完成交付", 140),
+          matterPhase: "completed",
+        });
+      }
+      this.callbacks.onStateChange(channelId);
+      this.callbacks.scheduleTick();
+      return { review: decided, action: "approved" };
+    }
+
+    if (decided.verdict === "changes_requested") {
+      const feedback = [
+        `审校第 ${decided.round} 轮打回修改：${decided.summary}`,
+        ...(decided.issues.length ? [`问题清单：\n- ${decided.issues.join("\n- ")}`] : []),
+      ].join("\n\n");
+      this.store.workspace.sendMail({
+        channelId,
+        taskId: task.id,
+        rootTaskId: rootId,
+        fromAgentId: args.reviewerAgentId,
+        toAgentId: task.assigneeAgentId,
+        kind: "review_verdict",
+        subject: `需要修改（第 ${decided.round} 轮）：${task.title}`,
+        body: feedback,
+        hopCount: decided.round,
+        metadata: { reviewId: decided.id, round: decided.round, verdict: decided.verdict },
+      });
+      this.store.requeueTaskWithFeedback(task.id, feedback);
+      this.callbacks.onStateChange(channelId);
+      this.callbacks.scheduleTick();
+      return { review: decided, action: "requeued" };
+    }
+
+    // Escalated (either explicitly or because review round hit maxReviewRounds)
+    const reason = `审校达到上限（第 ${decided.round} 轮）或主动升级，需要人工介入：${decided.summary}`;
+    this.store.markTaskEscalated(task.id, reason);
+
+    if (task.taskKind === "subtask" && rootId !== task.id) {
+      this.triggerOwnerRecovery(rootId, this.store.backgroundDetail(task.id, false).task, reason);
+      return { review: decided, action: "escalated" };
+    }
+
+    this.store.workspace.sendMail({
+      channelId,
+      taskId: task.id,
+      rootTaskId: rootId,
+      fromAgentId: args.reviewerAgentId,
+      kind: "status",
+      subject: `已升级人工处理：${task.title}`,
+      body: reason,
+      hopCount: decided.round,
+      metadata: { reviewId: decided.id, round: decided.round, verdict: decided.verdict, systemNotice: "review_escalated" },
+    });
+    if (task.taskKind === "matter") {
+      this.finalizeMatterDelivery(task.id, {
+        summaryFallback: `审校未通过，待你确认：${boundText(decided.summary || reason, 110)}`,
+        matterPhase: "needs_boss",
+      });
+    }
+    this.callbacks.onStateChange(channelId);
+    return { review: decided, action: "escalated" };
+  }
+
+  /**
+   * Handle completion of a relay-spawned subtask or review turn:
+   * - Respect pending boss escalations or newly dispatched downstream relays/subtasks.
+   * - If the incoming relay declared `returnToAgentId` (and the partner didn't hand off further),
+   *   automatically return control to `returnToAgentId` within the wave hop budget.
+   * - Otherwise finalize Matter delivery cleanly so the user immediately receives the conclusion.
+   * Returns `false` for non-relay planned subtasks so they roll through DAG `syncMatterAfterSubtaskProgress`.
+   */
+  private maybeHandleRelayTurnCompletion(
+    rootId: string,
+    task: BackgroundTask,
+    resultText: string,
+    opts?: { treatAsReview?: boolean },
+  ): boolean {
+    const isReview = Boolean(opts?.treatAsReview || task.taskKind === "review");
+    const reqId = this.store.background.getTaskRequestId(task.id);
+    const mails = this.store.workspace.listMail({ rootTaskId: rootId, limit: 200 });
+    const relayInfo = findRelayInfoForTask(mails, task.id);
+    const isRelayTurn = isReview || Boolean(relayInfo) || isRelayTaskRequestId(reqId);
+    if (!isRelayTurn) return false;
+
+    this.store.recomputeMatterProgress(rootId);
+    const matter = this.store.background.findTask(rootId);
+    if (!matter || matter.matterPhase === "cancelled") return true;
+
+    const pendingDecisions = this.store.workspace.listApprovals({ rootTaskId: rootId, status: "pending", limit: 1 });
+    if (pendingDecisions.length > 0) {
+      this.store.updateMatterMeta(rootId, {
+        matterPhase: "needs_boss",
+        disposition: "needs_action",
+        lastDeliveredAt: Date.now(),
+      });
+      return true;
+    }
+
+    const hasLiveWork = this.store.hasActiveMatterWork(rootId, task.id);
+    const activeAsyncCommands = this.callbacks.getActiveAsyncCommandsForMatter?.(rootId) ?? [];
+    const activeWakeupWatches = this.callbacks.getActiveWakeupWatchesForMatter?.(rootId) ?? [];
+    const actorName = task.assigneeAgentId
+      ? (this.store.workspace.findAgent(task.assigneeAgentId)?.name ?? task.assigneeAgentId)
+      : (isReview ? "复核伙伴" : "协同伙伴");
+
+    if (hasLiveWork || activeAsyncCommands.length > 0 || activeWakeupWatches.length > 0) {
+      this.store.updateMatterMeta(rootId, {
+        matterPhase: "running",
+        disposition: "in_progress",
+        ...(!hasLiveWork && activeAsyncCommands.length === 0 && activeWakeupWatches.length > 0
+          ? {
+            bossSummary: activeWakeupWatches.length === 1
+              ? `等待唤醒中：${activeWakeupWatches[0]!.label}（命中后自动续跑）`
+              : `等待唤醒中（${activeWakeupWatches.length} 项监听，命中后自动续跑）`,
+          }
+          : (!matter.bossSummary || matter.bossSummary.includes("已邀请")
+            ? { bossSummary: `${actorName}已完成本步，协同仍在继续推进` }
+            : {})),
+      });
+      return true;
+    }
+
+    // Automatic callback to `returnToAgentId` when requested by the caller and not already an auto-return leg.
+    if (
+      relayInfo?.returnToAgentId
+      && !relayInfo.autoReturn
+      && relayInfo.returnToAgentId !== task.assigneeAgentId
+    ) {
+      const returnTarget = this.store.workspace.findAgent(relayInfo.returnToAgentId);
+      const senderId = task.assigneeAgentId ?? matter.ownerAgentId ?? matter.assigneeAgentId;
+      if (returnTarget && !returnTarget.archived && senderId && senderId !== returnTarget.id) {
+        const waveState = this.getMatterRelayWaveState(rootId);
+        if (waveState.nextHop <= waveState.maxHops) {
+          this.dispatchMatterHandoff({
+            channelId: task.channelId ?? matter.channelId ?? DEFAULT_CHANNEL_ID,
+            rootTaskId: rootId,
+            sourceTaskId: task.id,
+            fromAgentId: senderId,
+            toAgentId: returnTarget.id,
+            subject: `回传结果：${boundText(relayInfo.subject || task.title, 72)}`,
+            summary: `伙伴「${actorName}」已完成你委托的事项，以下是对方在任务群聊中的完整汇报：\n\n${boundText(resultText?.trim() || "已完成委托事项。", 6_000)}`,
+            nextAction: "请结合上述回传结果继续推进后续步骤并向用户完成收口交付；若外部已触达且需等待审批通过、对方回复或状态变化，优先调用 `wakeup_watch_create` 挂载合适的长周期异步唤醒监听（轮询/外部消息订阅/回调信号/定时复检），命中后自动唤醒续跑；仅在实在找不到任何可检测、可订阅或可复检机制时，才汇报触达详情并在末尾推进卡中设置 waitMatter。",
+            intent: "report_back",
+            freshContext: false,
+            autoWake: true,
+            autoReturn: true,
+            deferTick: true,
+          });
+          return true;
+        }
+      }
+    }
+
+    const summaryLine = extractReadableSummary(resultText, 120)
+      || `「${actorName}」已完成处理`;
+    this.finalizeMatterDelivery(rootId, {
+      resultText,
+      summaryFallback: summaryLine,
+      matterPhase: "completed",
+      ...(matter.status === "completed" ? { error: null } : {}),
+      runStartedAt: task.createdAt,
+      sourceTaskId: task.id,
+    });
+    return true;
+  }
+
+  onMailSent(mailId: string, channelId: string, toAgentId?: string, autoWake = false) {
+    if (!autoWake || !toAgentId) {
+      this.callbacks.onStateChange(channelId);
+      return;
+    }
+    const mail = this.store.workspace.listMail({ channelId, toAgentId, limit: 50 }).find((m) => m.id === mailId);
+    if (!mail) return;
+    const rootMatter = mail.rootTaskId ? this.store.background.findTask(mail.rootTaskId) : undefined;
+    const fromName = mail.fromAgentId
+      ? (this.store.workspace.findAgent(mail.fromAgentId)?.name ?? mail.fromAgentId)
+      : "用户";
+    const recentDigest = rootMatter ? this.buildRecentGroupTurnsDigest(rootMatter.id, rootMatter) : undefined;
+    const docs = rootMatter ? this.store.workspace.listDocuments({ rootTaskId: rootMatter.id, limit: 5 }) : [];
+    const promptSections = [
+      `收到来自「${fromName}」${mail.fromAgentId ? `(agentId: ${mail.fromAgentId})` : ""}的协作消息（kind: ${mail.kind}）：`,
+      `主题：${mail.subject}\n\n${mail.body}`,
+      ...(rootMatter ? [`---`, `原始任务要求：\n${boundText(rootMatter.text, 2_000)}`] : []),
+      ...(recentDigest ? [`任务群聊近期发言摘要：\n${boundText(recentDigest, 3_200)}`] : []),
+      ...(docs.length > 0
+        ? [`当前任务关联文档：\n${docs.map((d) => `- ${d.title}（docKey: ${d.docKey}, kind: ${d.kind}, status: ${d.status}）`).join("\n")}`]
+        : []),
+    ];
+    this.store.createBackgroundTask({
+      ...(rootMatter?.orgId ? { orgId: rootMatter.orgId } : {}),
+      ...(rootMatter?.projectId ? { projectId: rootMatter.projectId } : {}),
+      requestId: `mail:${mail.id}:${randomUUID().slice(0, 8)}`,
+      title: `响应协作消息：${mail.subject}`,
+      text: promptSections.join("\n\n"),
+      channelId,
+      assigneeAgentId: toAgentId,
+      creatorAgentId: mail.fromAgentId,
+      parentTaskId: mail.taskId,
+      rootTaskId: mail.rootTaskId,
+      taskKind: mail.rootTaskId ? "subtask" : "matter",
+      workspaceMode: rootMatter?.workspaceMode ?? (mail.rootTaskId ? "shared" : "isolated_dir"),
+      ...(rootMatter?.workspacePath ? { workspacePath: rootMatter.workspacePath } : {}),
+    });
+    if (rootMatter && rootMatter.matterPhase !== "cancelled") {
+      this.addMatterCollaborators(rootMatter.id, toAgentId, mail.fromAgentId);
+      const targetName = this.store.workspace.findAgent(toAgentId)?.name ?? toAgentId;
+      this.store.updateMatterMeta(rootMatter.id, {
+        matterPhase: "running",
+        disposition: "in_progress",
+        waitingMeta: null,
+        closedAt: null,
+        bossSummary: `已邀请「${targetName}」接手：${boundText(mail.subject, 80)}`,
+      });
+    }
+    this.callbacks.onStateChange(channelId);
+    this.callbacks.scheduleTick();
+  }
+
+  close() {
+    this.closed = true;
+    for (const waiter of this.pendingApprovals.values()) waiter.resolve({ status: "rejected" });
+    this.pendingApprovals.clear();
+  }
+}

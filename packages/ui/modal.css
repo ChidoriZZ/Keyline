@@ -1,46 +1,118 @@
 @import "./button.css";
-
-:root {
-  --keyline-modal-surface: #f7f7f8;
-  --keyline-modal-scrim: rgb(14 14 17 / 12%);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-keyline-appearance]) {
-    --keyline-modal-surface: #26262b;
-    --keyline-modal-scrim: rgb(0 0 0 / 24%);
-  }
-}
-
-:root[data-keyline-appearance="dark"] {
-  --keyline-modal-surface: #26262b;
-  --keyline-modal-scrim: rgb(0 0 0 / 24%);
-}
+@import "./controls.css";
 
 .keyline-modal {
   --keyline-modal-width: 500px;
   box-sizing: border-box;
-  inline-size: min(var(--keyline-modal-width), calc(100% - 24px));
-  max-block-size: calc(100% - 24px);
+  inline-size: min(var(--keyline-modal-width), calc(100% - 32px));
+  block-size: fit-content;
+  max-block-size: calc(100vh - 48px);
   margin: auto;
-  padding: 16px;
-  overflow: auto;
-  border: 1px solid color-mix(in srgb, var(--keyline-capsule-label) 9%, transparent);
-  border-radius: 13px;
-  background: var(--keyline-modal-surface);
-  color: var(--keyline-capsule-label);
+  padding: 0;
+  overflow: hidden;
+  font-family: var(--keyline-font-sans);
   color-scheme: var(--keyline-capsule-scheme);
 }
 
-.keyline-modal[data-size="compact"] { --keyline-modal-width: 306px; }
-.keyline-modal::backdrop { background: var(--keyline-modal-scrim); }
-.keyline-modal[open] { display: grid; gap: 12px; }
-.keyline-modal-heading, .keyline-modal-body { min-inline-size: 0; overflow-wrap: anywhere; }
-.keyline-modal-title { margin: 0; font-size: 15px; font-weight: 630; line-height: 1.35; }
-.keyline-modal-description {
-  margin: 4px 0 0;
-  color: color-mix(in srgb, var(--keyline-capsule-label) 70%, transparent);
-  font-size: 12px;
-  line-height: 1.45;
+.keyline-modal[data-size="compact"] { --keyline-modal-width: 396px; }
+
+.keyline-modal[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  animation: keyline-modal-enter 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-.keyline-modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px; }
+
+.keyline-modal[open]::backdrop {
+  animation: keyline-modal-backdrop-enter 140ms ease-out;
+}
+
+@keyframes keyline-modal-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes keyline-modal-backdrop-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.keyline-modal-heading {
+  flex: none;
+  min-inline-size: 0;
+  padding: 20px 24px 8px;
+  overflow-wrap: anywhere;
+}
+
+.keyline-modal-heading:has(+ .keyline-modal-actions),
+.keyline-modal-heading:last-child {
+  padding-block-end: 20px;
+}
+
+.keyline-modal-title {
+  margin: 0;
+  color: var(--keyline-text-primary);
+  font-size: var(--keyline-font-size-title);
+  font-weight: var(--keyline-font-weight-semibold);
+  letter-spacing: -0.015em;
+  line-height: 1.35;
+}
+
+.keyline-modal-description {
+  margin: 6px 0 0;
+  color: var(--keyline-text-secondary);
+  font-size: var(--keyline-font-size-body);
+  line-height: 1.55;
+}
+
+.keyline-modal-body {
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  min-block-size: 0;
+  padding: 6px 24px 20px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  overflow-wrap: anywhere;
+}
+
+.keyline-modal-actions {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: var(--keyline-space-8);
+  padding: 13px 24px 15px;
+  border-block-start: 1px solid var(--keyline-surface-border);
+  background: color-mix(in srgb, var(--keyline-text-primary) 2.2%, transparent);
+}
+
+.keyline-modal-actions > .keyline-button:not([data-icon-only]) {
+  min-height: 30px;
+  padding: 0 var(--keyline-space-14);
+  font-size: var(--keyline-font-size-label);
+  font-weight: var(--keyline-font-weight-medium);
+}
+
+.keyline-modal-actions > .keyline-button[data-variant="filled"][data-destructive] {
+  --keyline-button-fill: var(--keyline-destructive-fill);
+  --keyline-button-hover-fill: color-mix(in srgb, var(--keyline-destructive-fill) 88%, #000);
+  --keyline-button-pressed-fill: color-mix(in srgb, var(--keyline-destructive-fill) 78%, #000);
+  --keyline-button-focus-fill: color-mix(in srgb, var(--keyline-destructive-fill) 88%, #000);
+  color: #ffffff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 12%);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .keyline-modal[open],
+  .keyline-modal[open]::backdrop {
+    animation: none;
+  }
+}

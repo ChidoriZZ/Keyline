@@ -1,0 +1,12 @@
+/*
+ * Keyline Agent Workspace (Paperclip Desk) Stylesheet Entrypoint
+ * Modularized by domain in exact cascade order.
+ */
+@import "../../packages/ui/styles.css";
+@import "../settings/settings.css";
+@import "./styles/desk-shell.css";
+@import "./styles/desk-chat-and-matters.css";
+@import "./styles/desk-org-and-onboarding.css";
+@import "./styles/desk-partner-settings.css";
+@import "./styles/desk-workspace-and-diff.css";
+@import "./styles/desk-workbench-and-rail.css";

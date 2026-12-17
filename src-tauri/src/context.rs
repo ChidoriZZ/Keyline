@@ -1,14 +1,20 @@
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, SyncSender},
         Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
+
+mod demand;
+pub(crate) use demand::{ContextDemand, ContextField};
+struct PermissionRequired;
+type ColorSample = Result<Option<String>, PermissionRequired>;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, PhysicalPosition};
@@ -20,7 +26,10 @@ mod native;
 #[path = "context/windows.rs"]
 mod native;
 
-const HOLD_DURATION: Duration = Duration::from_millis(450);
+const DEFAULT_HOLD_MS: u32 = 200;
+const HOLD_MS_RANGE: std::ops::RangeInclusive<u32> = 120..=1_500;
+const HOLD_MS_FILE: &str = "context-hold-duration-ms";
+static HOLD_MS: AtomicU32 = AtomicU32::new(DEFAULT_HOLD_MS);
 const MOVE_TOLERANCE: f64 = 9.0;
 const SELECTION_LIMIT: usize = 4_000;
 static CONFIGURED: AtomicBool = AtomicBool::new(true);
@@ -39,6 +48,10 @@ pub(crate) struct ContextSnapshot {
     pub(crate) role: String,
     pub(crate) selected_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pointer_color: Option<String>,
+    #[serde(default, skip_serializing_if = "ContextDemand::is_empty")]
+    pub(crate) missing_permissions: ContextDemand,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) window: Option<ContextWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) target: Option<ContextElement>,
@@ -48,10 +61,47 @@ pub(crate) struct ContextSnapshot {
     pub(crate) selected_image: Option<ContextImage>,
     #[serde(skip)]
     pub(crate) selected_files: Vec<ContextFile>,
+    #[serde(skip)]
+    pub(crate) selected_folders: Vec<ContextFolder>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FrontmostContext {
+    pub(crate) app_name: String,
+    pub(crate) app_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) window_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) page_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) document_path: Option<String>,
+}
+
+pub(crate) fn capture_frontmost_context(
+    focus: Option<crate::platform::FocusAnchor>,
+) -> Option<FrontmostContext> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        native::capture_frontmost(focus)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = focus;
+        None
+    }
 }
 
 pub(super) const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-pub(crate) const MAX_CONTEXT_FILE_BYTES: usize = 10 * 1024 * 1024;
+
+#[derive(Debug)]
+struct StagedTempGuard(PathBuf);
+
+impl Drop for StagedTempGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 
 #[derive(Clone, Serialize)]
 pub(crate) struct ContextImage {
@@ -68,9 +118,231 @@ pub(crate) struct ContextFile {
     pub(crate) id: String,
     pub(crate) name: String,
     #[serde(rename = "type")]
-    pub(crate) mime: &'static str,
+    pub(crate) mime: String,
+    pub(crate) size: u64,
     #[serde(skip)]
     file: Arc<Mutex<File>>,
+    #[serde(skip)]
+    _cleanup: Option<Arc<StagedTempGuard>>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ContextFolder {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) entry_count: usize,
+}
+
+const SKIP_OVERVIEW_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".cache",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".idea",
+    ".vscode",
+];
+
+impl ContextFolder {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn open(path: &std::path::Path) -> Option<Self> {
+        let name: String = path
+            .file_name()?
+            .to_string_lossy()
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(240)
+            .collect();
+        if name.is_empty() {
+            return None;
+        }
+        // Skip macOS package bundles that appear as apps/installers rather than folders.
+        let lower_name = name.to_ascii_lowercase();
+        if [".app", ".bundle", ".framework", ".pkg", ".kext"]
+            .iter()
+            .any(|suffix| lower_name.ends_with(suffix))
+        {
+            return None;
+        }
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return None;
+        }
+        let mut entry_count = 0usize;
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten().take(500) {
+                let fname = entry.file_name();
+                let s = fname.to_string_lossy();
+                if s == ".DS_Store" || s.starts_with('.') {
+                    continue;
+                }
+                entry_count += 1;
+            }
+        }
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let path_str = resolved.to_string_lossy().into_owned();
+        if path_str.is_empty() {
+            return None;
+        }
+        Some(Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            path: path_str,
+            entry_count,
+        })
+    }
+
+    pub(crate) fn build_overview(&self) -> (String, Option<String>) {
+        const MAX_LINES: usize = 64;
+        const MAX_LEVEL1: usize = 40;
+        const MAX_LEVEL2: usize = 12;
+        const MAX_DOC_BYTES: u64 = 24 * 1024;
+        const MAX_DOC_CHARS: usize = 1_500;
+
+        let root = std::path::Path::new(&self.path);
+        let mut lines: Vec<String> = Vec::new();
+        let mut ext_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut dir_count = 0usize;
+        let mut file_count = 0usize;
+
+        let mut top_entries: Vec<(bool, String, std::path::PathBuf)> = Vec::new();
+        if let Ok(read_dir) = std::fs::read_dir(root) {
+            for entry in read_dir.flatten().take(240) {
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if fname == ".DS_Store" || fname.starts_with('.') {
+                    continue;
+                }
+                let p = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let is_dir = meta.is_dir();
+                if is_dir {
+                    dir_count += 1;
+                } else if meta.is_file() {
+                    file_count += 1;
+                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                        let key = format!(".{}", ext.to_ascii_lowercase());
+                        *ext_counts.entry(key).or_insert(0) += 1;
+                    }
+                } else {
+                    continue;
+                }
+                top_entries.push((is_dir, fname, p));
+            }
+        }
+        top_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+
+        for (is_dir, fname, p) in top_entries.into_iter().take(MAX_LEVEL1) {
+            if lines.len() >= MAX_LINES {
+                break;
+            }
+            if is_dir {
+                lines.push(format!("{fname}/"));
+                if SKIP_OVERVIEW_DIRS.contains(&fname.as_str()) {
+                    continue;
+                }
+                if let Ok(sub_read) = std::fs::read_dir(&p) {
+                    let mut sub_items: Vec<(bool, String)> = Vec::new();
+                    for sub in sub_read.flatten().take(60) {
+                        let sname = sub.file_name().to_string_lossy().into_owned();
+                        if sname == ".DS_Store" || sname.starts_with('.') {
+                            continue;
+                        }
+                        let sp = sub.path();
+                        let Ok(smeta) = std::fs::symlink_metadata(&sp) else {
+                            continue;
+                        };
+                        if smeta.file_type().is_symlink() {
+                            continue;
+                        }
+                        if smeta.is_file() {
+                            if let Some(ext) = sp.extension().and_then(|e| e.to_str()) {
+                                let key = format!(".{}", ext.to_ascii_lowercase());
+                                *ext_counts.entry(key).or_insert(0) += 1;
+                            }
+                        }
+                        sub_items.push((smeta.is_dir(), sname));
+                    }
+                    sub_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
+                    for (sub_dir, sname) in sub_items.into_iter().take(MAX_LEVEL2) {
+                        if lines.len() >= MAX_LINES {
+                            break;
+                        }
+                        lines.push(if sub_dir {
+                            format!("  {sname}/")
+                        } else {
+                            format!("  {sname}")
+                        });
+                    }
+                }
+            } else {
+                lines.push(fname);
+            }
+        }
+
+        let mut ext_pairs: Vec<(String, usize)> = ext_counts.into_iter().collect();
+        ext_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let ext_summary = if ext_pairs.is_empty() {
+            String::new()
+        } else {
+            let parts: Vec<String> = ext_pairs
+                .into_iter()
+                .take(8)
+                .map(|(ext, n)| format!("{ext} ×{n}"))
+                .collect();
+            format!("常见文件类型：{}\n", parts.join("、"))
+        };
+
+        let header = format!(
+            "顶层共 {dir_count} 个子文件夹、{file_count} 个文件\n{ext_summary}"
+        );
+        let tree_excerpt = if lines.is_empty() {
+            format!("{header}（空目录或无可见项）")
+        } else {
+            format!("{header}目录结构（前 2 层节选）：\n{}", lines.join("\n"))
+        };
+
+        // Read a small head excerpt of README.md / AGENTS.md / package.json if directly present.
+        let mut readme_excerpt: Option<String> = None;
+        for candidate in ["AGENTS.md", "README.md", "readme.md", "package.json"] {
+            let doc_path = root.join(candidate);
+            let Ok(meta) = std::fs::symlink_metadata(&doc_path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 {
+                continue;
+            }
+            if let Ok(file) = File::open(&doc_path) {
+                let mut buf = Vec::new();
+                if file.take(MAX_DOC_BYTES).read_to_end(&mut buf).is_ok()
+                    && !buf.iter().take(2048).any(|&b| b == 0)
+                {
+                    if let Ok(text) = std::str::from_utf8(&buf) {
+                        let snippet: String = text.trim().chars().take(MAX_DOC_CHARS).collect();
+                        if !snippet.is_empty() {
+                            readme_excerpt = Some(format!("【{candidate} 节选】\n{snippet}"));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        (tree_excerpt, readme_excerpt)
+    }
 }
 
 impl ContextFile {
@@ -116,7 +388,8 @@ impl ContextFile {
         }
         let file = options.open(path).ok()?;
         let metadata = file.metadata().ok()?;
-        if !metadata.is_file() || metadata.len() > MAX_CONTEXT_FILE_BYTES as u64 {
+        let size = metadata.len();
+        if !metadata.is_file() || size == 0 {
             return None;
         }
         #[cfg(target_os = "windows")]
@@ -137,19 +410,59 @@ impl ContextFile {
             "jpg" | "jpeg" => "image/jpeg",
             "gif" => "image/gif",
             "webp" => "image/webp",
+            "avif" => "image/avif",
+            "svg" => "image/svg+xml",
+            "heic" => "image/heic",
+            "heif" => "image/heif",
+            "mp4" | "m4v" => "video/mp4",
+            "mov" => "video/quicktime",
+            "webm" => "video/webm",
+            "ogv" => "video/ogg",
+            "mp3" => "audio/mpeg",
+            "wav" => "audio/wav",
+            "m4a" => "audio/mp4",
+            "aac" => "audio/aac",
+            "ogg" | "oga" => "audio/ogg",
+            "opus" => "audio/opus",
+            "flac" => "audio/flac",
+            "zip" => "application/zip",
             "json" => "application/json",
             "pdf" => "application/pdf",
             "csv" => "text/csv",
+            "tsv" => "text/tab-separated-values",
+            "html" | "htm" => "text/html",
+            "xml" => "application/xml",
             "md" | "markdown" => "text/markdown",
-            "txt" => "text/plain",
+            "txt" | "log" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "rs" | "go"
+            | "java" | "kt" | "swift" | "c" | "cpp" | "h" | "hpp" | "css" | "scss" | "sql"
+            | "sh" | "zsh" | "yaml" | "yml" | "toml" | "diff" | "patch" => "text/plain",
             _ => "application/octet-stream",
         };
         Some(Self {
             id: uuid::Uuid::new_v4().to_string(),
             name,
-            mime,
+            mime: mime.to_owned(),
+            size,
             file: Arc::new(Mutex::new(file)),
+            _cleanup: None,
         })
+    }
+
+    pub(crate) fn from_staged_file(
+        name: String,
+        mime: String,
+        file: File,
+        size: u64,
+        cleanup_path: PathBuf,
+    ) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            mime,
+            size,
+            file: Arc::new(Mutex::new(file)),
+            _cleanup: Some(Arc::new(StagedTempGuard(cleanup_path))),
+        }
     }
 
     pub(crate) fn read(&self, max: usize) -> Result<Vec<u8>, String> {
@@ -157,7 +470,7 @@ impl ContextFile {
         let mut file = self.file.lock().map_err(|_| error)?;
         let size = file.metadata().map_err(|_| error)?.len();
         if size > max as u64 {
-            return Err("单个附件不能超过 10 MB，合计不能超过 16 MB。".into());
+            return Err("文件超出读取限制。".into());
         }
         file.seek(SeekFrom::Start(0)).map_err(|_| error)?;
         let mut bytes = Vec::with_capacity(size as usize);
@@ -166,19 +479,75 @@ impl ContextFile {
             .read_to_end(&mut bytes)
             .map_err(|_| error)?;
         if bytes.len() > max {
-            return Err("单个附件不能超过 10 MB，合计不能超过 16 MB。".into());
+            return Err("文件超出读取限制。".into());
         }
         Ok(bytes)
+    }
+
+    pub(crate) fn read_prefix(&self, max: usize) -> Result<Vec<u8>, String> {
+        let error = "无法读取选中的文件。";
+        let mut file = self.file.lock().map_err(|_| error)?;
+        let size = file.metadata().map_err(|_| error)?.len();
+        let cap = size.min(max as u64) as usize;
+        file.seek(SeekFrom::Start(0)).map_err(|_| error)?;
+        let mut bytes = Vec::with_capacity(cap);
+        (&mut *file)
+            .take(max as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| error)?;
+        Ok(bytes)
+    }
+
+    pub(crate) fn read_range(&self, offset: u64, max_len: usize) -> Result<(Vec<u8>, u64), String> {
+        let error = "无法读取选中的文件。";
+        let mut file = self.file.lock().map_err(|_| error)?;
+        let total_len = file.metadata().map_err(|_| error)?.len();
+        if offset >= total_len || max_len == 0 {
+            return Ok((Vec::new(), total_len));
+        }
+        let to_read = (total_len - offset).min(max_len as u64) as usize;
+        file.seek(SeekFrom::Start(offset)).map_err(|_| error)?;
+        let mut bytes = vec![0u8; to_read];
+        let mut read_total = 0usize;
+        while read_total < to_read {
+            match file.read(&mut bytes[read_total..]) {
+                Ok(0) => break,
+                Ok(n) => read_total += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(error.into()),
+            }
+        }
+        bytes.truncate(read_total);
+        Ok((bytes, total_len))
+    }
+
+    pub(crate) fn copy_to(&self, destination: &Path) -> Result<u64, String> {
+        let error = "无法读取或暂存选中的文件。";
+        let mut file = self.file.lock().map_err(|_| error)?;
+        file.seek(SeekFrom::Start(0)).map_err(|_| error)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out = options.open(destination).map_err(|_| error)?;
+        match std::io::copy(&mut *file, &mut out) {
+            Ok(written) if written > 0 => Ok(written),
+            _ => {
+                drop(out);
+                let _ = std::fs::remove_file(destination);
+                Err(error.into())
+            }
+        }
     }
 }
 
 impl ContextImage {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    fn from_bytes(name: Option<String>, bytes: Vec<u8>) -> Option<Self> {
-        if bytes.len() > MAX_IMAGE_BYTES {
-            return None;
-        }
-        let (mime, extension) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    fn format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+        Some(if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             ("image/png", "png")
         } else if bytes.starts_with(b"\xff\xd8\xff") {
             ("image/jpeg", "jpg")
@@ -200,7 +569,15 @@ impl ContextImage {
             }
         } else {
             return None;
-        };
+        })
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn from_bytes(name: Option<String>, bytes: Vec<u8>) -> Option<Self> {
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return None;
+        }
+        let (mime, extension) = Self::format(&bytes)?;
         let name = name
             .map(|name| {
                 name.chars()
@@ -246,6 +623,7 @@ pub(crate) struct ContextPermissionStatus {
     supported: bool,
     configured: bool,
     enabled: bool,
+    hold_duration_ms: u32,
     accessibility: bool,
     input_monitoring: bool,
 }
@@ -271,7 +649,7 @@ enum Gesture<T> {
     #[default]
     Idle,
     Pending {
-        at: Instant,
+        deadline: Instant,
         point: Point,
         #[cfg_attr(target_os = "windows", allow(dead_code))]
         down: T,
@@ -282,8 +660,9 @@ enum Gesture<T> {
 
 impl<T> Gesture<T> {
     fn press(&mut self, point: Point, down: T) {
+        let hold_ms = HOLD_MS.load(Ordering::Relaxed);
         *self = Self::Pending {
-            at: Instant::now(),
+            deadline: Instant::now() + Duration::from_millis(u64::from(hold_ms)),
             point,
             down,
         };
@@ -294,8 +673,8 @@ impl<T> Gesture<T> {
     }
 
     fn trigger(&mut self, captures: &SyncSender<(Point, Instant)>) {
-        if let Self::Pending { at, point, .. } = self {
-            if at.elapsed() >= HOLD_DURATION
+        if let Self::Pending { deadline, point, .. } = self {
+            if Instant::now() >= *deadline
                 && CONFIGURED.load(Ordering::Relaxed)
                 && captures.try_send((*point, Instant::now())).is_ok()
             {
@@ -316,6 +695,12 @@ pub(crate) fn setup(_app: &AppHandle) -> Result<(), String> {
         let directory = _app.path().app_config_dir().map_err(|e| e.to_string())?;
         let stored = std::fs::read_to_string(directory.join("context-gesture"));
         CONFIGURED.store(!matches!(stored.as_deref(), Ok("off")), Ordering::Relaxed);
+        let hold_ms = std::fs::read_to_string(directory.join(HOLD_MS_FILE))
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|ms| HOLD_MS_RANGE.contains(ms))
+            .unwrap_or(DEFAULT_HOLD_MS);
+        HOLD_MS.store(hold_ms, Ordering::Relaxed);
         let app = _app.clone();
         // Avoid queueing past gestures if another app's accessibility provider is busy.
         let (request, receive) = mpsc::sync_channel::<(Point, Instant)>(0);
@@ -323,7 +708,8 @@ pub(crate) fn setup(_app: &AppHandle) -> Result<(), String> {
             .name("context-capture".into())
             .spawn(move || {
                 while let Ok((point, at)) = receive.recv() {
-                    let snapshot = native::capture(point);
+                    let demand = demand::for_gesture(&app);
+                    let snapshot = demand::capture_plan(&demand, || native::capture(point, &demand), || native::pointer_color(point));
                     if CONFIGURED.load(Ordering::Relaxed) && at.elapsed() < Duration::from_secs(2) {
                         crate::launcher::show_context(&app, snapshot, point.screen_position());
                     }
@@ -353,6 +739,7 @@ pub(crate) fn context_permission_status() -> ContextPermissionStatus {
         supported,
         configured,
         enabled: configured && INSTALLED.load(Ordering::Relaxed),
+        hold_duration_ms: HOLD_MS.load(Ordering::Relaxed),
         accessibility,
         input_monitoring,
     }
@@ -364,38 +751,69 @@ pub(crate) fn set_context_enabled(
     enabled: bool,
 ) -> Result<ContextPermissionStatus, String> {
     let _guard = CONFIG_WRITE.lock().map_err(|e| e.to_string())?;
-    let directory = app.path().app_config_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    let mut setting = tempfile::NamedTempFile::new_in(&directory).map_err(|e| e.to_string())?;
-    use std::io::Write;
-    setting
-        .write_all(if enabled { b"on" } else { b"off" })
-        .map_err(|e| e.to_string())?;
-    setting
-        .persist(directory.join("context-gesture"))
-        .map_err(|e| e.to_string())?;
+    persist_gesture_preference(&app, "context-gesture", if enabled { b"on" } else { b"off" })?;
     CONFIGURED.store(enabled, Ordering::Relaxed);
     Ok(context_permission_status())
 }
 
 #[tauri::command]
-pub(crate) fn open_context_permissions() -> Result<(), String> {
+pub(crate) fn set_context_hold_duration(
+    app: AppHandle,
+    hold_duration_ms: u32,
+) -> Result<ContextPermissionStatus, String> {
+    if !HOLD_MS_RANGE.contains(&hold_duration_ms) {
+        return Err("请输入 1 到 60000 之间的整数毫秒数。".into());
+    }
+    let _guard = CONFIG_WRITE.lock().map_err(|e| e.to_string())?;
+    persist_gesture_preference(&app, HOLD_MS_FILE, hold_duration_ms.to_string().as_bytes())?;
+    HOLD_MS.store(hold_duration_ms, Ordering::Relaxed);
+    Ok(context_permission_status())
+}
+
+fn persist_gesture_preference(app: &AppHandle, name: &str, value: &[u8]) -> Result<(), String> {
+    let directory = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let mut setting = tempfile::NamedTempFile::new_in(&directory).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    setting
+        .write_all(value)
+        .map_err(|e| e.to_string())?;
+    setting
+        .persist(directory.join(name))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn open_context_permissions(input: Option<ContextField>) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = input;
     #[cfg(target_os = "macos")]
     {
-        let (accessibility, input_monitoring) = native::permissions();
-        let pane = if accessibility && !input_monitoring {
-            "Privacy_ListenEvent"
-        } else {
-            "Privacy_Accessibility"
-        };
-        let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
-        let status = std::process::Command::new("/usr/bin/open")
-            .arg(url)
-            .status()
-            .map_err(|error| error.to_string())?;
-        if !status.success() {
-            return Err("无法打开系统权限设置。".into());
-        }
+        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let (accessibility, input_monitoring) = native::permissions();
+            let pane = if input == Some(ContextField::PointerColor) {
+                if native::request_screen_capture_access() {
+                    return Ok(());
+                }
+                "Privacy_ScreenCapture"
+            } else if accessibility && !input_monitoring {
+                "Privacy_ListenEvent"
+            } else {
+                "Privacy_Accessibility"
+            };
+            let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
+            let status = std::process::Command::new("/usr/bin/open")
+                .arg(url)
+                .status()
+                .map_err(|error| error.to_string())?;
+            if !status.success() {
+                return Err("无法打开系统权限设置。".into());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|error| error.to_string())??;
     }
     Ok(())
 }

@@ -1,0 +1,302 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { readDeskCss } from "./read-desk-css.mjs";
+import {
+  buildTaskRailFilterChips,
+  computeTaskFilterPopoverPosition,
+  countActiveTaskRailFilters,
+  toggleTaskRailFilterValue,
+} from "./task-rail-filter-model.ts";
+import {
+  clampTaskRailToolsMaxHeight,
+  computeBottomToolsPaneDragHeight,
+  DEFAULT_TASK_RAIL_TOOLS_MAX_HEIGHT,
+  MIN_TASK_RAIL_TASKS_HEIGHT,
+  MIN_TASK_RAIL_TOOLS_HEIGHT,
+  readTaskRailToolsMaxHeight,
+  writeTaskRailToolsMaxHeight,
+} from "./task-rail-split-model.ts";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, "../..");
+
+test("countActiveTaskRailFilters tracks active project and agent dimensions accurately", () => {
+  assert.equal(countActiveTaskRailFilters("all", "all"), 0);
+  assert.equal(countActiveTaskRailFilters("unassigned", "all"), 1);
+  assert.equal(countActiveTaskRailFilters("proj-1", "all"), 1);
+  assert.equal(countActiveTaskRailFilters("all", "agent-1"), 1);
+  assert.equal(countActiveTaskRailFilters("proj-1", "agent-1"), 2);
+});
+
+test("toggleTaskRailFilterValue selects new option and toggles active non-all option back to all", () => {
+  assert.equal(toggleTaskRailFilterValue("all", "proj-1"), "proj-1");
+  assert.equal(toggleTaskRailFilterValue("proj-1", "proj-1"), "all");
+  assert.equal(toggleTaskRailFilterValue("proj-1", "proj-2"), "proj-2");
+  assert.equal(toggleTaskRailFilterValue("proj-1", "all"), "all");
+});
+
+test("buildTaskRailFilterChips emits removable chips only for active filters", () => {
+  assert.deepEqual(
+    buildTaskRailFilterChips({
+      projectFilter: "all",
+      agentFilter: "all",
+      selectedProject: null,
+      activeFilterAgent: null,
+    }),
+    [],
+  );
+
+  assert.deepEqual(
+    buildTaskRailFilterChips({
+      projectFilter: "unassigned",
+      agentFilter: "all",
+      selectedProject: null,
+      activeFilterAgent: null,
+    }),
+    [{ id: "project", label: "未分类", title: "仅显示未分类任务" }],
+  );
+
+  assert.deepEqual(
+    buildTaskRailFilterChips({
+      projectFilter: "proj-1",
+      agentFilter: "agent-1",
+      selectedProject: { id: "proj-1", name: "superun", color: "#2563eb", archived: false },
+      activeFilterAgent: { id: "agent-1", name: "开发工程师" },
+    }),
+    [
+      { id: "project", label: "superun", color: "#2563eb", title: "项目 · superun" },
+      { id: "agent", label: "开发工程师", title: "伙伴 · 开发工程师" },
+    ],
+  );
+});
+
+test("computeTaskFilterPopoverPosition keeps popover inside viewport bounds", () => {
+  const normal = computeTaskFilterPopoverPosition(
+    { left: 260, right: 292, top: 52, bottom: 84 },
+    { width: 1200, height: 800 },
+  );
+  assert.equal(normal.top, 90);
+  assert.equal(normal.left, 56);
+  assert.equal(normal.maxHeight, 420);
+
+  const clampedLeft = computeTaskFilterPopoverPosition(
+    { left: 100, right: 132, top: 52, bottom: 84 },
+    { width: 1200, height: 800 },
+  );
+  assert.equal(clampedLeft.left, 10);
+
+  const shortViewport = computeTaskFilterPopoverPosition(
+    { left: 260, right: 292, top: 300, bottom: 332 },
+    { width: 1200, height: 600 },
+  );
+  assert.equal(shortViewport.maxHeight, 248);
+});
+
+test("PaperclipViews task rail uses TaskRailFilterPopover without legacy dual CapsuleSelects", () => {
+  const src = fs.readFileSync(path.join(repoRoot, "src/panels/PaperclipViews.tsx"), "utf8");
+  assert.match(src, /<TaskRailFilterPopover\b/);
+  assert.doesNotMatch(src, /CapsuleSelect/);
+  assert.doesNotMatch(src, /pp-task-rail-filters/);
+  assert.doesNotMatch(src, /pp-task-rail-filter-btn/);
+});
+
+test("sidebar-scoped project hides redundant project filter badge and chip", () => {
+  assert.equal(countActiveTaskRailFilters("proj-1", "all", { ignoreProject: true }), 0);
+  assert.equal(countActiveTaskRailFilters("proj-1", "agent-1", { ignoreProject: true }), 1);
+  assert.deepEqual(
+    buildTaskRailFilterChips({
+      projectFilter: "proj-1",
+      agentFilter: "agent-1",
+      selectedProject: { id: "proj-1", name: "superun", color: "#2563eb", archived: false },
+      activeFilterAgent: { id: "agent-1", name: "开发工程师" },
+      hideProjectChip: true,
+    }),
+    [{ id: "agent", label: "开发工程师", title: "伙伴 · 开发工程师" }],
+  );
+});
+
+test("project wiki entry lives in DeskHeader right actions and rail groups share unified header grammar", () => {
+  const viewsSrc = fs.readFileSync(path.join(repoRoot, "src/panels/PaperclipViews.tsx"), "utf8");
+  const toolsSrc = fs.readFileSync(path.join(repoRoot, "src/panels/ProjectToolsView.tsx"), "utf8");
+  const xraySrc = fs.readFileSync(path.join(repoRoot, "src/panels/MatterXrayView.tsx"), "utf8");
+  const workspaceSrc = fs.readFileSync(path.join(repoRoot, "src/panels/AgentWorkspaceWindow.tsx"), "utf8");
+  const cssSrc = readDeskCss(path.join(repoRoot, "src/panels/paperclip-desk.css"));
+
+  // Wiki entry removed from task rail and placed in DeskHeader right actions across all project stages
+  assert.doesNotMatch(viewsSrc, /pp-task-rail-project-nav/);
+  assert.doesNotMatch(viewsSrc, /pp-task-rail-proj-entry/);
+  assert.match(viewsSrc, /pp-topbar-wiki-btn/);
+  assert.match(viewsSrc, /headerExtraActions=\{projectWikiHeaderButton\}/);
+  assert.match(viewsSrc, /renderMatterDetail\(activeStage\.matterId,\s*\{\s*sidebarToggle,\s*headerActions:\s*projectWikiHeaderButton\s*\}\)/);
+  assert.match(toolsSrc, /headerExtraActions\?: ReactNode/);
+  assert.match(xraySrc, /headerExtraActions\?: ReactNode/);
+  assert.match(workspaceSrc, /headerExtraActions=\{headerActions\}/);
+
+  // Flat two-pane project rail: Tasks pane directly under search/filter/+ header,
+  // followed by draggable horizontal splitter and bottom-docked Tools & Automations (opening add menu upward)
+  assert.match(viewsSrc, /bodyLayout="split"/);
+  assert.match(viewsSrc, /className="pp-task-rail-filter-trigger pp-task-rail-create-btn"/);
+  assert.match(
+    viewsSrc,
+    /className="pp-task-rail-tasks-pane"[\s\S]*?className="pp-task-rail-split-handle"[\s\S]*?role="separator"[\s\S]*?aria-orientation="horizontal"[\s\S]*?className="pp-task-rail-tools-pane"/,
+  );
+  assert.match(
+    viewsSrc,
+    /className="pp-task-rail-tools-label"[\s\S]*?<span className="pp-task-rail-group-title">工具与自动化<\/span>[\s\S]*?placement="up"[\s\S]*?pp-task-rail-tools-add-btn/,
+  );
+  assert.doesNotMatch(viewsSrc, /pp-task-rail-tools-toggle/);
+  assert.doesNotMatch(viewsSrc, /pp-task-rail-tasks-section/);
+  assert.doesNotMatch(viewsSrc, /projectRailAutomations\.slice\(0,\s*3\)/);
+  assert.doesNotMatch(viewsSrc, /pp-task-rail-group-btn/);
+  assert.match(viewsSrc, /pp-task-rail-closed-toggle/);
+  assert.match(cssSrc, /\.pp-topbar-wiki-btn\s*\{/);
+  assert.match(cssSrc, /\.pp-task-rail-split-handle\s*\{/);
+  assert.match(cssSrc, /\.pp-task-rail-tools-pane\[data-has-items="true"\]\s*\{/);
+  assert.doesNotMatch(cssSrc, /\.pp-task-rail-proj-entry\b/);
+
+  // Task rail and tool row hover action fade masks reach full opacity strictly before the first icon button
+  const hoverMaskMatch = cssSrc.match(/^\.pp-task-rail-hover-actions\s*\{[\s\S]*?\}/m);
+  assert.ok(hoverMaskMatch, "Expected .pp-task-rail-hover-actions CSS block");
+  const hoverPad = Number(hoverMaskMatch[0].match(/padding-left:\s*(\d+)px/)?.[1] ?? 0);
+  const hoverOpaqueStop = Number(hoverMaskMatch[0].match(/var\(--pp-rail-mask-bg\)\s+(\d+)px/)?.[1] ?? 999);
+  assert.ok(hoverPad >= 30 && hoverOpaqueStop > 0 && hoverOpaqueStop < hoverPad,
+    `Expected opaque fade stop (${hoverOpaqueStop}px) strictly inside padding-left (${hoverPad}px)`);
+
+  const toolMaskMatch = cssSrc.match(/^\.pp-task-rail-tool-actions\s*\{[\s\S]*?\}/m);
+  assert.ok(toolMaskMatch, "Expected .pp-task-rail-tool-actions CSS block");
+  const toolPad = Number(toolMaskMatch[0].match(/padding-left:\s*(\d+)px/)?.[1] ?? 0);
+  const toolOpaqueStop = Number(toolMaskMatch[0].match(/var\(--pp-rail-mask-bg\)\s+(\d+)px/)?.[1] ?? 999);
+  assert.ok(toolPad >= 28 && toolOpaqueStop > 0 && toolOpaqueStop < toolPad,
+    `Expected tool opaque fade stop (${toolOpaqueStop}px) strictly inside padding-left (${toolPad}px)`);
+
+  // Wiki / automations / empty DeskHeaders and ProjectWikiView doc bar do not duplicate 项目设置 or + 新建任务
+  const wikiSrc = fs.readFileSync(path.join(repoRoot, "src/panels/ProjectWikiView.tsx"), "utf8");
+  assert.doesNotMatch(wikiSrc, /项目设置/);
+  const wikiHeaderMatch = viewsSrc.match(/activeStage\.kind === "wiki" && \([\s\S]*?<DeskHeader[\s\S]*?\/>\s*\)/);
+  assert.ok(wikiHeaderMatch, "Expected wiki DeskHeader block in PaperclipViews.tsx");
+  assert.doesNotMatch(wikiHeaderMatch[0], /项目设置|\+ 新建任务/);
+
+  // Task rail items use a single unified status glyph and never stack a separate ::before unread dot
+  assert.match(viewsSrc, /<MatterStatusGlyph kind=\{resolveMatterStatusIconKind\(matter\)\} \/>/);
+  assert.match(viewsSrc, /<MatterStatusGlyph kind="decision" \/>/);
+  assert.doesNotMatch(cssSrc, /\.pp-task-rail-item\[data-unseen="true"\]::before/);
+
+  // Active open rail tasks render above separate collapsible 已搁置 and 已完成 groups using unified DeskRailSectionHeader
+  assert.match(viewsSrc, /partitionTaskRailMatters\(agentScopedMatters\)/);
+  assert.match(viewsSrc, /railPartition\.activeOrdered\.map\(renderSidebarMatterItem\)/);
+  assert.match(viewsSrc, /pp-task-rail-waiting-group/);
+  assert.match(viewsSrc, /pp-task-rail-waiting-toggle/);
+  assert.match(viewsSrc, /<DeskRailSectionHeader[\s\S]*?title="已搁置"/);
+  assert.match(viewsSrc, /<DeskRailSectionHeader[\s\S]*?title="已完成"/);
+  assert.match(viewsSrc, /waitingMatters\.map\(renderSidebarMatterItem\)/);
+  assert.match(viewsSrc, /aria-label=\{`搁置任务 \$\{matter\.task\.title\}`\}/);
+  assert.match(viewsSrc, /aria-label=\{`恢复处理 \$\{matter\.task\.title\}`\}/);
+  assert.match(viewsSrc, /<span className="pp-task-filter-label">修改搁置条件<\/span>/);
+
+  // Task topbar, Info tab status label, two-step confirmation for task state mutations, WaitMatterModal dropdown/input polish, and distinct shelved/completed composer borders
+  const waitModalSrc = fs.readFileSync(path.join(repoRoot, "src/panels/WaitMatterModal.tsx"), "utf8");
+  assert.match(xraySrc, /\{showShelveAction && onSetDisposition && \(/);
+  assert.match(xraySrc, /onSetDisposition\(matter\.task\.id,\s*"waiting"\)/);
+  assert.match(viewsSrc, /runQuickDisposition\(confirmMatter\.task\.id,\s*"waiting"\)/);
+  assert.match(viewsSrc, /toggleRailActionConfirm\(matter\.task\.id,\s*"shelve"/);
+  assert.match(xraySrc, /openActionConfirm\("shelve",\s*e\.currentTarget\)/);
+  assert.match(viewsSrc, /<span className="pp-task-filter-label">设置搁置条件…<\/span>/);
+  assert.match(waitModalSrc, /className="pp-wait-dep-trigger"/);
+  assert.match(waitModalSrc, /role="listbox"/);
+  assert.doesNotMatch(waitModalSrc, /pp-wait-dep-list/);
+  assert.match(cssSrc, /\.pp-wait-datetime-input,\s*\.pp-wait-note-input\s*\{[\s\S]*?height:\s*34px;[\s\S]*?padding:\s*0 11px;/);
+  assert.match(xraySrc, /<span className="pp-kv-key">状态<\/span>\s*<span className="pp-kv-val">\{matterSidebarStatus\.statusLabel\}<\/span>/);
+  assert.match(xraySrc, /stateTone=\{composerStateTone\}/);
+  assert.match(xraySrc, /statusBanner=\{composerStatusBanner\}/);
+  assert.match(xraySrc, /pp-composer-state-strip/);
+  assert.match(cssSrc, /\.pp-matter-composer \.agent-composer-box\[data-state-tone="waiting"\]/);
+  assert.match(cssSrc, /\.pp-matter-composer \.agent-composer-box\[data-state-tone="closed"\]/);
+  assert.match(cssSrc, /\.pp-matter-composer \.agent-composer-box\[data-state-tone="cancelled"\]/);
+  assert.match(workspaceSrc, /onRequestWaitMatter=\{\(m\) => setWaitModalRequest\(\{ matter: m \}\)\}/);
+  assert.match(workspaceSrc, /已自动解除搁置，继续推进/);
+  assert.match(workspaceSrc, /已自动重新打开，继续推进/);
+});
+
+test("task rail vertical split model clamps heights safely, expands bottom dock on upward drag, and persists preference", () => {
+  assert.equal(clampTaskRailToolsMaxHeight(10, 500), MIN_TASK_RAIL_TOOLS_HEIGHT);
+  assert.equal(clampTaskRailToolsMaxHeight(450, 500), 500 - MIN_TASK_RAIL_TASKS_HEIGHT);
+  assert.equal(clampTaskRailToolsMaxHeight(200, 500), 200);
+  // Short container still honors minimum tools height without inverting bounds
+  assert.equal(clampTaskRailToolsMaxHeight(200, 100), MIN_TASK_RAIL_TOOLS_HEIGHT);
+
+  // Dragging splitter upward (currentY < startY) expands bottom-docked tools pane
+  assert.equal(computeBottomToolsPaneDragHeight(120, 600, 540, 500), 180);
+  // Dragging splitter downward (currentY > startY) shrinks bottom-docked tools pane down to header floor
+  assert.equal(computeBottomToolsPaneDragHeight(120, 600, 720, 500), MIN_TASK_RAIL_TOOLS_HEIGHT);
+  // Dragging upward beyond ceiling leaves at least MIN_TASK_RAIL_TASKS_HEIGHT for tasks
+  assert.equal(computeBottomToolsPaneDragHeight(120, 600, 100, 500), 500 - MIN_TASK_RAIL_TASKS_HEIGHT);
+
+  const map = new Map();
+  const storage = {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => { map.set(k, v); },
+  };
+  assert.equal(readTaskRailToolsMaxHeight(storage), DEFAULT_TASK_RAIL_TOOLS_MAX_HEIGHT);
+  writeTaskRailToolsMaxHeight(240, storage);
+  assert.equal(readTaskRailToolsMaxHeight(storage), 240);
+  writeTaskRailToolsMaxHeight(12, storage);
+  assert.equal(readTaskRailToolsMaxHeight(storage), MIN_TASK_RAIL_TOOLS_HEIGHT);
+});
+
+test("all primary workspaces share unified resizable DeskListSidebar shell and legible DeskRailItem / DeskRailSectionHeader primitives", () => {
+  const sidebarSrc = fs.readFileSync(path.join(repoRoot, "src/panels/DeskListSidebar.tsx"), "utf8");
+  const shellCss = fs.readFileSync(path.join(repoRoot, "src/panels/styles/desk-shell.css"), "utf8");
+  const viewsSrc = fs.readFileSync(path.join(repoRoot, "src/panels/PaperclipViews.tsx"), "utf8");
+  const workspaceSrc = fs.readFileSync(path.join(repoRoot, "src/panels/AgentWorkspaceWindow.tsx"), "utf8");
+  const toolsSrc = fs.readFileSync(path.join(repoRoot, "src/panels/ToolsWorkspaceView.tsx"), "utf8");
+  const autoSrc = fs.readFileSync(path.join(repoRoot, "src/panels/AutomationsWorkspaceView.tsx"), "utf8");
+
+  // Shared sidebar layout & primitives exported from DeskListSidebar
+  assert.match(sidebarSrc, /export function DeskRailSectionHeader\b/);
+  assert.match(sidebarSrc, /export function DeskRailItem\b/);
+
+  // All 4 primary workspaces (Tasks, Partners, Tools, Automations) use DeskListSidebar + DeskListSidebarToggle + useDeskListSidebar
+  for (const [name, src] of [
+    ["Tasks", viewsSrc],
+    ["Partners", workspaceSrc],
+    ["Tools", toolsSrc],
+    ["Automations", autoSrc],
+  ]) {
+    assert.match(src, /useDeskListSidebar\(/, `${name} must use useDeskListSidebar for synced resizable width`);
+    assert.match(src, /<DeskListSidebar\b/, `${name} must use DeskListSidebar`);
+    assert.match(src, /<DeskListSidebarToggle\b/, `${name} must expose DeskListSidebarToggle`);
+  }
+
+  // Tools, Automations, and Project Bottom Dock all share DeskRailItem and DeskRailSectionHeader
+  assert.match(toolsSrc, /<DeskRailItem\b/);
+  assert.match(toolsSrc, /<DeskRailSectionHeader\b/);
+  assert.doesNotMatch(toolsSrc, /className="tools-ws-layout"/);
+  assert.doesNotMatch(toolsSrc, /className="tools-ws-rail"/);
+
+  assert.match(autoSrc, /<DeskRailItem\b/);
+  assert.match(autoSrc, /<DeskRailSectionHeader\b/);
+  assert.match(autoSrc, /formatAutomationRuleRailSubtitle/);
+  assert.doesNotMatch(autoSrc, /pp-auto-rail-body/);
+
+  assert.match(viewsSrc, /<DeskRailItem[\s\S]*?className="pp-task-rail-tool-row"/);
+
+  // Unified rail item typography matches Tasks/Partners legibility (13px medium primary ink, comfortable height & gap)
+  assert.match(shellCss, /\.pp-rail-item-label\s*\{[\s\S]*?font-size:\s*13px;[\s\S]*?color:\s*var\(--keyline-text-primary\);/);
+  assert.match(shellCss, /\.pp-rail-item-btn\s*\{[\s\S]*?min-height:\s*36px;/);
+  assert.match(shellCss, /\.pp-rail-section-head\s*\{[\s\S]*?min-height:\s*30px;[\s\S]*?font-size:\s*12px;/);
+  assert.match(shellCss, /\.pp-rail-group\[data-separated="true"\]\s*\{[\s\S]*?border-top:\s*1px solid var\(--pp-hairline\);/);
+
+  // Unified rail item hover actions fade mask reaches full opacity strictly before the first icon button
+  const railMaskMatch = shellCss.match(/^\.pp-rail-item-actions\s*\{[\s\S]*?\}/m);
+  assert.ok(railMaskMatch, "Expected .pp-rail-item-actions CSS block");
+  const railPad = Number(railMaskMatch[0].match(/padding-left:\s*(\d+)px/)?.[1] ?? 0);
+  const railOpaqueStop = Number(railMaskMatch[0].match(/var\(--pp-rail-mask-bg\)\s+(\d+)px/)?.[1] ?? 999);
+  assert.ok(
+    railPad >= 28 && railOpaqueStop > 0 && railOpaqueStop < railPad,
+    `Expected rail item opaque fade stop (${railOpaqueStop}px) strictly inside padding-left (${railPad}px)`,
+  );
+});

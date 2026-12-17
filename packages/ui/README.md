@@ -2,6 +2,37 @@
 
 可选的 Keyline 组件和样式。使用 React 组件时，页面项目需要安装 React 18 或 19。
 
+## 插件设计变量（Design tokens）
+
+自定义页面按用途使用下列 CSS 变量。宿主会把当前版本的 `tokens.css` 提供给每个插件页面。独立预览或兼容旧宿主时，在插件样式入口导入 `@keyline/ui/tokens.css` 即可。公共卡片、列表和按钮样式已包含这些默认值。
+
+| 用途 | 圆角 | 底色 |
+| --- | --- | --- |
+| 内容卡片、分组容器 | `--keyline-radius-surface` | `--keyline-surface-card` |
+| 编辑区、需要突出的一层 | `--keyline-radius-surface` | `--keyline-surface-editor` |
+| 菜单和对话框 | `--keyline-radius-overlay` | 使用对应浮层组件的底色 |
+| 小控件、胶囊按钮 | `--keyline-radius-control`、`--keyline-radius-pill` | `--keyline-surface-control`；选中态使用 `--keyline-state-selected` |
+
+正文与辅助文字使用 `--keyline-text-primary` 和 `--keyline-text-secondary`。编辑区边线及平铺区域的分隔线使用 `--keyline-surface-border`。表面填色自带透明度，文字、光标及图片仍以自身的颜色绘制。
+
+优先使用已经封装的组件。React 页面可直接使用 `TextField`、`Card`、`Button`、`Popover` 和 `Modal`。原生 HTML 导入 `@keyline/ui/controls.css` 后可使用同一套外观。
+
+| 控件 | 原生 HTML 样式 |
+| --- | --- |
+| 开关 | React 的 `Switch` 或 `<input type="checkbox" role="switch" class="keyline-switch">` |
+| 输入框、带图标的搜索栏 | `keyline-input`，可以放在输入元素或包住输入的标签上 |
+| 多行编辑区容器 | `keyline-editor-surface` |
+| 弹出面板、系统对话框 | `keyline-popover-surface`、`keyline-dialog-surface` |
+| 错误提示、删除操作 | `keyline-error-text`、`keyline-button[data-destructive]` |
+
+文字使用 `--keyline-font-sans` 或 `--keyline-font-mono`；字号从 `--keyline-font-size-micro` 到 `--keyline-font-size-heading`。常规和长文行高分别使用 `--keyline-line-height-body` 和 `--keyline-line-height-reading`。自绘交互使用 `--keyline-state-hover`、`--keyline-state-selected`、`--keyline-state-focus` 和 `--keyline-focus-ring`。语义色入口为 `--keyline-status-error`、`--keyline-status-destructive`、`--keyline-status-warning`、`--keyline-status-success`、`--keyline-status-info` 和 `--keyline-status-purple`。
+
+控件内边距和间距使用 `--keyline-space-2` 到 `--keyline-space-24` 的间距刻度。字重按 `regular`、`medium`、`semibold`、`bold` 四级取用。带语法叠层的编辑器可用 `--keyline-text-selection` 绘制选区。
+
+公共材质只在 `packages/ui/tokens.css` 调整。显式的 `data-keyline-appearance` 决定明暗外观，单独预览时跟随系统。插件负责布局、内边距和内容专用颜色，例如差异标记、图片画布或二维码留白。
+
+## 引入组件
+
 ```tsx
 import { Button, ShortcutKeys, Toolbar } from "@keyline/ui";
 import "@keyline/ui/styles.css";
@@ -18,9 +49,13 @@ export function ResultTools({ onCopy }: { onCopy: () => void }) {
 
 `ShortcutKeys` 负责显示快捷键。快捷键组合和执行行为由页面定义。
 
+原生页面可以引入 `@keyline/ui/shortcut-keys.css`，把键名放在键帽内，例如 `<kbd class="keyline-keycap">Enter</kbd>`。
+
 ## 按钮
 
 `Button` 接受原生按钮属性和 `ref`。默认使用 `capsule`，可按操作的层级选择其他样式。
+
+导航到已有地址时，可以用 `<Button as="a" href={url}>` 保留原生链接语义和相同的按钮外观。
 
 | `variant` | 使用场景 |
 | --- | --- |
@@ -196,6 +231,12 @@ import "@keyline/ui/styles.css";
 ## Tooltip
 
 `Tooltip` 在鼠标悬停或键盘聚焦时显示简短说明，按 Esc 可收起。通过 `renderAnchor` 把描述关联到可聚焦的元素。默认优先显示在触发元素下方，可用 `placement="up"` 改为优先显示在上方。空间不足时会尝试在另一侧显示。
+
+悬停触发延迟通过 `delay` 控制：
+- `"default"`（默认，380ms）：纯图标操作按钮；从一个已打开的提示连续滑向相邻图标时实时衔接。
+- `"instant"`（0ms）：说明图标（`i`）、色块等以悬停阅读为主的触发器。
+- `"slow"`（550ms）：已有文字标签的按钮或引用胶囊的补充说明。
+- 也可传入毫秒数字自定义延迟。
 
 ```tsx
 import { Button, Tooltip } from "@keyline/ui";

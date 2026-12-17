@@ -3,7 +3,7 @@ use std::io::Cursor;
 use image::{codecs::tiff::TiffDecoder, DynamicImage, ImageDecoder, Limits};
 use objc2::rc::autoreleasepool;
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSWorkspace,
 };
 
 use super::{
@@ -21,6 +21,15 @@ const EXCLUDED_TYPES: &[&str] = &[
 
 pub(super) fn sequence() -> Option<u64> {
     autoreleasepool(|_| Some(NSPasteboard::generalPasteboard().changeCount() as u64))
+}
+
+pub(super) fn frontmost_app_identity() -> Option<(Option<String>, Option<String>)> {
+    autoreleasepool(|_| {
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        let bundle_id = app.bundleIdentifier().map(|s| s.to_string());
+        let name = app.localizedName().map(|s| s.to_string());
+        Some((bundle_id, name))
+    })
 }
 
 fn decode_tiff(bytes: &[u8]) -> Option<ClipboardImage> {
@@ -100,5 +109,32 @@ pub(super) fn read(expected: u64) -> ClipboardRead {
             return ClipboardRead::Retry;
         }
         text.map_or(ClipboardRead::Skip, ClipboardRead::Text)
+    })
+}
+
+pub(super) fn read_plain_text(max_bytes: usize) -> Option<String> {
+    autoreleasepool(|_| {
+        let clipboard = NSPasteboard::generalPasteboard();
+        let types = clipboard.types()?;
+        if types
+            .iter()
+            .any(|kind| EXCLUDED_TYPES.contains(&kind.to_string().as_str()))
+        {
+            return None;
+        }
+        // Skip image-bearing pasteboards in O(1) without decoding pixel buffers.
+        let image_types = unsafe { [NSPasteboardTypePNG, NSPasteboardTypeTIFF] };
+        if image_types.iter().any(|kind| types.containsObject(kind)) {
+            return None;
+        }
+        let string_type = unsafe { NSPasteboardTypeString };
+        if !types.containsObject(string_type) {
+            return None;
+        }
+        let text = clipboard.stringForType(string_type)?.to_string();
+        if text.is_empty() || text.len() > max_bytes || text.contains('\0') {
+            return None;
+        }
+        Some(text)
     })
 }

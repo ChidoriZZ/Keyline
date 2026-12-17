@@ -3,12 +3,12 @@ use std::{fs, io, path::PathBuf, sync::Mutex, thread, time::Duration};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, LogicalSize, Manager, Monitor, PhysicalPosition, WebviewWindow};
 
-use crate::{extensions, platform};
+use crate::{platform, records};
 
-const DEFAULT_WIDTH: f64 = 760.0;
-const DEFAULT_HEIGHT: f64 = 500.0;
-const MIN_WIDTH: f64 = 560.0;
-const MIN_HEIGHT: f64 = 360.0;
+const DEFAULT_WIDTH: f64 = 640.0;
+const DEFAULT_HEIGHT: f64 = 110.0;
+const MIN_WIDTH: f64 = 520.0;
+const MIN_HEIGHT: f64 = 84.0;
 const SAVE_INTERVAL: Duration = Duration::from_millis(250);
 const GEOMETRY_LIMIT: u64 = 8_192;
 
@@ -43,15 +43,15 @@ fn path(app: &AppHandle) -> Result<PathBuf, String> {
     app.path()
         .app_config_dir()
         .map(|directory| directory.join("launcher-geometry.json"))
-        .map_err(extensions::friendly)
+        .map_err(records::friendly)
 }
 
 fn load(app: &AppHandle) -> Result<Option<Geometry>, String> {
     let file = path(app)?;
     match fs::symlink_metadata(&file) {
-        Ok(_) => extensions::read_json(&file, GEOMETRY_LIMIT).map(Some),
+        Ok(_) => records::read_json(&file, GEOMETRY_LIMIT).map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(extensions::friendly(error)),
+        Err(error) => Err(records::friendly(error)),
     }
 }
 
@@ -115,6 +115,15 @@ fn remembered_monitor(window: &WebviewWindow, saved: &Geometry) -> tauri::Result
 }
 
 fn apply(window: &WebviewWindow, monitor: &Monitor, placement: Placement) -> tauri::Result<()> {
+    apply_with_animation(window, monitor, placement, false)
+}
+
+fn apply_with_animation(
+    window: &WebviewWindow,
+    monitor: &Monitor,
+    placement: Placement,
+    animate: bool,
+) -> tauri::Result<()> {
     let scale = monitor.scale_factor();
     let inset = platform::LAUNCHER_SHADOW_INSET;
     let area = monitor.work_area();
@@ -127,15 +136,25 @@ fn apply(window: &WebviewWindow, monitor: &Monitor, placement: Placement) -> tau
             .y
             .saturating_add(to_physical(placement.y - inset)),
     );
-    platform::set_panel_frame(
-        window,
-        origin,
-        outer_size(placement.width, placement.height),
-        scale,
-    )
+    if animate {
+        platform::animate_panel_frame(
+            window,
+            origin,
+            outer_size(placement.width, placement.height),
+            scale,
+            Duration::from_millis(210),
+        )
+    } else {
+        platform::set_panel_frame(
+            window,
+            origin,
+            outer_size(placement.width, placement.height),
+            scale,
+        )
+    }
 }
 
-pub(super) fn restore(window: &WebviewWindow) -> tauri::Result<()> {
+pub(super) fn restore(window: &WebviewWindow, preserve_height: bool) -> tauri::Result<()> {
     let state = window.state::<LauncherGeometry>();
     let saved = state.0.lock().unwrap().geometry.clone();
     let remembered = saved
@@ -164,7 +183,14 @@ pub(super) fn restore(window: &WebviewWindow) -> tauri::Result<()> {
         MIN_HEIGHT.min(available.height),
     )))?;
     let size = saved
-        .map(|saved| LogicalSize::new(saved.placement.width, saved.placement.height))
+        .map(|saved| {
+            let height = if preserve_height {
+                saved.placement.height.clamp(DEFAULT_HEIGHT, 520.0)
+            } else {
+                DEFAULT_HEIGHT
+            };
+            LogicalSize::new(saved.placement.width.clamp(MIN_WIDTH, 820.0), height)
+        })
         .unwrap_or(LogicalSize::new(DEFAULT_WIDTH, DEFAULT_HEIGHT));
     apply(window, &monitor, fit(available, size, offsets))?;
     let observed = current(window)?;
@@ -188,7 +214,12 @@ fn offsets(window: &WebviewWindow, monitor: &Monitor) -> tauri::Result<(f64, f64
     ))
 }
 
-pub(super) fn resize(window: &WebviewWindow, width: f64, height: f64) -> tauri::Result<()> {
+pub(super) fn resize(
+    window: &WebviewWindow,
+    width: f64,
+    height: f64,
+    animate: bool,
+) -> tauri::Result<()> {
     if !window.is_visible()? {
         return Ok(());
     }
@@ -210,7 +241,7 @@ pub(super) fn resize(window: &WebviewWindow, width: f64, height: f64) -> tauri::
         width: width.clamp(width_min, (available.width - x).max(width_min)),
         height: height.clamp(height_min, (available.height - y).max(height_min)),
     };
-    apply(window, &monitor, placement)
+    apply_with_animation(window, &monitor, placement, animate)
 }
 
 fn current(window: &WebviewWindow) -> tauri::Result<Option<Geometry>> {
@@ -296,7 +327,7 @@ pub(super) fn flush(app: &AppHandle) {
     if !data.dirty {
         return;
     }
-    match path(app).and_then(|file| extensions::save_json(&file, &data.geometry, GEOMETRY_LIMIT)) {
+    match path(app).and_then(|file| records::save_json(&file, &data.geometry, GEOMETRY_LIMIT)) {
         Ok(()) => data.dirty = false,
         Err(error) => eprintln!("Could not save launcher geometry: {error}"),
     }

@@ -1,15 +1,341 @@
-import { invoke } from "@tauri-apps/api/core";
-import { useLayoutEffect, useRef, useState, type Dispatch, type ReactNode, type RefObject, type SetStateAction } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import {
+  Fragment,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ComponentProps,
+  type Dispatch,
+  type ReactNode,
+  type RefObject,
+  type SetStateAction,
+} from "react";
 import { AgentTopicGlyph } from "./AgentGlyph";
-import { Button } from "../../packages/ui/index.js";
-import { addAgentDraftInput, type AgentDraft, type AgentDraftAttachment } from "./agent-draft";
+import { artifactStreamUrl, draftAttachmentStreamUrl } from "./agent-image";
+import { DraftAttachmentPreviewModal, FileTypeIcon } from "./AgentArtifactPreview";
+import { ReviewQueueDock } from "./ReviewQueueDock";
+import { detectArtifactPreviewKind } from "./artifact-preview-model";
+import { Button, Tooltip } from "../../packages/ui/index.js";
+import type { BrowserTabSnapshot, BrowserWorkspaceSnapshot, QuickAction, TaskProject, WorkspaceFileEntry } from "../../packages/agent/protocol.ts";
+import { selectPlaybooksForComposer } from "../shared/capability-scope";
+import {
+  agentMonogram,
+  matchAgentMentionQuery,
+  type MentionableAgent,
+} from "../../packages/agent/agent-mention.ts";
+import {
+  extractPlaybookVariables,
+  findActiveComposerTrigger,
+  matchDocumentQuery,
+  matchPlaybookQuery,
+  matchSkillQuery,
+  matchSlashCommand,
+  playbookSlashLabel,
+  type ComposerDocumentItem,
+  type ComposerSkillItem,
+  type ComposerSlashCommand,
+} from "../../packages/agent/composer-commands.ts";
+import { PartnerAvatar } from "./PartnerAvatar";
+import type { PartnerIdentityLike } from "./mofli-partner";
+import { addAgentDraftInput, emptyAgentDraft, type AgentDraft, type AgentDraftAttachment } from "./agent-draft";
+import { composerDraftCache, isAgentDraftEmpty } from "./draft-cache";
+import { useVoiceDictation } from "../shared/useVoiceDictation";
+import { useImeCompositionGuard } from "../shared/useImeGuard";
+import { PermissionPromptBanner } from "../shared/PermissionPromptBanner";
+import { isAlternateSubmitKeyEvent } from "../shared/running-send-mode";
+import { detectSystemPermissionFromMessage } from "../shared/system-permissions";
+import { tokenizeComposerSyntax } from "../shared/composer-syntax";
 
 export type DraftUpdate = Dispatch<SetStateAction<AgentDraft>>;
-export const MAX_ATTACHMENT_BYTES = 16 * 1024 * 1024;
 const MAX_ATTACHMENTS = 6;
 
-export function AgentComposer({ draft, onDraftChange, composer, label, placeholder, pending, available,
-  onSubmit, onOpenTask, onOpenMessage, leadingAction, runActions, showStop, notice, recipient }: {
+function ComposerAttachmentChip({
+  attachment,
+  pending,
+  onPreview,
+  onRemove,
+}: {
+  attachment: AgentDraftAttachment;
+  pending: boolean;
+  onPreview(): void;
+  onRemove(): void;
+}) {
+  const kind = detectArtifactPreviewKind({
+    name: attachment.name,
+    mimeType: attachment.type || attachment.file?.type || "",
+  });
+  const isImage = kind === "image";
+  const [fileThumbUrl, setFileThumbUrl] = useState<string | null>(null);
+  const [thumbFailed, setThumbFailed] = useState(false);
+
+  useEffect(() => {
+    setThumbFailed(false);
+    if (!isImage || !attachment.file) {
+      setFileThumbUrl(null);
+      return;
+    }
+    const created = URL.createObjectURL(attachment.file);
+    setFileThumbUrl(created);
+    return () => {
+      URL.revokeObjectURL(created);
+    };
+  }, [attachment.file, attachment.contextId, attachment.id, isImage]);
+
+  const contextThumbUrl = useMemo(() => {
+    if (!isImage || attachment.file || !isTauri()) return null;
+    if (attachment.artifactId) {
+      return artifactStreamUrl({
+        id: attachment.artifactId,
+        name: attachment.name,
+      });
+    }
+    if (!attachment.contextId) return null;
+    return draftAttachmentStreamUrl({
+      contextId: attachment.contextId,
+      id: attachment.id,
+      name: attachment.name,
+    });
+  }, [attachment.artifactId, attachment.contextId, attachment.file, attachment.id, attachment.name, isImage]);
+
+  const thumbUrl = !thumbFailed ? (fileThumbUrl ?? contextThumbUrl) : null;
+
+  return (
+    <span data-has-thumb={Boolean(thumbUrl) || undefined}>
+      <button
+        type="button"
+        className="agent-attachment-preview-trigger"
+        title={`点击预览 ${attachment.name}`}
+        aria-label={`预览 ${attachment.name}`}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={onPreview}
+      >
+        {thumbUrl ? (
+          <img
+            className="agent-attachment-thumb"
+            src={thumbUrl}
+            alt={attachment.name}
+            onError={() => setThumbFailed(true)}
+          />
+        ) : (
+          <span className="agent-attachment-icon" aria-hidden="true">
+            <FileTypeIcon kind={kind} />
+          </span>
+        )}
+        <b>{attachment.name}</b>
+      </button>
+      <Tooltip content="移除附件" placement="up" renderAnchor={(props) => (
+        <Button
+          {...props}
+          variant="text"
+          size="small"
+          iconOnly
+          disabled={pending}
+          aria-label={`移除 ${attachment.name}`}
+          onClick={(event) => {
+            event.stopPropagation();
+            onRemove();
+          }}
+        >
+          ×
+        </Button>
+      )} />
+    </span>
+  );
+}
+
+type ResourceCategoryTab = "all" | "file" | "agent" | "skill" | "doc" | "clipboard" | "browser" | "command";
+
+interface QuickClipboardItem {
+  id: string;
+  kind: "text" | "image";
+  text?: string;
+  width?: number;
+  height?: number;
+  createdAt: number;
+}
+
+type PaletteItem =
+  | { kind: "upload"; key: string; group: string; disabled: boolean }
+  | { kind: "command"; key: string; group: string; command: ComposerSlashCommand }
+  | { kind: "playbook"; key: string; group: string; playbook: QuickAction }
+  | { kind: "skill"; key: string; group: string; skill: ComposerSkillItem }
+  | { kind: "agent"; key: string; group: string; agent: MentionableAgent }
+  | { kind: "file"; key: string; group: string; entry: WorkspaceFileEntry }
+  | { kind: "doc"; key: string; group: string; doc: ComposerDocumentItem }
+  | { kind: "clipboard"; key: string; group: string; clip: QuickClipboardItem }
+  | { kind: "browser_tab"; key: string; group: string; tab: BrowserTabSnapshot };
+
+const UPLOAD_KEYWORDS = ["附件", "上传", "本地", "文件", "图片", "照片", "upload", "attach", "file", "image"];
+
+function matchesUploadQuery(rawQuery: string): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+  return UPLOAD_KEYWORDS.some((kw) => kw.includes(q) || q.includes(kw));
+}
+
+function SlashCommandIcon({ id }: { id: ComposerSlashCommand["id"] }) {
+  switch (id) {
+    case "plan":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3 4.2h1.5M7 4.2h6M3 8h1.5M7 8h6M3 11.8h1.5M7 11.8h4.5" />
+        </svg>
+      );
+    case "review":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="7.2" cy="7.2" r="4.4" />
+          <path d="m10.5 10.5 2.8 2.8" />
+        </svg>
+      );
+    case "summarize":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3 4h10M3 8h7.5M3 12h5.5" />
+        </svg>
+      );
+    case "new":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2.8 8a5.2 5.2 0 1 0 1.4-3.55L2.8 5.8" />
+          <path d="M2.8 2.8v3h3" />
+        </svg>
+      );
+    case "task":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="2.6" y="2.6" width="10.8" height="10.8" rx="2.4" />
+          <path d="M5.5 8.1 7.2 9.8 10.6 6.2" />
+        </svg>
+      );
+    case "schedule":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="8" cy="8" r="5.4" />
+          <path d="M8 5.2V8l2 1.3" />
+        </svg>
+      );
+    case "files":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2.4 4.6a1.4 1.4 0 0 1 1.4-1.4h2.5l1.3 1.5h4.6a1.4 1.4 0 0 1 1.4 1.4v5.5a1.4 1.4 0 0 1-1.4 1.4H3.8a1.4 1.4 0 0 1-1.4-1.4V4.6Z" />
+        </svg>
+      );
+    case "config":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+          <line x1="2.5" y1="4.5" x2="13.5" y2="4.5" />
+          <circle cx="6" cy="4.5" r="1.4" fill="currentColor" stroke="none" />
+          <line x1="2.5" y1="8" x2="13.5" y2="8" />
+          <circle cx="10.5" cy="8" r="1.4" fill="currentColor" stroke="none" />
+          <line x1="2.5" y1="11.5" x2="13.5" y2="11.5" />
+          <circle cx="5" cy="11.5" r="1.4" fill="currentColor" stroke="none" />
+        </svg>
+      );
+  }
+}
+
+function UploadGlyph() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12.4 7.8 7.5 12.7a3.1 3.1 0 0 1-4.4-4.4l5.4-5.4a2 2 0 0 1 2.9 2.9l-5.3 5.3a1 1 0 0 1-1.4-1.4l4.6-4.6" />
+    </svg>
+  );
+}
+
+function FileGlyph({ isDir }: { isDir: boolean }) {
+  if (isDir) {
+    return (
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M2.2 4.6a1.4 1.4 0 0 1 1.4-1.4h2.6l1.3 1.5h4.9a1.4 1.4 0 0 1 1.4 1.4v5.4a1.4 1.4 0 0 1-1.4 1.4H3.6a1.4 1.4 0 0 1-1.4-1.4V4.6Z" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M4 2.4h5.3L12.6 5.7v7.9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.4a1 1 0 0 1 1-1Z" />
+      <path d="M9.1 2.5v3.4h3.4" />
+    </svg>
+  );
+}
+
+function DocGlyph({ isPlan }: { isPlan: boolean }) {
+  if (isPlan) {
+    return (
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+        <rect x="3" y="2.4" width="10" height="11.2" rx="1.6" />
+        <path d="M5.5 6h5M5.5 8.6h5M5.5 11.2h3" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M3.5 2.4h6.3l2.7 2.7v8.5a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1V3.4a1 1 0 0 1 1-1Z" />
+      <path d="M5.5 8h5M5.5 10.7h3.5" />
+    </svg>
+  );
+}
+
+function SkillSparkleGlyph() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M8 2.2 9.4 6.2 13.4 7.6 9.4 9 8 13 6.6 9 2.6 7.6 6.6 6.2 8 2.2Z" />
+    </svg>
+  );
+}
+
+function parentDirOf(relativePath: string): string {
+  const idx = relativePath.lastIndexOf("/");
+  return idx > 0 ? relativePath.slice(0, idx) : "工作区根目录";
+}
+
+export interface AgentComposerSubmitOptions {
+  alternateSubmit?: boolean;
+}
+
+export const AgentComposer = memo(function AgentComposer({
+  draft,
+  onDraftChange,
+  composer,
+  label,
+  placeholder,
+  pending,
+  available,
+  onSubmit,
+  onOpenTask,
+  onOpenMessage,
+  leadingAction,
+  runActions,
+  showStop,
+  notice,
+  recipient,
+  mentionAgents = [],
+  mentionPartnerMap,
+  slashCommands = [],
+  playbooks = [],
+  projects = [],
+  activeProjectId,
+  availableSkills = [],
+  mentionDocuments = [],
+  onSearchWorkspaceFiles,
+  onExecuteSlashAction,
+  onSelectPlaybook,
+  onOpenLink,
+  onPreviewOpenChange,
+  showCommandButtons = false,
+  popoverPlacement = "up",
+  submitLabel,
+  submitTooltip,
+  submitKeyShortcuts,
+  stateTone,
+  statusBanner,
+  className,
+}: {
   draft: AgentDraft;
   onDraftChange: DraftUpdate;
   composer: RefObject<HTMLTextAreaElement | null>;
@@ -17,7 +343,7 @@ export function AgentComposer({ draft, onDraftChange, composer, label, placehold
   placeholder: string;
   pending: boolean;
   available: boolean;
-  onSubmit(draft: AgentDraft): Promise<void>;
+  onSubmit(draft: AgentDraft, options?: AgentComposerSubmitOptions): Promise<void>;
   onOpenTask(id: string): void;
   onOpenMessage(id: string): void;
   leadingAction?: ReactNode;
@@ -25,48 +351,898 @@ export function AgentComposer({ draft, onDraftChange, composer, label, placehold
   showStop: boolean;
   notice?: string;
   recipient?: string;
+  mentionAgents?: MentionableAgent[];
+  mentionPartnerMap?: ReadonlyMap<string, Partial<PartnerIdentityLike>>;
+  slashCommands?: readonly ComposerSlashCommand[];
+  playbooks?: readonly QuickAction[];
+  projects?: readonly TaskProject[];
+  activeProjectId?: string | null;
+  availableSkills?: readonly ComposerSkillItem[];
+  mentionDocuments?: readonly ComposerDocumentItem[];
+  onSearchWorkspaceFiles?: (query: string) => Promise<WorkspaceFileEntry[]>;
+  onExecuteSlashAction?: (command: ComposerSlashCommand, remainingText: string) => void | Promise<void>;
+  onSelectPlaybook?: (playbook: QuickAction, remainingText: string) => void | Promise<void>;
+  onOpenLink?: (href: string) => void;
+  onPreviewOpenChange?: (open: boolean) => void;
+  showCommandButtons?: boolean;
+  popoverPlacement?: "up" | "down";
+  submitLabel?: string;
+  submitTooltip?: string;
+  submitKeyShortcuts?: string;
+  stateTone?: "waiting" | "closed" | "cancelled";
+  statusBanner?: ReactNode;
+  className?: string;
 }) {
   const [picking, setPicking] = useState(false);
   const [error, setError] = useState("");
-  const composing = useRef(false);
-  const canSend = available && !pending && !picking && Boolean(draft.text.trim() || draft.attachments.length);
-  useLayoutEffect(() => {
+  const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null);
+  const onPreviewOpenChangeRef = useRef(onPreviewOpenChange);
+  onPreviewOpenChangeRef.current = onPreviewOpenChange;
+  const draftTextRef = useRef(draft.text);
+  draftTextRef.current = draft.text;
+
+  const previewOpen = Boolean(
+    previewAttachmentId && draft.attachments.some((item) => item.id === previewAttachmentId),
+  );
+  useEffect(() => {
+    onPreviewOpenChangeRef.current?.(previewOpen);
+  }, [previewOpen]);
+  useEffect(() => () => {
+    onPreviewOpenChangeRef.current?.(false);
+  }, []);
+
+  const closeAttachmentPreview = useCallback(() => {
+    setPreviewAttachmentId(null);
+    requestAnimationFrame(() => {
+      composer.current?.focus({ preventScroll: true });
+    });
+  }, [composer]);
+
+  const voice = useVoiceDictation({
+    getCurrentText: () => draftTextRef.current,
+    onTextChange: (nextText) => {
+      onDraftChange((current) => ({ ...current, text: nextText, requestId: crypto.randomUUID() }));
+    },
+  });
+
+  useEffect(() => {
+    if (voice.error) setError(voice.error);
+  }, [voice.error]);
+  const [caret, setCaret] = useState<number | null>(null);
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<ResourceCategoryTab>("all");
+  const [plusPickerOpen, setPlusPickerOpen] = useState(false);
+  const [plusQuery, setPlusQuery] = useState("");
+  const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
+  const [searchingFiles, setSearchingFiles] = useState(false);
+  const [quickClipboard, setQuickClipboard] = useState<QuickClipboardItem[]>([]);
+  const [browserTabs, setBrowserTabs] = useState<BrowserTabSnapshot[]>([]);
+  const [isComposing, setIsComposing] = useState(false);
+
+  const mainIme = useImeCompositionGuard();
+  const plusIme = useImeCompositionGuard();
+  const backdropRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const plusTriggerRef = useRef<HTMLDivElement>(null);
+  const plusSearchRef = useRef<HTMLInputElement>(null);
+  const fileSearchSeqRef = useRef(0);
+
+  const hasCommandsEnabled = slashCommands.length > 0 || availableSkills.length > 0;
+  const hasMentionsEnabled =
+    mentionAgents.length > 0
+    || Boolean(onSearchWorkspaceFiles)
+    || mentionDocuments.length > 0
+    || availableSkills.length > 0;
+  const hasPlusResourcePicker = showCommandButtons && (hasCommandsEnabled || hasMentionsEnabled);
+
+  const canSend =
+    available
+    && !pending
+    && !picking
+    && Boolean(
+      draft.text.trim()
+      || draft.attachments.length
+      || draft.command?.allowEmptyBody
+      || (draft.skills?.length ?? 0) > 0
+      || (draft.contextRefs?.length ?? 0) > 0,
+    );
+
+  const activeTrigger = useMemo(() => {
+    if (pending) return null;
+    const pos = caret === null ? draft.text.length : Math.min(caret, draft.text.length);
+    const detected = findActiveComposerTrigger(draft.text, pos);
+    if (!detected) return null;
+    if (detected.trigger === "/" && !hasCommandsEnabled) return null;
+    if (detected.trigger === "@" && !hasMentionsEnabled) return null;
+    if (detected.trigger === "$" && availableSkills.length === 0) return null;
+    return detected;
+  }, [draft.text, caret, pending, hasCommandsEnabled, hasMentionsEnabled, availableSkills.length]);
+
+  const triggerKey = activeTrigger
+    ? `${activeTrigger.trigger}:${activeTrigger.start}:${activeTrigger.query}`
+    : null;
+  const triggerDismissed = Boolean(triggerKey && dismissedKey === triggerKey);
+  const inlineTriggerActive = Boolean(activeTrigger && !triggerDismissed);
+
+  // Palette mode: inline trigger (`/`, `@`, `$`) takes precedence when active, otherwise `+` direct picker
+  const paletteMode: "/" | "@" | "$" | "plus" | null = inlineTriggerActive
+    ? activeTrigger!.trigger
+    : (plusPickerOpen && !pending ? "plus" : null);
+
+  const activeQuery = paletteMode === "plus" ? plusQuery : (activeTrigger?.query ?? "");
+
+  // Reset category tab when switching trigger anchor or reopening `+`
+  const triggerAnchorKey = inlineTriggerActive
+    ? `${activeTrigger!.trigger}:${activeTrigger!.start}`
+    : (plusPickerOpen ? "plus" : null);
+  useEffect(() => {
+    setActiveTab("all");
+  }, [triggerAnchorKey]);
+
+  // Close `+` picker automatically when user starts typing an inline trigger or request starts
+  useEffect(() => {
+    if (inlineTriggerActive || pending) setPlusPickerOpen(false);
+  }, [inlineTriggerActive, pending]);
+
+  // Focus search box cleanly when `+` direct picker opens
+  useEffect(() => {
+    if (!plusPickerOpen) return;
+    requestAnimationFrame(() => {
+      plusSearchRef.current?.focus({ preventScroll: true });
+    });
+  }, [plusPickerOpen]);
+
+  // Close `+` picker on outside click
+  useEffect(() => {
+    if (!plusPickerOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (!target) return;
+      if (popoverRef.current?.contains(target) || plusTriggerRef.current?.contains(target)) return;
+      setPlusPickerOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (plusIme.shouldIgnoreKeyDown(event, { keys: ["Escape"], preventDefaultOnGhost: true, stopPropagationOnGhost: true })) {
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        setPlusPickerOpen(false);
+        composer.current?.focus({ preventScroll: true });
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [plusPickerOpen, composer, plusIme]);
+
+  // Debounced workspace file search whenever `@` or `+` picker needs workspace files
+  const shouldSearchFiles = Boolean(
+    onSearchWorkspaceFiles
+    && (paletteMode === "@" || paletteMode === "plus")
+    && (activeTab === "all" || activeTab === "file"),
+  );
+
+  useEffect(() => {
+    if (!shouldSearchFiles || !onSearchWorkspaceFiles) {
+      setSearchingFiles(false);
+      return;
+    }
+    const seq = ++fileSearchSeqRef.current;
+    setSearchingFiles(true);
+    const delay = activeQuery.length === 0 ? 0 : 85;
+    const timer = window.setTimeout(() => {
+      void onSearchWorkspaceFiles(activeQuery)
+        .then((entries) => {
+          if (fileSearchSeqRef.current !== seq) return;
+          setWorkspaceFiles(Array.isArray(entries) ? entries : []);
+        })
+        .catch(() => {
+          if (fileSearchSeqRef.current !== seq) return;
+          setWorkspaceFiles([]);
+        })
+        .finally(() => {
+          if (fileSearchSeqRef.current === seq) setSearchingFiles(false);
+        });
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [shouldSearchFiles, activeQuery, onSearchWorkspaceFiles]);
+
+  // Listen for one-click "引用到对话" events emitted from the EmbeddedBrowserView toolbar
+  useEffect(() => {
+    const onQuoteBrowserContext = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ snippet?: string }>).detail;
+      const snippet = detail?.snippet?.trim();
+      if (!snippet) return;
+      // Only insert into a mounted, visible composer
+      const el = composer.current;
+      if (!el || el.offsetParent === null) return;
+      onDraftChange((current) => {
+        const prefix = current.text.trimEnd();
+        const nextText = prefix ? `${prefix}\n\n${snippet}\n` : `${snippet}\n`;
+        return { ...current, text: nextText, requestId: crypto.randomUUID() };
+      });
+      requestAnimationFrame(() => el.focus({ preventScroll: true }));
+    };
+    window.addEventListener("keyline:quote-browser-context", onQuoteBrowserContext);
+    return () => window.removeEventListener("keyline:quote-browser-context", onQuoteBrowserContext);
+  }, [composer, onDraftChange]);
+
+  // Load recent Clipboard & Open Browser Tabs whenever `+` or `@` resource palette is open
+  const shouldLoadExtResources = paletteMode === "plus" || paletteMode === "@";
+  useEffect(() => {
+    if (!shouldLoadExtResources) return;
+    let active = true;
+    const delay = activeQuery.length === 0 ? 0 : 120;
+    const timer = window.setTimeout(() => {
+      void Promise.all([
+        invoke<QuickClipboardItem[]>("quick_list_clipboard", { query: activeQuery || null, limit: 12 }).catch(() => []),
+        invoke<BrowserWorkspaceSnapshot>("agent_workspace_rpc", { method: "browser_status", args: {} }).catch(() => null),
+      ]).then(([clips, browserSnap]) => {
+        if (!active) return;
+        setQuickClipboard(Array.isArray(clips) ? clips : []);
+        const liveTabs = (browserSnap?.tabs ?? []).filter((t) => /^https?:\/\//i.test(t.url));
+        setBrowserTabs(liveTabs);
+      });
+    }, delay);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [shouldLoadExtResources, activeQuery]);
+
+  // Build flat grouped list of real concrete resources & commands
+  const paletteItems = useMemo<PaletteItem[]>(() => {
+    if (!paletteMode) return [];
+    const q = activeQuery;
+
+    if (paletteMode === "/") {
+      const cmdMatches = slashCommands
+        .map((command) => ({ command, rank: matchSlashCommand(command, q) }))
+        .filter((item) => item.rank < Infinity)
+        .sort((a, b) => a.rank - b.rank)
+        .slice(0, 8)
+        .map<PaletteItem>((item) => ({
+          kind: "command",
+          key: `cmd:${item.command.id}`,
+          group: "快捷指令",
+          command: item.command,
+        }));
+
+      const projectsById = new Map(projects.map((p) => [p.id, p]));
+      const activeProject = activeProjectId ? projectsById.get(activeProjectId) : undefined;
+      const scopedPlaybooks = selectPlaybooksForComposer(
+        playbooks.filter((p) => p.kind === "agent_prompt"),
+        projects,
+        { activeProjectId, query: q },
+      );
+      const playbookMatches = scopedPlaybooks
+        .map((playbook, scopedIdx) => ({
+          playbook,
+          scopedIdx,
+          isCurrentProject: Boolean(activeProject && playbook.projectId === activeProject.id),
+          rank: matchPlaybookQuery(playbook, q),
+        }))
+        .filter((item) => item.rank < Infinity)
+        .sort((a, b) => {
+          if (a.isCurrentProject !== b.isCurrentProject) return a.isCurrentProject ? -1 : 1;
+          return a.rank - b.rank || a.scopedIdx - b.scopedIdx;
+        })
+        .slice(0, 8)
+        .map<PaletteItem>((item) => {
+          const pbProj = item.playbook.projectId ? projectsById.get(item.playbook.projectId) : undefined;
+          return {
+            kind: "playbook",
+            key: `pb:${item.playbook.id}`,
+            group: item.isCurrentProject && activeProject
+              ? `${activeProject.name} · 项目专属指令`
+              : (pbProj ? `项目专属 · ${pbProj.name}` : "通用快捷指令"),
+            playbook: item.playbook,
+          };
+        });
+
+      const skillMatches = availableSkills
+        .map((skill) => ({ skill, rank: matchSkillQuery(skill, q) }))
+        .filter((item) => item.rank < Infinity)
+        .sort((a, b) => a.rank - b.rank || (b.skill.bound ? 1 : 0) - (a.skill.bound ? 1 : 0))
+        .slice(0, 8)
+        .map<PaletteItem>((item) => ({
+          kind: "skill",
+          key: `skill:${item.skill.id}`,
+          group: "技能 · Skills",
+          skill: item.skill,
+        }));
+
+      return [...cmdMatches, ...playbookMatches, ...skillMatches];
+    }
+
+    if (paletteMode === "$") {
+      return availableSkills
+        .map((skill) => ({ skill, rank: matchSkillQuery(skill, q) }))
+        .filter((item) => item.rank < Infinity)
+        .sort((a, b) => a.rank - b.rank || (b.skill.bound ? 1 : 0) - (a.skill.bound ? 1 : 0))
+        .slice(0, 10)
+        .map<PaletteItem>((item) => ({
+          kind: "skill",
+          key: `skill:${item.skill.id}`,
+          group: "技能 · Skills",
+          skill: item.skill,
+        }));
+    }
+
+    // Both `@` and `+` list concrete resources directly (with `+` also exposing local upload & commands)
+    const out: PaletteItem[] = [];
+    const isPlus = paletteMode === "plus";
+    const isAll = activeTab === "all";
+    const qLowerTrim = q.trim().toLowerCase();
+    const isClipPriorityQuery =
+      qLowerTrim === "clip"
+      || qLowerTrim === "clipboard"
+      || qLowerTrim.startsWith("clip ")
+      || qLowerTrim.startsWith("clip:")
+      || qLowerTrim === "剪贴板"
+      || qLowerTrim.startsWith("剪贴板 ")
+      || qLowerTrim === "粘贴";
+
+    if (isClipPriorityQuery && (isAll || activeTab === "clipboard") && quickClipboard.length > 0) {
+      for (const clip of quickClipboard.slice(0, 8)) {
+        out.push({
+          kind: "clipboard",
+          key: `clip:${clip.id}`,
+          group: "最近剪贴板",
+          clip,
+        });
+      }
+    }
+
+    if (isPlus && (isAll || activeTab === "file") && matchesUploadQuery(q)) {
+      out.push({
+        kind: "upload",
+        key: "upload:local",
+        group: "本地文件",
+        disabled: pending || picking || draft.attachments.length >= MAX_ATTACHMENTS,
+      });
+    }
+
+    if ((isAll || activeTab === "file") && onSearchWorkspaceFiles) {
+      const files = workspaceFiles.slice(0, isAll ? (isPlus ? 5 : 6) : 12);
+      for (const entry of files) {
+        out.push({
+          kind: "file",
+          key: `file:${entry.relativePath}`,
+          group: "工作区文件",
+          entry,
+        });
+      }
+    }
+
+    if (isAll || activeTab === "agent") {
+      const agents = mentionAgents
+        .filter((agent) => !agent.archived)
+        .map((agent) => ({ agent, rank: matchAgentMentionQuery(agent, q) }))
+        .filter((item) => item.rank < Infinity)
+        .sort((a, b) => a.rank - b.rank)
+        .slice(0, isAll ? 4 : 8);
+      for (const item of agents) {
+        out.push({
+          kind: "agent",
+          key: `agent:${item.agent.id}`,
+          group: "伙伴",
+          agent: item.agent,
+        });
+      }
+    }
+
+    if ((isAll || activeTab === "doc") && mentionDocuments.length > 0) {
+      const docs = mentionDocuments
+        .map((doc) => ({ doc, rank: matchDocumentQuery(doc, q) }))
+        .filter((item) => item.rank < Infinity)
+        .sort((a, b) => a.rank - b.rank)
+        .slice(0, isAll ? 3 : 10);
+      for (const item of docs) {
+        out.push({
+          kind: "doc",
+          key: `doc:${item.doc.id}`,
+          group: "计划与文档",
+          doc: item.doc,
+        });
+      }
+    }
+
+    if (!isClipPriorityQuery && (isAll || activeTab === "clipboard") && quickClipboard.length > 0) {
+      for (const clip of quickClipboard.slice(0, isAll ? 3 : 10)) {
+        out.push({
+          kind: "clipboard",
+          key: `clip:${clip.id}`,
+          group: "最近剪贴板",
+          clip,
+        });
+      }
+    }
+
+    if ((isAll || activeTab === "browser") && browserTabs.length > 0) {
+      const qLower = q.trim().toLowerCase();
+      const tabKeyword = !qLower || "tab".startsWith(qLower) || "网页".includes(qLower) || "浏览器".includes(qLower);
+      const matchedTabs = browserTabs
+        .filter((tab) => tabKeyword || tab.title.toLowerCase().includes(qLower) || tab.url.toLowerCase().includes(qLower))
+        .slice(0, isAll ? 4 : 10);
+      for (const tab of matchedTabs) {
+        out.push({
+          kind: "browser_tab",
+          key: `btab:${tab.tabId}`,
+          group: "内置浏览器页签",
+          tab,
+        });
+      }
+    }
+
+    if ((isAll || activeTab === "skill") && availableSkills.length > 0) {
+      const skills = availableSkills
+        .map((skill) => ({ skill, rank: matchSkillQuery(skill, q) }))
+        .filter((item) => item.rank < Infinity)
+        .sort((a, b) => a.rank - b.rank || (b.skill.bound ? 1 : 0) - (a.skill.bound ? 1 : 0))
+        .slice(0, isAll ? (isPlus ? 4 : 3) : 10);
+      for (const item of skills) {
+        out.push({
+          kind: "skill",
+          key: `skill:${item.skill.id}`,
+          group: "技能 · Skills",
+          skill: item.skill,
+        });
+      }
+    }
+
+    if (isPlus && (isAll || activeTab === "command") && (slashCommands.length > 0 || playbooks.length > 0)) {
+      const cmds = slashCommands
+        .map((command) => ({ command, rank: matchSlashCommand(command, q) }))
+        .filter((item) => item.rank < Infinity)
+        .sort((a, b) => a.rank - b.rank)
+        .slice(0, isAll ? 6 : 12);
+      for (const item of cmds) {
+        out.push({
+          kind: "command",
+          key: `cmd:${item.command.id}`,
+          group: "快捷指令",
+          command: item.command,
+        });
+      }
+      const projectsById = new Map(projects.map((p) => [p.id, p]));
+      const activeProject = activeProjectId ? projectsById.get(activeProjectId) : undefined;
+      const scopedPlaybooks = selectPlaybooksForComposer(
+        playbooks.filter((p) => p.kind === "agent_prompt"),
+        projects,
+        { activeProjectId, query: q },
+      );
+      const pbs = scopedPlaybooks
+        .map((playbook, scopedIdx) => ({
+          playbook,
+          scopedIdx,
+          isCurrentProject: Boolean(activeProject && playbook.projectId === activeProject.id),
+          rank: matchPlaybookQuery(playbook, q),
+        }))
+        .filter((item) => item.rank < Infinity)
+        .sort((a, b) => {
+          if (a.isCurrentProject !== b.isCurrentProject) return a.isCurrentProject ? -1 : 1;
+          return a.rank - b.rank || a.scopedIdx - b.scopedIdx;
+        })
+        .slice(0, isAll ? 4 : 10);
+      for (const item of pbs) {
+        const pbProj = item.playbook.projectId ? projectsById.get(item.playbook.projectId) : undefined;
+        out.push({
+          kind: "playbook",
+          key: `pb:${item.playbook.id}`,
+          group: item.isCurrentProject && activeProject
+            ? `${activeProject.name} · 项目专属指令`
+            : (pbProj ? `项目专属 · ${pbProj.name}` : "通用快捷指令"),
+          playbook: item.playbook,
+        });
+      }
+    }
+
+    return out;
+  }, [
+    paletteMode,
+    activeQuery,
+    activeTab,
+    slashCommands,
+    playbooks,
+    projects,
+    activeProjectId,
+    availableSkills,
+    mentionAgents,
+    onSearchWorkspaceFiles,
+    workspaceFiles,
+    mentionDocuments,
+    quickClipboard,
+    browserTabs,
+    pending,
+    picking,
+    draft.attachments.length,
+  ]);
+
+  const paletteOpen = Boolean(
+    paletteMode
+    && (
+      paletteMode === "plus"
+      || paletteItems.length > 0
+      || searchingFiles
+      || paletteMode === "/"
+      || paletteMode === "$"
+      || (paletteMode === "@" && (activeTab !== "all" || activeQuery.length === 0))
+    ),
+  );
+
+  useEffect(() => {
+    setActiveIdx(0);
+  }, [triggerKey, activeTab, plusQuery, plusPickerOpen]);
+
+  // Keep active keyboard item scrolled into view smoothly
+  useEffect(() => {
+    if (!paletteOpen) return;
+    const activeEl = listRef.current?.querySelector<HTMLElement>('[data-cmd-active="true"]');
+    activeEl?.scrollIntoView({ block: "nearest" });
+  }, [activeIdx, paletteOpen]);
+
+  const focusCaret = (pos: number) => {
+    requestAnimationFrame(() => {
+      const el = composer.current;
+      if (el) {
+        el.focus({ preventScroll: true });
+        el.setSelectionRange(pos, pos);
+      }
+    });
+  };
+
+  /**
+   * Either replaces the active inline trigger range (`/q`, `@q`, `$q`) OR inserts cleanly
+   * at the current caret position when picking directly from the `+` resource picker.
+   */
+  const applyTextInsertion = (replacement: string): { nextText: string; nextCaret: number } => {
+    if (inlineTriggerActive && activeTrigger) {
+      const before = draft.text.slice(0, activeTrigger.start);
+      const after = draft.text.slice(activeTrigger.end);
+      const trimmedAfter = replacement === "" ? after.replace(/^[ \t]+/, "") : after;
+      const nextText = `${before}${replacement}${trimmedAfter}`;
+      const nextCaret = before.length + replacement.length;
+      return { nextText, nextCaret };
+    }
+    const pos = caret === null ? draft.text.length : Math.max(0, Math.min(caret, draft.text.length));
+    if (!replacement) {
+      return { nextText: draft.text, nextCaret: pos };
+    }
+    const before = draft.text.slice(0, pos);
+    const after = draft.text.slice(pos);
+    const needsLeadingSpace =
+      before.length > 0 && !/[\s(（[【,，。！？!?:：;；]$/u.test(before);
+    const chunk = needsLeadingSpace ? ` ${replacement}` : replacement;
+    const nextText = `${before}${chunk}${after}`;
+    const nextCaret = before.length + chunk.length;
+    return { nextText, nextCaret };
+  };
+
+  const pickPaletteItem = (item: PaletteItem) => {
+    setDismissedKey(null);
+    setPlusPickerOpen(false);
+    setPlusQuery("");
+
+    if (item.kind === "upload") {
+      if (!item.disabled) void pickFiles();
+      return;
+    }
+
+    if (item.kind === "command") {
+      const { nextText, nextCaret } = applyTextInsertion("");
+      if (item.command.kind === "action") {
+        const remaining = nextText.trim();
+        const shouldConsumeText =
+          item.command.id === "new" || item.command.id === "task" || item.command.id === "schedule";
+        const finalText = shouldConsumeText ? "" : nextText;
+        const finalCaret = shouldConsumeText ? 0 : nextCaret;
+        setCaret(finalCaret);
+        onDraftChange((current) => ({
+          ...current,
+          text: finalText,
+          ...(shouldConsumeText ? { command: undefined } : {}),
+          requestId: crypto.randomUUID(),
+        }));
+        void onExecuteSlashAction?.(item.command, remaining);
+        focusCaret(finalCaret);
+        return;
+      }
+
+      setCaret(nextCaret);
+      onDraftChange((current) => ({
+        ...current,
+        text: nextText,
+        command: {
+          id: item.command.id,
+          label: item.command.label,
+          title: item.command.title,
+          placeholderHint: item.command.placeholderHint,
+          allowEmptyBody: item.command.allowEmptyBody,
+        },
+        requestId: crypto.randomUUID(),
+      }));
+      focusCaret(nextCaret);
+      return;
+    }
+
+    if (item.kind === "playbook") {
+      const { nextText } = applyTextInsertion("");
+      const remaining = nextText.trim();
+      setCaret(0);
+      onDraftChange((current) => ({
+        ...current,
+        text: "",
+        requestId: crypto.randomUUID(),
+      }));
+      void onSelectPlaybook?.(item.playbook, remaining);
+      return;
+    }
+
+    if (item.kind === "skill") {
+      const { nextText, nextCaret } = applyTextInsertion("");
+      setCaret(nextCaret);
+      onDraftChange((current) => {
+        const existing = current.skills ?? [];
+        const already = existing.some((s) => s.id === item.skill.id);
+        return {
+          ...current,
+          text: nextText,
+          skills: already
+            ? existing
+            : [...existing, { id: item.skill.id, name: item.skill.name, description: item.skill.description }],
+          requestId: crypto.randomUUID(),
+        };
+      });
+      focusCaret(nextCaret);
+      return;
+    }
+
+    if (item.kind === "agent") {
+      const inserted = `@${item.agent.name} `;
+      const { nextText, nextCaret } = applyTextInsertion(inserted);
+      setCaret(nextCaret);
+      onDraftChange((current) => ({ ...current, text: nextText, requestId: crypto.randomUUID() }));
+      focusCaret(nextCaret);
+      return;
+    }
+
+    if (item.kind === "file") {
+      const inserted = `@${item.entry.relativePath} `;
+      const { nextText, nextCaret } = applyTextInsertion(inserted);
+      setCaret(nextCaret);
+      const refId = `file:${item.entry.relativePath}`;
+      onDraftChange((current) => {
+        const existing = current.contextRefs ?? [];
+        const already = existing.some((r) => r.id === refId);
+        return {
+          ...current,
+          text: nextText,
+          contextRefs: already
+            ? existing
+            : [
+                ...existing,
+                {
+                  id: refId,
+                  kind: item.entry.kind,
+                  label: item.entry.name,
+                  path: item.entry.relativePath,
+                },
+              ],
+          requestId: crypto.randomUUID(),
+        };
+      });
+      focusCaret(nextCaret);
+      return;
+    }
+
+    if (item.kind === "doc") {
+      const { nextText, nextCaret } = applyTextInsertion("");
+      setCaret(nextCaret);
+      const refId = `doc:${item.doc.id}`;
+      onDraftChange((current) => {
+        const existing = current.contextRefs ?? [];
+        const already = existing.some((r) => r.id === refId);
+        return {
+          ...current,
+          text: nextText,
+          contextRefs: already
+            ? existing
+            : [
+                ...existing,
+                {
+                  id: refId,
+                  kind: "doc",
+                  label: item.doc.title,
+                  docId: item.doc.id,
+                  docKind: item.doc.kind,
+                },
+              ],
+          requestId: crypto.randomUUID(),
+        };
+      });
+      focusCaret(nextCaret);
+      return;
+    }
+
+    if (item.kind === "clipboard") {
+      if (item.clip.kind === "text" && item.clip.text) {
+        const { nextText, nextCaret } = applyTextInsertion(`${item.clip.text}\n`);
+        setCaret(nextCaret);
+        onDraftChange((current) => ({ ...current, text: nextText, requestId: crypto.randomUUID() }));
+        focusCaret(nextCaret);
+        return;
+      }
+      if (item.clip.kind === "image") {
+        const { nextText, nextCaret } = applyTextInsertion("");
+        setCaret(nextCaret);
+        onDraftChange((current) => ({ ...current, text: nextText, requestId: crypto.randomUUID() }));
+        void invoke<string>("quick_read_clipboard_image", { recordId: item.clip.id })
+          .then((base64) => {
+            const bin = atob(base64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+            const file = new File([bytes], `clipboard-${item.clip.id.slice(0, 6)}.png`, { type: "image/png" });
+            addFiles([file]);
+          })
+          .catch(() => setError("无法读取剪贴板图片记录。"));
+        focusCaret(nextCaret);
+      }
+      return;
+    }
+
+    if (item.kind === "browser_tab") {
+      const fallbackText = `[网页引用：${item.tab.title || item.tab.url}](${item.tab.url})`;
+      const { nextText, nextCaret } = applyTextInsertion("");
+      setCaret(nextCaret);
+      onDraftChange((current) => ({ ...current, text: nextText, requestId: crypto.randomUUID() }));
+      void invoke<{ markdownSnippet?: string }>("agent_workspace_rpc", {
+        method: "browser_extract_context",
+        args: { tabId: item.tab.tabId },
+      })
+        .then((ctx) => {
+          const snippet = ctx?.markdownSnippet?.trim() || fallbackText;
+          onDraftChange((current) => {
+            const prefix = current.text.trimEnd();
+            return {
+              ...current,
+              text: prefix ? `${prefix}\n\n${snippet}\n` : `${snippet}\n`,
+              requestId: crypto.randomUUID(),
+            };
+          });
+        })
+        .catch(() => {
+          onDraftChange((current) => {
+            const prefix = current.text.trimEnd();
+            return {
+              ...current,
+              text: prefix ? `${prefix}\n\n${fallbackText}\n` : `${fallbackText}\n`,
+              requestId: crypto.randomUUID(),
+            };
+          });
+        });
+      focusCaret(nextCaret);
+    }
+  };
+
+  const contextPaths = useMemo(
+    () => (draft.contextRefs ?? []).flatMap((ref) => (ref.path ? [ref.path] : [])),
+    [draft.contextRefs],
+  );
+
+  const syntaxSegments = useMemo(
+    () =>
+      tokenizeComposerSyntax(draft.text, {
+        agents: mentionAgents,
+        commands: slashCommands,
+        playbooks,
+        skills: availableSkills,
+        contextPaths,
+      }),
+    [draft.text, mentionAgents, slashCommands, playbooks, availableSkills, contextPaths],
+  );
+
+  const hasSyntaxHighlights = useMemo(
+    () => syntaxSegments.some((seg) => seg.kind !== "text"),
+    [syntaxSegments],
+  );
+
+  const lastBackdropWidthRef = useRef(0);
+
+  const syncBackdropScroll = useCallback(() => {
+    const input = composer.current;
+    const backdrop = backdropRef.current;
+    if (!input || !backdrop) return;
+    backdrop.scrollTop = input.scrollTop;
+    backdrop.scrollLeft = input.scrollLeft;
+  }, [composer]);
+
+  const syncBackdropWidth = useCallback((explicitWidth?: number) => {
+    const input = composer.current;
+    const backdrop = backdropRef.current;
+    if (!input || !backdrop) return;
+    const width = explicitWidth ?? input.clientWidth;
+    if (width > 0 && width !== lastBackdropWidthRef.current) {
+      lastBackdropWidthRef.current = width;
+      backdrop.style.width = `${width}px`;
+    }
+    backdrop.scrollTop = input.scrollTop;
+    backdrop.scrollLeft = input.scrollLeft;
+  }, [composer]);
+
+  const fitHeight = useCallback((explicitWidth?: number) => {
     const input = composer.current;
     if (!input) return;
-    function fit() {
-      if (!input || !input.clientWidth) return;
-      input.style.height = "auto";
-      input.style.height = `${input.scrollHeight}px`;
-    }
-    fit();
+    const width = explicitWidth ?? input.clientWidth;
+    if (!width) return;
+    input.style.height = "auto";
+    input.style.height = `${input.scrollHeight}px`;
+    syncBackdropWidth(width);
+  }, [composer, syncBackdropWidth]);
+
+  useLayoutEffect(() => {
+    fitHeight();
+  }, [fitHeight, draft.text, hasSyntaxHighlights]);
+
+  useEffect(() => {
+    const input = composer.current;
+    if (!input || typeof ResizeObserver === "undefined") return;
     let width = input.clientWidth;
-    const resize = new ResizeObserver(() => {
-      if (input.clientWidth === width) return;
-      width = input.clientWidth;
-      fit();
+    let frame = 0;
+    const resize = new ResizeObserver((entries) => {
+      const nextWidth = Math.round(entries[0]?.contentRect.width ?? input.clientWidth);
+      if (!nextWidth || nextWidth === width || frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        width = input.clientWidth;
+        fitHeight(width);
+      });
     });
     resize.observe(input);
-    return () => resize.disconnect();
-  }, [composer, draft.text]);
+    return () => {
+      resize.disconnect();
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [composer, fitHeight]);
 
-  function send() {
+  function send(options?: AgentComposerSubmitOptions) {
     if (!canSend) return;
+    if (voice.listening) voice.stop();
     setError("");
-    void onSubmit(draft).catch((failure) => setError(displayError(failure)));
+    void onSubmit(draft, options).catch((failure) => setError(displayError(failure)));
   }
 
   function addFiles(files: File[]) {
     if (!files.length || pending || picking) return;
-    const localFiles = [...draft.attachments.flatMap((attachment) => attachment.file ? [attachment.file] : []), ...files];
-    if (localFiles.reduce((sum, file) => sum + file.size, 0) > MAX_ATTACHMENT_BYTES
-      || draft.attachments.length + files.length > MAX_ATTACHMENTS) {
-      setError("每次最多添加 6 个附件，合计不超过 16 MB。");
+    if (files.some((file) => file.size <= 0)) {
+      setError("不能添加空文件。");
+      return;
+    }
+    if (draft.attachments.length + files.length > MAX_ATTACHMENTS) {
+      setError("每次最多添加 6 个附件。");
       return;
     }
     setError("");
-    onDraftChange((current) => addAgentDraftInput(current, "", files.map((file) => ({
-      id: crypto.randomUUID(), name: file.name, type: file.type, file,
-    }))));
+    onDraftChange((current) =>
+      addAgentDraftInput(
+        current,
+        "",
+        files.map((file) => ({
+          id: crypto.randomUUID(),
+          name: file.name,
+          type: file.type,
+          size: file.size,
+          file,
+        })),
+      ),
+    );
   }
 
   async function pickFiles() {
@@ -85,81 +1261,1101 @@ export function AgentComposer({ draft, onDraftChange, composer, label, placehold
     }
   }
 
-  return <form className="agent-composer" onSubmit={(event) => { event.preventDefault(); send(); }}
-    onDragOver={(event) => { if (event.dataTransfer.types.includes("Files")) event.preventDefault(); }}
-    onDrop={(event) => {
-      if (!event.dataTransfer.files.length) return;
-      event.preventDefault();
-      addFiles(Array.from(event.dataTransfer.files));
-    }}>
-    {(error || notice) && <p className="agent-composer-notice agent-error" role="alert">{error || notice}</p>}
-    <div className="agent-composer-box">
-      {recipient && <div className="agent-composer-recipient" title={recipient}><AgentTopicGlyph create={false} />
-        <span>回复{recipient === "新话题" ? "新话题" : `「${recipient}」`}</span>
-      </div>}
-      {(draft.task || draft.replyTo) && <div className="agent-draft-references">
-        {draft.task && <div className="agent-draft-reference">
-          <button className="agent-draft-reference-link" type="button" onClick={() => draft.task && onOpenTask(draft.task.id)}>
-            <strong>继续任务</strong><span>{draft.task.title}</span>
-          </button>
-          <Button variant="text" size="small" iconOnly disabled={pending} aria-label="移除任务"
-            onClick={() => onDraftChange((current) => ({ ...current, task: undefined, requestId: crypto.randomUUID() }))}>×</Button>
-        </div>}
-        {draft.replyTo && <div className="agent-draft-reference">
-          <button className="agent-draft-reference-link" type="button" onClick={() => draft.replyTo && onOpenMessage(draft.replyTo.id)}>
-            <strong>引用{draft.replyTo.role === "user" ? "你的消息" : " Agent"}</strong><span>{draft.replyTo.excerpt}</span>
-          </button>
-          <Button variant="text" size="small" iconOnly disabled={pending} aria-label="移除引用"
-            onClick={() => onDraftChange((current) => ({ ...current, replyTo: undefined, requestId: crypto.randomUUID() }))}>×</Button>
-        </div>}
-      </div>}
-      <div className="agent-attachments">
-        {draft.attachments.map((attachment) => <span key={attachment.id}>
-          <b title={attachment.name}>{attachment.name}</b>
-          <Button variant="text" size="small" iconOnly disabled={pending} aria-label={`移除 ${attachment.name}`}
-            onClick={() => onDraftChange((current) => ({ ...current, requestId: crypto.randomUUID(),
-              attachments: current.attachments.filter((item) => item.id !== attachment.id) }))}>×</Button>
-        </span>)}
-      </div>
-      <textarea aria-label={label} ref={composer} rows={1} value={draft.text} disabled={pending}
-        placeholder={placeholder}
-        onChange={(event) => {
-          const text = event.target.value;
-          onDraftChange((current) => ({ ...current, text, requestId: crypto.randomUUID() }));
-        }}
-        onPaste={(event) => { if (event.clipboardData.files.length) addFiles(Array.from(event.clipboardData.files)); }}
-        onCompositionStart={() => { composing.current = true; }}
-        onCompositionEnd={() => { composing.current = false; }}
-        onBlur={() => { composing.current = false; }}
-        onKeyDown={(event) => {
-          if (event.key !== "Enter" || event.shiftKey || event.altKey || event.defaultPrevented
-            || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
-          event.preventDefault();
-          if (!event.repeat) void send();
-        }} />
-      <div className="agent-composer-footer">
-        <Button variant="text" iconOnly aria-label="添加附件" title="添加附件"
-          disabled={pending || picking || draft.attachments.length >= MAX_ATTACHMENTS} onClick={() => void pickFiles()}>
-          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
-            <path d="M15.54 8.2 9 14.75a2.6 2.6 0 0 1-3.68-3.67l6.6-6.6a1.6 1.6 0 1 1 2.27 2.25L8 12.93" />
-          </svg>
-        </Button>
-        {leadingAction}
-        <div className="agent-composer-submit">
-          {runActions}
-          {!showStop && <Button variant="filled" iconOnly type="submit" disabled={!canSend} aria-label="发送"
-              title="回车发送 · Shift+回车换行" aria-keyshortcuts="Enter">
-              <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor"
-                strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M8 12.5v-9m-3.5 3.5L8 3.5 11.5 7" />
-              </svg>
-            </Button>}
+  const hasDirectiveChips = Boolean(
+    draft.command
+    || (draft.skills?.length ?? 0) > 0
+    || (draft.contextRefs?.length ?? 0) > 0,
+  );
+
+  const visibleTabs: { id: ResourceCategoryTab; label: string }[] =
+    paletteMode === "plus"
+      ? [
+          { id: "all", label: "全部" },
+          { id: "file", label: "文件" },
+          ...(quickClipboard.length > 0 ? [{ id: "clipboard" as const, label: "剪贴板" }] : []),
+          ...(browserTabs.length > 0 ? [{ id: "browser" as const, label: "网页" }] : []),
+          ...(mentionAgents.length > 0 ? [{ id: "agent" as const, label: "伙伴" }] : []),
+          ...(availableSkills.length > 0 ? [{ id: "skill" as const, label: "技能" }] : []),
+          ...(mentionDocuments.length > 0 ? [{ id: "doc" as const, label: "文档" }] : []),
+          ...(slashCommands.length > 0 ? [{ id: "command" as const, label: "指令" }] : []),
+        ]
+      : paletteMode === "@"
+        ? [
+            { id: "all", label: "全部" },
+            ...(mentionAgents.length > 0 ? [{ id: "agent" as const, label: "伙伴" }] : []),
+            ...(onSearchWorkspaceFiles ? [{ id: "file" as const, label: "文件" }] : []),
+            ...(quickClipboard.length > 0 ? [{ id: "clipboard" as const, label: "剪贴板" }] : []),
+            ...(browserTabs.length > 0 ? [{ id: "browser" as const, label: "网页" }] : []),
+            ...(mentionDocuments.length > 0 ? [{ id: "doc" as const, label: "文档" }] : []),
+            ...(availableSkills.length > 0 ? [{ id: "skill" as const, label: "技能" }] : []),
+          ]
+        : [];
+
+  const effectivePlaceholder = draft.command?.placeholderHint || placeholder;
+  const clampedActiveIdx = paletteItems.length > 0 ? activeIdx % paletteItems.length : 0;
+
+  const activeNoticeText = error || notice || "";
+  const activePermissionKind = voice.permissionKind ?? detectSystemPermissionFromMessage(activeNoticeText);
+
+  return (
+    <>
+    <form
+      className={className ? `agent-composer ${className}` : "agent-composer"}
+      onSubmit={(event) => {
+        event.preventDefault();
+        send();
+      }}
+      onDragOver={(event) => {
+        if (event.dataTransfer.types.includes("Files")) event.preventDefault();
+      }}
+      onDrop={(event) => {
+        if (!event.dataTransfer.files.length) return;
+        event.preventDefault();
+        addFiles(Array.from(event.dataTransfer.files));
+      }}
+    >
+      {activePermissionKind ? (
+        <PermissionPromptBanner
+          kind={activePermissionKind}
+          onDismiss={() => {
+            setError("");
+            voice.clearError();
+          }}
+        />
+      ) : activeNoticeText ? (
+        <div className="agent-composer-notice-card" role="alert">
+          <span className="agent-composer-notice-dot" aria-hidden="true" />
+          <span className="agent-composer-notice-text">{activeNoticeText}</span>
+          {error && (
+            <Tooltip content="关闭提示" placement="up" renderAnchor={(props) => (
+              <button
+                {...props}
+                type="button"
+                className="kl-perm-dismiss"
+                aria-label="关闭提示"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  setError("");
+                  voice.clearError();
+                }}
+              >
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
+                  <path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5" />
+                </svg>
+              </button>
+            )} />
+          )}
+        </div>
+      ) : null}
+      <div
+        className="agent-composer-box keyline-editor-surface"
+        data-state-tone={stateTone || undefined}
+      >
+        {paletteOpen && paletteMode && (
+          <div
+            ref={popoverRef}
+            className="agent-cmd-popover"
+            data-placement={popoverPlacement}
+            role="listbox"
+            aria-label={
+              paletteMode === "plus"
+                ? "添加文件、引用资源或快捷指令"
+                : paletteMode === "/"
+                  ? "选择快捷指令或技能"
+                  : paletteMode === "$"
+                    ? "选择要调用的技能"
+                    : "引用伙伴、工作区文件或文档"
+            }
+          >
+            {paletteMode === "plus" && (
+              <div className="agent-cmd-search-bar">
+                <svg className="agent-cmd-search-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="7.2" cy="7.2" r="4.6" />
+                  <path d="m10.7 10.7 2.8 2.8" />
+                </svg>
+                <input
+                  ref={plusSearchRef}
+                  type="text"
+                  className="agent-cmd-search-input"
+                  value={plusQuery}
+                  placeholder="搜索工作区文件、伙伴、技能或指令…"
+                  onChange={(event) => setPlusQuery(event.target.value)}
+                  onCompositionStart={plusIme.onCompositionStart}
+                  onCompositionEnd={plusIme.onCompositionEnd}
+                  onBlur={plusIme.onBlur}
+                  onKeyDown={(event) => {
+                    if (plusIme.shouldIgnoreKeyDown(event, { stopPropagationOnGhost: true })) return;
+                    if (event.key === "ArrowDown" && paletteItems.length > 0) {
+                      event.preventDefault();
+                      setActiveIdx((prev) => (prev + 1) % paletteItems.length);
+                      return;
+                    }
+                    if (event.key === "ArrowUp" && paletteItems.length > 0) {
+                      event.preventDefault();
+                      setActiveIdx((prev) => (prev - 1 + paletteItems.length) % paletteItems.length);
+                      return;
+                    }
+                    if (event.key === "Escape") {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setPlusPickerOpen(false);
+                      composer.current?.focus({ preventScroll: true });
+                      return;
+                    }
+                    if ((event.key === "Enter" || event.key === "Tab") && paletteItems.length > 0) {
+                      event.preventDefault();
+                      const chosen = paletteItems[clampedActiveIdx];
+                      if (chosen) pickPaletteItem(chosen);
+                    }
+                  }}
+                />
+                {plusQuery && (
+                  <Tooltip content="清空搜索" placement="down" renderAnchor={(props) => (
+                    <button
+                      {...props}
+                      type="button"
+                      className="agent-cmd-search-clear"
+                      aria-label="清空搜索"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => setPlusQuery("")}
+                    >
+                      ×
+                    </button>
+                  )} />
+                )}
+              </div>
+            )}
+
+            <div className="agent-cmd-head">
+              {visibleTabs.length > 2 ? (
+                <div className="agent-cmd-tabs" role="tablist" aria-label="资源分类">
+                  {visibleTabs.map((tab) => (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === tab.id}
+                      className="agent-cmd-tab"
+                      data-active={activeTab === tab.id || undefined}
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        setActiveTab(tab.id);
+                      }}
+                    >
+                      {tab.label}
+                    </button>
+                  ))}
+                </div>
+              ) : (
+                <span className="agent-cmd-head-title">
+                  {paletteMode === "/"
+                    ? "指令与技能"
+                    : paletteMode === "$"
+                      ? "调用技能"
+                      : "提及与引用"}
+                </span>
+              )}
+              <span className="agent-cmd-head-meta">
+                {searchingFiles
+                  ? "索引工作区…"
+                  : paletteMode === "plus"
+                    ? ""
+                    : activeQuery
+                      ? `${paletteMode}${activeQuery}`
+                      : paletteMode === "/"
+                        ? "输入关键词筛选"
+                        : paletteMode === "$"
+                          ? "Skills"
+                          : "输入名称或路径"}
+              </span>
+            </div>
+
+            <div className="agent-cmd-list" ref={listRef}>
+              {paletteItems.length === 0 ? (
+                <div className="agent-cmd-empty">
+                  {searchingFiles
+                    ? "正在检索工作区文件…"
+                    : activeQuery
+                      ? `没有找到与「${activeQuery}」匹配的项`
+                      : activeTab === "file"
+                        ? "当前工作区暂无可引用的文件"
+                        : "暂无可选项"}
+                </div>
+              ) : (
+                paletteItems.map((item, index) => {
+                  const prevGroup = index > 0 ? paletteItems[index - 1]!.group : null;
+                  const hasMultipleGroups =
+                    paletteMode === "/"
+                    || activeTab === "all"
+                    || (paletteMode === "plus" && activeTab === "file");
+                  const showGroupHeader = item.group !== prevGroup && hasMultipleGroups && paletteMode !== "$";
+                  const isActive = index === clampedActiveIdx;
+
+                  return (
+                    <div key={item.key} className="agent-cmd-row-wrap">
+                      {showGroupHeader && (
+                        <div className="agent-cmd-group-label" aria-hidden="true">
+                          {item.group}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={isActive}
+                        data-cmd-active={isActive || undefined}
+                        disabled={item.kind === "upload" ? item.disabled : false}
+                        className="agent-cmd-item"
+                        onMouseEnter={() => setActiveIdx(index)}
+                        onMouseDown={(event) => {
+                          event.preventDefault();
+                          pickPaletteItem(item);
+                        }}
+                      >
+                        {item.kind === "upload" && (
+                          <>
+                            <span className="agent-cmd-glyph" data-kind="command" aria-hidden="true">
+                              <UploadGlyph />
+                            </span>
+                            <span className="agent-cmd-copy">
+                              <span className="agent-cmd-title-row">
+                                <span className="agent-cmd-name">添加本地文件或图片</span>
+                              </span>
+                              <span className="agent-cmd-sub">从电脑选取附件上传，最多 6 个</span>
+                            </span>
+                            <span className="agent-cmd-tag">附件</span>
+                          </>
+                        )}
+
+                        {item.kind === "command" && (
+                          <>
+                            <span className="agent-cmd-glyph" data-kind="command" aria-hidden="true">
+                              <SlashCommandIcon id={item.command.id} />
+                            </span>
+                            <span className="agent-cmd-copy">
+                              <span className="agent-cmd-title-row">
+                                <span className="agent-cmd-token">{item.command.label}</span>
+                                <span className="agent-cmd-name">{item.command.title}</span>
+                              </span>
+                              <span className="agent-cmd-sub">{item.command.description}</span>
+                            </span>
+                            <span className="agent-cmd-tag" data-tone={item.command.kind}>
+                              {item.command.kind === "mode" ? "模式" : "执行"}
+                            </span>
+                          </>
+                        )}
+
+                        {item.kind === "playbook" && (() => {
+                          const varCount = item.playbook.promptTemplate
+                            ? extractPlaybookVariables(item.playbook.promptTemplate).length
+                            : 0;
+                          return (
+                            <>
+                              <span className="agent-cmd-glyph" data-kind="command" aria-hidden="true">
+                                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                                  <path d="M8.8 2.2 4.3 8.6h3.5l-.6 5.2 4.5-6.4H8.2l.6-5.2Z" />
+                                </svg>
+                              </span>
+                              <span className="agent-cmd-copy">
+                                <span className="agent-cmd-title-row">
+                                  <span className="agent-cmd-token">{playbookSlashLabel(item.playbook)}</span>
+                                  <span className="agent-cmd-name">{item.playbook.title}</span>
+                                </span>
+                                <span className="agent-cmd-sub">
+                                  {item.playbook.description || item.playbook.promptTemplate?.slice(0, 72) || "复用此常用流程"}
+                                </span>
+                              </span>
+                              <span className="agent-cmd-tag" data-tone="mode">
+                                {varCount > 0 ? `${varCount} 参数` : (item.playbook.defaultMode === "task" ? "任务" : "流程")}
+                              </span>
+                            </>
+                          );
+                        })()}
+
+                        {item.kind === "skill" && (
+                          <>
+                            <span className="agent-cmd-glyph" data-kind="skill" aria-hidden="true">
+                              <SkillSparkleGlyph />
+                            </span>
+                            <span className="agent-cmd-copy">
+                              <span className="agent-cmd-title-row">
+                                <span className="agent-cmd-token">
+                                  {paletteMode === "$" ? `$${item.skill.id}` : `/${item.skill.id}`}
+                                </span>
+                                <span className="agent-cmd-name">{item.skill.name}</span>
+                              </span>
+                              <span className="agent-cmd-sub">
+                                {item.skill.description || "调用此技能指导当前任务"}
+                              </span>
+                            </span>
+                            <span className="agent-cmd-tag" data-tone={item.skill.bound ? "bound" : "skill"}>
+                              {item.skill.bound ? "已挂载" : "技能"}
+                            </span>
+                          </>
+                        )}
+
+                        {item.kind === "agent" && (
+                          <>
+                            {mentionPartnerMap?.get(item.agent.id) ? (
+                              <PartnerAvatar
+                                agent={mentionPartnerMap.get(item.agent.id)}
+                                size="xs"
+                                fallbackLabel={agentMonogram(item.agent.name)}
+                              />
+                            ) : (
+                              <span className="agent-mention-avatar" aria-hidden="true">
+                                {agentMonogram(item.agent.name)}
+                              </span>
+                            )}
+                            <span className="agent-cmd-copy">
+                              <span className="agent-cmd-title-row">
+                                <span className="agent-cmd-name">{item.agent.name}</span>
+                              </span>
+                              {(item.agent.roleTitle || item.agent.description) && (
+                                <span className="agent-cmd-sub">
+                                  {item.agent.roleTitle || item.agent.description}
+                                </span>
+                              )}
+                            </span>
+                            <span className="agent-cmd-tag">伙伴</span>
+                          </>
+                        )}
+
+                        {item.kind === "file" && (
+                          <>
+                            <span className="agent-cmd-glyph" data-kind={item.entry.kind} aria-hidden="true">
+                              <FileGlyph isDir={item.entry.kind === "dir"} />
+                            </span>
+                            <span className="agent-cmd-copy">
+                              <span className="agent-cmd-title-row">
+                                <span className="agent-cmd-name">{item.entry.name}</span>
+                              </span>
+                              <span className="agent-cmd-sub agent-cmd-path">
+                                {item.entry.relativePath.includes("/")
+                                  ? parentDirOf(item.entry.relativePath)
+                                  : "工作区根目录"}
+                              </span>
+                            </span>
+                            <span className="agent-cmd-tag">
+                              {item.entry.kind === "dir" ? "目录" : "文件"}
+                            </span>
+                          </>
+                        )}
+
+                        {item.kind === "doc" && (
+                          <>
+                            <span className="agent-cmd-glyph" data-kind="doc" aria-hidden="true">
+                              <DocGlyph isPlan={item.doc.kind === "plan"} />
+                            </span>
+                            <span className="agent-cmd-copy">
+                              <span className="agent-cmd-title-row">
+                                <span className="agent-cmd-name">{item.doc.title}</span>
+                              </span>
+                              <span className="agent-cmd-sub">
+                                {item.doc.summary || (item.doc.kind === "plan" ? "计划文档" : "工作区文档")}
+                              </span>
+                            </span>
+                            <span className="agent-cmd-tag">
+                              {item.doc.kind === "plan" ? "计划" : "文档"}
+                            </span>
+                          </>
+                        )}
+
+                        {item.kind === "clipboard" && (
+                          <>
+                            <span className="agent-cmd-glyph" data-kind="file" aria-hidden="true">
+                              {item.clip.kind === "image" ? "🖼" : "📋"}
+                            </span>
+                            <span className="agent-cmd-copy">
+                              <span className="agent-cmd-title-row">
+                                <span className="agent-cmd-name">
+                                  {item.clip.kind === "image"
+                                    ? `剪贴板图片${item.clip.width && item.clip.height ? ` (${item.clip.width}×${item.clip.height})` : ""}`
+                                    : (item.clip.text?.replace(/\s+/g, " ").trim().slice(0, 48) || "剪贴板文本")}
+                                </span>
+                              </span>
+                              {item.clip.kind === "text" && item.clip.text && (
+                                <span className="agent-cmd-sub">
+                                  {item.clip.text.replace(/\s+/g, " ").trim().slice(0, 80)}
+                                </span>
+                              )}
+                            </span>
+                            <span className="agent-cmd-tag">
+                              {item.clip.id === "__live_clipboard__" ? "当前剪贴板" : "剪贴板"}
+                            </span>
+                          </>
+                        )}
+
+                        {item.kind === "browser_tab" && (
+                          <>
+                            <span className="agent-cmd-glyph" data-kind="doc" aria-hidden="true">🌐</span>
+                            <span className="agent-cmd-copy">
+                              <span className="agent-cmd-title-row">
+                                <span className="agent-cmd-name">{item.tab.title || item.tab.url}</span>
+                              </span>
+                              <span className="agent-cmd-sub">{item.tab.url}</span>
+                            </span>
+                            <span className="agent-cmd-tag">网页</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="agent-cmd-foot" aria-hidden="true">
+              <span>↑↓ 切换</span>
+              <span>Enter / Tab 选用</span>
+              <span>Esc 关闭</span>
+            </div>
+          </div>
+        )}
+
+        {statusBanner}
+
+        <ReviewQueueDock
+          disabled={pending}
+          onInsertPrompt={(formattedPrompt) => {
+            onDraftChange((current) => {
+              const prefix = current.text.trimEnd();
+              const nextText = prefix ? `${prefix}\n\n${formattedPrompt}\n` : `${formattedPrompt}\n`;
+              return { ...current, text: nextText, requestId: crypto.randomUUID() };
+            });
+            requestAnimationFrame(() => composer.current?.focus({ preventScroll: true }));
+          }}
+          onSendPrompt={async (formattedPrompt) => {
+            if (pending) return;
+            if (voice.listening) voice.stop();
+            setError("");
+            const prefix = draft.text.trimEnd();
+            const nextText = prefix ? `${prefix}\n\n${formattedPrompt}` : formattedPrompt;
+            const submission: AgentDraft = {
+              ...draft,
+              text: nextText,
+              requestId: crypto.randomUUID(),
+            };
+            try {
+              await onSubmit(submission);
+            } catch (failure) {
+              setError(displayError(failure));
+              throw failure;
+            }
+          }}
+        />
+
+        {recipient && (
+          <div className="agent-composer-recipient" title={recipient}>
+            <AgentTopicGlyph create={false} />
+            <span>回复{recipient === "新话题" ? "新话题" : `「${recipient}」`}</span>
+          </div>
+        )}
+
+        {(draft.task || draft.replyTo) && (
+          <div className="agent-draft-references">
+            {draft.task && (
+              <div className="agent-draft-reference">
+                <button
+                  className="agent-draft-reference-link"
+                  type="button"
+                  onClick={() => draft.task && onOpenTask(draft.task.id)}
+                >
+                  <strong>继续任务</strong>
+                  <span>{draft.task.title}</span>
+                </button>
+                <Tooltip content="移除任务" placement="up" renderAnchor={(props) => (
+                  <Button
+                    {...props}
+                    variant="text"
+                    size="small"
+                    iconOnly
+                    disabled={pending}
+                    aria-label="移除任务"
+                    onClick={() =>
+                      onDraftChange((current) => ({ ...current, task: undefined, requestId: crypto.randomUUID() }))
+                    }
+                  >
+                    ×
+                  </Button>
+                )} />
+              </div>
+            )}
+            {draft.replyTo && (
+              <div className="agent-draft-reference">
+                <button
+                  className="agent-draft-reference-link"
+                  type="button"
+                  onClick={() => draft.replyTo && onOpenMessage(draft.replyTo.id)}
+                >
+                  <strong>引用{draft.replyTo.role === "user" ? "你的消息" : " Agent"}</strong>
+                  <span>{draft.replyTo.excerpt}</span>
+                </button>
+                <Tooltip content="移除引用" placement="up" renderAnchor={(props) => (
+                  <Button
+                    {...props}
+                    variant="text"
+                    size="small"
+                    iconOnly
+                    disabled={pending}
+                    aria-label="移除引用"
+                    onClick={() =>
+                      onDraftChange((current) => ({ ...current, replyTo: undefined, requestId: crypto.randomUUID() }))
+                    }
+                  >
+                    ×
+                  </Button>
+                )} />
+              </div>
+            )}
+          </div>
+        )}
+
+        {hasDirectiveChips && (
+          <div className="agent-composer-chips" aria-label="已选指令与引用上下文">
+            {draft.command && (
+              <span className="agent-composer-chip" data-kind="command" title={draft.command.title}>
+                <span className="agent-composer-chip-token">{draft.command.label}</span>
+                <span className="agent-composer-chip-label">{draft.command.title}</span>
+                <Tooltip content="移除指令" placement="up" renderAnchor={(props) => (
+                  <button
+                    {...props}
+                    type="button"
+                    className="agent-composer-chip-remove"
+                    disabled={pending}
+                    aria-label={`移除指令 ${draft.command!.label}`}
+                    onClick={() =>
+                      onDraftChange((current) => ({
+                        ...current,
+                        command: undefined,
+                        requestId: crypto.randomUUID(),
+                      }))
+                    }
+                  >
+                    ×
+                  </button>
+                )} />
+              </span>
+            )}
+            {(draft.skills ?? []).map((skill) => (
+              <span
+                key={`chip-skill-${skill.id}`}
+                className="agent-composer-chip"
+                data-kind="skill"
+                title={skill.description ? `${skill.name} — ${skill.description}` : skill.name}
+              >
+                <span className="agent-composer-chip-icon" aria-hidden="true">
+                  <SkillSparkleGlyph />
+                </span>
+                <span className="agent-composer-chip-label">{skill.name}</span>
+                <Tooltip content="移除技能" placement="up" renderAnchor={(props) => (
+                  <button
+                    {...props}
+                    type="button"
+                    className="agent-composer-chip-remove"
+                    disabled={pending}
+                    aria-label={`移除技能 ${skill.name}`}
+                    onClick={() =>
+                      onDraftChange((current) => ({
+                        ...current,
+                        skills: (current.skills ?? []).filter((s) => s.id !== skill.id),
+                        requestId: crypto.randomUUID(),
+                      }))
+                    }
+                  >
+                    ×
+                  </button>
+                )} />
+              </span>
+            ))}
+            {(draft.contextRefs ?? []).map((ref) => (
+              <span
+                key={`chip-ref-${ref.id}`}
+                className="agent-composer-chip"
+                data-kind={ref.kind}
+                title={ref.path || ref.label}
+              >
+                <span className="agent-composer-chip-icon" aria-hidden="true">
+                  {ref.kind === "doc" ? (
+                    <DocGlyph isPlan={ref.docKind === "plan"} />
+                  ) : (
+                    <FileGlyph isDir={ref.kind === "dir"} />
+                  )}
+                </span>
+                <span className="agent-composer-chip-label">{ref.label}</span>
+                <Tooltip content="移除引用" placement="up" renderAnchor={(props) => (
+                  <button
+                    {...props}
+                    type="button"
+                    className="agent-composer-chip-remove"
+                    disabled={pending}
+                    aria-label={`移除引用 ${ref.label}`}
+                    onClick={() =>
+                      onDraftChange((current) => ({
+                        ...current,
+                        contextRefs: (current.contextRefs ?? []).filter((item) => item.id !== ref.id),
+                        requestId: crypto.randomUUID(),
+                      }))
+                    }
+                  >
+                    ×
+                  </button>
+                )} />
+              </span>
+            ))}
+          </div>
+        )}
+
+        {draft.attachments.length > 0 && (
+          <div className="agent-attachments">
+            {draft.attachments.map((attachment) => (
+              <ComposerAttachmentChip
+                key={attachment.id}
+                attachment={attachment}
+                pending={pending}
+                onPreview={() => setPreviewAttachmentId(attachment.id)}
+                onRemove={() => {
+                  setPreviewAttachmentId((curr) => (curr === attachment.id ? null : curr));
+                  onDraftChange((current) => ({
+                    ...current,
+                    requestId: crypto.randomUUID(),
+                    attachments: current.attachments.filter((item) => item.id !== attachment.id),
+                  }));
+                }}
+              />
+            ))}
+          </div>
+        )}
+
+        <div
+          className="agent-composer-input-wrap"
+          data-has-highlights={hasSyntaxHighlights || undefined}
+          data-composing={isComposing || undefined}
+        >
+          {hasSyntaxHighlights && (
+            <div
+              ref={backdropRef}
+              className="agent-composer-backdrop"
+              aria-hidden="true"
+            >
+              {syntaxSegments.map((seg) => {
+                if (seg.kind === "text") {
+                  return <Fragment key={seg.start}>{seg.text}</Fragment>;
+                }
+                if (seg.kind === "partner" && seg.text.startsWith("@")) {
+                  const partner = (seg.agentId ? mentionPartnerMap?.get(seg.agentId) : undefined)
+                    ?? (seg.agentId ? mentionAgents.find((a) => a.id === seg.agentId) : undefined);
+                  if (partner) {
+                    return (
+                      <mark
+                        key={seg.start}
+                        className="agent-syntax-mark"
+                        data-kind="partner"
+                        data-has-avatar="true"
+                      >
+                        <span className="agent-syntax-partner-at">
+                          <span className="agent-syntax-partner-at-glyph">@</span>
+                          <PartnerAvatar
+                            agent={partner}
+                            size="xs"
+                            className="agent-syntax-partner-avatar"
+                            fallbackLabel={agentMonogram(seg.agentName ?? seg.text.slice(1))}
+                          />
+                        </span>
+                        {seg.text.slice(1)}
+                      </mark>
+                    );
+                  }
+                }
+                return (
+                  <mark key={seg.start} className="agent-syntax-mark" data-kind={seg.kind}>
+                    {seg.text}
+                  </mark>
+                );
+              })}
+              {draft.text.endsWith("\n") ? "\u200b" : null}
+            </div>
+          )}
+          <textarea
+            aria-label={label}
+            ref={composer}
+            rows={1}
+            value={draft.text}
+            disabled={pending}
+            placeholder={effectivePlaceholder}
+            onScroll={syncBackdropScroll}
+            onChange={(event) => {
+              const text = event.target.value;
+              setCaret(event.target.selectionStart ?? text.length);
+              setDismissedKey(null);
+              setPlusPickerOpen(false);
+              onDraftChange((current) => ({ ...current, text, requestId: crypto.randomUUID() }));
+            }}
+            onSelect={(event) => {
+              setCaret(event.currentTarget.selectionStart ?? event.currentTarget.value.length);
+            }}
+            onPaste={(event) => {
+              if (event.clipboardData.files.length) addFiles(Array.from(event.clipboardData.files));
+            }}
+            onCompositionStart={() => {
+              setIsComposing(true);
+              mainIme.onCompositionStart();
+            }}
+            onCompositionEnd={(event) => {
+              setIsComposing(false);
+              mainIme.onCompositionEnd(event);
+              setCaret(event.currentTarget.selectionStart ?? event.currentTarget.value.length);
+            }}
+            onBlur={() => {
+              setIsComposing(false);
+              mainIme.onBlur();
+            }}
+            onKeyDown={(event) => {
+              if (mainIme.shouldIgnoreKeyDown(event, { stopPropagationOnGhost: true })) return;
+
+              if (paletteOpen && inlineTriggerActive) {
+                if (event.key === "ArrowDown" && paletteItems.length > 0) {
+                  event.preventDefault();
+                  setActiveIdx((prev) => (prev + 1) % paletteItems.length);
+                  return;
+                }
+                if (event.key === "ArrowUp" && paletteItems.length > 0) {
+                  event.preventDefault();
+                  setActiveIdx((prev) => (prev - 1 + paletteItems.length) % paletteItems.length);
+                  return;
+                }
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setDismissedKey(triggerKey);
+                  return;
+                }
+                if (
+                  paletteItems.length > 0
+                  && ((event.key === "Enter" && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey) || event.key === "Tab")
+                ) {
+                  event.preventDefault();
+                  const chosen = paletteItems[clampedActiveIdx];
+                  if (chosen) pickPaletteItem(chosen);
+                  return;
+                }
+              }
+
+              if (
+                event.key === "Backspace"
+                && draft.text === ""
+                && hasDirectiveChips
+                && !event.metaKey
+                && !event.ctrlKey
+                && !event.altKey
+              ) {
+                event.preventDefault();
+                onDraftChange((current) => {
+                  if ((current.contextRefs?.length ?? 0) > 0) {
+                    return {
+                      ...current,
+                      contextRefs: current.contextRefs!.slice(0, -1),
+                      requestId: crypto.randomUUID(),
+                    };
+                  }
+                  if ((current.skills?.length ?? 0) > 0) {
+                    return {
+                      ...current,
+                      skills: current.skills!.slice(0, -1),
+                      requestId: crypto.randomUUID(),
+                    };
+                  }
+                  if (current.command) {
+                    return {
+                      ...current,
+                      command: undefined,
+                      requestId: crypto.randomUUID(),
+                    };
+                  }
+                  return current;
+                });
+                return;
+              }
+
+              if (event.key !== "Enter" || event.shiftKey || event.altKey || event.defaultPrevented) return;
+              event.preventDefault();
+              const isMac = typeof navigator !== "undefined" && navigator.platform.toLowerCase().includes("mac");
+              const alternateSubmit = isAlternateSubmitKeyEvent(event, isMac);
+              if (!event.repeat) void send(alternateSubmit ? { alternateSubmit: true } : undefined);
+            }}
+          />
+        </div>
+
+        <div className="agent-composer-footer">
+          {hasPlusResourcePicker ? (
+            <div className="agent-plus-wrap" ref={plusTriggerRef}>
+              <Tooltip content="添加文件、引用资源或快捷指令" placement="up" renderAnchor={(props) => (
+                <Button
+                  {...props}
+                  variant="text"
+                  iconOnly
+                  className="agent-composer-attach"
+                  data-active={plusPickerOpen || undefined}
+                  aria-label="添加文件、引用资源或快捷指令"
+                  aria-haspopup="listbox"
+                  aria-expanded={plusPickerOpen}
+                  disabled={pending || picking}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    if (inlineTriggerActive && triggerKey) {
+                      setDismissedKey(triggerKey);
+                    }
+                    setPlusPickerOpen((open) => {
+                      const next = !open;
+                      if (next) {
+                        setPlusQuery("");
+                        setActiveTab("all");
+                      }
+                      return next;
+                    });
+                  }}
+                >
+                  <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+                    <path d="M8 3.25v9.5M3.25 8h9.5" />
+                  </svg>
+                </Button>
+              )} />
+            </div>
+          ) : (
+            <Tooltip content="添加附件" placement="up" renderAnchor={(props) => (
+              <Button
+                {...props}
+                variant="text"
+                iconOnly
+                className="agent-composer-attach"
+                aria-label="添加附件"
+                disabled={pending || picking || draft.attachments.length >= MAX_ATTACHMENTS}
+                onClick={() => void pickFiles()}
+              >
+                <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round">
+                  <path d="M8 3.25v9.5M3.25 8h9.5" />
+                </svg>
+              </Button>
+            )} />
+          )}
+          {leadingAction}
+          <div className="agent-composer-submit">
+            {runActions}
+            {!showStop && (
+              <>
+                <Tooltip content={voice.listening ? "点击停止语音输入" : "语音输入"} placement="up" renderAnchor={(props) => (
+                  <Button
+                    {...props}
+                    variant="text"
+                    iconOnly
+                    className="agent-composer-attach agent-composer-voice-btn"
+                    data-listening={voice.listening || undefined}
+                    aria-label={voice.listening ? "停止语音输入" : "语音输入"}
+                    aria-pressed={voice.listening}
+                    disabled={pending}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => voice.toggle()}
+                  >
+                    <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="5.8" y="2.2" width="4.4" height="7.2" rx="2.2" />
+                      <path d="M3.5 7.8a4.5 4.5 0 0 0 9 0M8 12.3v1.8M5.8 14.1h4.4" />
+                    </svg>
+                  </Button>
+                )} />
+                {submitLabel ? (
+                  <Tooltip content={submitTooltip ?? "回车提交 · Shift+回车换行"} placement="up" delay="slow" renderAnchor={(props) => (
+                    <Button
+                      {...props}
+                      variant="filled"
+                      type="submit"
+                      className="agent-composer-submit-label"
+                      disabled={!canSend}
+                      aria-keyshortcuts={submitKeyShortcuts ?? "Enter"}
+                    >
+                      {submitLabel}
+                    </Button>
+                  )} />
+                ) : (
+                  <Tooltip content={submitTooltip ?? "回车发送 · Shift+回车换行"} placement="up" renderAnchor={(props) => (
+                    <Button
+                      {...props}
+                      variant="filled"
+                      iconOnly
+                      type="submit"
+                      disabled={!canSend}
+                      aria-label="发送"
+                      aria-keyshortcuts={submitKeyShortcuts ?? "Enter"}
+                    >
+                      <svg
+                        aria-hidden="true"
+                        width="16"
+                        height="16"
+                        viewBox="0 0 16 16"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M8 12.5v-9m-3.5 3.5L8 3.5 11.5 7" />
+                      </svg>
+                    </Button>
+                  )} />
+                )}
+              </>
+            )}
+          </div>
         </div>
       </div>
-    </div>
-  </form>;
-}
+    </form>
+    <DraftAttachmentPreviewModal
+      attachments={draft.attachments}
+      activeId={previewAttachmentId}
+      onSelectId={setPreviewAttachmentId}
+      onClose={closeAttachmentPreview}
+      onOpenLink={onOpenLink}
+    />
+    </>
+  );
+});
 
 function displayError(error: unknown) {
   return typeof error === "string" ? error : error instanceof Error ? error.message : "操作失败，请重试。";
 }
+
+export interface IsolatedAgentDraftStore {
+  getSnapshot: () => AgentDraft;
+  subscribe: (listener: () => void) => () => void;
+  update: DraftUpdate;
+}
+
+/**
+ * Isolates high-frequency keystroke draft state from monolithic parent components
+ * (AgentWorkspaceWindow / MatterXrayView). Only flips lightweight boolean flags in
+ * the parent when empty <-> non-empty state changes; full draft updates re-render
+ * only IsolatedAgentComposer.
+ *
+ * When `persistenceKey` is provided (uncontrolled mode), drafts are cached in memory
+ * (including live File attachments across view/task/partner switches) and persisted
+ * to `localStorage` so unfinished input survives app restarts.
+ */
+export function useIsolatedAgentDraft(
+  controlledDraft?: AgentDraft,
+  onControlledChange?: DraftUpdate,
+  persistenceKey?: string | null,
+): {
+  store: IsolatedAgentDraftStore;
+  updateDraft: DraftUpdate;
+  hasText: boolean;
+  hasAttachments: boolean;
+  hasContent: boolean;
+} {
+  const activeKey = controlledDraft === undefined && onControlledChange === undefined
+    ? (persistenceKey?.trim() || null)
+    : null;
+  const activeKeyRef = useRef<string | null>(activeKey);
+  if (activeKeyRef.current !== activeKey) {
+    if (activeKeyRef.current) {
+      composerDraftCache.flush();
+    }
+    activeKeyRef.current = activeKey;
+  }
+
+  const draftRef = useRef<AgentDraft>(
+    controlledDraft ?? (activeKey ? composerDraftCache.get(activeKey) : emptyAgentDraft()),
+  );
+  const listenersRef = useRef(new Set<() => void>());
+  const controlledRef = useRef(controlledDraft);
+  const onControlledChangeRef = useRef(onControlledChange);
+  controlledRef.current = controlledDraft;
+  onControlledChangeRef.current = onControlledChange;
+
+  const initialSnapshot = controlledDraft ?? (activeKey ? composerDraftCache.get(activeKey) : draftRef.current);
+  const [hasText, setHasText] = useState(() => Boolean(initialSnapshot.text.trim()));
+  const [hasAttachments, setHasAttachments] = useState(() => initialSnapshot.attachments.length > 0);
+  const [hasContent, setHasContent] = useState(() => !isAgentDraftEmpty(initialSnapshot));
+
+  useEffect(() => {
+    if (controlledDraft === undefined) return;
+    if (draftRef.current !== controlledDraft) {
+      draftRef.current = controlledDraft;
+      const nextHasText = Boolean(controlledDraft.text.trim());
+      const nextHasAttachments = controlledDraft.attachments.length > 0;
+      const nextHasContent = !isAgentDraftEmpty(controlledDraft);
+      setHasText((prev) => (prev === nextHasText ? prev : nextHasText));
+      setHasAttachments((prev) => (prev === nextHasAttachments ? prev : nextHasAttachments));
+      setHasContent((prev) => (prev === nextHasContent ? prev : nextHasContent));
+      listenersRef.current.forEach((listener) => listener());
+    }
+  }, [controlledDraft]);
+
+  useLayoutEffect(() => {
+    if (controlledRef.current !== undefined || onControlledChangeRef.current !== undefined) return;
+    const syncSnapshot = () => {
+      const snap = activeKey ? composerDraftCache.get(activeKey) : draftRef.current;
+      const nextHasText = Boolean(snap.text.trim());
+      const nextHasAttachments = snap.attachments.length > 0;
+      const nextHasContent = !isAgentDraftEmpty(snap);
+      setHasText((curr) => (curr === nextHasText ? curr : nextHasText));
+      setHasAttachments((curr) => (curr === nextHasAttachments ? curr : nextHasAttachments));
+      setHasContent((curr) => (curr === nextHasContent ? curr : nextHasContent));
+      listenersRef.current.forEach((listener) => listener());
+    };
+    syncSnapshot();
+    if (!activeKey) return;
+    return composerDraftCache.subscribe(activeKey, syncSnapshot);
+  }, [activeKey]);
+
+  const updateDraft: DraftUpdate = useCallback((next) => {
+    if (onControlledChangeRef.current) {
+      onControlledChangeRef.current(next);
+      return;
+    }
+    const key = activeKeyRef.current;
+    if (key) {
+      composerDraftCache.update(key, next);
+      return;
+    }
+    const prev = draftRef.current;
+    const resolved = typeof next === "function" ? next(prev) : next;
+    if (resolved === prev) return;
+    draftRef.current = resolved;
+    const nextHasText = Boolean(resolved.text.trim());
+    const nextHasAttachments = resolved.attachments.length > 0;
+    const nextHasContent = !isAgentDraftEmpty(resolved);
+    setHasText((curr) => (curr === nextHasText ? curr : nextHasText));
+    setHasAttachments((curr) => (curr === nextHasAttachments ? curr : nextHasAttachments));
+    setHasContent((curr) => (curr === nextHasContent ? curr : nextHasContent));
+    listenersRef.current.forEach((listener) => listener());
+  }, []);
+
+  const store = useMemo<IsolatedAgentDraftStore>(() => ({
+    getSnapshot: () => {
+      if (controlledRef.current !== undefined) return controlledRef.current;
+      const key = activeKeyRef.current;
+      return key ? composerDraftCache.get(key) : draftRef.current;
+    },
+    subscribe: (listener) => {
+      listenersRef.current.add(listener);
+      return () => {
+        listenersRef.current.delete(listener);
+      };
+    },
+    update: updateDraft,
+  }), [updateDraft]);
+
+  return { store, updateDraft, hasText, hasAttachments, hasContent };
+}
+
+export const IsolatedAgentComposer = memo(function IsolatedAgentComposer({
+  draftStore,
+  ...rest
+}: Omit<ComponentProps<typeof AgentComposer>, "draft" | "onDraftChange"> & {
+  draftStore: IsolatedAgentDraftStore;
+}) {
+  const draft = useSyncExternalStore(
+    draftStore.subscribe,
+    draftStore.getSnapshot,
+    draftStore.getSnapshot,
+  );
+  return <AgentComposer {...rest} draft={draft} onDraftChange={draftStore.update} />;
+});

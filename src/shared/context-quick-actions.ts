@@ -1,0 +1,277 @@
+import type { AgentContextResource, QuickAction } from "../../packages/agent/protocol.ts";
+import { matchesAppAndUrlRules } from "./capability-scope.ts";
+
+export type InlineContextActionId =
+  | "translate"
+  | "polish"
+  | "summarize"
+  | "explain_error"
+  | "improve_code"
+  | "draft_reply"
+  | "ocr_image"
+  | "translate_image"
+  | "explain_image"
+  | "summarize_file"
+  | "summarize_folder"
+  | "to_task"
+  | `playbook:${string}`
+  | `microtool:${string}`;
+
+export interface InlineContextQuickAction {
+  id: InlineContextActionId;
+  label: string;
+  replaceable: boolean;
+  kind: "inline_ai" | "playbook_ai" | "background_task";
+  playbook?: QuickAction;
+}
+
+export interface InlineContextSelectionOptions {
+  hasImage?: boolean;
+  hasFiles?: boolean;
+  hasFolders?: boolean;
+  fileExtensions?: readonly string[];
+  playbooks?: readonly QuickAction[];
+  /** When true, treat `playbooks` as the authoritative full store list. */
+  strictBuiltins?: boolean;
+  /** Optional desktop-matched active project ID; its shortcuts get priority slots. */
+  activeProjectId?: string | null;
+  appName?: string | null;
+  appId?: string | null;
+  pageUrl?: string | null;
+}
+
+type BaseInlineContextActionId = Exclude<
+  InlineContextActionId,
+  `playbook:${string}` | `microtool:${string}`
+>;
+
+const ACTION_DEFS: Record<BaseInlineContextActionId, InlineContextQuickAction> = {
+  translate: { id: "translate", label: "译为中文", replaceable: true, kind: "inline_ai" },
+  polish: { id: "polish", label: "润色表达", replaceable: true, kind: "inline_ai" },
+  summarize: { id: "summarize", label: "提炼要点", replaceable: false, kind: "inline_ai" },
+  explain_error: { id: "explain_error", label: "解释报错", replaceable: false, kind: "inline_ai" },
+  improve_code: { id: "improve_code", label: "优化代码", replaceable: true, kind: "inline_ai" },
+  draft_reply: { id: "draft_reply", label: "拟定回复", replaceable: true, kind: "inline_ai" },
+  ocr_image: { id: "ocr_image", label: "提取文字", replaceable: false, kind: "inline_ai" },
+  translate_image: { id: "translate_image", label: "翻译图文", replaceable: false, kind: "inline_ai" },
+  explain_image: { id: "explain_image", label: "解释界面", replaceable: false, kind: "inline_ai" },
+  summarize_file: { id: "summarize_file", label: "总结文件", replaceable: false, kind: "inline_ai" },
+  summarize_folder: { id: "summarize_folder", label: "梳理目录概览", replaceable: false, kind: "inline_ai" },
+  to_task: { id: "to_task", label: "后台任务", replaceable: false, kind: "background_task" },
+};
+
+const ERROR_TRACE_RE = /(?:error|exception|traceback|panic|failed|stack|TypeError|SyntaxError|ReferenceError|ERR_|exit code|报错|异常)/i;
+
+const UNIFIED_BUILTIN_KEYS = new Set<Exclude<BaseInlineContextActionId, "to_task">>([
+  "translate",
+  "polish",
+  "summarize",
+  "explain_error",
+  "improve_code",
+  "draft_reply",
+  "ocr_image",
+  "translate_image",
+  "explain_image",
+  "summarize_file",
+  "summarize_folder",
+]);
+
+function matchesAcceptedExtensions(
+  acceptExtensions: readonly string[] | undefined,
+  selectedExtensions: readonly string[] | undefined,
+): boolean {
+  if (!acceptExtensions || acceptExtensions.length === 0) return true;
+  if (!selectedExtensions || selectedExtensions.length === 0) return false;
+  const allowed = new Set(
+    acceptExtensions.map((ext) => {
+      const clean = ext.trim().toLowerCase().replace(/^\*\./, ".");
+      return clean.startsWith(".") ? clean : `.${clean}`;
+    }),
+  );
+  return selectedExtensions.some((ext) => {
+    const clean = ext.trim().toLowerCase();
+    return allowed.has(clean.startsWith(".") ? clean : `.${clean}`);
+  });
+}
+
+export function isQuickActionVisibleInFlash(
+  qa: { showInContext?: boolean; showInLauncher?: boolean },
+): boolean {
+  return qa.showInContext !== false && qa.showInLauncher !== false;
+}
+
+function resolveUnifiedBaseActions(
+  ids: readonly Exclude<BaseInlineContextActionId, "to_task">[],
+  playbooks?: readonly QuickAction[],
+  strictBuiltins?: boolean,
+  fileExtensions?: readonly string[],
+): InlineContextQuickAction[] {
+  const hasUnifiedBuiltins = Boolean(
+    strictBuiltins
+    || playbooks?.some((pb) => (
+      pb.isBuiltin
+      && pb.kind === "agent_prompt"
+      && pb.id.startsWith("qa:")
+      && UNIFIED_BUILTIN_KEYS.has(pb.id.slice(3) as Exclude<BaseInlineContextActionId, "to_task">)
+    )),
+  );
+  if (!hasUnifiedBuiltins || !playbooks) {
+    return ids.map((id) => ACTION_DEFS[id]);
+  }
+  const byActionKey = new Map<string, QuickAction>();
+  for (const pb of playbooks) {
+    if (pb.kind === "agent_prompt" && pb.id.startsWith("qa:")) {
+      byActionKey.set(pb.id.slice(3), pb);
+    }
+  }
+  const resolved: InlineContextQuickAction[] = [];
+  for (const id of ids) {
+    const stored = byActionKey.get(id);
+    if (!stored) continue; // User deleted this built-in shortcut
+    if (!isQuickActionVisibleInFlash(stored)) continue; // User hid this shortcut from Flash Dispatch
+    if (stored.acceptsInput === "file" && !matchesAcceptedExtensions(stored.acceptExtensions, fileExtensions)) {
+      continue;
+    }
+    resolved.push({
+      ...ACTION_DEFS[id],
+      label: stored.title.trim() || ACTION_DEFS[id].label,
+      playbook: stored,
+    });
+  }
+  return resolved;
+}
+
+export function buildContextPlaybookActions(
+  playbooks: readonly QuickAction[] | undefined,
+  opts: {
+    hasText: boolean;
+    hasImage: boolean;
+    hasFiles: boolean;
+    hasFolders?: boolean;
+    fileExtensions?: readonly string[];
+    activeProjectId?: string | null;
+    appName?: string | null;
+    appId?: string | null;
+    pageUrl?: string | null;
+  },
+): InlineContextQuickAction[] {
+  if (!playbooks?.length) return [];
+  const hasAny = opts.hasText || opts.hasImage || opts.hasFiles || Boolean(opts.hasFolders);
+  if (!hasAny) return [];
+  const activePid = opts.activeProjectId?.trim() || "";
+  const hasAppCtx = Boolean(opts.appName || opts.appId || opts.pageUrl);
+  const projectMatched: InlineContextQuickAction[] = [];
+  const globalMatched: InlineContextQuickAction[] = [];
+
+  for (const pb of playbooks) {
+    if (pb.isBuiltin || pb.kind !== "agent_prompt" || !isQuickActionVisibleInFlash(pb) || !pb.promptTemplate?.trim()) continue;
+    if (hasAppCtx && !matchesAppAndUrlRules({ apps: pb.matchApps, urlPatterns: pb.matchUrlPatterns }, opts)) {
+      continue;
+    }
+    const accepts = pb.acceptsInput ?? "any";
+    if (accepts === "text" && !opts.hasText) continue;
+    if (accepts === "image" && !opts.hasImage) continue;
+    if (accepts === "file") {
+      if (!opts.hasFiles) continue;
+      if (!matchesAcceptedExtensions(pb.acceptExtensions, opts.fileExtensions)) continue;
+    }
+    if (accepts === "folder" && !opts.hasFolders) continue;
+    if (accepts === "none") continue;
+    const action: InlineContextQuickAction = {
+      id: `playbook:${pb.id}`,
+      label: pb.title.trim() || pb.slashSlug || "快捷指令",
+      replaceable: opts.hasText,
+      kind: "playbook_ai",
+      playbook: pb,
+    };
+    if (activePid && pb.projectId === activePid) {
+      if (projectMatched.length < 2) projectMatched.push(action);
+    } else if (!pb.projectId) {
+      if (globalMatched.length < 3) globalMatched.push(action);
+    }
+  }
+  if (projectMatched.length > 0) {
+    return [...projectMatched, ...globalMatched.slice(0, Math.max(1, 4 - projectMatched.length))];
+  }
+  return globalMatched.slice(0, 3);
+}
+
+export function selectInlineContextActions(
+  resources: readonly AgentContextResource[],
+  selectedText?: string | null,
+  options?: InlineContextSelectionOptions,
+): InlineContextQuickAction[] {
+  const clean = selectedText?.trim() ?? "";
+  const hasText = Boolean(clean);
+  const hasImage = Boolean(options?.hasImage || resources.includes("image"));
+  const hasFiles = Boolean(options?.hasFiles || resources.includes("file"));
+  const hasFolders = Boolean(options?.hasFolders || resources.includes("folder"));
+  const fileExtensions = options?.fileExtensions;
+
+  const playbookActions = buildContextPlaybookActions(options?.playbooks, {
+    hasText,
+    hasImage,
+    hasFiles,
+    hasFolders,
+    fileExtensions,
+    activeProjectId: options?.activeProjectId,
+    appName: options?.appName,
+    appId: options?.appId,
+    pageUrl: options?.pageUrl,
+  });
+
+  if (!hasText) {
+    if (hasImage && !hasFiles && !hasFolders) {
+      return [
+        ...resolveUnifiedBaseActions(["ocr_image", "translate_image", "explain_image"], options?.playbooks, options?.strictBuiltins, fileExtensions),
+        ...playbookActions,
+        ACTION_DEFS.to_task,
+      ];
+    }
+    if (hasFolders && !hasFiles && !hasImage) {
+      return [
+        ...resolveUnifiedBaseActions(["summarize_folder"], options?.playbooks, options?.strictBuiltins, fileExtensions),
+        ...playbookActions,
+        ACTION_DEFS.to_task,
+      ];
+    }
+    if (hasFiles || hasFolders) {
+      const hasCode = resources.includes("code");
+      const baseIds: Exclude<BaseInlineContextActionId, "to_task">[] = hasImage
+        ? ["ocr_image", "translate_image", "explain_image", "summarize_file", ...(hasFolders ? ["summarize_folder" as const] : [])]
+        : hasFolders
+          ? ["summarize_folder", "summarize_file"]
+          : hasCode
+            ? ["summarize_file", "explain_error", "improve_code"]
+            : ["summarize_file", "translate"];
+      return [...resolveUnifiedBaseActions(baseIds, options?.playbooks, options?.strictBuiltins, fileExtensions), ...playbookActions, ACTION_DEFS.to_task];
+    }
+    return [];
+  }
+
+  const hasCode = resources.includes("code");
+  const hasUrl = resources.includes("url");
+  const looksLikeError = ERROR_TRACE_RE.test(clean);
+
+  if (hasCode || looksLikeError) {
+    return [
+      ...resolveUnifiedBaseActions(["explain_error", "improve_code", "summarize"], options?.playbooks, options?.strictBuiltins, fileExtensions),
+      ...playbookActions,
+      ACTION_DEFS.to_task,
+    ];
+  }
+
+  if (hasUrl && clean.length < 240) {
+    return [
+      ...resolveUnifiedBaseActions(["summarize", "translate"], options?.playbooks, options?.strictBuiltins, fileExtensions),
+      ...playbookActions,
+      ACTION_DEFS.to_task,
+    ];
+  }
+
+  return [
+    ...resolveUnifiedBaseActions(["translate", "polish", "summarize", "draft_reply"], options?.playbooks, options?.strictBuiltins, fileExtensions),
+    ...playbookActions,
+    ACTION_DEFS.to_task,
+  ];
+}

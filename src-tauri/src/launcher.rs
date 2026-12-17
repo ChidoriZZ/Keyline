@@ -1,14 +1,14 @@
 use std::{
-    collections::HashMap,
-    sync::{Condvar, Mutex},
+    collections::{HashMap, VecDeque},
+    sync::{Condvar, Mutex, RwLock},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{
-    menu::{Menu, MenuItem},
+    menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, RunEvent, State, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder, WindowEvent,
@@ -16,13 +16,795 @@ use tauri::{
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_global_shortcut::ShortcutState;
 
-use crate::command_preferences::{self, CommandPreferenceStore};
-use crate::context::{self, ContextFile, ContextImage, ContextSnapshot};
+use crate::context::{self, ContextFile, ContextFolder, ContextImage, ContextSnapshot};
 use crate::platform::{self, AppEntry, FocusAnchor};
-use crate::{agent, ai, extensions, node_service::NodeService, raycast, shortcut};
+use crate::{agent, file_dialogs, qr_decode, records, shortcut};
 
+mod deep_links;
 mod geometry;
 pub(crate) mod pinned;
+
+use deep_links::{dispatch_deep_link, PendingDeepLink};
+#[cfg(test)]
+use deep_links::parse_deep_link_url;
+
+pub(crate) const AGENT_WORKSPACE_WINDOW_LABEL: &str = "agent-workspace";
+pub(crate) const DESKTOP_PET_WINDOW_LABEL: &str = "desktop-pet";
+pub(crate) const SCREENSHOT_WINDOW_LABEL: &str = "screenshot";
+
+#[derive(Default)]
+struct AgentWorkspaceTarget(Mutex<Option<Value>>);
+
+#[derive(Default)]
+struct PendingScreenshot(Mutex<Option<CapturedScreenshot>>);
+
+struct ScreenshotOverlaySession {
+    id: String,
+    width: f64,
+    height: f64,
+    scale: f64,
+    previous_focus: Option<FocusAnchor>,
+    revealed_at: Instant,
+}
+
+#[derive(Default)]
+struct ScreenshotOverlayState(Mutex<Option<ScreenshotOverlaySession>>);
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScreenshotOverlayMeta {
+    id: String,
+    width: f64,
+    height: f64,
+    scale: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backdrop_base64: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScreenshotCropResult {
+    base64: String,
+    name: String,
+}
+
+static SCREENSHOT_IN_PROGRESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopPetResizeLayout {
+    align_x: String,
+    align_y: String,
+    pet_offset_x: f64,
+}
+
+#[derive(Default)]
+struct DesktopPetAnchorState {
+    mode: String,
+    align_x: String,
+    align_y: String,
+    pet_offset_x: f64,
+    pet_phys_size: Option<(i32, i32)>,
+    idle_pos: Option<(i32, i32)>,
+    last_set_pos: Option<(i32, i32)>,
+}
+
+#[derive(Default)]
+struct DesktopPetAnchor(Mutex<DesktopPetAnchorState>);
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopNotificationSettings {
+    #[serde(default = "default_notifications_enabled")]
+    enabled: bool,
+}
+
+fn default_notifications_enabled() -> bool {
+    true
+}
+
+impl Default for DesktopNotificationSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Default)]
+struct NotificationDedup(Mutex<VecDeque<String>>);
+
+#[derive(Default)]
+struct CachedNotificationSettings(RwLock<Option<DesktopNotificationSettings>>);
+
+#[derive(Default)]
+struct CachedDesktopPetSettings(RwLock<Option<DesktopPetSettings>>);
+
+#[derive(Default)]
+struct TrayStatusState {
+    item: Option<MenuItem<tauri::Wry>>,
+    coexistence_item: Option<MenuItem<tauri::Wry>>,
+    urgent_count: usize,
+    active_count: usize,
+    pending_inbox_count: usize,
+}
+
+#[derive(Default)]
+struct TrayLiveMenu(Mutex<TrayStatusState>);
+
+fn notification_settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("notifications.json"))
+}
+
+fn load_notification_settings(app: &AppHandle) -> DesktopNotificationSettings {
+    if let Some(cache) = app.try_state::<CachedNotificationSettings>() {
+        if let Ok(guard) = cache.0.read() {
+            if let Some(cached) = guard.as_ref() {
+                return cached.clone();
+            }
+        }
+    }
+    let parsed = notification_settings_path(app)
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<DesktopNotificationSettings>(&raw).ok())
+        .unwrap_or_default();
+    if let Some(cache) = app.try_state::<CachedNotificationSettings>() {
+        if let Ok(mut guard) = cache.0.write() {
+            *guard = Some(parsed.clone());
+        }
+    }
+    parsed
+}
+
+fn store_notification_settings(
+    app: &AppHandle,
+    settings: DesktopNotificationSettings,
+) -> Result<DesktopNotificationSettings, String> {
+    let path = notification_settings_path(app)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let serialized = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    std::fs::write(&path, serialized).map_err(|e| e.to_string())?;
+    if let Some(cache) = app.try_state::<CachedNotificationSettings>() {
+        if let Ok(mut guard) = cache.0.write() {
+            *guard = Some(settings.clone());
+        }
+    }
+    Ok(settings)
+}
+
+pub(crate) fn open_workspace_from_notification(
+    app: &AppHandle,
+    target: Option<Value>,
+) -> tauri::Result<()> {
+    show_agent_workspace_window(app, target)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NotificationRoute {
+    Suppressed,
+    DesktopPetBubble,
+    NativeSystem,
+}
+
+fn resolve_notification_route(
+    system_notifications_enabled: bool,
+    pet_visible: bool,
+    pet_bubble_enabled: bool,
+    workspace_focused: bool,
+    allow_when_focused: bool,
+) -> NotificationRoute {
+    if !allow_when_focused && workspace_focused {
+        return NotificationRoute::Suppressed;
+    }
+    if pet_visible && pet_bubble_enabled {
+        return NotificationRoute::DesktopPetBubble;
+    }
+    if system_notifications_enabled {
+        return NotificationRoute::NativeSystem;
+    }
+    NotificationRoute::Suppressed
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopPetNotificationPayload {
+    id: String,
+    title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subtitle: Option<String>,
+    body: String,
+    tone: String,
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<Value>,
+    created_at: u64,
+}
+
+fn infer_pet_notification_meta(id: &str) -> (&'static str, &'static str, Option<String>) {
+    if let Some(approval_id) = id.strip_prefix("live-approval:") {
+        let trimmed = approval_id.trim();
+        let extracted = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        return ("approval", "warn", extracted);
+    }
+    if id.starts_with("matter-boss:") {
+        return ("decision", "warn", None);
+    }
+    if id.starts_with("matter-failed:") {
+        return ("task_failed", "error", None);
+    }
+    if id.starts_with("matter-done:") {
+        return ("task_done", "ready", None);
+    }
+    if id.starts_with("connector:") {
+        return ("external", "warn", None);
+    }
+    if id.starts_with("chat-reply:") {
+        return ("chat", "ready", None);
+    }
+    if id.starts_with("test:") {
+        return ("test", "info", None);
+    }
+    ("general", "info", None)
+}
+
+fn now_epoch_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+fn is_desktop_pet_visible(app: &AppHandle) -> bool {
+    app.get_webview_window(DESKTOP_PET_WINDOW_LABEL)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
+fn is_workspace_focused(app: &AppHandle) -> bool {
+    app.get_webview_window(AGENT_WORKSPACE_WINDOW_LABEL)
+        .map(|ws| ws.is_visible().unwrap_or(false) && ws.is_focused().unwrap_or(false))
+        .unwrap_or(false)
+}
+
+fn emit_desktop_pet_notification(
+    app: &AppHandle,
+    id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    body: &str,
+    target: Option<Value>,
+) {
+    let (kind, tone, approval_id) = infer_pet_notification_meta(id);
+    let payload = DesktopPetNotificationPayload {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        subtitle: subtitle
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        body: body.trim().to_owned(),
+        tone: tone.to_owned(),
+        kind: kind.to_owned(),
+        approval_id,
+        target,
+        created_at: now_epoch_millis(),
+    };
+    let _ = app.emit_to(DESKTOP_PET_WINDOW_LABEL, "desktop-pet-notify", payload);
+}
+
+pub(crate) fn deliver_system_notification(
+    app: &AppHandle,
+    id: &str,
+    title: &str,
+    subtitle: Option<&str>,
+    body: &str,
+    target: Option<Value>,
+    allow_when_focused: bool,
+) {
+    let clean_id = id.trim();
+    let clean_title = title.trim();
+    if clean_id.is_empty() || clean_title.is_empty() {
+        return;
+    }
+    let system_enabled = load_notification_settings(app).enabled;
+    let pet_visible = is_desktop_pet_visible(app);
+    let pet_bubble_enabled = load_desktop_pet_settings(app).bubble_notifications;
+    let workspace_focused = is_workspace_focused(app);
+    let route = resolve_notification_route(
+        system_enabled,
+        pet_visible,
+        pet_bubble_enabled,
+        workspace_focused,
+        allow_when_focused,
+    );
+    if route == NotificationRoute::Suppressed {
+        return;
+    }
+    let dedup = app.state::<NotificationDedup>();
+    {
+        let mut seen = dedup.0.lock().unwrap();
+        if seen.iter().any(|existing| existing == clean_id) {
+            return;
+        }
+        seen.push_back(clean_id.to_owned());
+        while seen.len() > 256 {
+            seen.pop_front();
+        }
+    }
+    match route {
+        NotificationRoute::DesktopPetBubble => {
+            emit_desktop_pet_notification(app, clean_id, clean_title, subtitle, body, target);
+        }
+        NotificationRoute::NativeSystem => {
+            let target_json = target.and_then(|v| serde_json::to_string(&v).ok());
+            platform::deliver_native_notification(
+                clean_id,
+                clean_title,
+                subtitle.filter(|s| !s.trim().is_empty()),
+                body.trim(),
+                target_json.as_deref(),
+            );
+        }
+        NotificationRoute::Suppressed => {}
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct DesktopPetDismissPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    browser_tab_id: Option<String>,
+}
+
+impl DesktopPetDismissPayload {
+    fn is_empty(&self) -> bool {
+        self.ids.as_ref().is_none_or(|v| v.is_empty())
+            && self.task_id.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.channel_id.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.approval_id.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self.browser_tab_id.as_deref().is_none_or(|s| s.trim().is_empty())
+    }
+
+    fn from_target_value(target: &Value) -> Option<Self> {
+        let non_empty = |key: &str| {
+            target
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let payload = Self {
+            ids: None,
+            task_id: non_empty("taskId"),
+            channel_id: non_empty("channelId"),
+            approval_id: non_empty("approvalId"),
+            browser_tab_id: non_empty("browserTabId"),
+        };
+        (!payload.is_empty()).then_some(payload)
+    }
+}
+
+fn emit_desktop_pet_dismiss(app: &AppHandle, criteria: DesktopPetDismissPayload) {
+    if criteria.is_empty() {
+        return;
+    }
+    let _ = app.emit_to(DESKTOP_PET_WINDOW_LABEL, "desktop-pet-dismiss", criteria);
+}
+
+#[tauri::command]
+fn desktop_pet_dismiss_bubbles(app: AppHandle, criteria: DesktopPetDismissPayload) {
+    emit_desktop_pet_dismiss(&app, criteria);
+}
+
+#[tauri::command]
+fn desktop_notify(
+    app: AppHandle,
+    id: String,
+    title: String,
+    body: String,
+    subtitle: Option<String>,
+    target: Option<Value>,
+    allow_when_focused: Option<bool>,
+) {
+    deliver_system_notification(
+        &app,
+        &id,
+        &title,
+        subtitle.as_deref(),
+        &body,
+        target,
+        allow_when_focused.unwrap_or(false),
+    );
+}
+
+#[tauri::command]
+fn desktop_notification_settings(app: AppHandle) -> DesktopNotificationSettings {
+    load_notification_settings(&app)
+}
+
+#[tauri::command]
+fn desktop_notification_set_enabled(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<DesktopNotificationSettings, String> {
+    let saved = store_notification_settings(&app, DesktopNotificationSettings { enabled })?;
+    if enabled {
+        platform::request_notification_permission();
+    }
+    Ok(saved)
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlatformCapabilities {
+    platform: &'static str,
+    embedded_browser: bool,
+    screenshot_overlay: bool,
+    voice_dictation: bool,
+    replace_selection: bool,
+    native_notifications: bool,
+    is_dev: bool,
+    yielding_to_release: bool,
+}
+
+fn platform_capabilities_for_os(
+    os: &'static str,
+    is_dev: bool,
+    yielding_to_release: bool,
+) -> PlatformCapabilities {
+    match os {
+        "macos" => PlatformCapabilities {
+            platform: "macos",
+            embedded_browser: true,
+            screenshot_overlay: true,
+            voice_dictation: true,
+            replace_selection: true,
+            native_notifications: true,
+            is_dev,
+            yielding_to_release,
+        },
+        "windows" => PlatformCapabilities {
+            platform: "windows",
+            embedded_browser: true,
+            screenshot_overlay: true,
+            voice_dictation: false,
+            replace_selection: true,
+            native_notifications: true,
+            is_dev,
+            yielding_to_release,
+        },
+        other => PlatformCapabilities {
+            platform: other,
+            embedded_browser: false,
+            screenshot_overlay: false,
+            voice_dictation: false,
+            replace_selection: false,
+            native_notifications: false,
+            is_dev,
+            yielding_to_release,
+        },
+    }
+}
+
+#[tauri::command]
+fn platform_capabilities(app: AppHandle) -> PlatformCapabilities {
+    let is_dev = crate::coexistence::is_dev_app(&app);
+    let yielding_to_release = is_dev && crate::coexistence::is_yielding();
+    platform_capabilities_for_os(std::env::consts::OS, is_dev, yielding_to_release)
+}
+
+#[tauri::command]
+async fn desktop_notification_test(
+    app: AppHandle,
+) -> Result<platform::NativeNotificationDeliveryReport, String> {
+    let id = format!("test:{}", uuid::Uuid::new_v4());
+    let target = serde_json::json!({ "section": "inbox" });
+    if is_desktop_pet_visible(&app) && load_desktop_pet_settings(&app).bubble_notifications {
+        emit_desktop_pet_notification(
+            &app,
+            &id,
+            "Keyline 桌宠提醒已就绪",
+            Some("桌宠气泡提醒"),
+            "任务交付、待拍板审批与紧急消息将优先在这里弹出，点击可直达对应界面。",
+            Some(target),
+        );
+        return Ok(platform::NativeNotificationDeliveryReport {
+            status: platform::NativeNotificationDeliveryStatus::DeliveredToPet,
+            alert_style: "pet_bubble",
+            display_mirrored: false,
+            detail: None,
+        });
+    }
+    let target_json = serde_json::to_string(&target).ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        platform::deliver_native_notification_verified(
+            &id,
+            "Keyline 通知已就绪",
+            Some("系统提醒"),
+            "任务交付或需要拍板时会通过这里第一时间通知你。",
+            target_json.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| "发送测试通知失败。".to_owned())
+}
+
+fn coexistence_menu_label(yielding: bool) -> &'static str {
+    if yielding {
+        "共存模式：正式版运行中（热键/随境/剪贴板已避让）"
+    } else {
+        "共存模式：独立运行中"
+    }
+}
+
+fn format_tray_visuals(
+    is_dev: bool,
+    yielding: bool,
+    active_count: usize,
+    urgent_count: usize,
+    pending_inbox_count: usize,
+) -> (String, String, String) {
+    let app_name = if is_dev { "Keyline Dev" } else { "Keyline" };
+    let yield_suffix = if is_dev && yielding {
+        "（共存避让中）"
+    } else {
+        ""
+    };
+    let (count_title, tooltip, menu_label) = if urgent_count > 0 {
+        let mut detail = format!("{urgent_count} 项待拍板");
+        if active_count > 0 {
+            detail.push_str(&format!(" · {active_count} 项推进中"));
+        }
+        (
+            format!(" · {urgent_count}"),
+            format!("{app_name} · {detail}{yield_suffix}"),
+            format!("收件箱：{detail}"),
+        )
+    } else if active_count > 0 {
+        let mut detail = format!("{active_count} 项推进中");
+        if pending_inbox_count > 0 {
+            detail.push_str(&format!(" · {pending_inbox_count} 项待验收"));
+        }
+        (
+            format!(" {active_count}"),
+            format!("{app_name} · {detail}{yield_suffix}"),
+            format!("任务状态：{detail}"),
+        )
+    } else if pending_inbox_count > 0 {
+        (
+            format!(" · {pending_inbox_count}"),
+            format!("{app_name} · {pending_inbox_count} 项待验收{yield_suffix}"),
+            format!("收件箱：{pending_inbox_count} 项待验收"),
+        )
+    } else {
+        (
+            String::new(),
+            format!("{app_name} · 待命中{yield_suffix}"),
+            "状态：全部空闲，待命中".to_owned(),
+        )
+    };
+    (count_title, tooltip, menu_label)
+}
+
+fn refresh_tray_visuals(app: &AppHandle) {
+    let is_dev = crate::coexistence::is_dev_app(app);
+    let yielding = is_dev && crate::coexistence::is_yielding();
+    let (active_count, urgent_count, pending_inbox_count, status_item, coexistence_item) = {
+        let state = app.state::<TrayLiveMenu>();
+        let guard = state.0.lock().unwrap();
+        (
+            guard.active_count,
+            guard.urgent_count,
+            guard.pending_inbox_count,
+            guard.item.clone(),
+            guard.coexistence_item.clone(),
+        )
+    };
+    let (tray_title, tooltip, menu_label) = format_tray_visuals(
+        is_dev,
+        yielding,
+        active_count,
+        urgent_count,
+        pending_inbox_count,
+    );
+
+    if let Some(tray) = app.tray_by_id(shortcut::TRAY_ID) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = tray.set_title(if tray_title.is_empty() {
+                None
+            } else {
+                Some(tray_title.as_str())
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = tray_title;
+        let _ = tray.set_tooltip(Some(tooltip.as_str()));
+    }
+
+    if let Some(item) = status_item {
+        let _ = item.set_text(&menu_label);
+    }
+    if let Some(item) = coexistence_item {
+        let _ = item.set_text(coexistence_menu_label(yielding));
+    }
+}
+
+pub(crate) fn sync_coexistence_ui(app: &AppHandle, yielding: bool) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        refresh_tray_visuals(&handle);
+        let payload = serde_json::json!({
+            "isDev": crate::coexistence::is_dev_app(&handle),
+            "yieldingToRelease": yielding,
+        });
+        let _ = handle.emit_to(
+            AGENT_WORKSPACE_WINDOW_LABEL,
+            "dev-coexistence-changed",
+            payload.clone(),
+        );
+        let _ = handle.emit_to("launcher", "dev-coexistence-changed", payload);
+    });
+}
+
+#[tauri::command]
+fn tray_update_status(
+    app: AppHandle,
+    active_count: usize,
+    urgent_count: usize,
+    pending_inbox_count: usize,
+) {
+    {
+        let state = app.state::<TrayLiveMenu>();
+        let mut guard = state.0.lock().unwrap();
+        guard.urgent_count = urgent_count;
+        guard.active_count = active_count;
+        guard.pending_inbox_count = pending_inbox_count;
+    }
+    refresh_tray_visuals(&app);
+}
+
+const DESKTOP_PET_MIN_SIZE: u32 = 64;
+const DESKTOP_PET_DEFAULT_SIZE: u32 = 92;
+const DESKTOP_PET_MAX_SIZE: u32 = 156;
+
+fn default_desktop_pet_name() -> String {
+    "Keyline".to_owned()
+}
+
+fn default_desktop_pet_show_on_startup() -> bool {
+    true
+}
+
+fn default_desktop_pet_bubble_enabled() -> bool {
+    true
+}
+
+fn default_desktop_pet_size() -> u32 {
+    DESKTOP_PET_DEFAULT_SIZE
+}
+
+fn clamp_desktop_pet_size(size: u32) -> u32 {
+    if size == 0 {
+        DESKTOP_PET_DEFAULT_SIZE
+    } else {
+        size.clamp(DESKTOP_PET_MIN_SIZE, DESKTOP_PET_MAX_SIZE)
+    }
+}
+
+fn desktop_pet_compact_size(pet_size: u32) -> (f64, f64) {
+    let clamped = clamp_desktop_pet_size(pet_size) as f64;
+    let anchor_w = 100.0_f64.max(clamped + 8.0);
+    (anchor_w + 32.0, clamped + 50.0)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopPetSettings {
+    #[serde(default = "default_desktop_pet_name")]
+    name: String,
+    #[serde(default = "default_desktop_pet_show_on_startup")]
+    show_on_startup: bool,
+    #[serde(default = "default_desktop_pet_bubble_enabled")]
+    bubble_notifications: bool,
+    #[serde(default = "default_desktop_pet_size")]
+    size: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mofli: Option<Value>,
+}
+
+impl Default for DesktopPetSettings {
+    fn default() -> Self {
+        Self {
+            name: default_desktop_pet_name(),
+            show_on_startup: default_desktop_pet_show_on_startup(),
+            bubble_notifications: default_desktop_pet_bubble_enabled(),
+            size: default_desktop_pet_size(),
+            mofli: None,
+        }
+    }
+}
+
+fn desktop_pet_settings_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("desktop-pet.json"))
+}
+
+fn load_desktop_pet_settings(app: &AppHandle) -> DesktopPetSettings {
+    if let Some(cache) = app.try_state::<CachedDesktopPetSettings>() {
+        if let Ok(guard) = cache.0.read() {
+            if let Some(cached) = guard.as_ref() {
+                return cached.clone();
+            }
+        }
+    }
+    let mut parsed = desktop_pet_settings_path(app)
+        .ok()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str::<DesktopPetSettings>(&raw).ok())
+        .unwrap_or_default();
+    if parsed.name.trim().is_empty() {
+        parsed.name = default_desktop_pet_name();
+    }
+    parsed.size = clamp_desktop_pet_size(parsed.size);
+    if let Some(cache) = app.try_state::<CachedDesktopPetSettings>() {
+        if let Ok(mut guard) = cache.0.write() {
+            *guard = Some(parsed.clone());
+        }
+    }
+    parsed
+}
+
+fn store_desktop_pet_settings(
+    app: &AppHandle,
+    mut settings: DesktopPetSettings,
+) -> Result<DesktopPetSettings, String> {
+    let trimmed = settings.name.trim();
+    settings.name = if trimmed.is_empty() {
+        default_desktop_pet_name()
+    } else {
+        trimmed.chars().take(40).collect()
+    };
+    settings.size = clamp_desktop_pet_size(settings.size);
+    if let Some(mofli) = &settings.mofli {
+        if !mofli.is_object() {
+            return Err("桌宠形象配置必须是有效对象。".into());
+        }
+        let encoded = serde_json::to_string(mofli).map_err(|e| e.to_string())?;
+        if encoded.len() > 64_000 {
+            return Err("桌宠形象配置体积超过 64 KB 上限。".into());
+        }
+    }
+    let path = desktop_pet_settings_path(app)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let serialized = serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())?;
+    std::fs::write(&path, serialized).map_err(|e| e.to_string())?;
+    if let Some(cache) = app.try_state::<CachedDesktopPetSettings>() {
+        if let Ok(mut guard) = cache.0.write() {
+            *guard = Some(settings.clone());
+        }
+    }
+    let _ = app.emit_to(AGENT_WORKSPACE_WINDOW_LABEL, "desktop-pet-config", &settings);
+    let _ = app.emit_to("settings", "desktop-pet-config", &settings);
+    let _ = app.emit_to(DESKTOP_PET_WINDOW_LABEL, "desktop-pet-config", &settings);
+    Ok(settings)
+}
 
 #[cfg(target_os = "macos")]
 const PANEL_OPEN_DURATION: Duration = Duration::from_millis(170);
@@ -32,8 +814,6 @@ const CONTEXT_MENU_HEIGHT: u32 = 52;
 const CONTEXT_DETAIL_HEIGHT: u32 = 272;
 const CONTEXT_HANDOFF_LIMIT: usize = 2 * 1024 * 1024;
 
-#[cfg(not(target_os = "macos"))]
-static EXTENSION_MANAGER_OPENING: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 struct Catalog(Mutex<Option<Result<Vec<AppEntry>, String>>>, Condvar);
@@ -51,9 +831,9 @@ struct OpenContext {
     id: String,
     snapshot: ContextSnapshot,
     previous_focus: Option<FocusAnchor>,
+    #[allow(dead_code)]
     inherits_launcher_focus: bool,
     point: PhysicalPosition<i32>,
-    opened_at: Instant,
     handing_off: bool,
 }
 
@@ -64,53 +844,26 @@ struct ActiveHandoff {
     id: String,
     snapshot: ContextSnapshot,
     target: Option<HandoffTarget>,
-    raycast_session: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 enum HandoffTarget {
-    Agent,
-    Registered {
-        command: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        state: Option<Value>,
-    },
-    Raycast {
-        view: Value,
+    Agent {
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "agentId")]
+        agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "channelId")]
+        channel_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "promptText")]
+        prompt_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", rename = "sendImmediately")]
+        send_immediately: Option<bool>,
     },
 }
 
 impl HandoffTarget {
     fn byte_limit(&self) -> usize {
-        if matches!(self, Self::Raycast { .. }) {
-            raycast::CONTEXT_HANDOFF_LIMIT
-        } else {
-            CONTEXT_HANDOFF_LIMIT
-        }
-    }
-
-    fn live_view(&self) -> Result<Option<(&str, &str)>, String> {
-        let Self::Raycast { view } = self else {
-            return Ok(None);
-        };
-        let command = view
-            .get("command")
-            .and_then(|command| command.get("id"))
-            .and_then(Value::as_str)
-            .ok_or("扩展命令无效。")?;
-        let session = view
-            .get("session")
-            .and_then(Value::as_str)
-            .ok_or("扩展视图会话无效。")?;
-        if !view
-            .get("result")
-            .and_then(|result| result.get("view"))
-            .is_some_and(Value::is_object)
-        {
-            return Err("扩展没有可以移交的视图。".into());
-        }
-        Ok(Some((command, session)))
+        CONTEXT_HANDOFF_LIMIT
     }
 }
 
@@ -118,36 +871,46 @@ impl HandoffTarget {
 struct ClosingPanels(Mutex<HashMap<String, Instant>>);
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct AppResult {
     id: usize,
     name: String,
     alias: String,
+    english_name: String,
     location: String,
     icon: Option<String>,
 }
 
 #[tauri::command]
-fn app_catalog(catalog: State<'_, Catalog>) -> Result<Option<Vec<AppResult>>, String> {
-    match catalog.0.lock().unwrap().as_ref() {
-        None => Ok(None),
-        Some(Err(error)) => Err(error.clone()),
-        Some(Ok(entries)) => Ok(Some(
-            entries
-                .iter()
-                .enumerate()
-                .map(|(id, entry)| AppResult {
-                    id,
-                    name: entry.name.clone(),
-                    alias: entry.alias.clone(),
-                    location: entry.location.clone(),
-                    icon: entry.icon.clone(),
-                })
-                .collect(),
-        )),
-    }
+async fn app_catalog(app: AppHandle) -> Result<Option<Vec<AppResult>>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let catalog = app.state::<Catalog>();
+        let guard = catalog.0.lock().unwrap();
+        match guard.as_ref() {
+            None => Ok(None),
+            Some(Err(error)) => Err(error.clone()),
+            Some(Ok(entries)) => Ok(Some(
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(id, entry)| AppResult {
+                        id,
+                        name: entry.name.clone(),
+                        alias: entry.alias.clone(),
+                        english_name: entry.alias.clone(),
+                        location: entry.location.clone(),
+                        icon: entry.icon.clone(),
+                    })
+                    .collect(),
+            )),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub(crate) fn read_application_catalog<T>(
     app: &AppHandle,
     read: impl FnOnce(&[AppEntry]) -> T,
@@ -172,7 +935,7 @@ fn desktop_material(window: WebviewWindow) -> &'static str {
     match window.label() {
         "launcher" | "context" => platform::desktop_material(),
         #[cfg(target_os = "macos")]
-        "settings" | extensions::MANAGER_WINDOW_LABEL => platform::desktop_material(),
+        "settings" | AGENT_WORKSPACE_WINDOW_LABEL => platform::desktop_material(),
         #[cfg(target_os = "macos")]
         label if pinned::is_pinned_label(label) => platform::desktop_material(),
         _ => "native",
@@ -216,17 +979,21 @@ struct VisibleContextSnapshot {
     selected_image: Option<ContextImage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     selected_files: Vec<ContextFile>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    selected_folders: Vec<ContextFolder>,
 }
 
 impl VisibleContextSnapshot {
     fn new(context_id: String, mut snapshot: ContextSnapshot) -> Self {
         let selected_image = snapshot.selected_image.take();
         let selected_files = std::mem::take(&mut snapshot.selected_files);
+        let selected_folders = std::mem::take(&mut snapshot.selected_folders);
         Self {
             context_id,
             snapshot,
             selected_image,
             selected_files,
+            selected_folders,
         }
     }
 }
@@ -304,19 +1071,22 @@ pub(crate) fn active_context(window: &WebviewWindow) -> Option<ContextSnapshot> 
     snapshot
 }
 
-pub(crate) fn transferred_context(
+pub(crate) fn active_context_for_id(
     window: &WebviewWindow,
-    session: &str,
+    context_id: &str,
 ) -> Option<ContextSnapshot> {
-    if window.label() != "launcher" {
+    if window.label() != "context" {
         return None;
     }
-    let state = window.state::<LauncherContext>();
-    let pending = state.0.lock().unwrap();
-    pending
+    let state = window.state::<ContextPanel>();
+    let snapshot = state
+        .0
+        .lock()
+        .unwrap()
         .as_ref()
-        .filter(|context| context.raycast_session.as_deref() == Some(session))
-        .map(|context| context.snapshot.clone())
+        .filter(|context| !context.handing_off && context.id == context_id)
+        .map(|context| context.snapshot.clone());
+    snapshot
 }
 
 #[tauri::command]
@@ -330,7 +1100,7 @@ async fn open_context_in_launcher(
     }
     let data = serde_json::to_vec(&target).map_err(|error| error.to_string())?;
     if data.len() > target.byte_limit() {
-        return Err("扩展视图内容超出可移交的大小。".into());
+        return Err("移交内容超出大小限制。".into());
     }
     let (send, mut result) = tauri::async_runtime::channel(1);
     let context = window.clone();
@@ -349,7 +1119,6 @@ fn handoff_context(
 ) -> Result<(), String> {
     let app = window.app_handle();
     let launcher = app.get_webview_window("launcher").ok_or("找不到主面板。")?;
-    let live_view = target.live_view()?;
     let visible = launcher.is_visible().map_err(|error| error.to_string())?;
     if app
         .state::<ClosingPanels>()
@@ -361,15 +1130,22 @@ fn handoff_context(
         return Err("随境面板当前未打开。".into());
     }
     let state = app.state::<ContextPanel>();
-    let (source_focus, inherits_launcher_focus) = {
+    let HandoffTarget::Agent {
+        agent_id,
+        channel_id,
+        prompt_text,
+        send_immediately,
+    } = target;
+    let snapshot = {
         let mut active = state.0.lock().unwrap();
         let context = active
             .as_mut()
             .filter(|context| context.id == context_id && !context.handing_off)
             .ok_or("随境内容已更新，请重新打开。")?;
-        if matches!(target, HandoffTarget::Agent)
+        if prompt_text.as_deref().is_none_or(|t| t.trim().is_empty())
             && context.snapshot.selected_image.is_none()
             && context.snapshot.selected_files.is_empty()
+            && context.snapshot.selected_folders.is_empty()
             && context
                 .snapshot
                 .selected_text
@@ -378,85 +1154,60 @@ fn handoff_context(
         {
             return Err("当前没有可交给 Agent 的选中内容。".into());
         }
-        // Showing the launcher can deliver a native focus-loss event synchronously.
         context.handing_off = true;
-        (
-            context.previous_focus.take(),
-            context.inherits_launcher_focus,
-        )
+        context.snapshot.clone()
     };
-    let previous_focus = app.state::<PreviousFocus>();
-    // Install the focus anchor before showing the launcher, including clearing a stale anchor
-    // if the context originated in a different Keyline window.
-    let old_focus = (!inherits_launcher_focus)
-        .then(|| std::mem::replace(&mut *previous_focus.0.lock().unwrap(), source_focus));
-    if !visible {
-        if let Err(error) = geometry::restore(&launcher) {
-            eprintln!("Could not restore launcher geometry: {error}");
+    app.state::<agent::AgentState>()
+        .remember_context(&context_id, &snapshot);
+    let mut attachments = Vec::new();
+    if !(snapshot.app_id == "com.apple.finder" && !snapshot.selected_files.is_empty()) {
+        if let Some(image) = &snapshot.selected_image {
+            attachments.push(serde_json::json!({
+                "id": image.id,
+                "name": image.name,
+                "type": image.mime,
+                "contextId": context_id,
+            }));
         }
     }
-    let result = open_panel(&launcher, false)
-        .map_err(|error| error.to_string())
-        .and_then(|()| {
-            if let Some((command, session)) = live_view {
-                raycast::transfer_context_view(app, command, session)
+    for file in &snapshot.selected_files {
+        attachments.push(serde_json::json!({
+            "id": file.id,
+            "name": file.name,
+            "type": file.mime,
+            "contextId": context_id,
+        }));
+    }
+    let draft_text = prompt_text
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| snapshot.selected_text.clone())
+        .or_else(|| {
+            if snapshot.selected_folders.is_empty() {
+                None
             } else {
-                raycast::open_window_views(app, "launcher");
-                Ok(())
+                let paths = snapshot
+                    .selected_folders
+                    .iter()
+                    .map(|f| f.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Some(format!("目标目录：\n{paths}\n\n"))
             }
-        });
-    if let Err(error) = result {
-        let source_focus = old_focus
-            .and_then(|old| std::mem::replace(&mut *previous_focus.0.lock().unwrap(), old));
-        if let Some(context) = state
-            .0
-            .lock()
-            .unwrap()
-            .as_mut()
-            .filter(|context| context.id == context_id)
-        {
-            context.handing_off = false;
-            context.previous_focus = source_focus;
-        }
-        if !visible {
-            let _ = launcher.hide();
-        }
-        #[cfg(target_os = "macos")]
-        if context::is_passive_menu() {
-            let _ = platform::show_context_menu(window);
-        } else {
-            let _ = window.set_focus();
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = window.set_focus();
-        return Err(error);
-    }
-    let snapshot = state
-        .0
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|context| context.id == context_id)
-        .ok_or("随境面板当前未打开。")?
-        .snapshot
-        .clone();
-    if matches!(target, HandoffTarget::Agent) {
-        app.state::<agent::AgentState>()
-            .remember_context(&context_id, &snapshot);
-    }
-    *app.state::<LauncherSuspended>().0.lock().unwrap() = false;
-    *app.state::<LauncherContext>().0.lock().unwrap() = Some(ActiveHandoff {
-        id: context_id,
-        snapshot,
-        raycast_session: live_view.map(|(_, session)| session.to_owned()),
-        target: Some(target),
+        })
+        .unwrap_or_default();
+    let payload = serde_json::json!({
+        "section": "chat",
+        "agentId": agent_id,
+        "channelId": channel_id,
+        "draftText": draft_text,
+        "sendImmediately": send_immediately.unwrap_or(false),
+        "attachments": attachments,
     });
     if let Err(error) = close_panel(window, false) {
-        eprintln!("Could not close context after handoff: {error}");
+        eprintln!("Could not close context after agent handoff: {error}");
     }
-    launcher
-        .emit_to("launcher", "context-handoff-ready", ())
-        .map_err(|error| error.to_string())
+    let _ = (launcher, visible);
+    show_agent_workspace_window(app, Some(payload)).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -478,6 +1229,436 @@ fn dismiss_context(window: WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn context_replace_selection(
+    app: AppHandle,
+    window: WebviewWindow,
+    text: String,
+) -> Result<bool, String> {
+    if window.label() != "context" {
+        return Err("随境面板当前未打开。".into());
+    }
+    app.clipboard()
+        .write_text(text)
+        .map_err(|_| "无法写入剪贴板。".to_owned())?;
+    let (send, mut result) = tauri::async_runtime::channel(1);
+    let target = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let _ = send.try_send(close_panel(&target, true).map_err(|error| error.to_string()));
+        })
+        .map_err(|error| error.to_string())?;
+    result
+        .recv()
+        .await
+        .ok_or_else(|| "无法关闭随境面板。".to_owned())??;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        Ok(tauri::async_runtime::spawn_blocking(|| {
+            std::thread::sleep(Duration::from_millis(90));
+            platform::synthesize_paste()
+        })
+        .await
+        .unwrap_or(false))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(false)
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CapturedScreenshot {
+    name: String,
+    mime_type: String,
+    base64: String,
+}
+
+async fn capture_region_png_with_bytes() -> Result<Option<(CapturedScreenshot, Vec<u8>)>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+        tauri::async_runtime::spawn_blocking(
+            move || -> Result<Option<(CapturedScreenshot, Vec<u8>)>, String> {
+                let id = uuid::Uuid::new_v4();
+                let tmp_path = std::env::temp_dir().join(format!("keyline-shot-{id}.png"));
+                let status = std::process::Command::new("/usr/sbin/screencapture")
+                    .args(["-i", "-x"])
+                    .arg(&tmp_path)
+                    .status()
+                    .map_err(|error| format!("无法启动系统截屏：{error}"))?;
+                if !status.success() || !tmp_path.exists() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Ok(None);
+                }
+                let bytes = std::fs::read(&tmp_path)
+                    .map_err(|error| format!("读取截屏图片失败：{error}"))?;
+                let _ = std::fs::remove_file(&tmp_path);
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                if bytes.len() > 16 * 1024 * 1024 {
+                    return Err("截屏图片超过 16 MB 限制，请框选更小区域。".into());
+                }
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let base64 = BASE64_STANDARD.encode(&bytes);
+                Ok(Some((
+                    CapturedScreenshot {
+                        name: format!("screenshot-{stamp}.png"),
+                        mime_type: "image/png".to_owned(),
+                        base64,
+                    },
+                    bytes,
+                )))
+            },
+        )
+        .await
+        .map_err(|_| "截屏任务异常中断。".to_owned())?
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("当前系统暂不支持交互式区域截屏。".into())
+    }
+}
+
+fn copy_png_bytes_to_clipboard(app: &AppHandle, bytes: &[u8]) {
+    if let Ok(decoded) = image::load_from_memory(bytes) {
+        let rgba = decoded.into_rgba8();
+        let img = tauri::image::Image::new(rgba.as_raw(), rgba.width(), rgba.height());
+        let _ = app.clipboard().write_image(&img);
+    }
+}
+
+fn dismiss_screenshot_overlay_inner(app: &AppHandle, restore_focus: bool) {
+    let previous_focus = app
+        .state::<ScreenshotOverlayState>()
+        .0
+        .lock()
+        .unwrap()
+        .take()
+        .and_then(|session| session.previous_focus);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if restore_focus {
+            if let Some(anchor) = previous_focus {
+                platform::restore_focus(anchor);
+            }
+        }
+        if let Some(window) = handle.get_webview_window(SCREENSHOT_WINDOW_LABEL) {
+            let _ = window.emit_to(SCREENSHOT_WINDOW_LABEL, "screenshot-session-cleared", ());
+            let _ = platform::dismiss_screenshot_overlay(&window);
+        }
+    });
+}
+
+pub(crate) fn request_global_screenshot(app: &AppHandle) {
+    use std::sync::atomic::Ordering;
+    if let Some(shot_window) = app.get_webview_window(SCREENSHOT_WINDOW_LABEL) {
+        if shot_window.is_visible().unwrap_or(false) {
+            dismiss_screenshot_overlay_inner(app, true);
+            return;
+        }
+    }
+    if SCREENSHOT_IN_PROGRESS
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let _ = app.emit("quickstart-signal", "screenshot");
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                SCREENSHOT_IN_PROGRESS.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = ResetGuard;
+
+        let mut hid_any = false;
+        if let Some(launcher) = handle.get_webview_window("launcher") {
+            if launcher.is_visible().unwrap_or(false) {
+                let _ = launcher.hide();
+                hid_any = true;
+            }
+        }
+        if let Some(context_win) = handle.get_webview_window("context") {
+            if context_win.is_visible().unwrap_or(false) {
+                let _ = context_win.hide();
+                hid_any = true;
+            }
+        }
+        if hid_any {
+            let _ = tauri::async_runtime::spawn_blocking(|| {
+                std::thread::sleep(Duration::from_millis(75));
+            })
+            .await;
+        }
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            #[cfg(target_os = "macos")]
+            let has_permission = crate::permissions::has_screen_recording_permission();
+            #[cfg(target_os = "windows")]
+            let has_permission = true;
+
+            if has_permission {
+                let (tx, mut rx) = tauri::async_runtime::channel(1);
+                let _ = handle.run_on_main_thread(move || {
+                    let _ = tx.try_send((platform::cursor_screen_rect(), platform::capture_focus()));
+                });
+                if let Some((Some(rect), previous_focus)) = rx.recv().await {
+                    let captured = tauri::async_runtime::spawn_blocking(move || {
+                        platform::capture_screenshot_display(rect)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if captured {
+                        let id = uuid::Uuid::new_v4().to_string();
+                        let meta = ScreenshotOverlayMeta {
+                            id: id.clone(),
+                            width: rect.width,
+                            height: rect.height,
+                            scale: rect.scale,
+                            backdrop_base64: platform::screenshot_backdrop_base64(),
+                        };
+                        let (present_tx, mut present_rx) = tauri::async_runtime::channel(1);
+                        let show_handle = handle.clone();
+                        let _ = handle.run_on_main_thread(move || {
+                            let ok = show_handle
+                                .get_webview_window(SCREENSHOT_WINDOW_LABEL)
+                                .map(|shot_win| {
+                                    *show_handle
+                                        .state::<ScreenshotOverlayState>()
+                                        .0
+                                        .lock()
+                                        .unwrap() = Some(ScreenshotOverlaySession {
+                                        id,
+                                        width: rect.width,
+                                        height: rect.height,
+                                        scale: rect.scale,
+                                        previous_focus,
+                                        revealed_at: Instant::now(),
+                                    });
+                                    let presented =
+                                        match platform::present_screenshot_overlay(&shot_win, rect)
+                                        {
+                                            Ok(v) => v,
+                                            Err(error) => {
+                                                eprintln!(
+                                                    "Could not present screenshot overlay: {error}"
+                                                );
+                                                false
+                                            }
+                                        };
+                                    if presented {
+                                        let _ = shot_win.emit_to(
+                                            SCREENSHOT_WINDOW_LABEL,
+                                            "screenshot-session-ready",
+                                            meta,
+                                        );
+                                    } else {
+                                        show_handle
+                                            .state::<ScreenshotOverlayState>()
+                                            .0
+                                            .lock()
+                                            .unwrap()
+                                            .take();
+                                    }
+                                    presented
+                                })
+                                .unwrap_or(false);
+                            let _ = present_tx.try_send(ok);
+                        });
+                        if present_rx.recv().await == Some(true) {
+                            return;
+                        }
+                    } else {
+                        eprintln!(
+                            "Native ScreenCaptureKit capture returned empty, falling back to interactive capture"
+                        );
+                    }
+                }
+            } else {
+                #[cfg(target_os = "macos")]
+                let _ = handle.run_on_main_thread(|| {
+                    crate::permissions::request_screen_recording_prompt_once();
+                });
+            }
+        }
+
+        match capture_region_png_with_bytes().await {
+            Ok(Some((shot, bytes))) => {
+                copy_png_bytes_to_clipboard(&handle, &bytes);
+                *handle.state::<PendingScreenshot>().0.lock().unwrap() = Some(shot.clone());
+                let show_handle = handle.clone();
+                let _ = handle.run_on_main_thread(move || {
+                    *show_handle.state::<LauncherSuspended>().0.lock().unwrap() = false;
+                    if let Err(error) = show_launcher(&show_handle) {
+                        eprintln!("Could not show launcher after screenshot: {error}");
+                    }
+                    if let Some(launcher) = show_handle.get_webview_window("launcher") {
+                        let _ = launcher.emit_to("launcher", "launcher-screenshot-captured", shot);
+                    }
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("Global screenshot failed: {error}");
+            }
+        }
+    });
+}
+
+#[tauri::command]
+fn screenshot_overlay_session(window: WebviewWindow) -> Option<ScreenshotOverlayMeta> {
+    if window.label() != SCREENSHOT_WINDOW_LABEL {
+        return None;
+    }
+    let state = window.state::<ScreenshotOverlayState>();
+    let guard = state.0.lock().unwrap();
+    guard.as_ref().map(|session| ScreenshotOverlayMeta {
+        id: session.id.clone(),
+        width: session.width,
+        height: session.height,
+        scale: session.scale,
+        backdrop_base64: platform::screenshot_backdrop_base64(),
+    })
+}
+
+#[tauri::command]
+async fn screenshot_overlay_copy_region(
+    window: WebviewWindow,
+    session_id: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Result<(), String> {
+    if window.label() != SCREENSHOT_WINDOW_LABEL {
+        return Err("当前窗口无权写入截屏剪贴板。".into());
+    }
+    {
+        let state = window.state::<ScreenshotOverlayState>();
+        let guard = state.0.lock().unwrap();
+        let Some(session) = guard.as_ref() else {
+            return Err("当前没有进行中的截屏会话。".into());
+        };
+        if session.id != session_id {
+            return Err("截屏会话已过期。".into());
+        }
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        platform::crop_screenshot_png(x, y, width, height, true, false).map(|_| ())
+    })
+    .await
+    .map_err(|_| "裁切并复制截图失败。".to_owned())?
+}
+
+#[tauri::command]
+async fn screenshot_overlay_crop(
+    window: WebviewWindow,
+    session_id: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    copy_to_clipboard: Option<bool>,
+) -> Result<ScreenshotCropResult, String> {
+    use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+    if window.label() != SCREENSHOT_WINDOW_LABEL {
+        return Err("当前窗口无权裁切截屏画面。".into());
+    }
+    {
+        let state = window.state::<ScreenshotOverlayState>();
+        let guard = state.0.lock().unwrap();
+        let Some(session) = guard.as_ref() else {
+            return Err("当前没有进行中的截屏会话。".into());
+        };
+        if session.id != session_id {
+            return Err("截屏会话已过期。".into());
+        }
+    }
+    let copy_flag = copy_to_clipboard.unwrap_or(false);
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        platform::crop_screenshot_png(x, y, width, height, copy_flag, true)
+    })
+    .await
+    .map_err(|_| "裁切截屏任务异常中断。".to_owned())??;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Ok(ScreenshotCropResult {
+        base64: BASE64_STANDARD.encode(&bytes),
+        name: format!("screenshot-{stamp}.png"),
+    })
+}
+
+#[tauri::command]
+fn screenshot_overlay_dismiss(
+    app: AppHandle,
+    window: WebviewWindow,
+    restore_focus: Option<bool>,
+) -> Result<(), String> {
+    if window.label() != SCREENSHOT_WINDOW_LABEL {
+        return Err("当前窗口无权关闭截屏蒙层。".into());
+    }
+    dismiss_screenshot_overlay_inner(&app, restore_focus.unwrap_or(true));
+    Ok(())
+}
+
+#[tauri::command]
+fn take_pending_screenshot(window: WebviewWindow) -> Option<CapturedScreenshot> {
+    if window.label() != "launcher" {
+        return None;
+    }
+    window
+        .state::<PendingScreenshot>()
+        .0
+        .lock()
+        .unwrap()
+        .take()
+}
+
+#[tauri::command]
+fn voice_dictation_start(
+    app: AppHandle,
+    window: WebviewWindow,
+    locale: Option<String>,
+) -> Result<(), String> {
+    if !matches!(
+        window.label(),
+        "launcher"
+            | SCREENSHOT_WINDOW_LABEL
+            | AGENT_WORKSPACE_WINDOW_LABEL
+            | DESKTOP_PET_WINDOW_LABEL
+    ) {
+        return Err("当前窗口不支持语音输入。".into());
+    }
+    platform::start_voice_dictation(&app, locale.as_deref())
+}
+
+#[tauri::command]
+fn voice_dictation_stop(window: WebviewWindow) -> Result<(), String> {
+    if !matches!(
+        window.label(),
+        "launcher"
+            | SCREENSHOT_WINDOW_LABEL
+            | AGENT_WORKSPACE_WINDOW_LABEL
+            | DESKTOP_PET_WINDOW_LABEL
+    ) {
+        return Err("当前窗口不支持语音输入。".into());
+    }
+    platform::stop_voice_dictation();
+    Ok(())
+}
+
+#[tauri::command]
 async fn focus_context_detail(window: WebviewWindow, context_id: String) -> Result<(), String> {
     if window.label() != "context" {
         return Err("当前窗口不是随境面板。".into());
@@ -493,7 +1674,7 @@ async fn focus_context_detail(window: WebviewWindow, context_id: String) -> Resu
                 #[cfg(target_os = "macos")]
                 {
                     platform::focus_interactive_window(&detail).map_err(|error| error.to_string())?;
-                    context::set_passive_menu(None);
+                    context::set_passive_menu(&detail, None);
                 }
                 Ok(())
             };
@@ -549,20 +1730,17 @@ pub(crate) fn context_menu_input(app: &AppHandle, context_id: String, key: Optio
 }
 
 #[tauri::command]
-fn set_context_panel_height(window: WebviewWindow, height: Option<u32>) -> Result<(), String> {
+fn set_context_panel_height(
+    window: WebviewWindow,
+    context_id: String,
+    height: Option<u32>,
+    action_bounds: Option<[f64; 4]>,
+) -> Result<(), String> {
     if window.label() != "context" {
         return Err("随境面板当前未打开。".into());
     }
-    let panel = window.state::<ContextPanel>();
-    let Some(opened_at) = panel
-        .0
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|context| context.opened_at)
-    else {
-        return Ok(());
-    };
+    #[cfg(not(target_os = "macos"))]
+    let _ = action_bounds;
     let panel_window = window.clone();
     window
         .run_on_main_thread(move || {
@@ -579,18 +1757,18 @@ fn set_context_panel_height(window: WebviewWindow, height: Option<u32>) -> Resul
                 .lock()
                 .unwrap()
                 .as_ref()
-                .filter(|context| context.opened_at == opened_at)
+                .filter(|context| context.id == context_id)
                 .map(|context| context.point);
             if let Some(point) = point {
                 let height = height
-                    .map(|value| value.clamp(52, 240))
+                    .map(|value| value.clamp(52, 440))
                     .unwrap_or(CONTEXT_DETAIL_HEIGHT);
                 if let Err(error) = resize_context_panel(&window, point, height) {
                     eprintln!("Could not resize context panel: {error}");
                 }
                 #[cfg(target_os = "macos")]
                 if let Ok(Some(bounds)) = platform::context_menu_bounds(&window) {
-                    context::resize_passive_menu(bounds);
+                    context::resize_passive_menu(&window, bounds, action_bounds);
                 }
             }
         })
@@ -603,7 +1781,7 @@ fn panel_needs_open(window: &WebviewWindow) -> tauri::Result<bool> {
     Ok(is_closing || !window.is_visible()? || !window.is_focused()?)
 }
 
-fn open_panel(window: &WebviewWindow, new_session: bool) -> tauri::Result<()> {
+fn open_panel(window: &WebviewWindow, _new_session: bool) -> tauri::Result<()> {
     window
         .state::<ClosingPanels>()
         .0
@@ -618,9 +1796,6 @@ fn open_panel(window: &WebviewWindow, new_session: bool) -> tauri::Result<()> {
         platform::set_panel_opacity(window, 0.18)?;
     }
 
-    if new_session {
-        raycast::open_window_views(window.app_handle(), window.label());
-    }
     let _ = window.emit_to(window.label(), "panel-motion", "opening");
     #[cfg(target_os = "macos")]
     if window.label() == "launcher" {
@@ -629,14 +1804,13 @@ fn open_panel(window: &WebviewWindow, new_session: bool) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     let shown = if window.label() == "context" {
         platform::show_context_menu(window)
+    } else if window.label() == "launcher" {
+        platform::focus_interactive_window(window)
     } else {
         window.show().and_then(|()| window.set_focus())
     };
     #[cfg(not(target_os = "macos"))]
     let shown = window.show().and_then(|()| window.set_focus());
-    if new_session && shown.is_err() {
-        raycast::close_window_views(window.app_handle(), window.label());
-    }
     #[cfg(target_os = "macos")]
     if shown.is_err() && window.label() == "launcher" {
         pinned::sync_window_levels(window.app_handle());
@@ -694,9 +1868,8 @@ pub(crate) fn close_panel(window: &WebviewWindow, restore: bool) -> tauri::Resul
     }
     #[cfg(target_os = "macos")]
     if window.label() == "context" {
-        context::set_passive_menu(None);
+        context::set_passive_menu(window, None);
     }
-    raycast::close_window_views(window.app_handle(), window.label());
 
     let animated = window.is_visible().unwrap_or(false) && !platform::reduce_panel_motion();
     if animated {
@@ -813,18 +1986,19 @@ fn show_context_window(
         previous_focus,
         inherits_launcher_focus,
         point,
-        opened_at: Instant::now(),
         handing_off: false,
     });
     if let Err(error) = open_panel(&window, true) {
         app.state::<ContextPanel>().0.lock().unwrap().take();
         return Err(error);
     }
+    window.emit("context-opened", ())?;
+    let _ = app.emit("quickstart-signal", "context");
     #[cfg(target_os = "macos")]
     if let Ok(Some(bounds)) = platform::context_menu_bounds(&window) {
-        context::set_passive_menu(Some((id, bounds)));
+        context::set_passive_menu(&window, Some((id, bounds)));
     }
-    window.emit("context-opened", ())
+    Ok(())
 }
 
 fn context_size(height: u32) -> LogicalSize<f64> {
@@ -864,6 +2038,7 @@ fn resize_context_panel(
     platform::set_panel_frame(window, origin, logical_size, scale)
 }
 
+#[allow(dead_code)]
 fn build_management_window(
     app: &AppHandle,
     label: &str,
@@ -905,61 +2080,246 @@ fn reveal_management_window(app: &AppHandle, window: &WebviewWindow) -> tauri::R
             close_panel(&window, false)?;
         }
     }
-    window.show()?;
     if window.is_minimized()? {
         window.unminimize()?;
     }
+    window.show()?;
     window.set_focus()
 }
 
 fn show_settings_window(app: &AppHandle, page: Option<&str>) -> tauri::Result<()> {
-    if let Some(window) = app.get_webview_window("settings") {
-        reveal_management_window(app, &window)?;
-        if let Some(page) = page {
-            app.emit_to("settings", "settings-page", page)?;
-        }
+    let mut payload = serde_json::json!({ "section": "settings" });
+    if let Some(page) = page {
+        payload["settingsPage"] = serde_json::Value::String(page.to_owned());
     }
-    Ok(())
+    show_agent_workspace_window(app, Some(payload))
 }
 
 #[tauri::command]
-fn show_settings(app: AppHandle, page: Option<String>) -> Result<(), String> {
-    show_settings_window(&app, page.as_deref()).map_err(|error| error.to_string())
-}
-
-fn show_extension_manager_window(app: &AppHandle) -> tauri::Result<()> {
-    let label = extensions::MANAGER_WINDOW_LABEL;
-    let window = match app.get_webview_window(label) {
-        Some(window) => window,
-        None => build_management_window(app, label, "扩展管理")?,
-    };
-    reveal_management_window(app, &window)
-}
-
-#[tauri::command]
-async fn show_extension_manager(app: AppHandle) -> Result<(), String> {
+async fn show_settings(app: AppHandle, page: Option<String>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let (send, mut result) = tauri::async_runtime::channel(1);
         let handle = app.clone();
         app.run_on_main_thread(move || {
-            let _ = send.try_send(show_extension_manager_window(&handle));
+            let _ = send.try_send(show_settings_window(&handle, page.as_deref()));
         })
         .map_err(|error| error.to_string())?;
         result
             .recv()
             .await
-            .ok_or("扩展管理窗口未能打开。")?
+            .ok_or("Keyline 设置未能打开。")?
             .map_err(|error| error.to_string())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        // Creating WebView2 from a Windows UI callback can deadlock.
         tauri::async_runtime::spawn_blocking(move || {
-            let _opening = EXTENSION_MANAGER_OPENING
-                .lock()
-                .map_err(|error| error.to_string())?;
-            show_extension_manager_window(&app).map_err(|error| error.to_string())
+            show_settings_window(&app, page.as_deref()).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
+fn workspace_window_title(app: &AppHandle) -> &'static str {
+    if app.config().identifier == "dev.keyline.launcher.dev" {
+        "Keyline Dev"
+    } else {
+        "Keyline 指挥台"
+    }
+}
+
+fn should_show_workspace_on_launch<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut explicit_show = false;
+    let mut background = false;
+    for arg in args {
+        let value = arg.as_ref();
+        if value == "--show" {
+            explicit_show = true;
+        } else if value == "--background" || value == "--hidden" {
+            background = true;
+        }
+    }
+    explicit_show || !background
+}
+
+fn build_agent_workspace_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let builder = WebviewWindowBuilder::new(app, AGENT_WORKSPACE_WINDOW_LABEL, WebviewUrl::default())
+        .title(workspace_window_title(app))
+        .inner_size(1220.0, 820.0)
+        .min_inner_size(960.0, 720.0)
+        .center()
+        .visible(false)
+        .focused(false)
+        .disable_drag_drop_handler();
+    #[cfg(target_os = "macos")]
+    {
+        let window = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true)
+            .traffic_light_position(tauri::LogicalPosition::new(22.0, 26.0))
+            .transparent(false)
+            .build()?;
+        if let Err(error) = platform::configure_workspace_glass(&window) {
+            let _ = window.destroy();
+            return Err(error);
+        }
+        Ok(window)
+    }
+    #[cfg(not(target_os = "macos"))]
+    builder.build()
+}
+
+pub(crate) fn show_agent_workspace_window(app: &AppHandle, target: Option<Value>) -> tauri::Result<()> {
+    let window = match app.get_webview_window(AGENT_WORKSPACE_WINDOW_LABEL) {
+        Some(window) => window,
+        None => build_agent_workspace_window(app)?,
+    };
+    if let Some(payload) = target {
+        if let Some(dismiss) = DesktopPetDismissPayload::from_target_value(&payload) {
+            emit_desktop_pet_dismiss(app, dismiss);
+        }
+        *app.state::<AgentWorkspaceTarget>().0.lock().unwrap() = Some(payload.clone());
+        let _ = app.emit_to(AGENT_WORKSPACE_WINDOW_LABEL, "agent-workspace-open", payload);
+    }
+    reveal_management_window(app, &window)
+}
+
+#[tauri::command]
+async fn agent_workspace_open(app: AppHandle, target: Option<Value>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let (send, mut result) = tauri::async_runtime::channel(1);
+        let handle = app.clone();
+        app.run_on_main_thread(move || {
+            let _ = send.try_send(show_agent_workspace_window(&handle, target));
+        })
+        .map_err(|error| error.to_string())?;
+        result
+            .recv()
+            .await
+            .ok_or("工作台窗口未能打开。")?
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            show_agent_workspace_window(&app, target).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
+fn emit_desktop_pet_state(app: &AppHandle, visible: bool) {
+    let payload = serde_json::json!({ "visible": visible });
+    let _ = app.emit_to(AGENT_WORKSPACE_WINDOW_LABEL, "desktop-pet-state", payload.clone());
+    let _ = app.emit_to("settings", "desktop-pet-state", payload.clone());
+    let _ = app.emit_to(DESKTOP_PET_WINDOW_LABEL, "desktop-pet-state", payload);
+}
+
+fn build_desktop_pet_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let (compact_w, compact_h) = desktop_pet_compact_size(load_desktop_pet_settings(app).size);
+    let window = WebviewWindowBuilder::new(app, DESKTOP_PET_WINDOW_LABEL, WebviewUrl::default())
+        .title("Keyline 桌面宠物")
+        .inner_size(compact_w, compact_h)
+        .decorations(false)
+        .resizable(false)
+        .always_on_top(true)
+        .visible_on_all_workspaces(true)
+        .skip_taskbar(true)
+        .shadow(false)
+        .transparent(true)
+        .visible(false)
+        .focused(false)
+        .build()?;
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(error) = platform::configure_desktop_pet_window(&window) {
+            let _ = window.destroy();
+            return Err(error);
+        }
+    }
+    if let Ok(Some(monitor)) = window.primary_monitor() {
+        let scale = monitor.scale_factor();
+        let area = monitor.work_area();
+        let phys_w = (compact_w * scale).round() as i32;
+        let phys_h = (compact_h * scale).round() as i32;
+        let margin_x = (2.0 * scale).round() as i32;
+        let margin_y = (2.0 * scale).round() as i32;
+        let x = area.position.x + area.size.width as i32 - phys_w - margin_x;
+        let y = area.position.y + area.size.height as i32 - phys_h - margin_y;
+        let _ = window.set_position(PhysicalPosition::new(x.max(area.position.x), y.max(area.position.y)));
+    }
+    Ok(window)
+}
+
+fn show_desktop_pet_window(app: &AppHandle) -> tauri::Result<()> {
+    let window = match app.get_webview_window(DESKTOP_PET_WINDOW_LABEL) {
+        Some(window) => window,
+        None => build_desktop_pet_window(app)?,
+    };
+    window.show()?;
+    emit_desktop_pet_state(app, true);
+    Ok(())
+}
+
+fn hide_desktop_pet_window(app: &AppHandle) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window(DESKTOP_PET_WINDOW_LABEL) {
+        window.hide()?;
+    }
+    emit_desktop_pet_state(app, false);
+    Ok(())
+}
+
+fn toggle_desktop_pet_window(app: &AppHandle) -> tauri::Result<bool> {
+    if let Some(window) = app.get_webview_window(DESKTOP_PET_WINDOW_LABEL) {
+        if window.is_visible().unwrap_or(false) {
+            hide_desktop_pet_window(app)?;
+            return Ok(false);
+        }
+    }
+    show_desktop_pet_window(app)?;
+    Ok(true)
+}
+
+#[tauri::command]
+fn desktop_pet_settings(app: AppHandle) -> DesktopPetSettings {
+    load_desktop_pet_settings(&app)
+}
+
+#[tauri::command]
+fn desktop_pet_save_settings(
+    app: AppHandle,
+    settings: DesktopPetSettings,
+) -> Result<DesktopPetSettings, String> {
+    store_desktop_pet_settings(&app, settings)
+}
+
+#[tauri::command]
+async fn desktop_pet_toggle(app: AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let (send, mut result) = tauri::async_runtime::channel(1);
+        let handle = app.clone();
+        app.run_on_main_thread(move || {
+            let _ = send.try_send(toggle_desktop_pet_window(&handle));
+        })
+        .map_err(|error| error.to_string())?;
+        result
+            .recv()
+            .await
+            .ok_or("桌面宠物窗口切换失败。")?
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            toggle_desktop_pet_window(&app).map_err(|error| error.to_string())
         })
         .await
         .map_err(|error| error.to_string())?
@@ -967,11 +2327,443 @@ async fn show_extension_manager(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn desktop_pet_show(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let (send, mut result) = tauri::async_runtime::channel(1);
+        let handle = app.clone();
+        app.run_on_main_thread(move || {
+            let _ = send.try_send(show_desktop_pet_window(&handle));
+        })
+        .map_err(|error| error.to_string())?;
+        result
+            .recv()
+            .await
+            .ok_or("桌面宠物窗口未能打开。")?
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            show_desktop_pet_window(&app).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+}
+
+#[tauri::command]
+fn desktop_pet_hide(app: AppHandle) -> Result<(), String> {
+    hide_desktop_pet_window(&app).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn desktop_pet_is_visible(app: AppHandle) -> bool {
+    app.get_webview_window(DESKTOP_PET_WINDOW_LABEL)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false)
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopPetPttPayload {
+    phase: &'static str,
+    auto_send: bool,
+}
+
+pub(crate) fn request_ptt_event(app: &AppHandle, phase: &'static str, auto_send: bool) {
+    if phase == "start" {
+        let _ = show_desktop_pet_window(app);
+    }
+    let _ = app.emit_to(
+        DESKTOP_PET_WINDOW_LABEL,
+        "desktop-pet-ptt",
+        DesktopPetPttPayload { phase, auto_send },
+    );
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct PetWindowGeometry {
+    win_x: i32,
+    win_y: i32,
+    align_x: &'static str,
+    align_y: &'static str,
+    pet_offset_x: f64,
+}
+
+/// Compute target window placement so the pet stays frozen at `(pet_x, pet_y)` on screen
+/// while any expanded bubble or Mini Hub card shifts itself inward to stay within `work_area`.
+fn compute_pet_window_geometry(
+    pet_x: i32,
+    pet_y: i32,
+    pet_phys_w: i32,
+    pet_phys_h: i32,
+    next_phys_w: i32,
+    next_phys_h: i32,
+    scale: f64,
+    next_mode: &str,
+    work_area: Option<(i32, i32, i32, i32)>,
+) -> PetWindowGeometry {
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+
+    if next_mode == "idle" {
+        let (win_x, win_y) = if let Some((ax, ay, aw, ah)) = work_area {
+            let max_x = (ax + aw - next_phys_w).max(ax);
+            let max_y = (ay + ah - next_phys_h).max(ay);
+            (pet_x.clamp(ax, max_x), pet_y.clamp(ay, max_y))
+        } else {
+            (pet_x, pet_y)
+        };
+        return PetWindowGeometry {
+            win_x,
+            win_y,
+            align_x: "center",
+            align_y: "bottom",
+            pet_offset_x: 0.0,
+        };
+    }
+
+    let ideal_x = pet_x + (pet_phys_w - next_phys_w) / 2;
+    let win_x = if let Some((ax, _, aw, _)) = work_area {
+        let hard_max_x = (ax + aw - next_phys_w).max(ax);
+        let pet_min_win_x = pet_x + pet_phys_w - next_phys_w;
+        let pet_max_win_x = pet_x;
+        ideal_x
+            .clamp(ax, hard_max_x)
+            .clamp(pet_min_win_x.min(pet_max_win_x), pet_max_win_x)
+            .clamp(ax, hard_max_x)
+    } else {
+        ideal_x
+    };
+
+    let max_offset = ((next_phys_w - pet_phys_w).max(0) as f64) / safe_scale;
+    let pet_offset_x = (((pet_x - win_x) as f64) / safe_scale).clamp(0.0, max_offset);
+    let align_x = if pet_offset_x <= 2.0 {
+        "left"
+    } else if max_offset - pet_offset_x <= 2.0 {
+        "right"
+    } else {
+        "center"
+    };
+
+    let extra_h = (next_phys_h - pet_phys_h).max(0);
+    let (align_y, win_y) = if let Some((_, ay, _, ah)) = work_area {
+        let top_space = pet_y - ay;
+        let bottom_space = (ay + ah) - (pet_y + pet_phys_h);
+        let align_y = if top_space < extra_h && bottom_space > top_space {
+            "top"
+        } else {
+            "bottom"
+        };
+        let raw_y = if align_y == "top" {
+            pet_y
+        } else {
+            pet_y - extra_h
+        };
+        let hard_max_y = (ay + ah - next_phys_h).max(ay);
+        (align_y, raw_y.clamp(ay, hard_max_y))
+    } else {
+        ("bottom", pet_y - extra_h)
+    };
+
+    PetWindowGeometry {
+        win_x,
+        win_y,
+        align_x,
+        align_y,
+        pet_offset_x,
+    }
+}
+
+/// Anchor an in-place desktop pet resize cleanly against the nearest screen edge (or center
+/// horizontally and baseline vertically) so resizing never clips off screen or jumps unexpectedly.
+fn compute_pet_idle_resize_position(
+    prev_x: i32,
+    prev_y: i32,
+    prev_w: i32,
+    prev_h: i32,
+    next_w: i32,
+    next_h: i32,
+    scale: f64,
+    work_area: Option<(i32, i32, i32, i32)>,
+) -> (i32, i32) {
+    if prev_w == next_w && prev_h == next_h {
+        return if let Some((ax, ay, aw, ah)) = work_area {
+            let max_x = (ax + aw - next_w).max(ax);
+            let max_y = (ay + ah - next_h).max(ay);
+            (prev_x.clamp(ax, max_x), prev_y.clamp(ay, max_y))
+        } else {
+            (prev_x, prev_y)
+        };
+    }
+
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let edge_threshold = (48.0 * safe_scale).round() as i32;
+
+    if let Some((ax, ay, aw, ah)) = work_area {
+        let left_gap = prev_x - ax;
+        let right_gap = (ax + aw) - (prev_x + prev_w);
+        let raw_x = if right_gap <= edge_threshold && right_gap <= left_gap {
+            prev_x + prev_w - next_w
+        } else if left_gap <= edge_threshold {
+            prev_x
+        } else {
+            prev_x + (prev_w - next_w) / 2
+        };
+
+        let top_gap = prev_y - ay;
+        let bottom_gap = (ay + ah) - (prev_y + prev_h);
+        let raw_y = if top_gap <= edge_threshold && top_gap < bottom_gap {
+            prev_y
+        } else {
+            prev_y + prev_h - next_h
+        };
+
+        let max_x = (ax + aw - next_w).max(ax);
+        let max_y = (ay + ah - next_h).max(ay);
+        (raw_x.clamp(ax, max_x), raw_y.clamp(ay, max_y))
+    } else {
+        (
+            prev_x + (prev_w - next_w) / 2,
+            prev_y + prev_h - next_h,
+        )
+    }
+}
+
+#[tauri::command]
+fn desktop_pet_resize(
+    window: WebviewWindow,
+    width: f64,
+    height: f64,
+    mode: Option<String>,
+    dry_run: Option<bool>,
+) -> Result<DesktopPetResizeLayout, String> {
+    if window.label() != DESKTOP_PET_WINDOW_LABEL {
+        return Err("只能在桌面宠物窗口调整大小。".into());
+    }
+    let (compact_w, compact_h) = desktop_pet_compact_size(
+        load_desktop_pet_settings(window.app_handle()).size,
+    );
+    let next_w = width.clamp(112.0, 460.0);
+    let next_h = height.clamp(96.0, 620.0);
+    let next_mode = mode.unwrap_or_else(|| {
+        if next_w <= compact_w + 16.0 && next_h <= compact_h + 16.0 {
+            "idle".into()
+        } else {
+            "expanded".into()
+        }
+    });
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let prev_pos = window.outer_position().ok();
+    let prev_size = window.outer_size().ok();
+    let work_area = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let area = *m.work_area();
+            (
+                area.position.x,
+                area.position.y,
+                area.size.width as i32,
+                area.size.height as i32,
+            )
+        });
+
+    let pet_phys_w = (compact_w * scale).round() as i32;
+    let pet_phys_h = (compact_h * scale).round() as i32;
+    let next_phys_w = (next_w * scale).round() as i32;
+    let next_phys_h = (next_h * scale).round() as i32;
+
+    let anchor_state = window.state::<DesktopPetAnchor>();
+    let mut anchor = anchor_state.0.lock().unwrap();
+    let prev_mode = if anchor.mode.is_empty() {
+        "idle".to_owned()
+    } else {
+        anchor.mode.clone()
+    };
+    let dragged = match (prev_pos, anchor.last_set_pos) {
+        (Some(pos), Some((lx, ly))) => (pos.x - lx).abs() > 4 || (pos.y - ly).abs() > 4,
+        _ => false,
+    };
+
+    // Resolve the pet's exact fixed screen top-left `(pet_x, pet_y)` before computing target card frame
+    let resolved_pet_pos = if prev_mode == "idle" {
+        match (prev_pos, prev_size) {
+            (Some(pos), Some(size)) => {
+                let cur_w = size.width as i32;
+                let cur_h = size.height as i32;
+                let target_pet_w = if next_mode == "idle" { next_phys_w } else { pet_phys_w };
+                let target_pet_h = if next_mode == "idle" { next_phys_h } else { pet_phys_h };
+                if cur_w != target_pet_w || cur_h != target_pet_h {
+                    Some(compute_pet_idle_resize_position(
+                        pos.x,
+                        pos.y,
+                        cur_w,
+                        cur_h,
+                        target_pet_w,
+                        target_pet_h,
+                        scale,
+                        work_area,
+                    ))
+                } else {
+                    Some((pos.x, pos.y))
+                }
+            }
+            (Some(pos), None) => Some((pos.x, pos.y)),
+            _ => None,
+        }
+    } else {
+        let old_pet_size = anchor.pet_phys_size.unwrap_or((pet_phys_w, pet_phys_h));
+        let derive_from_window = || {
+            prev_pos.zip(prev_size).map(|(pos, size)| {
+                let offset_phys_x = (anchor.pet_offset_x * scale).round() as i32;
+                let py = if anchor.align_y == "top" {
+                    pos.y
+                } else {
+                    pos.y + size.height as i32 - old_pet_size.1
+                };
+                (pos.x + offset_phys_x, py)
+            })
+        };
+        let base_pet_pos = if !dragged {
+            anchor.idle_pos.or_else(derive_from_window)
+        } else {
+            derive_from_window()
+        };
+        base_pet_pos.map(|(px, py)| {
+            if old_pet_size != (pet_phys_w, pet_phys_h) {
+                compute_pet_idle_resize_position(
+                    px,
+                    py,
+                    old_pet_size.0,
+                    old_pet_size.1,
+                    pet_phys_w,
+                    pet_phys_h,
+                    scale,
+                    work_area,
+                )
+            } else {
+                (px, py)
+            }
+        })
+    };
+
+    let geometry = resolved_pet_pos.map(|(pet_x, pet_y)| {
+        compute_pet_window_geometry(
+            pet_x,
+            pet_y,
+            pet_phys_w,
+            pet_phys_h,
+            next_phys_w,
+            next_phys_h,
+            scale,
+            &next_mode,
+            work_area,
+        )
+    });
+
+    if dry_run.unwrap_or(false) {
+        drop(anchor);
+        return Ok(match geometry {
+            Some(geo) => DesktopPetResizeLayout {
+                align_x: geo.align_x.to_owned(),
+                align_y: geo.align_y.to_owned(),
+                pet_offset_x: (geo.pet_offset_x * 100.0).round() / 100.0,
+            },
+            None => DesktopPetResizeLayout {
+                align_x: "center".into(),
+                align_y: "bottom".into(),
+                pet_offset_x: 0.0,
+            },
+        });
+    }
+
+    anchor.mode = next_mode.clone();
+    anchor.pet_phys_size = Some((pet_phys_w, pet_phys_h));
+    if next_mode == "idle" {
+        anchor.idle_pos = None;
+        anchor.align_x = "center".into();
+        anchor.align_y = "bottom".into();
+        anchor.pet_offset_x = 0.0;
+    } else if let Some(ref geo) = geometry {
+        anchor.idle_pos = resolved_pet_pos;
+        anchor.align_x = geo.align_x.to_owned();
+        anchor.align_y = geo.align_y.to_owned();
+        anchor.pet_offset_x = geo.pet_offset_x;
+    }
+    drop(anchor);
+
+    if let (Some(prev), Some(ref geo)) = (prev_pos, &geometry) {
+        let dx_logical = (geo.win_x - prev.x) as f64 / scale;
+        let dy_top_down_logical = (geo.win_y - prev.y) as f64 / scale;
+        platform::set_desktop_pet_frame_atomic(
+            &window,
+            dx_logical,
+            dy_top_down_logical,
+            next_w,
+            next_h,
+        )
+        .map_err(|error| error.to_string())?;
+    } else {
+        window
+            .set_size(LogicalSize::new(next_w, next_h))
+            .map_err(|error| error.to_string())?;
+    }
+
+    let settled_pos = window
+        .outer_position()
+        .ok()
+        .map(|p| (p.x, p.y))
+        .or_else(|| geometry.as_ref().map(|g| (g.win_x, g.win_y)));
+    anchor_state.0.lock().unwrap().last_set_pos = settled_pos;
+
+    Ok(match geometry {
+        Some(geo) => DesktopPetResizeLayout {
+            align_x: geo.align_x.to_owned(),
+            align_y: geo.align_y.to_owned(),
+            pet_offset_x: (geo.pet_offset_x * 100.0).round() / 100.0,
+        },
+        None => DesktopPetResizeLayout {
+            align_x: "center".into(),
+            align_y: "bottom".into(),
+            pet_offset_x: 0.0,
+        },
+    })
+}
+
+#[tauri::command]
+fn agent_workspace_take_target(window: WebviewWindow) -> Option<Value> {
+    if window.label() != AGENT_WORKSPACE_WINDOW_LABEL {
+        return None;
+    }
+    window.state::<AgentWorkspaceTarget>().0.lock().unwrap().take()
+}
+
+#[tauri::command]
+fn agent_workspace_set_always_on_top(
+    window: WebviewWindow,
+    always_on_top: bool,
+) -> Result<(), String> {
+    if window.label() != AGENT_WORKSPACE_WINDOW_LABEL {
+        return Err("只能在工作台窗口切换置顶。".into());
+    }
+    window
+        .set_always_on_top(always_on_top)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 fn dismiss_settings(window: WebviewWindow) -> Result<(), String> {
-    if !matches!(
-        window.label(),
-        "settings" | extensions::MANAGER_WINDOW_LABEL
-    ) {
+    if !matches!(window.label(), "settings" | AGENT_WORKSPACE_WINDOW_LABEL) {
         return Err("管理窗口当前未打开。".into());
     }
     window.hide().map_err(|error| error.to_string())
@@ -982,8 +2774,25 @@ fn dismiss_launcher(window: WebviewWindow) -> Result<(), String> {
     close_panel(&window, true).map_err(|error| error.to_string())
 }
 
+async fn close_launcher_on_main(window: &WebviewWindow) -> Result<(), String> {
+    let (send, mut result) = tauri::async_runtime::channel(1);
+    let target = window.clone();
+    window
+        .run_on_main_thread(move || {
+            let _ = send.try_send(close_panel(&target, false).map_err(|error| error.to_string()));
+        })
+        .map_err(|error| error.to_string())?;
+    result
+        .recv()
+        .await
+        .ok_or_else(|| "无法关闭闪派框。".to_owned())?
+}
+
 #[tauri::command]
 fn launch_app(id: usize, window: WebviewWindow, catalog: State<'_, Catalog>) -> Result<(), String> {
+    if window.label() != "launcher" {
+        return Err("只能从闪派框启动应用。".into());
+    }
     let target = catalog
         .0
         .lock()
@@ -998,18 +2807,238 @@ fn launch_app(id: usize, window: WebviewWindow, catalog: State<'_, Catalog>) -> 
 }
 
 #[tauri::command]
-fn resize_launcher(window: WebviewWindow, width: f64, height: f64) -> Result<(), String> {
+async fn launcher_search_files(
+    window: WebviewWindow,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<platform::LocalFileHit>, String> {
+    if window.label() != "launcher" {
+        return Err("只能在闪派框搜索本地文件。".into());
+    }
+    let trimmed = query.trim().to_owned();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cap = limit.unwrap_or(6).clamp(1, 8);
+    tauri::async_runtime::spawn_blocking(move || platform::search_local_files(&trimmed, cap))
+        .await
+        .map_err(|_| "文件搜索任务中断。".to_owned())
+}
+
+#[tauri::command]
+async fn launcher_open_path(
+    window: WebviewWindow,
+    path: String,
+    reveal: Option<bool>,
+) -> Result<(), String> {
+    if window.label() != "launcher" {
+        return Err("只能在闪派框打开本地路径。".into());
+    }
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("文件路径不能为空。".into());
+    }
+    let target = std::path::PathBuf::from(trimmed);
+    if !target.exists() {
+        return Err("该文件或文件夹已不存在。".into());
+    }
+    let should_reveal = reveal.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        if should_reveal {
+            platform::reveal_path(&target)
+        } else {
+            platform::open_app(&target)
+        }
+    })
+    .await
+    .map_err(|_| "打开本地路径任务中断。".to_owned())??;
+    close_launcher_on_main(&window).await
+}
+
+fn is_tool_host_window(label: &str) -> bool {
+    label == "launcher" || label == "agent-workspace" || label.starts_with("pinned-tool-")
+}
+
+#[tauri::command]
+async fn quick_search_local_files(
+    window: WebviewWindow,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<platform::LocalFileHit>, String> {
+    if !is_tool_host_window(window.label()) {
+        return Err("当前窗口不支持本地文件速查。".into());
+    }
+    let trimmed = query.trim().to_owned();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let cap = limit.unwrap_or(24).clamp(1, 40);
+    tauri::async_runtime::spawn_blocking(move || platform::search_local_files(&trimmed, cap))
+        .await
+        .map_err(|_| "文件搜索任务中断。".to_owned())
+}
+
+#[tauri::command]
+async fn quick_open_local_path(
+    window: WebviewWindow,
+    path: String,
+    reveal: Option<bool>,
+) -> Result<(), String> {
+    if !is_tool_host_window(window.label()) {
+        return Err("当前窗口不支持打开本地路径。".into());
+    }
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("文件路径不能为空。".into());
+    }
+    let target = std::path::PathBuf::from(trimmed);
+    if !target.exists() {
+        return Err("该文件或文件夹已不存在。".into());
+    }
+    let should_reveal = reveal.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        if should_reveal {
+            platform::reveal_path(&target)
+        } else {
+            platform::open_app(&target)
+        }
+    })
+    .await
+    .map_err(|_| "打开本地路径任务中断。".to_owned())?
+}
+
+#[tauri::command]
+async fn sample_screen_color(app: AppHandle) -> Result<Option<String>, String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Option<String>, String>>(1);
+        app.run_on_main_thread(move || {
+            platform::sample_screen_color(move |res| {
+                let _ = tx.send(res);
+            });
+        })
+        .map_err(|_| "无法在主线程唤起系统屏幕取色器。".to_owned())?;
+        tauri::async_runtime::spawn_blocking(move || {
+            rx.recv()
+                .map_err(|_| "屏幕取色会话已中断。".to_owned())?
+        })
+        .await
+        .map_err(|_| "屏幕取色任务中断。".to_owned())?
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+        Err("当前系统暂不支持原生屏幕取色器，请直接输入 HEX 或 RGB 色值。".into())
+    }
+}
+
+#[tauri::command]
+async fn launcher_run_system_action(
+    window: WebviewWindow,
+    app: AppHandle,
+    action_id: String,
+) -> Result<(), String> {
+    if window.label() != "launcher" {
+        return Err("只能在闪派框执行系统动作。".into());
+    }
+    let action = action_id.trim().to_owned();
+    match action.as_str() {
+        "open_screenshot" => {
+            request_global_screenshot(&app);
+            Ok(())
+        }
+        "open_desk" => {
+            agent_workspace_open(app, Some(serde_json::json!({ "section": "tasks" }))).await
+        }
+        "open_preferences" => show_settings(app, None).await,
+        "toggle_appearance" | "lock_screen" | "open_system_settings" | "open_trash" => {
+            tauri::async_runtime::spawn_blocking(move || platform::run_system_action(&action))
+                .await
+                .map_err(|_| "系统动作执行中断。".to_owned())??;
+            close_launcher_on_main(&window).await
+        }
+        _ => Err(format!("不支持的系统动作：{action}")),
+    }
+}
+
+#[tauri::command]
+fn resize_launcher(
+    window: WebviewWindow,
+    width: f64,
+    height: f64,
+    animate: Option<bool>,
+) -> Result<(), String> {
     if window.label() != "launcher" || !width.is_finite() || !height.is_finite() {
         return Err("Keyline 窗口尺寸无效。".into());
     }
     let launcher = window.clone();
+    let should_animate = animate.unwrap_or(false);
     window
         .run_on_main_thread(move || {
-            if let Err(error) = geometry::resize(&launcher, width, height) {
+            if let Err(error) = geometry::resize(&launcher, width, height, should_animate) {
                 eprintln!("Could not resize launcher: {error}");
             }
         })
         .map_err(|error| error.to_string())
+}
+
+pub(crate) fn request_global_clipboard(app: &AppHandle) {
+    let handle = app.clone();
+    *handle.state::<PreviousFocus>().0.lock().unwrap() = platform::capture_focus();
+    tauri::async_runtime::spawn(async move {
+        let launch = serde_json::json!({
+            "toolId": "keyline.clipboard-history",
+            "title": "剪贴板历史",
+            "width": 860,
+            "height": 560,
+            "initialInput": { "invokedFromGlobalShortcut": true }
+        });
+        if let Err(error) = pinned::open_or_toggle_tool_window(&handle, launch, true).await {
+            eprintln!("Could not open global clipboard window: {error}");
+        }
+    });
+}
+
+pub(crate) async fn paste_into_previous_focus(
+    app: &AppHandle,
+    close_window: Option<WebviewWindow>,
+) -> bool {
+    let focus = app.state::<PreviousFocus>().0.lock().unwrap().take();
+    if let Some(win) = close_window {
+        let _ = win.close();
+    }
+    let Some(target_focus) = focus else {
+        return false;
+    };
+    let handle = app.clone();
+    let _ = handle.run_on_main_thread(move || {
+        platform::restore_focus(target_focus);
+    });
+    tauri::async_runtime::spawn_blocking(|| {
+        std::thread::sleep(std::time::Duration::from_millis(90));
+        platform::synthesize_paste()
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[tauri::command]
+fn trigger_launcher_open(app: AppHandle) {
+    request_show(&app);
+}
+
+#[tauri::command]
+async fn launcher_frontmost_context(app: AppHandle) -> Option<crate::context::FrontmostContext> {
+    let focus = *app.state::<PreviousFocus>().0.lock().unwrap();
+    tauri::async_runtime::spawn_blocking(move || crate::context::capture_frontmost_context(focus))
+        .await
+        .ok()
+        .flatten()
+}
+
+#[tauri::command]
+fn trigger_screenshot_capture(app: AppHandle) {
+    request_global_screenshot(&app);
 }
 
 fn show_launcher(app: &AppHandle) -> tauri::Result<()> {
@@ -1020,18 +3049,20 @@ fn show_launcher(app: &AppHandle) -> tauri::Result<()> {
         return Ok(());
     }
 
+    let _ = app.emit("quickstart-signal", "launcher");
+
     *app.state::<PreviousFocus>().0.lock().unwrap() = platform::capture_focus();
+    let suspended = window.state::<LauncherSuspended>();
+    let resume = *suspended.0.lock().unwrap();
     if !window.is_visible()? {
-        if let Err(error) = geometry::restore(&window) {
+        if let Err(error) = geometry::restore(&window, resume) {
             eprintln!("Could not restore launcher geometry: {error}");
         }
     }
-    let suspended = window.state::<LauncherSuspended>();
-    let resume = *suspended.0.lock().unwrap();
     open_panel(&window, !resume)?;
     if resume {
         *suspended.0.lock().unwrap() = false;
-        Ok(())
+        window.emit("panel-resumed", ())
     } else {
         app.state::<LauncherContext>().0.lock().unwrap().take();
         window.emit("panel-opened", ())
@@ -1050,43 +3081,79 @@ pub(crate) fn request_show(app: &AppHandle) {
 }
 
 pub fn run() {
+    let context = tauri::generate_context!();
+    if let Err(error) = crate::coexistence::ensure_safe_runtime_identity(
+        &context.config().identifier,
+        cfg!(debug_assertions),
+        crate::coexistence::allow_debug_release_id_from_env(),
+    ) {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
     tauri::Builder::default()
         .manage(Catalog::default())
         .manage(PreviousFocus::default())
         .manage(LauncherSuspended::default())
         .manage(geometry::LauncherGeometry::default())
         .manage(shortcut::LauncherShortcut::default())
+        .manage(shortcut::ScreenshotShortcut::default())
+        .manage(shortcut::ClipboardShortcut::default())
+        .manage(shortcut::PttShortcut::default())
+        .manage(PendingScreenshot::default())
+        .manage(ScreenshotOverlayState::default())
         .manage(ContextPanel::default())
-        .manage(CommandPreferenceStore::default())
         .manage(LauncherContext::default())
+        .manage(AgentWorkspaceTarget::default())
+        .manage(crate::session_lifecycle::SessionLifecycleState::default())
+        .manage(PendingDeepLink::default())
+        .manage(DesktopPetAnchor::default())
+        .manage(NotificationDedup::default())
+        .manage(CachedNotificationSettings::default())
+        .manage(CachedDesktopPetSettings::default())
+        .manage(TrayLiveMenu::default())
         .manage(ClosingPanels::default())
-        .manage(pinned::PinnedExtensions::default())
-        .manage(NodeService::default())
+        .manage(pinned::PinnedTools::default())
         .manage(agent::AgentState::default())
-        .manage(extensions::ExtensionStore::default())
-        .manage(extensions::agent_plugins::PendingMatches::default())
-        .manage(extensions::web_commands::PendingCommands::default())
-        .manage(extensions::files::FileSaveState::default())
+        .manage(crate::html_preview::HtmlPreviewStore::default())
+        .manage(records::RecordStore::default())
+        .manage(file_dialogs::FileSaveState::default())
         .manage(crate::system_clipboard::SystemClipboard::default())
-        .manage(raycast::RaycastWorkers::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
-                    if event.state() == ShortcutState::Pressed && shortcut::matches(app, shortcut) {
-                        request_show(app);
+                    if event.state() == ShortcutState::Pressed {
+                        if shortcut::matches(app, shortcut) {
+                            request_show(app);
+                        } else if shortcut::matches_screenshot(app, shortcut) {
+                            request_global_screenshot(app);
+                        } else if shortcut::matches_clipboard(app, shortcut) {
+                            request_global_clipboard(app);
+                        }
                     }
                 })
                 .build(),
         )
         .register_asynchronous_uri_scheme_protocol(
-            extensions::custom_views::SCHEME,
+            agent::ARTIFACT_SCHEME,
             |context, request, responder| {
                 let app = context.app_handle().clone();
                 let label = context.webview_label().to_owned();
                 tauri::async_runtime::spawn_blocking(move || {
-                    responder.respond(extensions::custom_views::serve(&app, &label, request));
+                    responder.respond(agent::serve_artifact_protocol(&app, &label, request));
+                });
+            },
+        )
+        .register_asynchronous_uri_scheme_protocol(
+            crate::html_preview::PREVIEW_SCHEME,
+            |context, request, responder| {
+                let app = context.app_handle().clone();
+                let label = context.webview_label().to_owned();
+                tauri::async_runtime::spawn_blocking(move || {
+                    responder.respond(crate::html_preview::serve_html_preview_protocol(
+                        &app, &label, request,
+                    ));
                 });
             },
         )
@@ -1097,42 +3164,105 @@ pub fn run() {
             shortcut::shortcut_ready,
             shortcut::launcher_shortcut_settings,
             shortcut::set_launcher_shortcut,
+            shortcut::screenshot_shortcut_settings,
+            shortcut::set_screenshot_shortcut,
+            shortcut::clipboard_shortcut_settings,
+            shortcut::set_clipboard_shortcut,
+            shortcut::ptt_shortcut_settings,
+            shortcut::set_ptt_shortcut,
+            crate::autostart::autostart_status,
+            crate::autostart::set_autostart_enabled,
+            take_pending_screenshot,
+            screenshot_overlay_session,
+            screenshot_overlay_copy_region,
+            screenshot_overlay_crop,
+            screenshot_overlay_dismiss,
+            trigger_launcher_open,
+            trigger_screenshot_capture,
             dismiss_launcher,
             resize_launcher,
             launch_app,
+            launcher_frontmost_context,
+            launcher_search_files,
+            launcher_open_path,
+            quick_search_local_files,
+            quick_open_local_path,
+            sample_screen_color,
+            launcher_run_system_action,
             copy_text,
+            crate::system_clipboard::launcher_clipboard_preview,
+            crate::system_clipboard::read_clipboard_text,
+            crate::system_clipboard::clipboard_capture_status,
+            crate::system_clipboard::clipboard_set_capture,
+            crate::system_clipboard::clipboard_ignored_apps_get,
+            crate::system_clipboard::clipboard_ignored_apps_set,
             context_snapshot,
-            command_preferences::command_preferences_snapshot,
-            command_preferences::record_command_preference,
             context_image,
             open_context_in_launcher,
             take_context_handoff,
-            pinned::open_pinned_extension,
-            pinned::take_pinned_extension,
-            pinned::close_pinned_extension,
+            pinned::open_pinned_tool,
+            pinned::open_pinned_screenshot,
+            pinned::resize_pinned_screenshot,
+            pinned::take_pinned_tool,
+            pinned::close_pinned_tool,
             pinned::set_pinned_always_on_top,
             dismiss_context,
+            context_replace_selection,
+            voice_dictation_start,
+            voice_dictation_stop,
             focus_context_detail,
             set_context_panel_height,
             show_settings,
-            show_extension_manager,
+            agent_workspace_open,
+            agent_workspace_take_target,
+            deep_links::take_pending_deep_link,
+            agent_workspace_set_always_on_top,
+            desktop_pet_settings,
+            desktop_pet_save_settings,
+            desktop_pet_toggle,
+            desktop_pet_show,
+            desktop_pet_hide,
+            desktop_pet_is_visible,
+            desktop_pet_resize,
+            desktop_pet_dismiss_bubbles,
+            desktop_notify,
+            desktop_notification_settings,
+            desktop_notification_set_enabled,
+            desktop_notification_test,
+            platform_capabilities,
+            tray_update_status,
             dismiss_settings,
             context::context_permission_status,
             context::open_context_permissions,
+            crate::permissions::system_permissions_status,
+            crate::permissions::system_permission_request,
+            crate::permissions::system_permission_open_settings,
             context::set_context_enabled,
-            ai::ai_settings,
-            ai::ai_primary_language,
-            ai::save_ai_settings,
-            ai::agent_settings,
-            ai::save_agent_settings,
+            context::set_context_hold_duration,
             agent::agent_snapshot,
             agent::agent_history_anchor,
             agent::agent_restart,
             agent::agent_tool_output,
             agent::agent_open_link,
+            agent::agent_open_org_dir,
+            agent::agent_open_terminal_dir,
+            agent::agent_workspace_reveal,
+            agent::agent_workspace_open_file,
+            agent::agent_workspace_preview_html,
+            agent::agent_workspace_save_file,
+            agent::agent_project_wiki_import_files,
             agent::agent_pick_files,
+            agent::agent_upload_begin,
+            agent::agent_upload_chunk,
+            agent::agent_upload_finish,
+            agent::agent_upload_abort,
+            agent::agent_pick_directory,
+            agent::agent_runtime_pick_executable,
+            agent::agent_runtime_open_url,
+            agent::agent_runtime_open_terminal_login,
             agent::agent_send,
-            extensions::agent_plugins::agent_extension_match_reply,
+            agent::agent_workspace_rpc,
+            agent::read_dropped_files,
             agent::agent_stop,
             agent::agent_task_list,
             agent::agent_task_detail,
@@ -1146,60 +3276,80 @@ pub fn run() {
             agent::agent_schedule_set_enabled,
             agent::agent_schedule_delete,
             agent::agent_memory_list,
+            agent::agent_skills_list,
+            agent::agent_skills_discover_local,
+            agent::agent_skills_reload,
+            agent::agent_skills_remote_browse,
+            agent::agent_skill_install_remote,
+            agent::agent_skills_check_updates,
+            agent::agent_skill_sync_upstream,
+            agent::agent_skills_sync_all_upstream,
+            agent::agent_skill_set_enabled,
+            agent::agent_skill_pick,
+            agent::agent_skill_pick_folder,
+            agent::agent_sync_pick_folder,
+            agent::agent_skill_import,
+            agent::agent_skill_import_dir,
+            agent::agent_skill_scaffold,
+            agent::agent_skill_read_file,
+            agent::agent_skill_reveal,
+            agent::agent_tool_data_reveal,
+            agent::agent_tool_source_reveal,
+            agent::agent_secret_approval_submit,
+            agent::agent_tool_secret_set,
+            agent::agent_tool_secret_delete,
+            agent::agent_skill_remove,
             agent::agent_memory_graph,
             agent::agent_memory_graph_versions,
             agent::agent_memory_update,
             agent::agent_memory_delete,
+            agent::agent_artifact_get,
             agent::agent_artifact_read,
             agent::agent_artifact_save,
-            extensions::extension_generate_text,
-            extensions::extension_ai_configuration_key,
-            extensions::extension_matcher_source,
-            extensions::extension_view_copy_text,
-            extensions::extension_view_copy_image,
-            extensions::commands::extension_run_command,
-            extensions::web_commands::extension_web_command_reply,
-            extensions::files::extension_view_save_file,
-            extensions::local_files::extension_choose_folder,
-            extensions::local_files::extension_local_files,
-            extensions::hosts::extension_hosts,
-            extensions::system_utilities::extension_mole,
-            extensions::system_utilities::extension_mole_monitor_start,
-            extensions::system_utilities::extension_mole_monitor_stop,
-            extensions::system_utilities::extension_homebrew,
-            extensions::records::extension_view_record_begin,
-            extensions::records::extension_view_record_write,
-            extensions::records::extension_view_record_commit,
-            extensions::records::extension_view_record_abort,
-            extensions::records::extension_view_record_list,
-            extensions::records::extension_view_record_read,
-            extensions::records::extension_view_record_delete,
-            crate::system_clipboard::extension_clipboard_capture_status,
-            crate::system_clipboard::extension_clipboard_set_capture,
-            extensions::import_extension,
-            extensions::installed_keyline_extensions,
-            raycast::import_raycast_extension,
-            raycast::raycast_commands,
-            raycast::run_raycast_command,
-            raycast::close_raycast_view,
-            extensions::extension_inventory,
-            extensions::extension_data,
-            extensions::set_extension_enabled,
-            extensions::uninstall_extension,
-            raycast::delete_extension_data,
-            raycast::context_actions,
-            raycast::run_context_action
+            agent::agent_artifact_open,
+            agent::agent_artifact_preview_html,
+            crate::html_preview::agent_html_preview_register,
+            crate::html_preview::agent_html_preview_release,
+            agent::agent_draft_attachment_read,
+            agent::agent_draft_attachment_open,
+            file_dialogs::tool_save_file,
+            file_dialogs::tool_pick_image,
+            qr_decode::decode_qr_image,
+            records::quick_list_clipboard,
+            records::quick_read_clipboard_image,
+            records::clipboard_history_list,
+            records::clipboard_history_copy,
+            records::clipboard_history_paste,
+            records::clipboard_history_toggle_pin,
+            records::clipboard_history_delete,
+            records::clipboard_history_clear,
+            records::copy_image_base64,
+            crate::browser::browser_viewport_sync,
+            crate::browser::browser_popup_bookmark_menu,
+            crate::browser_favicons::browser_favicons_resolve,
+            crate::browser_import::browser_chrome_list_profiles,
+            crate::browser_import::browser_chrome_import
         ])
         .setup(|app| {
+            let initial_yielding = crate::coexistence::initialize(app.handle());
+            if let Err(error) = app
+                .state::<crate::session_lifecycle::SessionLifecycleState>()
+                .initialize(app.handle())
+            {
+                eprintln!("Could not initialize app session lifecycle state: {error}");
+            }
             #[cfg(target_os = "macos")]
-            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            app.set_activation_policy(tauri::ActivationPolicy::Regular);
+
+            let _workspace = build_agent_workspace_window(app.handle())?;
+            crate::browser::initialize(app.handle());
 
             let window = app
                 .get_webview_window("launcher")
                 .ok_or("launcher window is missing")?;
             platform::configure_window(&window)?;
             geometry::initialize(app.handle());
-            let development_app = app.config().identifier == "dev.keyline.launcher.dev";
+            let development_app = crate::coexistence::is_dev_app(app.handle());
             if development_app {
                 window.set_title("Keyline Dev")?;
             }
@@ -1220,19 +3370,109 @@ pub fn run() {
                 .transparent(cfg!(target_os = "macos"))
                 .build()?;
             platform::configure_window(&context_window)?;
-            build_management_window(app.handle(), "settings", "Keyline 设置")?;
 
-            let open = MenuItem::with_id(app, "open", "打开 Keyline", true, None::<&str>)?;
-            let settings = MenuItem::with_id(app, "settings", "Keyline 设置…", true, None::<&str>)?;
-            let extensions = MenuItem::with_id(
+            let screenshot_window =
+                WebviewWindowBuilder::new(app, SCREENSHOT_WINDOW_LABEL, WebviewUrl::default())
+                    .title("截屏")
+                    .inner_size(800.0, 600.0)
+                    .visible(false)
+                    .focused(false)
+                    .accept_first_mouse(cfg!(target_os = "macos"))
+                    .decorations(false)
+                    .resizable(false)
+                    .always_on_top(true)
+                    .visible_on_all_workspaces(true)
+                    .skip_taskbar(true)
+                    .shadow(false)
+                    .transparent(true)
+                    .build()?;
+            platform::configure_screenshot_overlay(&screenshot_window)?;
+
+            let tray_status_item = MenuItem::with_id(
                 app,
-                extensions::MANAGER_WINDOW_LABEL,
-                "扩展管理…",
+                "tray-status",
+                "状态：全部空闲，待命中",
                 true,
                 None::<&str>,
             )?;
-            let quit = MenuItem::with_id(app, "quit", "退出 Keyline", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &settings, &extensions, &quit])?;
+            let tray_coexistence_item = if development_app {
+                Some(MenuItem::with_id(
+                    app,
+                    "tray-coexistence",
+                    coexistence_menu_label(initial_yielding),
+                    false,
+                    None::<&str>,
+                )?)
+            } else {
+                None
+            };
+            let tray_sep = PredefinedMenuItem::separator(app)?;
+            let app_label = if development_app {
+                "Keyline Dev"
+            } else {
+                "Keyline"
+            };
+            let workspace_item = MenuItem::with_id(
+                app,
+                AGENT_WORKSPACE_WINDOW_LABEL,
+                format!("打开 {app_label} 指挥台"),
+                true,
+                None::<&str>,
+            )?;
+            let desktop_pet_item = MenuItem::with_id(
+                app,
+                DESKTOP_PET_WINDOW_LABEL,
+                "桌面宠物",
+                true,
+                None::<&str>,
+            )?;
+            let open = MenuItem::with_id(app, "open", "唤出闪派指令框", true, None::<&str>)?;
+            let capture_item = MenuItem::with_id(app, "capture-region", "全局框选截屏", true, None::<&str>)?;
+            let settings = MenuItem::with_id(app, "settings", format!("{app_label} 设置…"), true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", format!("退出 {app_label}"), true, None::<&str>)?;
+            let menu = if let Some(coexistence_item) = &tray_coexistence_item {
+                Menu::with_items(
+                    app,
+                    &[
+                        &tray_status_item,
+                        coexistence_item,
+                        &tray_sep,
+                        &workspace_item,
+                        &desktop_pet_item,
+                        &open,
+                        &capture_item,
+                        &settings,
+                        &quit,
+                    ],
+                )?
+            } else {
+                Menu::with_items(
+                    app,
+                    &[
+                        &tray_status_item,
+                        &tray_sep,
+                        &workspace_item,
+                        &desktop_pet_item,
+                        &open,
+                        &capture_item,
+                        &settings,
+                        &quit,
+                    ],
+                )?
+            };
+            {
+                let tray_state = app.state::<TrayLiveMenu>();
+                let mut guard = tray_state.0.lock().unwrap();
+                guard.item = Some(tray_status_item);
+                guard.coexistence_item = tray_coexistence_item;
+            }
+            #[cfg(target_os = "macos")]
+            let icon = if development_app {
+                tauri::include_image!("icons/status-dev-template@2x.png")
+            } else {
+                tauri::include_image!("icons/status-template@2x.png")
+            };
+            #[cfg(not(target_os = "macos"))]
             let icon = app
                 .default_window_icon()
                 .ok_or("app icon is missing")?
@@ -1240,22 +3480,49 @@ pub fn run() {
             TrayIconBuilder::with_id(shortcut::TRAY_ID)
                 .icon(icon)
                 .icon_as_template(cfg!(target_os = "macos"))
+                .tooltip(format!("{app_label} · 待命中"))
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => request_show(app),
+                    "capture-region" => request_global_screenshot(app),
+                    "tray-status" => {
+                        let target = {
+                            let state = app.state::<TrayLiveMenu>();
+                            let guard = state.0.lock().unwrap();
+                            if guard.urgent_count > 0 || guard.pending_inbox_count > 0 {
+                                Some(serde_json::json!({ "section": "inbox" }))
+                            } else {
+                                Some(serde_json::json!({ "section": "tasks" }))
+                            }
+                        };
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(error) = agent_workspace_open(handle, target).await {
+                                eprintln!("Could not show status target: {error}");
+                            }
+                        });
+                    }
+                    AGENT_WORKSPACE_WINDOW_LABEL => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(error) = agent_workspace_open(handle, None).await {
+                                eprintln!("Could not show agent workspace: {error}");
+                            }
+                        });
+                    }
+                    DESKTOP_PET_WINDOW_LABEL => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if let Err(error) = desktop_pet_toggle(handle).await {
+                                eprintln!("Could not toggle desktop pet: {error}");
+                            }
+                        });
+                    }
                     "settings" => {
                         let handle = app.clone();
                         let _ = app.run_on_main_thread(move || {
                             if let Err(error) = show_settings_window(&handle, None) {
                                 eprintln!("Could not show settings: {error}");
-                            }
-                        });
-                    }
-                    extensions::MANAGER_WINDOW_LABEL => {
-                        let handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            if let Err(error) = show_extension_manager(handle).await {
-                                eprintln!("Could not show extension manager: {error}");
                             }
                         });
                     }
@@ -1265,6 +3532,7 @@ pub fn run() {
                 .build(app)?;
 
             shortcut::setup(app.handle());
+            refresh_tray_visuals(app.handle());
             if let Err(error) = context::setup(app.handle()) {
                 eprintln!("Could not set up context gesture: {error}");
             }
@@ -1286,6 +3554,12 @@ pub fn run() {
             platform::observe_system_colors(app.handle());
             #[cfg(target_os = "macos")]
             platform::install_pinned_window_shortcut(app.handle());
+            platform::setup_notifications(app.handle());
+            if load_desktop_pet_settings(app.handle()).show_on_startup {
+                if let Err(error) = show_desktop_pet_window(app.handle()) {
+                    eprintln!("Could not auto-show desktop pet on launch: {error}");
+                }
+            }
             Ok(())
         })
         .on_window_event(|window, event| match (window.label(), event) {
@@ -1296,14 +3570,34 @@ pub fn run() {
                 }
             }
             (
-                "settings" | extensions::MANAGER_WINDOW_LABEL,
+                "settings" | AGENT_WORKSPACE_WINDOW_LABEL,
                 WindowEvent::CloseRequested { api, .. },
             ) => {
                 api.prevent_close();
                 let _ = window.hide();
             }
+            (DESKTOP_PET_WINDOW_LABEL, WindowEvent::CloseRequested { api, .. }) => {
+                api.prevent_close();
+                let _ = hide_desktop_pet_window(window.app_handle());
+            }
+            (SCREENSHOT_WINDOW_LABEL, WindowEvent::CloseRequested { api, .. }) => {
+                api.prevent_close();
+                dismiss_screenshot_overlay_inner(window.app_handle(), true);
+            }
+            (SCREENSHOT_WINDOW_LABEL, WindowEvent::Focused(false)) => {
+                let should_dismiss = {
+                    let state = window.app_handle().state::<ScreenshotOverlayState>();
+                    let guard = state.0.lock().unwrap();
+                    guard
+                        .as_ref()
+                        .is_some_and(|session| session.revealed_at.elapsed() >= Duration::from_millis(700))
+                };
+                if should_dismiss && window.is_visible().unwrap_or(false) {
+                    dismiss_screenshot_overlay_inner(window.app_handle(), false);
+                }
+            }
             (label @ ("launcher" | "context"), WindowEvent::Focused(false))
-                if extensions::files::has_open_dialog(window.app_handle(), label) => {}
+                if file_dialogs::has_open_dialog(window.app_handle(), label) => {}
             ("launcher", WindowEvent::Focused(false)) => {
                 let handle = window.app_handle().clone();
                 // Let the window manager complete the focus handoff before ordering
@@ -1351,13 +3645,6 @@ pub fn run() {
                     }
                 }
             }
-            (label @ ("launcher" | "context"), WindowEvent::Destroyed) => {
-                #[cfg(target_os = "macos")]
-                if label == "launcher" {
-                    extensions::system_utilities::stop_mole_monitor_window(label);
-                }
-                raycast::close_window_views(window.app_handle(), label);
-            }
             (label, WindowEvent::Destroyed) if pinned::is_pinned_label(label) => {
                 pinned::destroy(window.app_handle(), label);
             }
@@ -1367,13 +3654,15 @@ pub fn run() {
             }
             _ => {}
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to initialize Keyline")
         .run(|app, event| match event {
             RunEvent::Exit => {
+                app.state::<crate::session_lifecycle::SessionLifecycleState>()
+                    .mark_clean_exit();
+                crate::coexistence::shutdown();
                 #[cfg(target_os = "macos")]
                 {
-                    extensions::system_utilities::shutdown_mole_monitor();
                     platform::stop_observing_system_colors();
                     platform::remove_pinned_window_shortcut();
                 }
@@ -1382,32 +3671,418 @@ pub fn run() {
                 }
                 geometry::flush(app);
                 crate::system_clipboard::shutdown(app);
-                raycast::shutdown(app);
                 app.state::<agent::AgentState>().shutdown();
-                app.state::<NodeService>().shutdown();
             }
             RunEvent::Ready => {
+                tauri::async_runtime::spawn_blocking(|| {
+                    let _ = crate::credentials::ephemeral_secret_cleanup_stale();
+                });
+                crate::coexistence::start_monitor(app);
                 if let Err(error) = crate::system_clipboard::start(app) {
                     eprintln!("Could not start system clipboard monitoring: {error}");
                 }
-                extensions::import_bundled_packages(app);
-                #[cfg(debug_assertions)]
-                extensions::import_development_packages(app);
                 if let Err(error) = app
                     .state::<agent::AgentState>()
                     .start_background_scheduler(app)
                 {
                     eprintln!("Could not start Agent scheduler: {error}");
                 }
-                if std::env::args_os().any(|arg| arg == "--show") {
-                    request_show(app);
+                if should_show_workspace_on_launch(std::env::args_os()) {
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        if let Err(error) = show_agent_workspace_window(&handle, None) {
+                            eprintln!("Could not show Keyline workspace: {error}");
+                        }
+                    });
+                }
+                for arg in std::env::args().skip(1) {
+                    if arg.starts_with("keyline://") {
+                        dispatch_deep_link(app, &arg);
+                        break;
+                    }
                 }
             }
             #[cfg(target_os = "macos")]
-            RunEvent::Reopen {
-                has_visible_windows: false,
-                ..
-            } => request_show(app),
+            RunEvent::Opened { urls } => {
+                for url in urls {
+                    let raw = url.as_str();
+                    if raw.starts_with("keyline://") {
+                        dispatch_deep_link(app, raw);
+                        break;
+                    }
+                }
+            }
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if let Err(error) = show_agent_workspace_window(&handle, None) {
+                        eprintln!("Could not show Keyline workspace on reopen: {error}");
+                    }
+                });
+            }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        clamp_desktop_pet_size, compute_pet_idle_resize_position, compute_pet_window_geometry,
+        desktop_pet_compact_size, format_tray_visuals, infer_pet_notification_meta,
+        parse_deep_link_url, resolve_notification_route, should_show_workspace_on_launch,
+        DesktopPetDismissPayload, DesktopPetSettings, NotificationRoute, DESKTOP_PET_DEFAULT_SIZE,
+        DESKTOP_PET_MAX_SIZE, DESKTOP_PET_MIN_SIZE,
+    };
+
+    #[test]
+    fn parses_keyline_deep_link_urls() {
+        let task = parse_deep_link_url("keyline://task?text=%E6%95%B4%E7%90%86%E5%91%A8%E6%8A%A5&project=proj-1").unwrap();
+        assert_eq!(task.action, "task");
+        assert_eq!(task.params.get("text").map(String::as_str), Some("整理周报"));
+        assert_eq!(task.params.get("project").map(String::as_str), Some("proj-1"));
+
+        let run = parse_deep_link_url("keyline://run?playbook=daily-check&env=prod").unwrap();
+        assert_eq!(run.action, "run");
+        assert_eq!(run.params.get("playbook").map(String::as_str), Some("daily-check"));
+        assert_eq!(run.params.get("env").map(String::as_str), Some("prod"));
+
+        let open = parse_deep_link_url("keyline://open?section=settings&settingsPage=usage").unwrap();
+        assert_eq!(open.action, "open");
+        assert_eq!(open.params.get("section").map(String::as_str), Some("settings"));
+        assert_eq!(open.params.get("settingsPage").map(String::as_str), Some("usage"));
+
+        assert!(parse_deep_link_url("https://example.com/task").is_none());
+        assert!(parse_deep_link_url("keyline://unknown?x=1").is_none());
+    }
+
+    #[test]
+    fn opens_command_center_by_default_and_respects_background_flags() {
+        assert!(should_show_workspace_on_launch(["keyline"]));
+        assert!(should_show_workspace_on_launch(["keyline", "--show"]));
+        assert!(!should_show_workspace_on_launch(["keyline", "--background"]));
+        assert!(!should_show_workspace_on_launch(["keyline", "--hidden"]));
+        assert!(should_show_workspace_on_launch([
+            "keyline",
+            "--background",
+            "--show"
+        ]));
+    }
+
+    #[test]
+    fn distinguishes_dev_and_release_tray_tooltips_with_clean_titles() {
+        let (title, tooltip, _) = format_tray_visuals(false, false, 0, 0, 0);
+        assert_eq!(title, "");
+        assert_eq!(tooltip, "Keyline · 待命中");
+
+        let (title, tooltip, _) = format_tray_visuals(true, false, 0, 0, 0);
+        assert_eq!(title, "");
+        assert_eq!(tooltip, "Keyline Dev · 待命中");
+
+        let (title, tooltip, _) = format_tray_visuals(true, true, 2, 0, 0);
+        assert_eq!(title, " 2");
+        assert!(tooltip.starts_with("Keyline Dev · 2 项推进中"));
+        assert!(tooltip.contains("共存避让中"));
+
+        let (title, tooltip, _) = format_tray_visuals(true, true, 1, 3, 0);
+        assert_eq!(title, " · 3");
+        assert!(tooltip.contains("Keyline Dev"));
+        assert!(tooltip.contains("共存避让中"));
+    }
+
+    #[test]
+    fn routes_notifications_to_pet_first_and_falls_back_to_system() {
+        // Pet visible + bubble enabled -> always prefer pet bubble, even when system notifications are off
+        assert_eq!(
+            resolve_notification_route(true, true, true, false, false),
+            NotificationRoute::DesktopPetBubble
+        );
+        assert_eq!(
+            resolve_notification_route(false, true, true, false, false),
+            NotificationRoute::DesktopPetBubble
+        );
+
+        // Focused workspace suppresses normal notifications unless allow_when_focused is set
+        assert_eq!(
+            resolve_notification_route(true, true, true, true, false),
+            NotificationRoute::Suppressed
+        );
+        assert_eq!(
+            resolve_notification_route(true, true, true, true, true),
+            NotificationRoute::DesktopPetBubble
+        );
+
+        // Pet hidden or pet bubble disabled -> fall back cleanly to system notifications
+        assert_eq!(
+            resolve_notification_route(true, false, true, false, false),
+            NotificationRoute::NativeSystem
+        );
+        assert_eq!(
+            resolve_notification_route(true, true, false, false, false),
+            NotificationRoute::NativeSystem
+        );
+
+        // Both channels unavailable/disabled -> suppressed
+        assert_eq!(
+            resolve_notification_route(false, false, true, false, false),
+            NotificationRoute::Suppressed
+        );
+        assert_eq!(
+            resolve_notification_route(false, true, false, false, false),
+            NotificationRoute::Suppressed
+        );
+    }
+
+    #[test]
+    fn infers_pet_notification_kind_tone_and_approval_id() {
+        assert_eq!(
+            infer_pet_notification_meta("live-approval:ap_123"),
+            ("approval", "warn", Some("ap_123".to_owned()))
+        );
+        assert_eq!(
+            infer_pet_notification_meta("matter-done:task_1"),
+            ("task_done", "ready", None)
+        );
+        assert_eq!(
+            infer_pet_notification_meta("matter-failed:task_1:123"),
+            ("task_failed", "error", None)
+        );
+        assert_eq!(
+            infer_pet_notification_meta("matter-boss:task_1:123"),
+            ("decision", "warn", None)
+        );
+        assert_eq!(
+            infer_pet_notification_meta("connector:evt_9"),
+            ("external", "warn", None)
+        );
+        assert_eq!(
+            infer_pet_notification_meta("chat-reply:run_9"),
+            ("chat", "ready", None)
+        );
+        assert_eq!(
+            infer_pet_notification_meta("test:abc"),
+            ("test", "info", None)
+        );
+    }
+
+    #[test]
+    fn builds_pet_dismiss_payload_from_workspace_open_target() {
+        assert_eq!(
+            DesktopPetDismissPayload::from_target_value(&serde_json::json!({
+                "section": "inbox"
+            })),
+            None
+        );
+        assert_eq!(
+            DesktopPetDismissPayload::from_target_value(&serde_json::json!({
+                "taskId": "task-42",
+                "approvalId": "ap-9"
+            })),
+            Some(DesktopPetDismissPayload {
+                ids: None,
+                task_id: Some("task-42".to_owned()),
+                channel_id: None,
+                approval_id: Some("ap-9".to_owned()),
+                browser_tab_id: None,
+            })
+        );
+        assert_eq!(
+            DesktopPetDismissPayload::from_target_value(&serde_json::json!({
+                "section": "browser",
+                "browserTabId": "tab-7",
+                "taskId": "  "
+            })),
+            Some(DesktopPetDismissPayload {
+                ids: None,
+                task_id: None,
+                channel_id: None,
+                approval_id: None,
+                browser_tab_id: Some("tab-7".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn desktop_pet_settings_defaults_startup_bubble_and_size() {
+        let fresh = DesktopPetSettings::default();
+        assert!(fresh.show_on_startup);
+        assert!(fresh.bubble_notifications);
+        assert_eq!(fresh.size, DESKTOP_PET_DEFAULT_SIZE);
+
+        let empty: DesktopPetSettings = serde_json::from_str("{}").unwrap();
+        assert!(empty.show_on_startup);
+        assert!(empty.bubble_notifications);
+        assert_eq!(empty.size, DESKTOP_PET_DEFAULT_SIZE);
+
+        let legacy: DesktopPetSettings =
+            serde_json::from_str(r#"{"name":"Mochi","showOnStartup":false}"#).unwrap();
+        assert_eq!(legacy.name, "Mochi");
+        assert!(!legacy.show_on_startup);
+        assert!(legacy.bubble_notifications);
+        assert_eq!(legacy.size, DESKTOP_PET_DEFAULT_SIZE);
+
+        let disabled: DesktopPetSettings =
+            serde_json::from_str(r#"{"name":"Mochi","bubbleNotifications":false,"size":128}"#)
+                .unwrap();
+        assert!(disabled.show_on_startup);
+        assert!(!disabled.bubble_notifications);
+        assert_eq!(disabled.size, 128);
+
+        assert_eq!(clamp_desktop_pet_size(0), DESKTOP_PET_DEFAULT_SIZE);
+        assert_eq!(clamp_desktop_pet_size(24), DESKTOP_PET_MIN_SIZE);
+        assert_eq!(clamp_desktop_pet_size(118), 118);
+        assert_eq!(clamp_desktop_pet_size(400), DESKTOP_PET_MAX_SIZE);
+    }
+
+    #[test]
+    fn desktop_pet_compact_size_and_idle_resize_anchor_in_place() {
+        assert_eq!(desktop_pet_compact_size(64), (132.0, 114.0));
+        assert_eq!(desktop_pet_compact_size(92), (132.0, 142.0));
+        assert_eq!(desktop_pet_compact_size(118), (158.0, 168.0));
+        assert_eq!(desktop_pet_compact_size(144), (184.0, 194.0));
+        assert_eq!(desktop_pet_compact_size(156), (196.0, 206.0));
+
+        let work_area = Some((0, 0, 2880, 1800)); // 1440x900 @2x
+        let scale = 2.0;
+        let old_w = 264; // 132 @2x
+        let old_h = 284; // 142 @2x
+        let new_w = 368; // 184 @2x (size 144)
+        let new_h = 388; // 194 @2x (size 144)
+
+        // Right-bottom edge stays anchored to right and bottom edges
+        let (rx, ry) = compute_pet_idle_resize_position(
+            2880 - old_w - 4,
+            1800 - old_h - 4,
+            old_w,
+            old_h,
+            new_w,
+            new_h,
+            scale,
+            work_area,
+        );
+        assert_eq!(rx + new_w, 2880 - 4);
+        assert_eq!(ry + new_h, 1800 - 4);
+
+        // Left-top edge stays anchored to left and top edges
+        let (lx, ly) = compute_pet_idle_resize_position(
+            8,
+            10,
+            old_w,
+            old_h,
+            new_w,
+            new_h,
+            scale,
+            work_area,
+        );
+        assert_eq!(lx, 8);
+        assert_eq!(ly, 10);
+
+        // Center horizontally keeps horizontal center and bottom baseline
+        let (cx, cy) = compute_pet_idle_resize_position(
+            1308,
+            1516,
+            old_w,
+            old_h,
+            new_w,
+            new_h,
+            scale,
+            work_area,
+        );
+        assert_eq!(cx + new_w / 2, 1308 + old_w / 2);
+        assert_eq!(cy + new_h, 1516 + old_h);
+    }
+
+    #[test]
+    fn pet_stays_pinned_while_card_adapts_at_screen_edges_and_retina_scale() {
+        let work_area = Some((0, 0, 2880, 1800)); // 1440x900 @2x Retina
+        let scale = 2.0;
+        let pet_w = (132.0 * scale) as i32; // 264
+        let pet_h = (142.0 * scale) as i32; // 284
+        let bubble_w = (344.0 * scale) as i32; // 688
+        let bubble_h = (268.0 * scale) as i32; // 536
+        let expanded_w = (396.0 * scale) as i32; // 792
+        let expanded_h = (488.0 * scale) as i32; // 976
+
+        // 1. Pet flush on right edge -> card shifts left inside work area, pet moves 0px
+        let right_pet_x = 2880 - pet_w;
+        let right_pet_y = 1800 - pet_h;
+        for (mode, nw, nh) in [
+            ("bubble", bubble_w, bubble_h),
+            ("expanded", expanded_w, expanded_h),
+        ] {
+            let geo = compute_pet_window_geometry(
+                right_pet_x, right_pet_y, pet_w, pet_h, nw, nh, scale, mode, work_area,
+            );
+            assert_eq!(geo.win_x + nw, 2880);
+            assert_eq!(geo.win_x + (geo.pet_offset_x * scale).round() as i32, right_pet_x);
+            assert_eq!(geo.win_y + nh, right_pet_y + pet_h);
+            assert_eq!(geo.align_x, "right");
+            assert_eq!(geo.align_y, "bottom");
+        }
+
+        // 2. Pet 50pt from right edge (intermediate position) -> card clamps cleanly, pet moves 0px
+        let near_right_x = 2880 - pet_w - 100;
+        let near_right = compute_pet_window_geometry(
+            near_right_x, right_pet_y, pet_w, pet_h, bubble_w, bubble_h, scale, "bubble", work_area,
+        );
+        assert_eq!(near_right.win_x + bubble_w, 2880);
+        assert_eq!(near_right.win_x + (near_right.pet_offset_x * scale).round() as i32, near_right_x);
+
+        // 3. Pet on left edge -> card shifts right inside work area, pet moves 0px
+        let left_pet_x = 0;
+        let left_geo = compute_pet_window_geometry(
+            left_pet_x, right_pet_y, pet_w, pet_h, bubble_w, bubble_h, scale, "bubble", work_area,
+        );
+        assert_eq!(left_geo.win_x, 0);
+        assert_eq!(left_geo.pet_offset_x, 0.0);
+        assert_eq!(left_geo.align_x, "left");
+
+        // 4. Pet in middle of screen -> card centers directly above pet, pet moves 0px
+        let mid_x = 1308;
+        let mid_geo = compute_pet_window_geometry(
+            mid_x, right_pet_y, pet_w, pet_h, bubble_w, bubble_h, scale, "bubble", work_area,
+        );
+        assert_eq!(mid_geo.win_x + (mid_geo.pet_offset_x * scale).round() as i32, mid_x);
+        assert_eq!(mid_geo.align_x, "center");
+
+        // 5. Pet near top-right corner -> card flips below pet, pet moves 0px in both X & Y
+        let top_geo = compute_pet_window_geometry(
+            right_pet_x, 12, pet_w, pet_h, bubble_w, bubble_h, scale, "bubble", work_area,
+        );
+        assert_eq!(top_geo.align_y, "top");
+        assert_eq!(top_geo.win_y, 12);
+        assert_eq!(top_geo.win_x + (top_geo.pet_offset_x * scale).round() as i32, right_pet_x);
+
+        // 6. Returning to idle restores exact pet position with 0 offset
+        let idle_geo = compute_pet_window_geometry(
+            right_pet_x, right_pet_y, pet_w, pet_h, pet_w, pet_h, scale, "idle", work_area,
+        );
+        assert_eq!(idle_geo.win_x, right_pet_x);
+        assert_eq!(idle_geo.win_y, right_pet_y);
+        assert_eq!(idle_geo.pet_offset_x, 0.0);
+    }
+
+    #[test]
+    fn platform_capabilities_reports_windows_and_macos_native_parity() {
+        let mac = super::platform_capabilities_for_os("macos", false, false);
+        assert_eq!(mac.platform, "macos");
+        assert!(mac.embedded_browser);
+        assert!(mac.screenshot_overlay);
+        assert!(mac.replace_selection);
+        assert!(mac.native_notifications);
+        assert!(mac.voice_dictation);
+
+        let win = super::platform_capabilities_for_os("windows", true, false);
+        assert_eq!(win.platform, "windows");
+        assert!(win.embedded_browser);
+        assert!(win.screenshot_overlay);
+        assert!(win.replace_selection);
+        assert!(win.native_notifications);
+        assert!(!win.voice_dictation);
+        assert!(win.is_dev);
+
+        let linux = super::platform_capabilities_for_os("linux", false, false);
+        assert_eq!(linux.platform, "linux");
+        assert!(!linux.embedded_browser);
+    }
 }

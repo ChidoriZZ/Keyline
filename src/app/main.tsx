@@ -1,18 +1,43 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { lazy, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import "../shared/panel.css";
 import "../../packages/ui/segmented-capsule.css";
 import "../../packages/ui/menu.css";
-import { ContextPanel } from "../panels/ContextPanel";
-import { Launcher } from "../panels/Launcher";
-import { ExtensionManager } from "../settings/ExtensionManager";
-import { Settings } from "../settings/Settings";
+import "../../packages/ui/tooltip.css";
 import { LauncherFrame } from "./LauncherFrame";
-import { startWebCommands } from "../extensions/custom/web-commands";
-import { PinnedExtensionView } from "../extensions/PinnedExtensionView";
-import { PINNED_EXTENSION_PREFIX } from "../extensions/pinned-extension";
+import { WindowErrorBoundary } from "./WindowErrorBoundary";
+import { installImePinyinSpaceFix } from "../shared/ime-pinyin-spaces";
+
+const PINNED_TOOL_PREFIX = "pinned-tool-";
+const PINNED_SHOT_PREFIX = "pinned-shot-";
+
+const ContextPanel = lazy(() =>
+  import("../panels/ContextPanel").then(({ ContextPanel }) => ({ default: ContextPanel })),
+);
+const Launcher = lazy(() =>
+  import("../panels/Launcher").then(({ Launcher }) => ({ default: Launcher })),
+);
+const ScreenshotOverlay = lazy(() =>
+  import("../panels/ScreenshotOverlay").then(({ ScreenshotOverlay }) => ({ default: ScreenshotOverlay })),
+);
+const Settings = lazy(() =>
+  import("../settings/Settings").then(({ Settings }) => ({ default: Settings })),
+);
+const PinnedToolWindow = lazy(() =>
+  import("../a2ui/PinnedToolWindow").then(({ PinnedToolWindow }) => ({ default: PinnedToolWindow })),
+);
+const PinnedScreenshotWindow = lazy(() =>
+  import("../panels/PinnedScreenshotWindow").then(({ PinnedScreenshotWindow }) => ({ default: PinnedScreenshotWindow })),
+);
+const AgentWorkspaceWindow = lazy(() =>
+  import("../panels/AgentWorkspaceWindow").then(({ AgentWorkspaceWindow }) => ({ default: AgentWorkspaceWindow })),
+);
+const DesktopPetWindow = lazy(() =>
+  import("../panels/DesktopPetWindow").then(({ DesktopPetWindow }) => ({ default: DesktopPetWindow })),
+);
 
 type PanelPhase = "opening" | "closing";
 
@@ -32,6 +57,7 @@ function luminance(hex: string) {
 
 function watchSystemColors(root: HTMLElement) {
   let latest = 0;
+  let lastSig = "";
   const refresh = () => {
     const request = ++latest;
     void invoke<SystemColors | null>("system_colors").then((colors) => {
@@ -42,6 +68,9 @@ function watchSystemColors(root: HTMLElement) {
       const fallbackText = fill > 0.179 ? "#000000" : "#ffffff";
       const selectionText = contrast >= 4.5 ? colors.selectionText : fallbackText;
       const selectionShade = luminance(selectionText) > fill ? "#000000" : "#ffffff";
+      const sig = `${colors.accent}|${colors.selection}|${selectionText}|${selectionShade}`;
+      if (sig === lastSig) return;
+      lastSig = sig;
 
       root.style.setProperty("--desktop-accent", colors.accent);
       root.style.setProperty("--desktop-selection", colors.selection);
@@ -86,17 +115,18 @@ function watchPanelMotion(root: HTMLElement, label: "context" | "launcher") {
 
   void listen<PanelPhase>("panel-motion", (event) => animate(event.payload), { target: label })
     .then(() => {
-      // A window shown before the webview was ready can miss its first opening event.
       if (!animation && document.hasFocus()) animate("opening");
     })
     .catch(() => {});
 }
 
 const root = document.getElementById("root")!;
+installImePinyinSpaceFix(document);
 const label = isTauri() ? getCurrentWindow().label : "launcher";
-const pinned = label.startsWith(PINNED_EXTENSION_PREFIX);
-document.documentElement.dataset.window = pinned ? "pinned-extension" : label;
-if (label === "launcher" || pinned) {
+const pinned = label.startsWith(PINNED_TOOL_PREFIX);
+const pinnedShot = label.startsWith(PINNED_SHOT_PREFIX);
+document.documentElement.dataset.window = pinned ? "pinned-tool" : pinnedShot ? "pinned-shot" : label;
+if (label === "launcher" || pinned || pinnedShot || label === "agent-workspace") {
   const preventFileNavigation = (event: DragEvent) => {
     if (event.dataTransfer?.types.includes("Files")) event.preventDefault();
   };
@@ -107,14 +137,18 @@ if (isTauri()) {
   if (label === "launcher" || label === "context") {
     watchPanelMotion(root, label);
   }
-  if (label === "launcher" || label === "context" || pinned) startWebCommands(label);
-  if (label === "settings" || label === "extensions" || pinned) watchSystemColors(document.documentElement);
+  watchSystemColors(document.documentElement);
   void invoke<string>("desktop_material").then((material) => {
     document.documentElement.dataset.material = material;
   }).catch(() => {});
 }
 createRoot(root).render(
-  pinned ? <PinnedExtensionView /> : label === "context" ? <ContextPanel /> : label === "settings" ? <Settings /> :
-    label === "extensions" ? <ExtensionManager /> :
-    isTauri() ? <LauncherFrame><Launcher /></LauncherFrame> : <Launcher />,
+  <WindowErrorBoundary windowLabel={pinned ? "pinned-tool" : pinnedShot ? "pinned-shot" : label}>
+    <Suspense fallback={null}>
+      {pinned ? <PinnedToolWindow /> : pinnedShot ? <PinnedScreenshotWindow /> : label === "context" ? <ContextPanel /> : label === "screenshot" ? <ScreenshotOverlay /> : label === "settings" ? <Settings /> :
+        label === "agent-workspace" ? <AgentWorkspaceWindow /> :
+        label === "desktop-pet" ? <DesktopPetWindow /> :
+        isTauri() ? <LauncherFrame><Launcher /></LauncherFrame> : <Launcher />}
+    </Suspense>
+  </WindowErrorBoundary>,
 );

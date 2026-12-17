@@ -11,13 +11,23 @@ function classNames(base, className) {
   return className ? `${base} ${className}` : base;
 }
 
+export const TextField = forwardRef(function TextField({ className, ...props }, ref) {
+  return createElement("input", { ...props, ref, className: classNames("keyline-input", className) });
+});
+
+export const Switch = forwardRef(function Switch({ className, ...props }, ref) {
+  return createElement("input", {
+    ...props, ref, type: "checkbox", role: "switch", className: classNames("keyline-switch", className),
+  });
+});
+
 export const Button = forwardRef(function Button({
-  className, type = "button", variant = "capsule", iconOnly, size, ...props
+  as = "button", className, type, variant = "capsule", iconOnly, size, ...props
 }, ref) {
-  return createElement("button", {
+  return createElement(as, {
     ...props,
     ref,
-    type,
+    type: type ?? (as === "button" ? "button" : undefined),
     className: classNames("keyline-button", className),
     "data-variant": variant,
     "data-icon-only": iconOnly || undefined,
@@ -31,7 +41,7 @@ function setCancelAutofocus(button) {
 }
 
 export const ConfirmModal = forwardRef(function ConfirmModal({
-  onCancel, onConfirm, cancelLabel = "取消", confirmLabel, busy = false, ...props
+  onCancel, onConfirm, cancelLabel = "取消", confirmLabel, busy = false, destructive = false, ...props
 }, ref) {
   function cancel() {
     if (!busy) onCancel();
@@ -48,7 +58,11 @@ export const ConfirmModal = forwardRef(function ConfirmModal({
         key: "cancel", ref: setCancelAutofocus, variant: "text", disabled: busy, onClick: cancel,
       }, cancelLabel),
       createElement(Button, {
-        key: "confirm", variant: "filled", disabled: busy, onClick: onConfirm,
+        key: "confirm",
+        variant: "filled",
+        "data-destructive": destructive ? "" : undefined,
+        disabled: busy,
+        onClick: onConfirm,
       }, confirmLabel),
     ],
   });
@@ -109,7 +123,9 @@ export const SelectionListItem = forwardRef(function SelectionListItem({ classNa
 
 export const CapsuleSelect = forwardRef(function CapsuleSelect({ className, selectedLabel, variant, ...props }, ref) {
   return createElement("span", { className: classNames("keyline-capsule-select", className), "data-variant": variant, dir: props.dir },
-    createElement("span", { className: "keyline-capsule-select-measure", "aria-hidden": true }, selectedLabel),
+    createElement("span", { className: "keyline-capsule-select-measure", "aria-hidden": true },
+      createElement("span", { className: "keyline-capsule-select-label" }, selectedLabel),
+    ),
     createElement("select", { ...props, ref, className: "keyline-select" }),
     variant === "compact"
       ? createElement("span", { className: "keyline-capsule-select-indicator", "aria-hidden": true })
@@ -121,5 +137,12 @@ export function ShortcutKeys({ className, keys, ...props }) {
   return createElement("span", {
     ...props,
     className: classNames("keyline-ui-shortcut-keys", className),
-  }, keys.map((key, index) => createElement("kbd", { key: `${index}-${key}` }, key)));
+  }, keys.map((key, index) => {
+    const isReturn = /^(?:enter|return|↵|⏎)$/i.test(key);
+    return createElement("kbd", {
+      key: `${index}-${key}`,
+      className: "keyline-keycap",
+      "data-key": isReturn ? "return" : undefined,
+    }, isReturn ? "Enter" : key);
+  }));
 }

@@ -13,7 +13,7 @@ use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use super::{
-    selected_text, ContextElement, ContextPage, ContextSnapshot, ContextWindow, Gesture, Point,
+    selected_text, ContextDemand, ContextField, ContextElement, ContextPage, ContextSnapshot, ContextWindow, Gesture, Point,
     CONFIGURED, INSTALLED, SELECTION_LIMIT,
 };
 
@@ -52,6 +52,8 @@ extern "C" {
     fn CFStringGetCharacters(value: Ref, range: CfRange, buffer: *mut u16);
     fn CFURLGetTypeID() -> usize;
     fn CFURLGetString(value: Ref) -> Ref;
+    fn CFURLCreateWithString(allocator: Ref, url_string: Ref, base_url: Ref) -> Ref;
+    fn CFURLCreateFilePathURL(allocator: Ref, url: Ref, error: *mut Ref) -> Ref;
     fn CFArrayGetTypeID() -> usize;
     fn CFArrayGetCount(array: Ref) -> isize;
     fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
@@ -60,6 +62,7 @@ extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -108,6 +111,7 @@ const FILTER_EVENTS: u32 = 0;
 const LEFT_DOWN: u32 = 1;
 const RIGHT_DOWN: u32 = 3;
 const RIGHT_UP: u32 = 4;
+const MOUSE_MOVED: u32 = 5;
 const RIGHT_DRAG: u32 = 7;
 const OTHER_DOWN: u32 = 25;
 const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
@@ -162,7 +166,7 @@ pub(super) fn start(captures: SyncSender<(Point, Instant)>, app: tauri::AppHandl
     thread::Builder::new()
         .name("context-mouse".into())
         .spawn(move || loop {
-            if unsafe { AXIsProcessTrusted() != 0 } {
+            if unsafe { AXIsProcessTrusted() != 0 } && !crate::coexistence::is_yielding() {
                 run_tap(captures.clone(), app.clone());
             }
             thread::sleep(Duration::from_secs(1));
@@ -182,6 +186,7 @@ fn run_tap(captures: SyncSender<(Point, Instant)>, app: tauri::AppHandle) {
     unsafe {
         let mut mask = (1 << RIGHT_DOWN)
             | (1 << RIGHT_UP)
+            | (1 << MOUSE_MOVED)
             | (1 << RIGHT_DRAG)
             | (1 << LEFT_DOWN)
             | (1 << OTHER_DOWN);
@@ -210,16 +215,18 @@ fn run_tap(captures: SyncSender<(Point, Instant)>, app: tauri::AppHandle) {
         let run_loop = CFRunLoopGetCurrent();
         CFRunLoopAddSource(run_loop, source.as_ptr(), mode);
         CGEventTapEnable(port.as_ptr(), true);
-        while CGEventTapIsEnabled(port.as_ptr()) {
+        while CGEventTapIsEnabled(port.as_ptr()) && !crate::coexistence::is_yielding() {
             INSTALLED.store(true, Ordering::Relaxed);
             let wait = match &state.gesture {
-                Gesture::Pending { at, .. } => {
-                    HOLD_POLL.max(super::HOLD_DURATION.saturating_sub(at.elapsed()))
+                Gesture::Pending { deadline, .. } => {
+                    deadline.checked_duration_since(Instant::now()).unwrap_or(HOLD_POLL)
                 }
                 _ => Duration::from_secs(1),
             };
             CFRunLoopRunInMode(mode, wait.as_secs_f64(), 1);
-            state.gesture.trigger(&state.captures);
+            if !crate::coexistence::is_yielding() {
+                state.gesture.trigger(&state.captures);
+            }
         }
         INSTALLED.store(false, Ordering::Relaxed);
         CFRunLoopRemoveSource(run_loop, source.as_ptr(), mode);
@@ -231,6 +238,11 @@ const HOLD_POLL: Duration = Duration::from_millis(16);
 extern "C" fn mouse_event(proxy: Ref, kind: u32, event: Ref, state: Ref) -> Ref {
     // Quartz invokes this callback only on the owning run loop.
     let state = unsafe { &mut *state.cast::<MouseTap>() };
+    if crate::coexistence::is_yielding() {
+        state.gesture = Gesture::Idle;
+        state.menu_keys.reset();
+        return event;
+    }
     if matches!(kind, TAP_DISABLED_BY_TIMEOUT | TAP_DISABLED_BY_USER_INPUT) {
         state.gesture = Gesture::Idle;
         state.menu_keys.reset();
@@ -244,6 +256,19 @@ extern "C" fn mouse_event(proxy: Ref, kind: u32, event: Ref, state: Ref) -> Ref 
     }
     if matches!(kind, input::KEY_DOWN | input::KEY_UP) {
         return if state.menu_keys.handle(&state.app, kind, event) { ptr::null_mut() } else { event };
+    }
+    if kind == MOUSE_MOVED {
+        if input::is_passive_menu() {
+            let location = unsafe { CGEventGetLocation(event) };
+            input::pointer_moved(
+                &state.app,
+                Point {
+                    x: location.x,
+                    y: location.y,
+                },
+            );
+        }
+        return event;
     }
     let location = unsafe { CGEventGetLocation(event) };
     let point = Point {
@@ -267,7 +292,10 @@ extern "C" fn mouse_event(proxy: Ref, kind: u32, event: Ref, state: Ref) -> Ref 
             Gesture::Triggered => return ptr::null_mut(),
             _ => {}
         },
-        RIGHT_DRAG if matches!(state.gesture, Gesture::Triggered) => return ptr::null_mut(),
+        RIGHT_DRAG if matches!(state.gesture, Gesture::Triggered) => {
+            input::pointer_moved(&state.app, point);
+            return ptr::null_mut();
+        }
         RIGHT_DRAG if state.gesture.crossed_tolerance(point) => {
             replay_down(proxy, &mut state.gesture)
         }
@@ -388,18 +416,35 @@ impl AxReader {
 
     fn url_string(&self, element: &CfObject, attribute: &CStr, limit: usize) -> Option<String> {
         let value = self.attribute(element, attribute)?;
-        let text = unsafe {
-            let text = match CFGetTypeID(value.as_ptr()) {
-                kind if kind == CFURLGetTypeID() => CFURLGetString(value.as_ptr()),
-                kind if kind == CFStringGetTypeID() => value.as_ptr(),
-                _ => return None,
+        let is_cf_url = unsafe { CFGetTypeID(value.as_ptr()) == CFURLGetTypeID() };
+        let raw_text = unsafe {
+            let text = if is_cf_url {
+                CFURLGetString(value.as_ptr())
+            } else if CFGetTypeID(value.as_ptr()) == CFStringGetTypeID() {
+                value.as_ptr()
+            } else {
+                return None;
             };
             if text.is_null() || CFStringGetLength(text) > limit as isize {
                 return None;
             }
             cf_string(text, limit)?
         };
-        Some(text)
+        if raw_text.starts_with("file:///.file/") {
+            if is_cf_url {
+                if let Some(path_url) = CfObject::from_owned(unsafe {
+                    CFURLCreateFilePathURL(ptr::null_mut(), value.as_ptr(), ptr::null_mut())
+                }) {
+                    let resolved = unsafe { CFURLGetString(path_url.as_ptr()) };
+                    if let Some(path_text) = cf_string(resolved, limit) {
+                        return Some(path_text);
+                    }
+                }
+            } else if let Some(path_text) = resolve_file_reference_url(&raw_text) {
+                return Some(path_text);
+            }
+        }
+        Some(raw_text)
     }
 
     fn web_url(&self, element: &CfObject, attribute: &CStr) -> Option<String> {
@@ -505,7 +550,7 @@ impl AxReader {
         }
         let name = ax_attribute_name(attribute)?;
         let mut result = ptr::null_mut();
-        if unsafe {
+        let array = if unsafe {
             AXUIElementCopyAttributeValues(
                 element.as_ptr(),
                 name.as_ptr(),
@@ -513,11 +558,14 @@ impl AxReader {
                 limit as isize,
                 &mut result,
             )
-        } != 0
+        } == 0
         {
-            return None;
-        }
-        let array = CfObject::from_owned(result)?;
+            CfObject::from_owned(result)?
+        } else {
+            // Some AppKit/Finder controls (e.g. AXOutline AXSelectedRows) reject ranged CopyAttributeValues
+            // while succeeding via single-shot AXUIElementCopyAttributeValue.
+            self.attribute(element, attribute)?
+        };
         unsafe {
             if CFGetTypeID(array.as_ptr()) != CFArrayGetTypeID() {
                 return None;
@@ -539,6 +587,7 @@ impl AxReader {
 
     fn children(&self, element: &CfObject, limit: usize) -> Vec<CfObject> {
         self.element_list(element, c"AXVisibleChildren", limit)
+            .filter(|items| !items.is_empty())
             .or_else(|| self.element_list(element, c"AXChildren", limit))
             .unwrap_or_default()
     }
@@ -811,7 +860,9 @@ fn describe_hit(
     pid: i32,
     point: Point,
     snapshot: &mut ContextSnapshot,
+    demand: &ContextDemand,
 ) {
+    use ContextField::*;
     let path = reader.hierarchy(hit, pid);
     let Some(hit) = path.first() else { return };
     snapshot.role = hit.role.clone();
@@ -830,7 +881,8 @@ fn describe_hit(
     .into();
     let page = path.iter().rev().find(|node| node.role == "AXWebArea");
     let path_window = path.iter().find(|node| node.role == "AXWindow");
-    let reported_window = if path_window.is_none() {
+    let needs_window = demand.iter().any(|field| matches!(field, SelectedText | SelectedImage | SelectedFiles | Page | Window | WindowElements));
+    let reported_window = if needs_window && path_window.is_none() {
         reader
             .element(&hit.element, c"AXWindow")
             .filter(|element| pid_of(element) == Some(pid))
@@ -842,7 +894,7 @@ fn describe_hit(
         .or(reported_window.as_ref());
     let secure = path.iter().any(|node| reader.secure(node));
     let kind = element_kind(&target.role, &snapshot.app_id);
-    if !secure && kind != "image" {
+    if demand.contains(&SelectedText) && !secure && kind != "image" {
         snapshot.selected_text = captured_text(
             reader,
             &path,
@@ -852,47 +904,108 @@ fn describe_hit(
             &snapshot.app_id,
         );
     }
-    snapshot.target = Some(ContextElement {
-        kind: kind.into(),
-        role: target.role.clone(),
-        name: (!secure)
-            .then(|| element_name(reader, target, &snapshot.app_id))
-            .flatten(),
-        url: (!secure && matches!(kind, "link" | "image" | "webpage"))
-            .then(|| reader.web_url(&target.element, c"AXURL"))
-            .flatten(),
-    });
-    let mut window_title = window.and_then(|element| reader.label(element, c"AXTitle"));
-    let page_url = page
-        .and_then(|node| reader.web_url(&node.element, c"AXURL"))
-        .or_else(|| window.and_then(|element| reader.web_url(element, c"AXDocument")));
-    if page.is_some() || page_url.is_some() {
-        snapshot.page = Some(ContextPage {
-            title: page
-                .and_then(|node| reader.label(&node.element, c"AXTitle"))
-                .or_else(|| window_title.clone()),
-            url: page_url,
+    if demand.contains(&Location) || demand.contains(&Target) {
+        let details = demand.contains(&Target) && !secure;
+        snapshot.target = Some(ContextElement {
+            kind: kind.into(),
+            role: target.role.clone(),
+            name: details
+                .then(|| element_name(reader, target, &snapshot.app_id))
+                .flatten(),
+            url: (details && matches!(kind, "link" | "image" | "webpage"))
+                .then(|| reader.web_url(&target.element, c"AXURL"))
+                .flatten(),
         });
     }
-    if !secure {
-        snapshot.selected_image =
-            image::capture(reader, &path, window, &snapshot.app_id, pid, point);
-        if snapshot.app_id == "com.apple.finder" {
-            snapshot.selected_files = image::finder_files(reader, &path, window, pid);
+    let window_title = (demand.contains(&Window) || demand.contains(&Page))
+        .then(|| window.and_then(|element| reader.label(element, c"AXTitle")))
+        .flatten();
+    if demand.contains(&Page) {
+        let page_url = page
+            .and_then(|node| reader.web_url(&node.element, c"AXURL"))
+            .or_else(|| window.and_then(|element| reader.web_url(element, c"AXDocument")));
+        if page.is_some() || page_url.is_some() {
+            snapshot.page = Some(ContextPage {
+                title: page
+                    .and_then(|node| reader.label(&node.element, c"AXTitle"))
+                    .or_else(|| window_title.clone()),
+                url: page_url,
+            });
         }
     }
-    snapshot.window = window.map(|window| ContextWindow {
-        id: reader.label(window, c"AXIdentifier"),
-        title: window_title.take(),
-        elements: if secure {
-            Vec::new()
-        } else {
-            window_elements(reader, window, page, pid, &snapshot.app_id)
-        },
-    });
+    if !secure && snapshot.app_id == "com.apple.finder" {
+        if demand.contains(&SelectedImage) || demand.contains(&SelectedFiles) {
+            let hit_path = image::finder_hit_path(reader, &path, window);
+            if demand.contains(&SelectedImage) {
+                snapshot.selected_image = hit_path.as_deref().and_then(image::file_image);
+            }
+            if demand.contains(&SelectedFiles) {
+                let (files, folders) = image::finder_items(reader, &path, window, pid, hit_path.clone());
+                #[cfg(debug_assertions)]
+                if files.is_empty() && folders.is_empty() {
+                    let roles = path.iter().map(|n| n.role.as_str()).collect::<Vec<_>>().join(" > ");
+                    let doc = window.and_then(|w| reader.url_string(w, c"AXDocument", URL_LIMIT));
+                    eprintln!(
+                        "[context][finder] empty capture: roles=[{roles}] has_window={} doc={doc:?} hit={hit_path:?}",
+                        window.is_some(),
+                    );
+                }
+                snapshot.selected_files = files;
+                snapshot.selected_folders = folders;
+            }
+        }
+    } else if !secure && demand.contains(&SelectedImage) {
+        snapshot.selected_image = image::capture(reader, &path, window, &snapshot.app_id, pid, point);
+    }
+    if demand.contains(&Window) || demand.contains(&WindowElements) {
+        snapshot.window = window.map(|window| ContextWindow {
+            id: demand
+                .contains(&Window)
+                .then(|| reader.label(window, c"AXIdentifier"))
+                .flatten(),
+            title: window_title,
+            elements: if demand.contains(&WindowElements) && !secure {
+                window_elements(reader, window, page, pid, &snapshot.app_id)
+            } else {
+                Vec::new()
+            },
+        });
+    }
 }
 
-pub(super) fn capture(point: Point) -> ContextSnapshot {
+pub(super) fn request_screen_capture_access() -> bool {
+    unsafe { CGRequestScreenCaptureAccess() }
+}
+
+pub(super) fn pointer_color(point: Point) -> super::ColorSample {
+    extern "C" {
+        fn keyline_pointer_color(x: f64, y: f64) -> i32;
+    }
+    let color = unsafe { keyline_pointer_color(point.x, point.y) };
+    if color == -2 { return Err(super::PermissionRequired); }
+    Ok((color >= 0).then(|| format!("#{color:06X}")))
+}
+
+pub(super) fn resolve_file_reference_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("file:///.file/") {
+        return None;
+    }
+    let c_str = std::ffi::CString::new(trimmed).ok()?;
+    let cf_str = CfObject::from_owned(unsafe {
+        CFStringCreateWithCString(ptr::null_mut(), c_str.as_ptr(), UTF8_ENCODING)
+    })?;
+    let cf_url = CfObject::from_owned(unsafe {
+        CFURLCreateWithString(ptr::null_mut(), cf_str.as_ptr(), ptr::null_mut())
+    })?;
+    let path_url = CfObject::from_owned(unsafe {
+        CFURLCreateFilePathURL(ptr::null_mut(), cf_url.as_ptr(), ptr::null_mut())
+    })?;
+    let resolved = unsafe { CFURLGetString(path_url.as_ptr()) };
+    cf_string(resolved, URL_LIMIT)
+}
+
+pub(super) fn capture(point: Point, demand: &ContextDemand) -> ContextSnapshot {
     autoreleasepool(|_| {
         let reader = AxReader {
             deadline: Instant::now() + CAPTURE_BUDGET,
@@ -906,6 +1019,7 @@ pub(super) fn capture(point: Point) -> ContextSnapshot {
         let mut snapshot = ContextSnapshot {
             app_name: app
                 .as_ref()
+                .filter(|_| demand.contains(&ContextField::Application))
                 .and_then(|app| app.localizedName())
                 .map(|name| name.to_string())
                 .unwrap_or_default(),
@@ -917,9 +1031,162 @@ pub(super) fn capture(point: Point) -> ContextSnapshot {
             region: "app".into(),
             ..Default::default()
         };
+        if demand.iter().all(|field| matches!(field, ContextField::Application | ContextField::PointerColor)) {
+            return snapshot;
+        }
         if let Some((hit, pid)) = hit.zip(pid) {
-            describe_hit(&reader, hit, pid, point, &mut snapshot);
+            describe_hit(&reader, hit, pid, point, &mut snapshot, demand);
         }
         snapshot
     })
+}
+
+pub(super) fn capture_frontmost(
+    focus: Option<crate::platform::FocusAnchor>,
+) -> Option<super::FrontmostContext> {
+    autoreleasepool(|_| {
+        let app = match focus.filter(|&pid| pid > 0 && pid as u32 != std::process::id()) {
+            Some(pid) => NSRunningApplication::runningApplicationWithProcessIdentifier(pid),
+            None => NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .filter(|app| {
+                    let pid = app.processIdentifier();
+                    pid > 0 && pid as u32 != std::process::id()
+                }),
+        }?;
+        let pid = app.processIdentifier();
+        let app_name = app
+            .localizedName()
+            .map(|name| name.to_string())
+            .unwrap_or_default();
+        let app_id = app
+            .bundleIdentifier()
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        if app_name.is_empty() && app_id.is_empty() {
+            return None;
+        }
+
+        let mut window_title: Option<String> = None;
+        let mut page_url: Option<String> = None;
+        let mut document_path: Option<String> = None;
+
+        if unsafe { AXIsProcessTrusted() != 0 } {
+            let reader = AxReader {
+                deadline: Instant::now() + Duration::from_millis(80),
+            };
+            if let Some(app_elem) = CfObject::from_owned(unsafe { AXUIElementCreateApplication(pid) }) {
+                unsafe { AXUIElementSetMessagingTimeout(app_elem.as_ptr(), 0.05) };
+                let window = reader
+                    .element(&app_elem, c"AXFocusedWindow")
+                    .or_else(|| reader.element(&app_elem, c"AXMainWindow"));
+                if let Some(window) = &window {
+                    window_title = reader.label(window, c"AXTitle");
+                    if let Some(doc_raw) = reader.url_string(window, c"AXDocument", URL_LIMIT) {
+                        if let Ok(parsed) = tauri::Url::parse(doc_raw.trim()) {
+                            match parsed.scheme() {
+                                "http" | "https"
+                                    if parsed.host().is_some()
+                                        && parsed.username().is_empty()
+                                        && parsed.password().is_none() =>
+                                {
+                                    page_url = Some(parsed.to_string());
+                                }
+                                "file" => {
+                                    if let Ok(path) = parsed.to_file_path() {
+                                        let text = path.to_string_lossy().into_owned();
+                                        if !text.is_empty() {
+                                            document_path = Some(text);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if page_url.is_none() && reader.active() {
+                    if let Some(focused) = reader.element(&app_elem, c"AXFocusedUIElement") {
+                        let path = reader.hierarchy(focused, pid);
+                        if let Some(web_area) = path.iter().rev().find(|node| node.role == "AXWebArea") {
+                            page_url = reader.web_url(&web_area.element, c"AXURL");
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(super::FrontmostContext {
+            app_name,
+            app_id,
+            window_title,
+            page_url,
+            document_path,
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{ContextFile, ContextFolder};
+
+    extern "C" {
+        fn CFURLCreateFileReferenceURL(allocator: Ref, url: Ref, error: *mut Ref) -> Ref;
+    }
+
+    #[test]
+    fn resolves_macos_file_reference_urls_for_folders_and_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let sub_dir = temp.path().join("motion-gallery-part1");
+        let file = sub_dir.join("notes.txt");
+        std::fs::create_dir(&sub_dir).unwrap();
+        std::fs::write(&file, b"hello").unwrap();
+
+        let to_ref_url = |path: &std::path::Path| -> String {
+            let file_url = tauri::Url::from_file_path(path).unwrap().to_string();
+            let c_str = std::ffi::CString::new(file_url).unwrap();
+            let cf_str = CfObject::from_owned(unsafe {
+                CFStringCreateWithCString(ptr::null_mut(), c_str.as_ptr(), UTF8_ENCODING)
+            })
+            .unwrap();
+            let cf_url = CfObject::from_owned(unsafe {
+                CFURLCreateWithString(ptr::null_mut(), cf_str.as_ptr(), ptr::null_mut())
+            })
+            .unwrap();
+            let ref_url = CfObject::from_owned(unsafe {
+                CFURLCreateFileReferenceURL(ptr::null_mut(), cf_url.as_ptr(), ptr::null_mut())
+            })
+            .unwrap();
+            cf_string(unsafe { CFURLGetString(ref_url.as_ptr()) }, URL_LIMIT).unwrap()
+        };
+
+        let dir_ref = to_ref_url(&sub_dir);
+        assert!(
+            dir_ref.starts_with("file:///.file/id="),
+            "expected file reference URL, got {dir_ref}"
+        );
+        let resolved_dir_url = resolve_file_reference_url(&dir_ref).unwrap();
+        let resolved_dir_path = tauri::Url::parse(&resolved_dir_url)
+            .unwrap()
+            .to_file_path()
+            .unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&resolved_dir_path).unwrap(),
+            std::fs::canonicalize(&sub_dir).unwrap()
+        );
+        let opened_folder = ContextFolder::open(&resolved_dir_path).unwrap();
+        assert_eq!(opened_folder.name, "motion-gallery-part1");
+        assert_eq!(opened_folder.entry_count, 1);
+
+        let file_ref = to_ref_url(&file);
+        assert!(file_ref.starts_with("file:///.file/id="));
+        let resolved_file_url = resolve_file_reference_url(&file_ref).unwrap();
+        let resolved_file_path = tauri::Url::parse(&resolved_file_url)
+            .unwrap()
+            .to_file_path()
+            .unwrap();
+        let opened_file = ContextFile::open(&resolved_file_path).unwrap();
+        assert_eq!(opened_file.name, "notes.txt");
+    }
 }

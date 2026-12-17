@@ -1,0 +1,817 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Condvar, Mutex, OnceLock},
+    thread,
+    time::{Duration, Instant},
+};
+
+use crossbeam_channel::{bounded, unbounded, RecvTimeoutError, Sender};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager, Url};
+
+#[cfg(target_os = "macos")]
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+
+#[cfg(target_os = "macos")]
+use base64::{engine::general_purpose::STANDARD, Engine};
+
+#[cfg(target_os = "macos")]
+type BrowserEventCallback = extern "C" fn(*const c_char);
+#[cfg(target_os = "macos")]
+type EvalCallback = extern "C" fn(*mut c_void, *const c_char, *const c_char);
+#[cfg(target_os = "macos")]
+type SnapshotCallback = extern "C" fn(*mut c_void, *const u8, usize, *const c_char);
+#[cfg(target_os = "macos")]
+type BookmarkMenuCallback = extern "C" fn(*mut c_void, *const c_char);
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn keyline_browser_set_event_callback(cb: BrowserEventCallback);
+    fn keyline_browser_create_tab(
+        host_wkwebview: *mut c_void,
+        tab_id_utf8: *const c_char,
+        url_utf8: *const c_char,
+        profile_id_utf8: *const c_char,
+    );
+    fn keyline_browser_navigate_tab(
+        tab_id_utf8: *const c_char,
+        action_utf8: *const c_char,
+        url_utf8: *const c_char,
+    );
+    fn keyline_browser_close_tab(tab_id_utf8: *const c_char);
+    fn keyline_browser_close_all_tabs();
+    fn keyline_browser_sync_viewport(
+        host_wkwebview: *mut c_void,
+        visible: c_int,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        active_tab_id_utf8: *const c_char,
+    );
+    fn keyline_browser_eval_tab(
+        tab_id_utf8: *const c_char,
+        script_utf8: *const c_char,
+        ctx: *mut c_void,
+        cb: EvalCallback,
+    );
+    fn keyline_browser_snapshot_tab(
+        tab_id_utf8: *const c_char,
+        ctx: *mut c_void,
+        cb: SnapshotCallback,
+    );
+    fn keyline_browser_popup_bookmark_menu(
+        host_wkwebview: *mut c_void,
+        x: f64,
+        y: f64,
+        folder_json_utf8: *const c_char,
+        ctx: *mut c_void,
+        cb: BookmarkMenuCallback,
+    );
+}
+
+static NATIVE_EVENT_TX: OnceLock<Sender<String>> = OnceLock::new();
+
+#[allow(dead_code)]
+pub(crate) fn emit_native_event(raw_json: String) {
+    if let Some(tx) = NATIVE_EVENT_TX.get() {
+        let _ = tx.send(raw_json);
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn native_event_trampoline(event_json_utf8: *const c_char) {
+    if event_json_utf8.is_null() {
+        return;
+    }
+    let raw = unsafe { CStr::from_ptr(event_json_utf8) }
+        .to_string_lossy()
+        .into_owned();
+    if let Some(tx) = NATIVE_EVENT_TX.get() {
+        let _ = tx.send(raw);
+    }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn eval_trampoline(
+    ctx: *mut c_void,
+    result_json_utf8: *const c_char,
+    error_utf8: *const c_char,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    let tx = unsafe { Box::from_raw(ctx as *mut crossbeam_channel::Sender<Result<Value, String>>) };
+    let outcome = if !error_utf8.is_null() {
+        let msg = unsafe { CStr::from_ptr(error_utf8) }
+            .to_string_lossy()
+            .into_owned();
+        Err(msg)
+    } else if !result_json_utf8.is_null() {
+        let raw = unsafe { CStr::from_ptr(result_json_utf8) }
+            .to_string_lossy()
+            .into_owned();
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(parsed) => Ok(parsed),
+            Err(_) => Ok(Value::String(raw)),
+        }
+    } else {
+        Ok(Value::Null)
+    };
+    let _ = tx.try_send(outcome);
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn snapshot_trampoline(
+    ctx: *mut c_void,
+    png_bytes: *const u8,
+    len: usize,
+    error_utf8: *const c_char,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    let tx =
+        unsafe { Box::from_raw(ctx as *mut crossbeam_channel::Sender<Result<Vec<u8>, String>>) };
+    let outcome = if !error_utf8.is_null() {
+        let msg = unsafe { CStr::from_ptr(error_utf8) }
+            .to_string_lossy()
+            .into_owned();
+        Err(msg)
+    } else if !png_bytes.is_null() && len > 0 {
+        let bytes = unsafe { std::slice::from_raw_parts(png_bytes, len) }.to_vec();
+        Ok(bytes)
+    } else {
+        Err("内置浏览器未能生成截图。".into())
+    };
+    let _ = tx.try_send(outcome);
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn bookmark_menu_trampoline(ctx: *mut c_void, result_json_utf8: *const c_char) {
+    if ctx.is_null() {
+        return;
+    }
+    let tx = unsafe {
+        Box::from_raw(ctx as *mut crossbeam_channel::Sender<Option<serde_json::Value>>)
+    };
+    let outcome = if result_json_utf8.is_null() {
+        None
+    } else {
+        let raw = unsafe { CStr::from_ptr(result_json_utf8) }
+            .to_string_lossy()
+            .into_owned();
+        serde_json::from_str::<Value>(&raw).ok()
+    };
+    let _ = tx.try_send(outcome);
+}
+
+#[derive(Default)]
+struct BrowserSidecarQueue {
+    ordered: VecDeque<Value>,
+    meta_by_tab: HashMap<String, Value>,
+    meta_order: VecDeque<String>,
+}
+
+impl BrowserSidecarQueue {
+    fn push(&mut self, event: Value) {
+        if event.get("type").and_then(Value::as_str) == Some("meta") {
+            if let Some(tab_id) = event.get("tabId").and_then(Value::as_str) {
+                let key = tab_id.to_owned();
+                let is_new = !self.meta_by_tab.contains_key(&key);
+                self.meta_by_tab.insert(key.clone(), event);
+                if is_new {
+                    self.meta_order.push_back(key);
+                }
+                return;
+            }
+        }
+        self.ordered.push_back(event);
+    }
+
+    fn pop(&mut self) -> Option<Value> {
+        if let Some(event) = self.ordered.pop_front() {
+            return Some(event);
+        }
+        while let Some(tab_id) = self.meta_order.pop_front() {
+            if let Some(event) = self.meta_by_tab.remove(&tab_id) {
+                return Some(event);
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn initialize(app: &AppHandle) {
+    if NATIVE_EVENT_TX.get().is_some() {
+        return;
+    }
+    let (tx, rx) = unbounded::<String>();
+    if NATIVE_EVENT_TX.set(tx).is_err() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        keyline_browser_set_event_callback(native_event_trampoline);
+    }
+
+    // Decouple sidecar RPC forwarding onto a dedicated thread with per-tab meta coalescing
+    // so keyboard shortcuts and live tab metadata are never head-of-line blocked.
+    let sidecar_queue = Arc::new((Mutex::new(BrowserSidecarQueue::default()), Condvar::new()));
+    let sidecar_worker_queue = Arc::clone(&sidecar_queue);
+    let sidecar_handle = app.clone();
+    let _ = thread::Builder::new()
+        .name("keyline-browser-sidecar-sync".into())
+        .spawn(move || {
+            let (lock, cvar) = &*sidecar_worker_queue;
+            loop {
+                let next = {
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    loop {
+                        if let Some(ev) = guard.pop() {
+                            break ev;
+                        }
+                        guard = match cvar.wait(guard) {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                    }
+                };
+                crate::agent::notify_browser_native_event(&sidecar_handle, next);
+            }
+        });
+
+    let handle = app.clone();
+    let _ = thread::Builder::new()
+        .name("keyline-browser-events".into())
+        .spawn(move || {
+            let enqueue_sidecar = |event: Value| {
+                let (lock, cvar) = &*sidecar_queue;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.push(event);
+                    cvar.notify_one();
+                }
+            };
+            while let Ok(raw) = rx.recv() {
+                let Ok(event) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "shortcut" => {
+                        let _ = handle.emit_to(
+                            crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL,
+                            "browser-shortcut",
+                            event,
+                        );
+                    }
+                    "meta" => {
+                        let _ = handle.emit_to(
+                            crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL,
+                            "browser-tab-meta",
+                            event.clone(),
+                        );
+                        enqueue_sidecar(event);
+                    }
+                    "new_tab" | "user_interact" => {
+                        enqueue_sidecar(event);
+                    }
+                    "favicon_hint" => {
+                        let page_url = event
+                            .get("url")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let candidates: Vec<String> = event
+                            .get("candidates")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(|s| s.trim().to_owned())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !page_url.is_empty() {
+                            crate::browser_favicons::ingest_from_page_hints(
+                                &handle,
+                                page_url,
+                                candidates,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+}
+
+pub(crate) fn is_url_safe(raw: &str) -> Result<Url, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "about:blank" {
+        return Url::parse("about:blank").map_err(|e| e.to_string());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| format!("无效的网页地址：{trimmed}"))?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(parsed),
+        other => Err(format!(
+            "出于安全限制，Keyline 内置浏览器仅允许访问 http:// 或 https:// 页面（收到 {other}:）。"
+        )),
+    }
+}
+
+pub(crate) fn tab_eval(app: &AppHandle, tab_id: &str, script: &str) -> Result<Value, String> {
+    if tab_id.trim().is_empty() {
+        return Err("缺少目标页签 ID（tabId）。".into());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        let c_tab_id = CString::new(tab_id).map_err(|_| "页签 ID 包含无效字符。".to_owned())?;
+        let c_script =
+            CString::new(script).map_err(|_| "脚本内容包含无效的 NUL 字符。".to_owned())?;
+        let (tx, rx) = bounded::<Result<Value, String>>(1);
+        let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+        unsafe {
+            keyline_browser_eval_tab(c_tab_id.as_ptr(), c_script.as_ptr(), ctx, eval_trampoline);
+        }
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|err| match err {
+                RecvTimeoutError::Timeout => "内置浏览器脚本执行超时（10 秒）。".to_owned(),
+                RecvTimeoutError::Disconnected => "内置浏览器脚本执行通道已断开。".to_owned(),
+            })??;
+        Ok(json!({ "result": result }))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::webview_browser::tab_eval(app, tab_id, script)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, tab_id, script);
+        Err("当前平台暂未实现内嵌多页签 WebView 脚本执行。".into())
+    }
+}
+
+pub(crate) fn tab_screenshot(app: &AppHandle, tab_id: &str) -> Result<Value, String> {
+    if tab_id.trim().is_empty() {
+        return Err("缺少目标页签 ID（tabId）。".into());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        let c_tab_id = CString::new(tab_id).map_err(|_| "页签 ID 包含无效字符。".to_owned())?;
+        let (tx, rx) = bounded::<Result<Vec<u8>, String>>(1);
+        let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+        unsafe {
+            keyline_browser_snapshot_tab(c_tab_id.as_ptr(), ctx, snapshot_trampoline);
+        }
+        let bytes = rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|err| match err {
+                RecvTimeoutError::Timeout => "内置浏览器截图超时（10 秒）。".to_owned(),
+                RecvTimeoutError::Disconnected => "内置浏览器截图通道已断开。".to_owned(),
+            })??;
+        Ok(json!({
+            "base64": STANDARD.encode(&bytes),
+            "mimeType": "image/png"
+        }))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::webview_browser::tab_screenshot(app, tab_id)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, tab_id);
+        Err("当前平台暂未实现内嵌多页签 WebView 截图。".into())
+    }
+}
+
+fn read_tab_location(app: &AppHandle, tab_id: &str, fallback_url: &str) -> (String, String) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        if let Ok(val) = tab_eval(
+            app,
+            tab_id,
+            "(() => JSON.stringify({ url: String(location.href || ''), title: String(document.title || '') }))()",
+        ) {
+            if let Some(raw) = val.get("result").and_then(Value::as_str) {
+                if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+                    let eval_url = parsed
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(fallback_url)
+                        .to_owned();
+                    let eval_title = parsed
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    return (eval_url, eval_title);
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = (app, tab_id);
+    (fallback_url.to_owned(), String::new())
+}
+
+fn wait_for_tab_settle(app: &AppHandle, tab_id: &str, max_wait: Duration) {
+    thread::sleep(Duration::from_millis(260));
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let deadline = Instant::now() + max_wait;
+        while Instant::now() < deadline {
+            if let Ok(val) = tab_eval(app, tab_id, "document.readyState") {
+                if let Some(state) = val.get("result").and_then(Value::as_str) {
+                    if state == "complete" || state == "interactive" {
+                        break;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(160));
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = (app, tab_id, max_wait);
+}
+
+pub(crate) fn tab_create(
+    app: &AppHandle,
+    tab_id: &str,
+    raw_url: &str,
+    wait_for_settle: bool,
+    profile_id: Option<&str>,
+) -> Result<Value, String> {
+    if tab_id.trim().is_empty() {
+        return Err("缺少目标页签 ID（tabId）。".into());
+    }
+    let parsed_url = is_url_safe(raw_url)?;
+    let url_str = parsed_url.to_string();
+
+    #[cfg(target_os = "macos")]
+    {
+        let workspace = app
+            .get_webview_window(crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL)
+            .ok_or_else(|| "Keyline 主工作台窗口未初始化。".to_owned())?;
+        let c_tab_id = CString::new(tab_id).map_err(|_| "页签 ID 包含无效字符。".to_owned())?;
+        let c_url = CString::new(url_str.as_str()).map_err(|_| "URL 包含无效字符。".to_owned())?;
+        let c_profile = profile_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CString::new)
+            .transpose()
+            .map_err(|_| "Profile ID 包含无效字符。".to_owned())?;
+        let (tx, rx) = bounded::<Result<(), String>>(1);
+        workspace
+            .with_webview(move |wv| {
+                unsafe {
+                    keyline_browser_create_tab(
+                        wv.inner(),
+                        c_tab_id.as_ptr(),
+                        c_url.as_ptr(),
+                        c_profile
+                            .as_ref()
+                            .map_or(std::ptr::null(), |s| s.as_ptr()),
+                    );
+                }
+                let _ = tx.try_send(Ok(()));
+            })
+            .map_err(|e| format!("无法访问 Keyline 主窗口 WebView：{e}"))?;
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::webview_browser::tab_create(app, tab_id, parsed_url, profile_id)?;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, profile_id);
+        return Err("当前平台暂未实现内嵌多页签 WebView。".into());
+    }
+
+    if wait_for_settle && url_str != "about:blank" {
+        wait_for_tab_settle(app, tab_id, Duration::from_secs(5));
+        let (final_url, title) = read_tab_location(app, tab_id, &url_str);
+        return Ok(json!({
+            "tabId": tab_id,
+            "url": final_url,
+            "title": title,
+        }));
+    }
+
+    Ok(json!({
+        "tabId": tab_id,
+        "url": url_str,
+        "title": "",
+    }))
+}
+
+pub(crate) fn tab_navigate(
+    app: &AppHandle,
+    tab_id: &str,
+    action: &str,
+    url: Option<&str>,
+    wait_for_settle: bool,
+) -> Result<Value, String> {
+    if tab_id.trim().is_empty() {
+        return Err("缺少目标页签 ID（tabId）。".into());
+    }
+    let normalized_url = if action == "url" {
+        Some(is_url_safe(url.unwrap_or_default())?.to_string())
+    } else {
+        None
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let c_tab_id = CString::new(tab_id).map_err(|_| "页签 ID 包含无效字符。".to_owned())?;
+        let c_action = CString::new(action).map_err(|_| "导航动作包含无效字符。".to_owned())?;
+        let c_url = normalized_url
+            .as_deref()
+            .map(|u| CString::new(u).map_err(|_| "URL 包含无效字符。".to_owned()))
+            .transpose()?;
+        unsafe {
+            keyline_browser_navigate_tab(
+                c_tab_id.as_ptr(),
+                c_action.as_ptr(),
+                c_url.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::webview_browser::tab_navigate(
+            app,
+            tab_id,
+            action,
+            normalized_url.as_deref(),
+        )?;
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, action, normalized_url);
+        return Err("当前平台暂未实现内嵌多页签 WebView 导航。".into());
+    }
+
+    let fallback = normalized_url.as_deref().unwrap_or("");
+    if wait_for_settle && action != "stop" {
+        wait_for_tab_settle(app, tab_id, Duration::from_secs(4));
+        let (final_url, title) = read_tab_location(app, tab_id, fallback);
+        return Ok(json!({
+            "tabId": tab_id,
+            "url": final_url,
+            "title": title,
+        }));
+    }
+
+    Ok(json!({
+        "tabId": tab_id,
+        "url": fallback,
+        "title": "",
+    }))
+}
+
+pub(crate) fn tab_close(app: &AppHandle, tab_id: &str) -> Result<Value, String> {
+    let _ = app;
+    if tab_id.trim().is_empty() {
+        return Ok(json!({ "ok": true }));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(c_tab_id) = CString::new(tab_id) {
+            unsafe {
+                keyline_browser_close_tab(c_tab_id.as_ptr());
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::webview_browser::tab_close(app, tab_id);
+    }
+    Ok(json!({ "ok": true }))
+}
+
+pub(crate) fn tab_close_all(app: &AppHandle) -> Result<Value, String> {
+    let _ = app;
+    #[cfg(target_os = "macos")]
+    unsafe {
+        keyline_browser_close_all_tabs();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::webview_browser::tab_close_all(app);
+    }
+    Ok(json!({ "ok": true }))
+}
+
+pub(crate) fn reveal_tab(app: &AppHandle, payload: Value) -> Result<Value, String> {
+    let handle = app.clone();
+    let payload_for_main = payload.clone();
+    let (tx, rx) = bounded::<Result<(), String>>(1);
+    app.run_on_main_thread(move || {
+        let res = crate::launcher::show_agent_workspace_window(&handle, None)
+            .map_err(|e| e.to_string());
+        let _ = handle.emit_to(
+            crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL,
+            "browser-reveal-tab",
+            payload_for_main,
+        );
+        let _ = tx.try_send(res);
+    })
+    .map_err(|e| format!("无法唤起内置浏览器视图：{e}"))?;
+    let _ = rx.recv_timeout(Duration::from_secs(5));
+    Ok(json!({ "ok": true }))
+}
+
+#[tauri::command]
+pub(crate) fn browser_viewport_sync(
+    app: AppHandle,
+    visible: bool,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    active_tab_id: Option<String>,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let Some(workspace) = app.get_webview_window(crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL)
+        else {
+            return Ok(());
+        };
+        let c_active = active_tab_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| CString::new(s).ok());
+        let visible_flag: c_int = if visible { 1 } else { 0 };
+        workspace
+            .with_webview(move |wv| unsafe {
+                keyline_browser_sync_viewport(
+                    wv.inner(),
+                    visible_flag,
+                    x,
+                    y,
+                    width,
+                    height,
+                    c_active.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
+                );
+            })
+            .map_err(|e| format!("同步内嵌浏览器视口失败：{e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        crate::platform::webview_browser::sync_viewport(
+            &app,
+            visible,
+            x,
+            y,
+            width,
+            height,
+            active_tab_id.as_deref(),
+        )
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, visible, x, y, width, height, active_tab_id);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BookmarkMenuSelection {
+    pub url: String,
+    pub open_in_new_tab: bool,
+}
+
+#[tauri::command]
+pub(crate) async fn browser_popup_bookmark_menu(
+    app: AppHandle,
+    x: f64,
+    y: f64,
+    mut folder: Value,
+) -> Result<Option<BookmarkMenuSelection>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let workspace = app
+                .get_webview_window(crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL)
+                .ok_or_else(|| "Keyline 主工作台窗口未初始化。".to_owned())?;
+            crate::browser_favicons::attach_menu_icon_paths(&app, &mut folder);
+            let serialized = serde_json::to_string(&folder)
+                .map_err(|e| format!("序列化书签菜单失败：{e}"))?;
+            let c_folder = CString::new(serialized)
+                .map_err(|_| "书签菜单数据包含非法字符。".to_owned())?;
+
+            let (tx, rx) = bounded::<Option<Value>>(1);
+            workspace
+                .with_webview(move |wv| {
+                    let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+                    unsafe {
+                        keyline_browser_popup_bookmark_menu(
+                            wv.inner(),
+                            x,
+                            y,
+                            c_folder.as_ptr(),
+                            ctx,
+                            bookmark_menu_trampoline,
+                        );
+                    }
+                })
+                .map_err(|err| format!("无法弹出书签菜单：{err}"))?;
+
+            let selected = rx.recv().ok().flatten();
+            let Some(val) = selected else {
+                return Ok(None);
+            };
+            let raw_url = val
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if raw_url.is_empty() {
+                return Ok(None);
+            }
+            let safe_url = is_url_safe(raw_url)?.to_string();
+            let open_in_new_tab = val
+                .get("openInNewTab")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(Some(BookmarkMenuSelection {
+                url: safe_url,
+                open_in_new_tab,
+            }))
+        })
+        .await
+        .map_err(|e| format!("弹出书签菜单失败：{e}"))?
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, x, y, folder);
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_url_safe, BrowserSidecarQueue};
+    use serde_json::json;
+
+    #[test]
+    fn validates_safe_browser_urls() {
+        assert!(is_url_safe("https://example.com/login?next=/dashboard").is_ok());
+        assert!(is_url_safe("http://127.0.0.1:8080/app").is_ok());
+        assert!(is_url_safe("about:blank").is_ok());
+        assert!(is_url_safe("").is_ok());
+        assert!(is_url_safe("file:///etc/passwd").is_err());
+        assert!(is_url_safe("javascript:alert(1)").is_err());
+        assert!(is_url_safe("data:text/html,<h1>x</h1>").is_err());
+    }
+
+    #[test]
+    fn coalesces_meta_events_per_tab_while_preserving_ordered_events() {
+        let mut q = BrowserSidecarQueue::default();
+        q.push(json!({ "type": "meta", "tabId": "t1", "title": "Loading 1" }));
+        q.push(json!({ "type": "meta", "tabId": "t2", "title": "Tab 2" }));
+        q.push(json!({ "type": "meta", "tabId": "t1", "title": "Final 1" }));
+        q.push(json!({ "type": "new_tab", "url": "https://example.com" }));
+
+        // Ordered events drain first, then coalesced latest meta per tab in insertion order
+        let first = q.pop().unwrap();
+        assert_eq!(first.get("type").and_then(|v| v.as_str()), Some("new_tab"));
+
+        let second = q.pop().unwrap();
+        assert_eq!(second.get("tabId").and_then(|v| v.as_str()), Some("t1"));
+        assert_eq!(second.get("title").and_then(|v| v.as_str()), Some("Final 1"));
+
+        let third = q.pop().unwrap();
+        assert_eq!(third.get("tabId").and_then(|v| v.as_str()), Some("t2"));
+        assert_eq!(third.get("title").and_then(|v| v.as_str()), Some("Tab 2"));
+
+        assert!(q.pop().is_none());
+    }
+}

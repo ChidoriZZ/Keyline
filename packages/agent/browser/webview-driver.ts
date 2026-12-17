@@ -1,0 +1,231 @@
+import {
+  buildClickScript,
+  buildDiagnosticsHookScript,
+  buildExtractPageContextScript,
+  buildPageMetaScript,
+  buildPollElementPickerScript,
+  buildReadDiagnosticsScript,
+  buildScrollScript,
+  buildSnapshotScript,
+  buildStartElementPickerScript,
+  buildStopElementPickerScript,
+  buildTypeScript,
+} from "./page-scripts.ts";
+import {
+  assertSafeHttpUrl,
+  type BrowserClickResult,
+  type BrowserClickTarget,
+  type BrowserDiagnosticsResult,
+  type BrowserElementPickerPollResult,
+  type BrowserNavigateAction,
+  type BrowserPageContextResult,
+  type BrowserPageLocation,
+  type BrowserPageSnapshot,
+  type BrowserScreenshotResult,
+  type BrowserScrollDirection,
+  type BrowserScrollResult,
+  type BrowserTabRevealPayload,
+  type BrowserTypeResult,
+  type BrowserTypeTarget,
+  type EmbeddedBrowserDriver,
+} from "./types.ts";
+
+export type BrowserHostCall = (method: string, args: object) => Promise<unknown>;
+
+function unwrapEvalJson<T>(raw: unknown, fallback: T): T {
+  const payload = raw && typeof raw === "object" && "result" in (raw as Record<string, unknown>)
+    ? (raw as { result: unknown }).result
+    : raw;
+  if (typeof payload === "string") {
+    try {
+      return JSON.parse(payload) as T;
+    } catch {
+      return fallback;
+    }
+  }
+  if (payload && typeof payload === "object") {
+    return payload as T;
+  }
+  return fallback;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+export class EmbeddedWebViewDriver implements EmbeddedBrowserDriver {
+  private readonly hostCall: BrowserHostCall;
+
+  constructor(hostCall: BrowserHostCall) {
+    this.hostCall = hostCall;
+  }
+
+  private async evalJson<T>(tabId: string, script: string, fallback: T): Promise<T> {
+    const raw = await this.hostCall("browser_tab_eval", { tabId, script });
+    return unwrapEvalJson<T>(raw, fallback);
+  }
+
+  private async readLocation(tabId: string): Promise<BrowserPageLocation> {
+    return this.evalJson<BrowserPageLocation>(tabId, buildPageMetaScript(), { url: "", title: "" });
+  }
+
+  async createTab(
+    tabId: string,
+    url: string,
+    opts?: { waitForSettle?: boolean; profileId?: string },
+  ): Promise<BrowserPageLocation> {
+    const safeUrl = assertSafeHttpUrl(url, true);
+    const res = await this.hostCall("browser_tab_create", {
+      tabId,
+      url: safeUrl,
+      waitForSettle: opts?.waitForSettle ?? true,
+      ...(opts?.profileId ? { profileId: opts.profileId } : {}),
+    }) as { url?: string; title?: string } | null;
+    return {
+      url: typeof res?.url === "string" && res.url ? res.url : safeUrl,
+      title: typeof res?.title === "string" ? res.title : "",
+    };
+  }
+
+  async navigate(
+    tabId: string,
+    action: BrowserNavigateAction,
+    url?: string,
+    opts?: { waitForSettle?: boolean },
+  ): Promise<BrowserPageLocation> {
+    const safeUrl = action === "url" ? assertSafeHttpUrl(url ?? "", true) : undefined;
+    const res = await this.hostCall("browser_tab_navigate", {
+      tabId,
+      action,
+      ...(safeUrl ? { url: safeUrl } : {}),
+      waitForSettle: opts?.waitForSettle ?? true,
+    }) as { url?: string; title?: string } | null;
+    return {
+      url: typeof res?.url === "string" ? res.url : (safeUrl ?? ""),
+      title: typeof res?.title === "string" ? res.title : "",
+    };
+  }
+
+  async snapshot(
+    tabId: string,
+    opts?: { maxElements?: number; maxTextChars?: number },
+  ): Promise<BrowserPageSnapshot> {
+    return this.evalJson<BrowserPageSnapshot>(
+      tabId,
+      buildSnapshotScript(opts),
+      { url: "", title: "", textExcerpt: "", elements: [] },
+    );
+  }
+
+  async click(tabId: string, target: BrowserClickTarget): Promise<BrowserClickResult> {
+    const res = await this.evalJson<BrowserClickResult>(
+      tabId,
+      buildClickScript(target),
+      { ok: false, url: "", title: "", error: "内置浏览器未能返回点击结果。" },
+    );
+    if (res.ok) {
+      await delay(280);
+      const loc = await this.readLocation(tabId).catch(() => ({ url: res.url, title: res.title }));
+      return {
+        ...res,
+        url: loc.url || res.url,
+        title: loc.title || res.title,
+      };
+    }
+    return res;
+  }
+
+  async type(tabId: string, target: BrowserTypeTarget): Promise<BrowserTypeResult> {
+    const res = await this.evalJson<BrowserTypeResult>(
+      tabId,
+      buildTypeScript(target),
+      { ok: false, url: "", title: "", error: "内置浏览器未能返回输入结果。" },
+    );
+    if (res.ok && target.submit) {
+      await delay(320);
+      const loc = await this.readLocation(tabId).catch(() => ({ url: res.url, title: res.title }));
+      return {
+        ...res,
+        url: loc.url || res.url,
+        title: loc.title || res.title,
+      };
+    }
+    return res;
+  }
+
+  async scroll(
+    tabId: string,
+    direction: BrowserScrollDirection,
+    amountPx?: number,
+  ): Promise<BrowserScrollResult> {
+    return this.evalJson<BrowserScrollResult>(
+      tabId,
+      buildScrollScript(direction, amountPx),
+      { scrollY: 0, scrollHeight: 0 },
+    );
+  }
+
+  async screenshot(tabId: string): Promise<BrowserScreenshotResult> {
+    const res = await this.hostCall("browser_tab_screenshot", { tabId }) as { base64?: string } | null;
+    if (!res?.base64) {
+      throw new Error("内置浏览器未能生成截图。");
+    }
+    return {
+      base64: res.base64,
+      mimeType: "image/png",
+    };
+  }
+
+  async installDiagnosticsHook(tabId: string): Promise<void> {
+    await this.hostCall("browser_tab_eval", { tabId, script: buildDiagnosticsHookScript() }).catch(() => {});
+  }
+
+  async readDiagnostics(
+    tabId: string,
+    opts?: { includeWarnings?: boolean; limit?: number },
+  ): Promise<BrowserDiagnosticsResult> {
+    await this.installDiagnosticsHook(tabId);
+    return this.evalJson<BrowserDiagnosticsResult>(
+      tabId,
+      buildReadDiagnosticsScript(opts),
+      { url: "", title: "", hookInstalled: false, entries: [], errorCount: 0, warnCount: 0 },
+    );
+  }
+
+  async extractPageContext(
+    tabId: string,
+    opts?: { maxTextChars?: number },
+  ): Promise<BrowserPageContextResult> {
+    return this.evalJson<BrowserPageContextResult>(
+      tabId,
+      buildExtractPageContextScript(opts),
+      { url: "", title: "", selection: "", headings: [], mainText: "", errorCount: 0 },
+    );
+  }
+
+  async startElementPicker(tabId: string): Promise<{ ok: boolean }> {
+    return this.evalJson<{ ok: boolean }>(tabId, buildStartElementPickerScript(), { ok: false });
+  }
+
+  async pollElementPicker(tabId: string): Promise<BrowserElementPickerPollResult> {
+    return this.evalJson<BrowserElementPickerPollResult>(tabId, buildPollElementPickerScript(), { active: false });
+  }
+
+  async stopElementPicker(tabId: string): Promise<{ ok: boolean }> {
+    return this.evalJson<{ ok: boolean }>(tabId, buildStopElementPickerScript(), { ok: false });
+  }
+
+  async closeTab(tabId: string): Promise<void> {
+    await this.hostCall("browser_tab_close", { tabId }).catch(() => {});
+  }
+
+  async closeAllTabs(): Promise<void> {
+    await this.hostCall("browser_tab_close_all", {}).catch(() => {});
+  }
+
+  async revealTab(payload: BrowserTabRevealPayload): Promise<void> {
+    await this.hostCall("browser_reveal_tab", payload).catch(() => {});
+  }
+}

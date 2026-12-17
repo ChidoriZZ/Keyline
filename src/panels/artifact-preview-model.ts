@@ -1,0 +1,1039 @@
+export type ArtifactPreviewKind =
+  | "video"
+  | "audio"
+  | "image"
+  | "pdf"
+  | "docx"
+  | "rtf"
+  | "legacy-doc"
+  | "spreadsheet"
+  | "presentation"
+  | "iwork"
+  | "epub"
+  | "email"
+  | "zip"
+  | "archive"
+  | "font"
+  | "html"
+  | "csv"
+  | "markdown"
+  | "mermaid"
+  | "vega-lite"
+  | "code"
+  | "text"
+  | "unsupported";
+
+export interface ArtifactLike {
+  name: string;
+  mimeType: string;
+  size?: number;
+}
+
+const VIDEO_EXT_RE = /\.(?:mp4|m4v|mov|webm|ogv|mkv)$/i;
+const AUDIO_EXT_RE = /\.(?:mp3|wav|m4a|aac|ogg|oga|opus|flac|aiff?|caf|weba)$/i;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|jfif|gif|webp|avif|apng|bmp|ico|heic|heif|tiff?|svg)$/i;
+const PDF_EXT_RE = /\.pdf$/i;
+const DOCX_EXT_RE = /\.(?:docx|dotx|docm|odt)$/i;
+const RTF_EXT_RE = /\.rtf$/i;
+const LEGACY_DOC_EXT_RE = /\.(?:doc|webarchive)$/i;
+const SPREADSHEET_EXT_RE = /\.(?:xlsx|xlsm|xltx|ods)$/i;
+const PRESENTATION_EXT_RE = /\.(?:pptx|ppsx|potx|odp)$/i;
+const IWORK_EXT_RE = /\.(?:pages|numbers|key)$/i;
+const EPUB_EXT_RE = /\.epub$/i;
+const EMAIL_EXT_RE = /\.eml$/i;
+const ZIP_EXT_RE = /\.zip$/i;
+const ARCHIVE_EXT_RE = /(?:\.tar\.gz|\.(?:tar|tgz|gz))$/i;
+const FONT_EXT_RE = /\.(?:ttf|otf|woff2?)$/i;
+const HTML_EXT_RE = /\.html?$/i;
+const CSV_EXT_RE = /\.(?:csv|tsv)$/i;
+const MARKDOWN_EXT_RE = /\.(?:md|markdown|mdx)$/i;
+const MERMAID_EXT_RE = /\.(?:mmd|mermaid)$/i;
+const VEGA_EXT_RE = /\.(?:vl|vega-lite|vegalite)\.json$/i;
+const CODE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|pyi|rs|go|java|kt|kts|swift|rb|php|c|cc|cpp|cxx|h|hh|hpp|cs|css|scss|sass|less|sql|sh|zsh|bash|fish|ps1|bat|cmd|ya?ml|toml|json|jsonc|json5|jsonl|ndjson|geojson|webmanifest|xml|xhtml|plist|ini|cfg|conf|env|properties|diff|patch|vue|svelte|astro|proto|graphql|gql|dart|lua|scala|zig|nix|r|m|mm|pl|pm|ex|exs|erl|clj|cljs|hs|ml|mli|tf|tfvars|hcl|prisma|gradle|cmake|mk|xcconfig|pbxproj|tex|bib|awk|sed|lock|dockerfile|makefile)$/i;
+const TEXT_EXT_RE = /\.(?:txt|log|srt|vtt|ass|ssa|lrc|ics|vcf|cue|nfo|rst|adoc|asciidoc|org|text)$/i;
+
+const KNOWN_TEXT_BASENAMES = new Set([
+  "readme",
+  "license",
+  "licence",
+  "changelog",
+  "contributing",
+  "authors",
+  "notice",
+  "version",
+  "makefile",
+  "gnumakefile",
+  "dockerfile",
+  "containerfile",
+  "procfile",
+  "gemfile",
+  "podfile",
+  "rakefile",
+  "brewfile",
+  "justfile",
+  "vagrantfile",
+  "caddyfile",
+  "cmakelists.txt",
+  ".env",
+  ".gitignore",
+  ".gitattributes",
+  ".gitmodules",
+  ".dockerignore",
+  ".editorconfig",
+  ".prettierrc",
+  ".eslintrc",
+  ".npmrc",
+  ".nvmrc",
+  ".yarnrc",
+  ".bashrc",
+  ".zshrc",
+  ".profile",
+  ".gitconfig",
+  "hosts",
+]);
+
+const KNOWN_BINARY_EXTS = new Set([
+  "dmg", "pkg", "iso", "img", "exe", "msi", "dll", "so", "dylib", "app",
+  "bin", "dat", "wasm", "class", "jar", "war", "o", "a", "pyc", "pyo",
+  "7z", "rar", "xz", "bz2", "zst", "lz4", "cab",
+  "sqlite", "sqlite3", "db", "mdb", "accdb", "parquet", "arrow", "feather",
+  "psd", "psb", "ai", "eps", "indd", "sketch", "fig", "xd", "blend", "fbx", "obj", "stl", "glb", "gltf",
+  "apk", "ipa", "aab", "deb", "rpm", "snap", "appimage",
+  "xls", "xlsb", "ppt",
+]);
+
+const MIME_BY_EXT: Record<string, string> = {
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  mov: "video/quicktime",
+  webm: "video/webm",
+  ogv: "video/ogg",
+  mkv: "video/x-matroska",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  m4a: "audio/mp4",
+  aac: "audio/aac",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  opus: "audio/opus",
+  flac: "audio/flac",
+  aif: "audio/aiff",
+  aiff: "audio/aiff",
+  caf: "audio/x-caf",
+  weba: "audio/webm",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  jfif: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  avif: "image/avif",
+  apng: "image/apng",
+  bmp: "image/bmp",
+  ico: "image/x-icon",
+  heic: "image/heic",
+  heif: "image/heif",
+  tif: "image/tiff",
+  tiff: "image/tiff",
+  svg: "image/svg+xml",
+  pdf: "application/pdf",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  dotx: "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+  docm: "application/vnd.ms-word.document.macroenabled.12",
+  doc: "application/msword",
+  odt: "application/vnd.oasis.opendocument.text",
+  rtf: "application/rtf",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  xlsm: "application/vnd.ms-excel.sheet.macroenabled.12",
+  xltx: "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+  xls: "application/vnd.ms-excel",
+  ods: "application/vnd.oasis.opendocument.spreadsheet",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ppsx: "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+  potx: "application/vnd.openxmlformats-officedocument.presentationml.template",
+  ppt: "application/vnd.ms-powerpoint",
+  odp: "application/vnd.oasis.opendocument.presentation",
+  pages: "application/vnd.apple.pages",
+  numbers: "application/vnd.apple.numbers",
+  key: "application/vnd.apple.keynote",
+  epub: "application/epub+zip",
+  eml: "message/rfc822",
+  zip: "application/zip",
+  tar: "application/x-tar",
+  tgz: "application/gzip",
+  gz: "application/gzip",
+  ttf: "font/ttf",
+  otf: "font/otf",
+  woff: "font/woff",
+  woff2: "font/woff2",
+  html: "text/html",
+  htm: "text/html",
+  csv: "text/csv",
+  tsv: "text/tab-separated-values",
+  md: "text/markdown",
+  markdown: "text/markdown",
+  json: "application/json",
+  jsonl: "application/x-ndjson",
+  ndjson: "application/x-ndjson",
+  xml: "application/xml",
+  ics: "text/calendar",
+  txt: "text/plain",
+};
+
+const SAFE_SYSTEM_OPEN_EXTS = new Set([
+  "mp4", "m4v", "mov", "webm", "ogv", "mkv",
+  "mp3", "wav", "m4a", "aac", "ogg", "oga", "opus", "flac", "aif", "aiff",
+  "png", "jpg", "jpeg", "jfif", "gif", "webp", "avif", "bmp", "ico", "heic", "heif", "tif", "tiff", "svg",
+  "pdf", "txt", "md", "markdown", "json", "csv", "tsv", "xml", "yaml", "yml", "toml", "srt", "vtt", "log",
+  "doc", "docx", "dotx", "odt", "rtf",
+  "xls", "xlsx", "xlsm", "ods",
+  "ppt", "pptx", "ppsx", "odp",
+  "pages", "numbers", "key",
+  "epub", "eml", "ics", "vcf",
+  "zip", "tar", "tgz", "gz",
+  "ttf", "otf", "woff", "woff2",
+]);
+
+function fileBaseName(name: string): string {
+  const normalized = name.trim().replaceAll("\\", "/");
+  const idx = normalized.lastIndexOf("/");
+  return (idx >= 0 ? normalized.slice(idx + 1) : normalized).toLowerCase();
+}
+
+export function fileExtension(name: string): string {
+  const base = fileBaseName(name);
+  const match = base.match(/\.([a-z0-9]{1,12})$/i);
+  return match ? match[1]!.toLowerCase() : "";
+}
+
+export function canOpenArtifactExternally(name: string): boolean {
+  return SAFE_SYSTEM_OPEN_EXTS.has(fileExtension(name));
+}
+
+export function canSniffAsPlainText(name: string): boolean {
+  const ext = fileExtension(name);
+  if (!ext) return true;
+  return !KNOWN_BINARY_EXTS.has(ext);
+}
+
+export function isLikelyUtf8Text(bytes: Uint8Array): boolean {
+  if (bytes.byteLength === 0) return true;
+  const sampleLen = Math.min(bytes.byteLength, 4096);
+  let suspicious = 0;
+  for (let i = 0; i < sampleLen; i += 1) {
+    const b = bytes[i]!;
+    if (b === 0) return false;
+    if ((b < 0x09) || (b > 0x0d && b < 0x20 && b !== 0x1b)) {
+      suspicious += 1;
+    }
+  }
+  if (suspicious / sampleLen > 0.02) return false;
+  try {
+    // Reject invalid UTF-8 byte streams (ignoring trailing partial multibyte char at sample boundary)
+    const trimEnd = sampleLen === bytes.byteLength ? sampleLen : Math.max(0, sampleLen - 4);
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, trimEnd));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function inferPreviewMimeType({ name, mimeType }: ArtifactLike): string {
+  const clean = (mimeType || "").split(";")[0]!.trim().toLowerCase();
+  if (clean && clean !== "application/octet-stream") return clean;
+  const ext = fileExtension(name);
+  return MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+
+export function detectArtifactPreviewKind({ name, mimeType }: ArtifactLike): ArtifactPreviewKind {
+  const cleanMime = (mimeType || "").split(";")[0]!.trim().toLowerCase();
+  const base = fileBaseName(name);
+  if (VEGA_EXT_RE.test(name) || /^application\/vnd\.vegalite(?:\.v\d+)?\+json$/i.test(cleanMime)) {
+    return "vega-lite";
+  }
+  if (MERMAID_EXT_RE.test(name) || cleanMime === "text/vnd.mermaid") {
+    return "mermaid";
+  }
+  if (cleanMime.startsWith("video/") || VIDEO_EXT_RE.test(name)) return "video";
+  if (cleanMime.startsWith("audio/") || AUDIO_EXT_RE.test(name)) return "audio";
+  if (cleanMime.startsWith("image/") || IMAGE_EXT_RE.test(name)) return "image";
+  if (cleanMime === "application/pdf" || PDF_EXT_RE.test(name)) return "pdf";
+  if (
+    DOCX_EXT_RE.test(name)
+    || cleanMime === "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    || cleanMime === "application/vnd.openxmlformats-officedocument.wordprocessingml.template"
+    || cleanMime === "application/vnd.ms-word.document.macroenabled.12"
+    || cleanMime === "application/vnd.oasis.opendocument.text"
+  ) {
+    return "docx";
+  }
+  if (RTF_EXT_RE.test(name) || cleanMime === "application/rtf" || cleanMime === "text/rtf") {
+    return "rtf";
+  }
+  if (LEGACY_DOC_EXT_RE.test(name) || cleanMime === "application/msword") {
+    return "legacy-doc";
+  }
+  if (
+    SPREADSHEET_EXT_RE.test(name)
+    || cleanMime === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    || cleanMime === "application/vnd.ms-excel.sheet.macroenabled.12"
+    || cleanMime === "application/vnd.oasis.opendocument.spreadsheet"
+  ) {
+    return "spreadsheet";
+  }
+  if (
+    PRESENTATION_EXT_RE.test(name)
+    || cleanMime === "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    || cleanMime === "application/vnd.openxmlformats-officedocument.presentationml.slideshow"
+    || cleanMime === "application/vnd.oasis.opendocument.presentation"
+  ) {
+    return "presentation";
+  }
+  if (
+    IWORK_EXT_RE.test(name)
+    || cleanMime === "application/vnd.apple.pages"
+    || cleanMime === "application/vnd.apple.numbers"
+    || cleanMime === "application/vnd.apple.keynote"
+  ) {
+    return "iwork";
+  }
+  if (EPUB_EXT_RE.test(name) || cleanMime === "application/epub+zip") {
+    return "epub";
+  }
+  if (EMAIL_EXT_RE.test(name) || cleanMime === "message/rfc822") {
+    return "email";
+  }
+  if (cleanMime === "application/zip" || cleanMime === "application/x-zip-compressed" || ZIP_EXT_RE.test(name)) {
+    return "zip";
+  }
+  if (
+    ARCHIVE_EXT_RE.test(name)
+    || cleanMime === "application/x-tar"
+    || cleanMime === "application/gzip"
+    || cleanMime === "application/x-gzip"
+  ) {
+    return "archive";
+  }
+  if (FONT_EXT_RE.test(name) || cleanMime.startsWith("font/")) {
+    return "font";
+  }
+  if (cleanMime === "text/html" || HTML_EXT_RE.test(name)) return "html";
+  if (cleanMime === "text/csv" || cleanMime === "text/tab-separated-values" || CSV_EXT_RE.test(name)) {
+    return "csv";
+  }
+  if (cleanMime === "text/markdown" || cleanMime === "text/x-markdown" || MARKDOWN_EXT_RE.test(name)) {
+    return "markdown";
+  }
+  if (
+    cleanMime === "application/json"
+    || cleanMime.endsWith("+json")
+    || cleanMime === "application/x-ndjson"
+    || cleanMime === "application/xml"
+    || cleanMime.endsWith("+xml")
+    || cleanMime === "application/javascript"
+    || cleanMime === "text/javascript"
+    || cleanMime === "text/typescript"
+    || CODE_EXT_RE.test(name)
+    || base === "makefile"
+    || base === "gnumakefile"
+    || base === "dockerfile"
+    || base === "containerfile"
+    || base === ".env"
+    || base.startsWith(".env.")
+  ) {
+    return "code";
+  }
+  if (
+    cleanMime.startsWith("text/")
+    || cleanMime === "application/x-subrip"
+    || TEXT_EXT_RE.test(name)
+    || KNOWN_TEXT_BASENAMES.has(base)
+  ) {
+    return "text";
+  }
+  return "unsupported";
+}
+
+export function shouldPreviewArtifactInSidebar(_file: ArtifactLike): boolean {
+  return true;
+}
+
+export function formatArtifactSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Number((bytes / 1024).toFixed(1))} KiB`;
+  return `${Number((bytes / (1024 * 1024)).toFixed(1))} MiB`;
+}
+
+export function formatArtifactDetails(file: { name: string; mimeType: string; size: number }): string {
+  const ext = fileExtension(file.name).toUpperCase();
+  const kind = detectArtifactPreviewKind(file);
+  let label = "";
+  switch (kind) {
+    case "video":
+      label = `${ext || "视频"} 视频`;
+      break;
+    case "audio":
+      label = `${ext || "音频"} 音频`;
+      break;
+    case "image":
+      label = `${ext || "图片"} 图片`;
+      break;
+    case "pdf":
+      label = "PDF 文档";
+      break;
+    case "docx":
+      label = ext === "ODT" ? "ODT 文档" : "Word 文档";
+      break;
+    case "rtf":
+      label = "RTF 富文本";
+      break;
+    case "legacy-doc":
+      label = ext === "WEBARCHIVE" ? "Safari 网页归档" : "Word 文档";
+      break;
+    case "spreadsheet":
+      label = ext === "ODS" ? "ODS 表格" : "Excel 表格";
+      break;
+    case "presentation":
+      label = ext === "ODP" ? "ODP 演示" : "PowerPoint 演示";
+      break;
+    case "iwork":
+      label = ext === "NUMBERS" ? "Numbers 表格" : ext === "KEY" ? "Keynote 讲演" : "Pages 文稿";
+      break;
+    case "epub":
+      label = "EPUB 电子书";
+      break;
+    case "email":
+      label = "EML 邮件";
+      break;
+    case "zip":
+      label = "ZIP 压缩包";
+      break;
+    case "archive":
+      if (/\.tar\.gz$/i.test(file.name) || ext === "TGZ") label = "TAR.GZ 压缩包";
+      else if (ext === "TAR") label = "TAR 归档";
+      else label = "GZIP 压缩文件";
+      break;
+    case "font":
+      label = ext ? `${ext} 字体` : "字体文件";
+      break;
+    case "html":
+      label = "HTML 页面";
+      break;
+    case "csv":
+      label = ext === "TSV" ? "TSV 表格" : "CSV 表格";
+      break;
+    case "markdown":
+      label = "Markdown 文档";
+      break;
+    case "mermaid":
+      label = "Mermaid 图解";
+      break;
+    case "vega-lite":
+      label = "Vega-Lite 图表";
+      break;
+    case "code":
+      label = ext ? `${ext} 代码` : "代码文件";
+      break;
+    case "text":
+      label = ext && ext !== "TXT" ? `${ext} 文本` : "文本文档";
+      break;
+    default:
+      label = ext ? `${ext} 文件` : file.mimeType;
+  }
+  return `${label} · ${formatArtifactSize(file.size)}`;
+}
+
+/* --------------------------------------------------------------------------
+   RFC-4180 CSV / TSV Parser
+   -------------------------------------------------------------------------- */
+
+export interface ParsedDelimitedTable {
+  headers: string[];
+  rows: string[][];
+  truncatedRows: boolean;
+}
+
+export function parseDelimitedTable(
+  text: string,
+  delimiter: "," | "\t" = ",",
+  maxRows = 200,
+): ParsedDelimitedTable {
+  const allRows: string[][] = [];
+  let row: string[] = [];
+  let cell = "";
+  let inQuotes = false;
+  let truncatedRows = false;
+  const normalized = text.replace(/^\uFEFF/, "");
+
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i]!;
+    if (inQuotes) {
+      if (ch === "\"") {
+        if (normalized[i + 1] === "\"") {
+          cell += "\"";
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+    if (ch === "\"") {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(cell);
+      cell = "";
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && normalized[i + 1] === "\n") i += 1;
+      row.push(cell);
+      cell = "";
+      if (row.some((v) => v.length > 0)) {
+        allRows.push(row);
+        if (allRows.length > maxRows) {
+          truncatedRows = true;
+          row = [];
+          break;
+        }
+      }
+      row = [];
+    } else {
+      cell += ch;
+    }
+  }
+  if (!truncatedRows && (cell.length > 0 || row.length > 0)) {
+    row.push(cell);
+    if (row.some((v) => v.length > 0)) allRows.push(row);
+  }
+  const headers = allRows[0] ?? [];
+  const rows = allRows.slice(1, maxRows + 1);
+  return { headers, rows, truncatedRows };
+}
+
+/* --------------------------------------------------------------------------
+   Zero-dependency PKZIP Central Directory Parser & Safe Entry Extractor
+   -------------------------------------------------------------------------- */
+
+export interface ZipEntryInfo {
+  name: string;
+  isDirectory: boolean;
+  compressionMethod: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  localHeaderOffset: number;
+}
+
+export const DEFAULT_ZIP_ENTRY_EXTRACT_BYTES = 16 * 1024 * 1024;
+const LEGACY_ZIP_LIST_CAP = 500;
+
+function readUint64Le(view: DataView, offset: number): number {
+  const low = view.getUint32(offset, true);
+  const high = view.getUint32(offset + 4, true);
+  return high * 0x1_0000_0000 + low;
+}
+
+function readZip64Extra(
+  view: DataView,
+  extraStart: number,
+  extraLen: number,
+  uncompressedSize: number,
+  compressedSize: number,
+  localHeaderOffset: number,
+): { uncompressedSize: number; compressedSize: number; localHeaderOffset: number } {
+  let u = uncompressedSize;
+  let c = compressedSize;
+  let o = localHeaderOffset;
+  let pos = extraStart;
+  const end = extraStart + extraLen;
+  while (pos + 4 <= end) {
+    const headerId = view.getUint16(pos, true);
+    const dataSize = view.getUint16(pos + 2, true);
+    pos += 4;
+    if (pos + dataSize > end) break;
+    if (headerId === 0x0001) {
+      let fieldPos = pos;
+      if (u === 0xffffffff && fieldPos + 8 <= pos + dataSize) {
+        u = readUint64Le(view, fieldPos);
+        fieldPos += 8;
+      }
+      if (c === 0xffffffff && fieldPos + 8 <= pos + dataSize) {
+        c = readUint64Le(view, fieldPos);
+        fieldPos += 8;
+      }
+      if (o === 0xffffffff && fieldPos + 8 <= pos + dataSize) {
+        o = readUint64Le(view, fieldPos);
+      }
+      break;
+    }
+    pos += dataSize;
+  }
+  return { uncompressedSize: u, compressedSize: c, localHeaderOffset: o };
+}
+
+export function parseZipDirectory(bytes: Uint8Array, maxEntries = LEGACY_ZIP_LIST_CAP): ZipEntryInfo[] {
+  if (bytes.length < 22) return [];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  // Locate End of Central Directory (EOCD) signature 0x06054b50 from the end (max 64 KiB comment)
+  const minOffset = Math.max(0, bytes.length - 65_557);
+  let eocdOffset = -1;
+  for (let pos = bytes.length - 22; pos >= minOffset; pos -= 1) {
+    if (view.getUint32(pos, true) === 0x06054b50) {
+      eocdOffset = pos;
+      break;
+    }
+  }
+  if (eocdOffset < 0) return [];
+
+  let totalEntries = view.getUint16(eocdOffset + 10, true);
+  let centralDirSize = view.getUint32(eocdOffset + 12, true);
+  let centralDirOffset = view.getUint32(eocdOffset + 16, true);
+
+  // Support ZIP64 EOCD Locator (0x07064b50) & ZIP64 EOCD Record (0x06064b50)
+  if (
+    (totalEntries === 0xffff || centralDirSize === 0xffffffff || centralDirOffset === 0xffffffff)
+    && eocdOffset >= 20
+    && view.getUint32(eocdOffset - 20, true) === 0x07064b50
+  ) {
+    const zip64EocdOffset = readUint64Le(view, eocdOffset - 12);
+    if (zip64EocdOffset + 56 <= bytes.length && view.getUint32(zip64EocdOffset, true) === 0x06064b50) {
+      totalEntries = readUint64Le(view, zip64EocdOffset + 32);
+      centralDirSize = readUint64Le(view, zip64EocdOffset + 40);
+      centralDirOffset = readUint64Le(view, zip64EocdOffset + 48);
+    }
+  }
+
+  if (centralDirOffset + centralDirSize > bytes.length) return [];
+
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const entries: ZipEntryInfo[] = [];
+  let cursor = centralDirOffset;
+  const end = centralDirOffset + centralDirSize;
+
+  for (let i = 0; i < totalEntries && cursor + 46 <= end && entries.length < maxEntries; i += 1) {
+    if (view.getUint32(cursor, true) !== 0x02014b50) break;
+    const compressionMethod = view.getUint16(cursor + 10, true);
+    let compressedSize = view.getUint32(cursor + 20, true);
+    let uncompressedSize = view.getUint32(cursor + 24, true);
+    const nameLen = view.getUint16(cursor + 28, true);
+    const extraLen = view.getUint16(cursor + 30, true);
+    const commentLen = view.getUint16(cursor + 32, true);
+    let localHeaderOffset = view.getUint32(cursor + 42, true);
+    const nameStart = cursor + 46;
+    const nameEnd = nameStart + nameLen;
+    if (nameEnd > bytes.length) break;
+    if (
+      extraLen > 0
+      && nameEnd + extraLen <= bytes.length
+      && (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff || localHeaderOffset === 0xffffffff)
+    ) {
+      const z64 = readZip64Extra(view, nameEnd, extraLen, uncompressedSize, compressedSize, localHeaderOffset);
+      uncompressedSize = z64.uncompressedSize;
+      compressedSize = z64.compressedSize;
+      localHeaderOffset = z64.localHeaderOffset;
+    }
+    const name = decoder.decode(bytes.subarray(nameStart, nameEnd));
+    entries.push({
+      name,
+      isDirectory: name.endsWith("/"),
+      compressionMethod,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+    });
+    cursor = nameEnd + extraLen + commentLen;
+  }
+
+  return entries.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function decompressStreamBytes(
+  payload: Uint8Array,
+  format: "deflate-raw" | "gzip",
+  maxBytes: number,
+): Promise<Uint8Array> {
+  if (typeof DecompressionStream === "undefined") {
+    throw new Error("当前运行环境不支持在线解压预览，请保存后查看。");
+  }
+  const stream = new DecompressionStream(format);
+  const writer = stream.writable.getWriter();
+  const writePromise = writer.write(new Uint8Array(payload))
+    .then(() => writer.close())
+    .catch(() => {
+      // Stream may be aborted/cancelled early when output exceeds maxBytes.
+    });
+  const reader = stream.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`解压后体积超出 ${Math.round(maxBytes / (1024 * 1024))} MiB 预览上限，请保存后查看。`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    await writePromise;
+  }
+  const out = new Uint8Array(total);
+  let pos = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, pos);
+    pos += chunk.byteLength;
+  }
+  return out;
+}
+
+export async function gunzipBytes(bytes: Uint8Array, maxBytes = 24 * 1024 * 1024): Promise<Uint8Array> {
+  return decompressStreamBytes(bytes, "gzip", maxBytes);
+}
+
+export async function extractZipEntryBytes(
+  zipBytes: Uint8Array,
+  entry: ZipEntryInfo,
+  maxBytes = DEFAULT_ZIP_ENTRY_EXTRACT_BYTES,
+): Promise<Uint8Array> {
+  if (entry.isDirectory) return new Uint8Array(0);
+  if (entry.uncompressedSize > maxBytes) {
+    throw new Error(`压缩包内该文件超过 ${Math.round(maxBytes / (1024 * 1024))} MiB 预览上限，请保存压缩包后解压查看。`);
+  }
+  const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+  const offset = entry.localHeaderOffset;
+  if (offset + 30 > zipBytes.length || view.getUint32(offset, true) !== 0x04034b50) {
+    throw new Error("压缩包条目头损坏，无法提取预览。");
+  }
+  const nameLen = view.getUint16(offset + 26, true);
+  const extraLen = view.getUint16(offset + 28, true);
+  const dataStart = offset + 30 + nameLen + extraLen;
+  const dataEnd = dataStart + entry.compressedSize;
+  if (dataEnd > zipBytes.length) {
+    throw new Error("压缩包数据不完整。");
+  }
+  const payload = zipBytes.subarray(dataStart, dataEnd);
+  if (entry.compressionMethod === 0) {
+    return payload.slice();
+  }
+  if (entry.compressionMethod === 8) {
+    return decompressStreamBytes(payload, "deflate-raw", maxBytes);
+  }
+  throw new Error(`暂不支持该压缩方式（method ${entry.compressionMethod}），请保存后解压查看。`);
+}
+
+/* --------------------------------------------------------------------------
+   Zero-dependency POSIX / USTAR / PAX TAR Parser
+   -------------------------------------------------------------------------- */
+
+export interface TarEntryInfo {
+  name: string;
+  isDirectory: boolean;
+  size: number;
+  dataOffset: number;
+}
+
+function readTarString(bytes: Uint8Array, start: number, len: number): string {
+  let end = start;
+  const max = Math.min(bytes.length, start + len);
+  while (end < max && bytes[end] !== 0) end += 1;
+  return new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(start, end));
+}
+
+function readTarOctal(bytes: Uint8Array, start: number, len: number): number {
+  const first = bytes[start];
+  // GNU base-256 extension for large files
+  if (first !== undefined && (first & 0x80) !== 0) {
+    let val = first & 0x7f;
+    for (let i = 1; i < len; i += 1) {
+      val = val * 256 + (bytes[start + i] ?? 0);
+    }
+    return val;
+  }
+  const str = readTarString(bytes, start, len).trim();
+  if (!str) return 0;
+  const parsed = Number.parseInt(str, 8);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+export function parseTarArchive(bytes: Uint8Array, maxEntries = 1000): TarEntryInfo[] {
+  const entries: TarEntryInfo[] = [];
+  let offset = 0;
+  let pendingLongName: string | null = null;
+  let pendingPaxPath: string | null = null;
+
+  while (offset + 512 <= bytes.length && entries.length < maxEntries) {
+    // End of archive: two zero-filled 512-byte blocks
+    let allZero = true;
+    for (let i = 0; i < 512; i += 1) {
+      if (bytes[offset + i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    const rawName = readTarString(bytes, offset, 100);
+    const size = readTarOctal(bytes, offset + 124, 12);
+    const typeFlag = bytes[offset + 156] ?? 0;
+    const prefix = readTarString(bytes, offset + 345, 155);
+    const dataOffset = offset + 512;
+    const paddedBlocks = Math.ceil(size / 512) * 512;
+
+    if (dataOffset + size > bytes.length) break;
+
+    // GNU LongLink ('L')
+    if (typeFlag === 0x4c) {
+      pendingLongName = readTarString(bytes, dataOffset, size).replace(/\0+$/, "");
+      offset = dataOffset + paddedBlocks;
+      continue;
+    }
+    // PAX extended header ('x')
+    if (typeFlag === 0x78) {
+      const paxText = new TextDecoder("utf-8", { fatal: false }).decode(bytes.subarray(dataOffset, dataOffset + size));
+      const pathMatch = paxText.match(/\bpath=([^\n]+)/);
+      if (pathMatch?.[1]) pendingPaxPath = pathMatch[1];
+      offset = dataOffset + paddedBlocks;
+      continue;
+    }
+    // Global PAX header ('g') — ignore
+    if (typeFlag === 0x67) {
+      offset = dataOffset + paddedBlocks;
+      continue;
+    }
+
+    const combinedName = pendingPaxPath
+      ?? pendingLongName
+      ?? (prefix ? `${prefix}/${rawName}` : rawName);
+    pendingLongName = null;
+    pendingPaxPath = null;
+
+    const cleanName = combinedName.replace(/^\.\//, "");
+    const isDir = typeFlag === 0x35 || cleanName.endsWith("/"); // '5' = directory
+    const isRegular = typeFlag === 0 || typeFlag === 0x30 || typeFlag === 0x37; // '\0', '0', '7'
+    if (cleanName && (isRegular || isDir) && !cleanName.startsWith("PaxHeader/")) {
+      entries.push({
+        name: cleanName,
+        isDirectory: isDir,
+        size,
+        dataOffset,
+      });
+    }
+
+    offset = dataOffset + paddedBlocks;
+  }
+
+  return entries.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/* --------------------------------------------------------------------------
+   Media Aspect-Ratio Layout & Time Formatting
+   -------------------------------------------------------------------------- */
+
+export interface InlineMediaLayout {
+  cardWidth: number;
+  stageWidth: number;
+  stageHeight: number;
+  aspectRatio: string;
+  exactFit: boolean;
+}
+
+/**
+ * Computes compact inline card & media stage dimensions from natural video/image pixels
+ * so portrait (9:16), square (1:1), and landscape (16:9) media stay scannable in chat
+ * without hogging vertical space, while letting multi-media turns sit side by side.
+ */
+export function computeInlineMediaLayout(
+  naturalWidth: number,
+  naturalHeight: number,
+  kind: "video" | "image" = "video",
+): InlineMediaLayout | null {
+  if (
+    !Number.isFinite(naturalWidth)
+    || !Number.isFinite(naturalHeight)
+    || naturalWidth <= 0
+    || naturalHeight <= 0
+  ) {
+    return null;
+  }
+  const ratio = naturalWidth / naturalHeight;
+  const minCardWidth = kind === "video" ? 156 : 148;
+  let maxWidth: number;
+  let maxHeight: number;
+  if (ratio < 0.9) {
+    maxWidth = kind === "video" ? 180 : 176;
+    maxHeight = kind === "video" ? 208 : 196;
+  } else if (ratio <= 1.1) {
+    maxWidth = kind === "video" ? 184 : 176;
+    maxHeight = kind === "video" ? 184 : 176;
+  } else {
+    maxWidth = kind === "video" ? 288 : 272;
+    maxHeight = kind === "video" ? 168 : 168;
+  }
+
+  let stageWidth: number;
+  let stageHeight: number;
+  if (maxWidth / ratio <= maxHeight) {
+    stageWidth = maxWidth;
+    stageHeight = Math.round(maxWidth / ratio);
+  } else {
+    stageHeight = maxHeight;
+    stageWidth = Math.round(maxHeight * ratio);
+  }
+
+  const cardWidth = Math.max(minCardWidth, stageWidth);
+  return {
+    cardWidth,
+    stageWidth,
+    stageHeight,
+    aspectRatio: `${Math.round(naturalWidth)} / ${Math.round(naturalHeight)}`,
+    exactFit: cardWidth === stageWidth,
+  };
+}
+
+/**
+ * Picks a fallback timestamp past typical black fade-in intros when a native poster
+ * image is unavailable (e.g. WebM or non-macOS runtimes).
+ */
+export function pickSmartVideoPreviewTime(duration: number): number {
+  if (!Number.isFinite(duration) || duration <= 0.4) return 0;
+  const upperBound = Math.max(0, duration - 0.1);
+  if (duration >= 4) {
+    return Math.min(upperBound, Math.min(1.8, duration * 0.12));
+  }
+  return Math.min(upperBound, Math.max(0.15, duration * 0.25));
+}
+
+export function formatMediaTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const whole = Math.floor(seconds);
+  const h = Math.floor(whole / 3600);
+  const m = Math.floor((whole % 3600) / 60);
+  const s = whole % 60;
+  const ss = String(s).padStart(2, "0");
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, "0")}:${ss}`;
+  }
+  return `${m}:${ss}`;
+}
+
+/* --------------------------------------------------------------------------
+   Archive Explorer Split Layout Helpers
+   -------------------------------------------------------------------------- */
+
+export const ARCHIVE_VERTICAL_MIN_PX = 68;
+export const ARCHIVE_HORIZONTAL_MIN_PX = 150;
+export const ARCHIVE_HORIZONTAL_DEFAULT_PX = 240;
+
+/**
+ * Computes a tight initial height for the stacked archive file list so small archives
+ * (e.g. 2–4 files) don't leave empty white space above the preview pane.
+ */
+export function computeArchiveSidebarInitialHeight(
+  fileCount: number,
+  containerHeight?: number,
+): number {
+  const safeCount = Math.max(1, Math.floor(Number.isFinite(fileCount) ? fileCount : 1));
+  const summaryPx = 34;
+  const listPaddingPx = 12;
+  const rowPitchPx = 30;
+  const ideal = summaryPx + listPaddingPx + safeCount * rowPitchPx + 4;
+  const ceiling = Number.isFinite(containerHeight) && (containerHeight ?? 0) > 200
+    ? Math.max(ARCHIVE_VERTICAL_MIN_PX, Math.min(260, Math.round((containerHeight as number) * 0.36)))
+    : 240;
+  return Math.max(ARCHIVE_VERTICAL_MIN_PX, Math.min(ideal, ceiling));
+}
+
+export function clampArchiveSplitSize(
+  requestedPx: number,
+  containerSizePx: number,
+  orientation: "vertical" | "horizontal",
+): number {
+  const minPx = orientation === "vertical" ? ARCHIVE_VERTICAL_MIN_PX : ARCHIVE_HORIZONTAL_MIN_PX;
+  const maxRatio = orientation === "vertical" ? 0.78 : 0.6;
+  const minOtherPanePx = orientation === "vertical" ? 120 : 200;
+  const validContainer = Number.isFinite(containerSizePx) && containerSizePx > 0 ? containerSizePx : 600;
+  const maxPx = Math.max(
+    minPx,
+    Math.min(Math.round(validContainer * maxRatio), Math.round(validContainer - minOtherPanePx)),
+  );
+  const safeReq = Number.isFinite(requestedPx) ? requestedPx : minPx;
+  return Math.round(Math.min(maxPx, Math.max(minPx, safeReq)));
+}
+
+/* --------------------------------------------------------------------------
+   Plain-Text Preview Copy Helpers
+   -------------------------------------------------------------------------- */
+
+export const MAX_FULL_TEXT_COPY_BYTES = 16 * 1024 * 1024;
+
+export interface CopyablePreviewTextInput {
+  text: string;
+  truncated: boolean;
+  formattedJson?: string | null;
+  jsonViewMode?: "formatted" | "raw";
+  fileSize?: number;
+  isGzipTextArchive?: boolean;
+  loadFullBytes?: () => Promise<Uint8Array>;
+  gunzip?: (bytes: Uint8Array, maxBytes?: number) => Promise<Uint8Array>;
+}
+
+export interface ResolvedCopyText {
+  text: string;
+  copiedFullFile: boolean;
+}
+
+function isAbortError(error: unknown): boolean {
+  if (typeof DOMException !== "undefined" && error instanceof DOMException && error.name === "AbortError") {
+    return true;
+  }
+  return typeof error === "object" && error !== null && (error as { name?: unknown }).name === "AbortError";
+}
+
+/**
+ * Resolves the clipboard text for a plain-text preview.
+ * - For non-truncated previews, copies the active formatted JSON view when selected, or the raw text.
+ * - For truncated previews (> 256 KiB), loads and decodes the complete file up to 16 MiB,
+ *   falling back to the previewed slice if the full file exceeds the cap or cannot be read.
+ */
+export async function resolvePreviewTextForCopy(
+  input: CopyablePreviewTextInput,
+): Promise<ResolvedCopyText> {
+  const {
+    text,
+    truncated,
+    formattedJson,
+    jsonViewMode,
+    fileSize,
+    isGzipTextArchive = false,
+    loadFullBytes,
+    gunzip = gunzipBytes,
+  } = input;
+
+  if (!truncated) {
+    if (formattedJson && jsonViewMode === "formatted") {
+      return { text: formattedJson, copiedFullFile: true };
+    }
+    return { text, copiedFullFile: true };
+  }
+
+  if (loadFullBytes && (!fileSize || fileSize <= MAX_FULL_TEXT_COPY_BYTES)) {
+    try {
+      const rawBytes = await loadFullBytes();
+      const decodedBytes = isGzipTextArchive
+        ? await gunzip(rawBytes, MAX_FULL_TEXT_COPY_BYTES)
+        : rawBytes;
+      if (decodedBytes.byteLength <= MAX_FULL_TEXT_COPY_BYTES) {
+        const fullText = new TextDecoder("utf-8", { fatal: false }).decode(decodedBytes);
+        return { text: fullText, copiedFullFile: true };
+      }
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      // Fall back to copying the previewed text slice below.
+    }
+  }
+
+  return { text, copiedFullFile: false };
+}

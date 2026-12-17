@@ -1,0 +1,2237 @@
+import type {
+  ApprovalActionKind, ApprovalRequest, ApprovalStatus, DecisionOption,
+  Run, RuntimeQuotaWindow, RunUsage, ThinkingStep, ToolExecution,
+} from "./protocol.ts";
+
+export type ExecutionStepKind =
+  | "thinking"
+  | "command"
+  | "file_change"
+  | "file_read"
+  | "image_view"
+  | "web_search"
+  | "mcp"
+  | "plan"
+  | "tool"
+  | "approval"
+  | "error"
+  | "terminal";
+
+export interface ExecutionStepImage {
+  kind: "path" | "artifact";
+  path?: string;
+  artifactId?: string;
+  name: string;
+  mimeType?: string;
+}
+
+export interface FileChangeItem {
+  path: string;
+  kind: "add" | "update" | "delete" | "rename";
+}
+
+export interface PlanChecklistItem {
+  text: string;
+  status: "completed" | "in_progress" | "pending";
+}
+
+export interface ExecutionStep {
+  id: string;
+  kind: ExecutionStepKind;
+  title: string;
+  subtitle?: string;
+  status: "running" | "completed" | "failed";
+  order: number;
+  startedAt?: number;
+  finishedAt?: number;
+  command?: string;
+  exitCode?: number;
+  files?: FileChangeItem[];
+  images?: ExecutionStepImage[];
+  planItems?: PlanChecklistItem[];
+  detail?: string;
+  input?: string;
+  output?: string;
+  error?: string;
+  tool?: ToolExecution;
+  approvalStatus?: Exclude<ApprovalStatus, "pending">;
+  approvalOutcome?: string;
+  approvalTone?: "ready" | "error" | "muted" | "warn";
+}
+
+export function formatApprovalDecisionOutcome(approval: {
+  actionKind?: ApprovalActionKind | string;
+  status: ApprovalStatus | string;
+  chosenOptionId?: string;
+  options?: readonly DecisionOption[];
+  detail?: Record<string, unknown>;
+}): { label: string; tone: "ready" | "error" | "muted" | "warn" } {
+  const chosenLabel = approval.chosenOptionId
+    ? approval.options?.find((o) => o.id === approval.chosenOptionId)?.label?.trim()
+    : undefined;
+  const kind = approval.actionKind;
+  const isEphemeralSecret = kind === "secret_input" && (
+    ((approval.detail?.target as Record<string, unknown> | undefined)?.kind === "ephemeral_secret")
+    || Boolean(approval.options?.some((o) => o.id === "secret_saved" && o.label.includes("仅本次使用")))
+  );
+  if (approval.status === "expired") {
+    if (kind === "owner_escalation") return { label: "拍板已失效", tone: "muted" };
+    if (kind === "browser_takeover") return { label: "接管已超时", tone: "muted" };
+    if (kind === "secret_input") return { label: isEphemeralSecret ? "提交已取消" : "配置已取消", tone: "muted" };
+    return { label: "授权已失效", tone: "muted" };
+  }
+  if (approval.status === "rejected") {
+    if (kind === "owner_escalation") {
+      return { label: chosenLabel ? `已拍板：${chosenLabel}` : "已驳回", tone: "error" };
+    }
+    if (kind === "secret_input") return { label: isEphemeralSecret ? "已取消提交" : "已取消配置", tone: "error" };
+    if (kind === "capability_grant") return { label: "未开通权限", tone: "error" };
+    if (kind === "browser_takeover") return { label: "已取消接管", tone: "error" };
+    if (kind === "plan_approval") return { label: "已退回计划", tone: "warn" };
+    if (kind === "budget_override") return { label: "已拒绝超额", tone: "error" };
+    return { label: "已拒绝", tone: "error" };
+  }
+  if (approval.status === "approved") {
+    if (kind === "owner_escalation") {
+      return { label: chosenLabel ? `已拍板：${chosenLabel}` : "已确认", tone: "ready" };
+    }
+    if (kind === "secret_input") return { label: isEphemeralSecret ? "已安全提交" : "已安全配置", tone: "ready" };
+    if (kind === "capability_grant") return { label: "已开通权限", tone: "ready" };
+    if (kind === "browser_takeover") return { label: "已完成接管", tone: "ready" };
+    if (kind === "plan_approval") return { label: "已批准计划", tone: "ready" };
+    if (kind === "budget_override") return { label: "已放行预算", tone: "ready" };
+    if (approval.chosenOptionId === "accept_always" || approval.chosenOptionId === "allow_always") {
+      return { label: "已始终允许", tone: "ready" };
+    }
+    if (approval.chosenOptionId === "accept_session" || approval.chosenOptionId === "always") {
+      return { label: "本会话已批准", tone: "ready" };
+    }
+    return { label: "已批准", tone: "ready" };
+  }
+  return { label: "待处理", tone: "warn" };
+}
+
+export interface CliLogRecord {
+  seq?: number;
+  stream: string;
+  line: string;
+  createdAt?: number;
+}
+
+export interface ParsedExecutionTrace {
+  steps: ExecutionStep[];
+  usage?: RunUsage;
+  sessionId?: string;
+  model?: string;
+  hasRawLogs: boolean;
+  rawLogCount: number;
+  structuredFromLogs: boolean;
+}
+
+export type ParsedStreamAction =
+  | { type: "session"; sessionId?: string; model?: string }
+  | { type: "turn_start" }
+  | { type: "thinking"; id?: string; text: string; final: boolean }
+  | {
+    type: "tool_start";
+    id: string;
+    name: string;
+    label?: string;
+    input?: string;
+  }
+  | {
+    type: "tool_end";
+    id: string;
+    name?: string;
+    label?: string;
+    status: "completed" | "failed";
+    input?: string;
+    output?: string;
+    error?: string;
+  }
+  | { type: "text_delta"; text: string; isAgentMessage?: boolean }
+  | { type: "final_result"; text: string }
+  | { type: "usage"; usage: RunUsage }
+  | {
+    type: "rate_limit";
+    windows: RuntimeQuotaWindow[];
+    limitReached?: boolean;
+    resetsAt?: number;
+    message?: string;
+  }
+  | { type: "error"; message: string; raw?: string };
+
+const ANSI_ESCAPE_RE = /\u001B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001B]*(?:\u0007|\u001B\\))/g;
+
+const NOISE_LOG_LINE_RE = /^(?:Reading prompt from stdin\.{0,3}|WARNING:\s*proceeding, even though we could not update PATH:.*|WARNING:\s*This thread is configured to ask a human for approval\b.*|-\s*To (?:review requests yourself|change the thread's saved reviewer|disable approval prompts)\b.*|hook:\s+.*|\(node:\d+\)\s+(?:ExperimentalWarning|DeprecationWarning):.*|\(Use `node --trace-warnings.*|\[llm-deepseek[^\]]*\].*|dsh:\s*warning:.*|\d{4}-\d{2}-\d{2}T\S+\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+[a-z0-9_]+(?:::[a-z0-9_]+)+\b.*)$/i;
+
+const TRANSIENT_RETRY_RE = /^(?:Reconnecting\.{0,3}\s*\d+\/\d+|Retrying\b)/i;
+
+const TRUNCATED_JSON_FRAME_RE = /^\{\s*"(?:type|jsonrpc|session_id|thread_id|method)"\s*:/;
+
+const INTERNAL_OVERVIEW_TOOL = "capability_overview";
+const LEGACY_OVERVIEW_LABEL = "核对可用能力";
+
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_ESCAPE_RE, "");
+}
+
+export function isNoiseLogLine(line: string): boolean {
+  const cleaned = stripAnsi(line).trim();
+  if (!cleaned) return true;
+  return NOISE_LOG_LINE_RE.test(cleaned);
+}
+
+export function isTransientRetryMessage(text: string): boolean {
+  return TRANSIENT_RETRY_RE.test(stripAnsi(text).trim());
+}
+
+function truncateText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return text.slice(0, Math.max(0, maxChars - 1)) + "…";
+}
+
+function shortPath(filePath: string): string {
+  const clean = filePath.trim().replace(/\\/g, "/");
+  const parts = clean.split("/").filter(Boolean);
+  if (parts.length <= 2) return clean;
+  return parts.slice(-2).join("/");
+}
+
+const DISPLAYABLE_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
+const DISPLAYABLE_IMAGE_MIME_RE = /^image\/(?:png|jpe?g|webp|gif|avif|bmp|x-icon|vnd\.microsoft\.icon|svg\+xml)$/i;
+const RUN_INPUT_IMAGE_PATH_RE = /(?:^|\/)runs\/[^/]+\/inputs\/(?:steer-)?[0-9a-f]{8}-([^/]+)$/i;
+const ARTIFACT_LINK_RE = /^keyline:\/\/artifact\/([a-zA-Z0-9_-]{6,64})$/;
+
+export function isDisplayableImagePath(filePath?: string): boolean {
+  if (!filePath) return false;
+  const trimmed = filePath.trim().replace(/[?#].*$/, "");
+  return DISPLAYABLE_IMAGE_EXT_RE.test(trimmed);
+}
+
+export function isDisplayableImageMime(mimeType?: string): boolean {
+  return typeof mimeType === "string" && DISPLAYABLE_IMAGE_MIME_RE.test(mimeType.trim());
+}
+
+export function formatToolImageName(rawPath: string): string {
+  const clean = rawPath.trim().replace(/\\/g, "/");
+  const inputMatch = clean.match(RUN_INPUT_IMAGE_PATH_RE);
+  if (inputMatch?.[1]) return inputMatch[1];
+  const parts = clean.split("/").filter(Boolean);
+  return parts[parts.length - 1] || clean;
+}
+
+export function formatToolImageTitlePath(rawPath: string): string {
+  const clean = rawPath.trim().replace(/\\/g, "/");
+  const inputMatch = clean.match(RUN_INPUT_IMAGE_PATH_RE);
+  if (inputMatch?.[1]) return inputMatch[1];
+  return shortPath(clean);
+}
+
+function collectArtifactImagesFromValue(
+  value: unknown,
+  out: ExecutionStepImage[],
+  seen: Set<string>,
+  depth = 0,
+): void {
+  if (depth > 4 || out.length >= 6 || value === null || value === undefined) return;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      const parsed = tryParseJson(trimmed);
+      if (parsed !== undefined) collectArtifactImagesFromValue(parsed, out, seen, depth + 1);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (out.length >= 6) break;
+      collectArtifactImagesFromValue(item, out, seen, depth + 1);
+    }
+    return;
+  }
+  const rec = asRecord(value);
+  if (!rec) return;
+
+  // Unwrap MCP content blocks: { content: [{ type: "text", text: "{...}" }] }
+  if (Array.isArray(rec.content)) {
+    for (const part of rec.content) {
+      const partRec = asRecord(part);
+      if (partRec?.type === "text" && typeof partRec.text === "string") {
+        collectArtifactImagesFromValue(partRec.text, out, seen, depth + 1);
+      }
+    }
+  }
+
+  const pushArtifact = (id: string, name?: string, mimeType?: string) => {
+    const cleanId = id.trim();
+    if (!cleanId || seen.has(`artifact:${cleanId}`) || out.length >= 6) return;
+    const resolvedName = name?.trim() || "图片";
+    if (!isDisplayableImageMime(mimeType) && !isDisplayableImagePath(resolvedName)) return;
+    seen.add(`artifact:${cleanId}`);
+    out.push({
+      kind: "artifact",
+      artifactId: cleanId,
+      name: resolvedName,
+      ...(mimeType?.trim() ? { mimeType: mimeType.trim() } : {}),
+    });
+  };
+
+  if (typeof rec.id === "string" && (typeof rec.mimeType === "string" || typeof rec.name === "string")) {
+    pushArtifact(
+      rec.id,
+      typeof rec.name === "string" ? rec.name : undefined,
+      typeof rec.mimeType === "string" ? rec.mimeType : undefined,
+    );
+  }
+  if (typeof rec.artifactId === "string") {
+    pushArtifact(
+      rec.artifactId,
+      typeof rec.name === "string" ? rec.name : undefined,
+      typeof rec.mimeType === "string" ? rec.mimeType : undefined,
+    );
+  }
+  if (typeof rec.previewLink === "string") {
+    const linkMatch = rec.previewLink.trim().match(ARTIFACT_LINK_RE);
+    if (linkMatch?.[1]) {
+      const artRec = asRecord(rec.artifact);
+      pushArtifact(
+        linkMatch[1],
+        typeof artRec?.name === "string" ? artRec.name : (typeof rec.name === "string" ? rec.name : "screenshot.png"),
+        typeof artRec?.mimeType === "string" ? artRec.mimeType : (typeof rec.mimeType === "string" ? rec.mimeType : undefined),
+      );
+    }
+  }
+  if (rec.artifact && typeof rec.artifact === "object") {
+    collectArtifactImagesFromValue(rec.artifact, out, seen, depth + 1);
+  }
+  if (Array.isArray(rec.artifacts)) {
+    collectArtifactImagesFromValue(rec.artifacts, out, seen, depth + 1);
+  }
+}
+
+export function extractToolImages(tool: Pick<ToolExecution, "name" | "label" | "input" | "output">): ExecutionStepImage[] {
+  const lower = tool.name.trim().toLowerCase();
+  const parsedInput = asRecord(tryParseJson(tool.input));
+  const parsedOutput = tryParseJson(tool.output);
+  const out: ExecutionStepImage[] = [];
+  const seen = new Set<string>();
+
+  const pushPath = (raw: string, requireImageExt: boolean) => {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.includes("\n") || trimmed.length > 4_096) return;
+    if (requireImageExt && !isDisplayableImagePath(trimmed)) return;
+    if (seen.has(`path:${trimmed}`) || out.length >= 6) return;
+    seen.add(`path:${trimmed}`);
+    out.push({
+      kind: "path",
+      path: trimmed,
+      name: formatToolImageName(trimmed),
+    });
+  };
+
+  const isExplicitImageTool = lower === "image_view" || lower === "view_image" || lower === "read_image";
+  if (isExplicitImageTool) {
+    if (parsedInput) {
+      for (const key of ["path", "file_path", "image_path", "filepath", "file"] as const) {
+        const val = parsedInput[key];
+        if (typeof val === "string") pushPath(val, false);
+        else if (Array.isArray(val)) {
+          for (const entry of val) {
+            if (typeof entry === "string") pushPath(entry, false);
+          }
+        }
+      }
+    } else if (typeof tool.input === "string" && tool.input.trim()) {
+      pushPath(tool.input, false);
+    }
+    if (out.length === 0 && typeof tool.label === "string") {
+      const m = tool.label.trim().match(/^查看图片\s+(.+)$/);
+      if (m?.[1] && !m[1].endsWith("…") && !m[1].endsWith("...")) {
+        pushPath(m[1], false);
+      }
+    }
+  } else if (lower === "read" || lower === "read_file" || lower === "view_file" || lower === "fs_read") {
+    const candidate = typeof parsedInput?.file_path === "string" ? parsedInput.file_path
+      : typeof parsedInput?.path === "string" ? parsedInput.path : "";
+    if (candidate) pushPath(candidate, true);
+  } else if (lower === "reference_read" || lower === "keyline_read_reference" || lower.endsWith("__keyline_read_reference")) {
+    const refId = typeof parsedInput?.id === "string" ? parsedInput.id.trim() : "";
+    const outputRec = asRecord(parsedOutput);
+    const looksLikeImage = Boolean(
+      (typeof tool.output === "string" && /已读取图片附件|image\//i.test(tool.output))
+      || isDisplayableImageMime(typeof outputRec?.mimeType === "string" ? outputRec.mimeType : undefined)
+      || isDisplayableImagePath(typeof outputRec?.name === "string" ? outputRec.name : undefined),
+    );
+    if (refId && looksLikeImage && !seen.has(`artifact:${refId}`)) {
+      seen.add(`artifact:${refId}`);
+      out.push({
+        kind: "artifact",
+        artifactId: refId,
+        name: typeof outputRec?.name === "string" && outputRec.name.trim() ? outputRec.name.trim() : "图片附件",
+        ...(typeof outputRec?.mimeType === "string" ? { mimeType: outputRec.mimeType } : {}),
+      });
+    }
+  }
+
+  // Extract image artifacts returned in any tool output (e.g. browser_screenshot, artifact_publish, keyline_run_tool)
+  if (parsedOutput !== undefined) {
+    collectArtifactImagesFromValue(parsedOutput, out, seen, 0);
+  } else if (typeof tool.output === "string" && tool.output.trim()) {
+    const linkMatches = tool.output.matchAll(/keyline:\/\/artifact\/([a-zA-Z0-9_-]{6,64})/g);
+    const isLikelyImageTool = lower.includes("screenshot") || lower.includes("image");
+    if (isLikelyImageTool) {
+      for (const m of linkMatches) {
+        const id = m[1];
+        if (!id || seen.has(`artifact:${id}`) || out.length >= 6) continue;
+        seen.add(`artifact:${id}`);
+        out.push({ kind: "artifact", artifactId: id, name: "screenshot.png", mimeType: "image/png" });
+      }
+    }
+  }
+
+  return out;
+}
+
+function tryParseJson(text?: string): unknown {
+  if (!text) return undefined;
+  const trimmed = text.trim();
+  if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) return undefined;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return undefined;
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+export function normalizeQuotaTimestampMs(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value < 1e12 ? Math.round(value * 1000) : Math.round(value);
+  }
+  if (typeof value === "string" && value.trim()) {
+    const trimmed = value.trim();
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isFinite(n) && n > 0) {
+        return n < 1e12 ? Math.round(n * 1000) : Math.round(n);
+      }
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return undefined;
+}
+
+export function formatQuotaWindowLabel(windowMinutes?: number, id?: string): string {
+  const key = (id ?? "").trim().toLowerCase();
+  if (key === "five_hour" || key === "5h") return "5 小时窗口";
+  if (key === "seven_day" || key === "7d") return "7 天窗口";
+  if (key === "seven_day_opus") return "7 天 Opus";
+  if (key === "seven_day_sonnet") return "7 天 Sonnet";
+  if (key === "overage") return "超额配额";
+  if (typeof windowMinutes === "number" && Number.isFinite(windowMinutes) && windowMinutes > 0) {
+    if (windowMinutes >= 270 && windowMinutes <= 330) return "5 小时窗口";
+    if (windowMinutes >= 9_900 && windowMinutes <= 10_260) return "7 天窗口";
+    if (windowMinutes % 1440 === 0) return `${windowMinutes / 1440} 天窗口`;
+    if (windowMinutes % 60 === 0) return `${windowMinutes / 60} 小时窗口`;
+    return `${Math.round(windowMinutes)} 分钟窗口`;
+  }
+  if (key === "primary") return "主限额窗口";
+  if (key === "secondary") return "周期限额窗口";
+  return "限额窗口";
+}
+
+function buildQuotaWindowFromRecord(
+  id: string,
+  rec: Record<string, unknown>,
+  defaultWindowMinutes?: number,
+): RuntimeQuotaWindow | undefined {
+  const rawUsedPercent = asNumber(rec.usedPercent ?? rec.used_percent ?? rec.percentUsed ?? rec.percent_used);
+  const rawUtilization = asNumber(rec.utilization ?? rec.usageRatio ?? rec.usage_ratio);
+  const rawRemainingPercent = asNumber(rec.remainingPercent ?? rec.remaining_percent);
+  const statusStr = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "";
+
+  let usedPercent: number | undefined;
+  if (rawUsedPercent !== undefined) {
+    usedPercent = rawUsedPercent;
+  } else if (rawUtilization !== undefined) {
+    usedPercent = rawUtilization <= 1 ? rawUtilization * 100 : rawUtilization;
+  } else if (rawRemainingPercent !== undefined) {
+    usedPercent = 100 - rawRemainingPercent;
+  } else if (statusStr === "rejected" || statusStr === "limit_reached" || statusStr === "exhausted") {
+    usedPercent = 100;
+  }
+  if (usedPercent === undefined || !Number.isFinite(usedPercent)) return undefined;
+
+  const clampedUsed = Math.max(0, Math.min(100, Math.round(usedPercent * 10) / 10));
+  const remainingPercent = Math.max(0, Math.min(100, Math.round((100 - clampedUsed) * 10) / 10));
+  const windowMinutes = asNumber(rec.windowDurationMins ?? rec.window_duration_mins ?? rec.windowMinutes ?? rec.window_minutes)
+    ?? defaultWindowMinutes;
+  const resetsAt = normalizeQuotaTimestampMs(rec.resetsAt ?? rec.resets_at ?? rec.resetAt ?? rec.reset_at);
+  const status: RuntimeQuotaWindow["status"] = statusStr === "rejected" || statusStr === "limit_reached" || clampedUsed >= 100
+    ? "limit_reached"
+    : statusStr === "allowed_warning" || statusStr === "warning" || clampedUsed >= 80
+      ? "warning"
+      : "ok";
+
+  return {
+    id,
+    label: formatQuotaWindowLabel(windowMinutes, id),
+    usedPercent: clampedUsed,
+    remainingPercent,
+    ...(windowMinutes !== undefined && windowMinutes > 0 ? { windowMinutes } : {}),
+    ...(resetsAt !== undefined ? { resetsAt } : {}),
+    status,
+  };
+}
+
+export function parseStreamRateLimitObject(obj: Record<string, unknown>): {
+  windows: RuntimeQuotaWindow[];
+  limitReached?: boolean;
+  resetsAt?: number;
+  message?: string;
+} | undefined {
+  const type = typeof obj.type === "string" ? obj.type : "";
+  const windows: RuntimeQuotaWindow[] = [];
+  let limitReached = false;
+  let resetsAt: number | undefined;
+  let message: string | undefined;
+
+  const pushWindow = (win: RuntimeQuotaWindow | undefined) => {
+    if (!win) return;
+    const existingIdx = windows.findIndex((item) => item.id === win.id);
+    if (existingIdx >= 0) windows[existingIdx] = win;
+    else windows.push(win);
+    if (win.status === "limit_reached") limitReached = true;
+    if (win.resetsAt && (!resetsAt || win.resetsAt < resetsAt)) resetsAt = win.resetsAt;
+  };
+
+  // Claude Code stream-json: { type: "rate_limit_event", rate_limit_info: { ... } }
+  const info = asRecord(obj.rate_limit_info ?? obj.rateLimitInfo);
+  if (info) {
+    const rawType = typeof info.rateLimitType === "string" ? info.rateLimitType
+      : typeof info.rate_limit_type === "string" ? info.rate_limit_type : "primary";
+    const defaultMins = rawType === "five_hour" ? 300 : rawType.startsWith("seven_day") ? 10080 : undefined;
+    const win = buildQuotaWindowFromRecord(rawType, info, defaultMins);
+    pushWindow(win);
+    const infoReset = normalizeQuotaTimestampMs(info.resetsAt ?? info.resets_at);
+    if (infoReset && (!resetsAt || infoReset < resetsAt)) resetsAt = infoReset;
+    const statusStr = typeof info.status === "string" ? info.status.trim().toLowerCase() : "";
+    if (statusStr === "rejected" || statusStr === "limit_reached") {
+      limitReached = true;
+      message = typeof info.message === "string" && info.message.trim()
+        ? info.message.trim()
+        : "已触发官方周期限额";
+    }
+  }
+
+  // Multi-window rate_limits map (Claude or Codex token_count/rate_limits)
+  const payloadRec = asRecord(obj.payload);
+  const infoNested = asRecord(obj.info);
+  const rateLimitsMap = asRecord(
+    obj.rate_limits
+    ?? obj.rateLimits
+    ?? infoNested?.rate_limits
+    ?? infoNested?.rateLimits
+    ?? payloadRec?.rate_limits
+    ?? payloadRec?.rateLimits,
+  );
+  if (rateLimitsMap) {
+    const knownKeys: Array<[string, number | undefined]> = [
+      ["five_hour", 300],
+      ["seven_day", 10080],
+      ["seven_day_opus", 10080],
+      ["seven_day_sonnet", 10080],
+      ["primary", undefined],
+      ["secondary", undefined],
+    ];
+    for (const [key, defaultMins] of knownKeys) {
+      const sub = asRecord(rateLimitsMap[key]);
+      if (!sub) continue;
+      pushWindow(buildQuotaWindowFromRecord(key, sub, defaultMins));
+    }
+  }
+
+  if (type === "rate_limit_event" && !windows.length && !limitReached) {
+    const fallbackReset = normalizeQuotaTimestampMs(obj.resetsAt ?? obj.resets_at);
+    if (fallbackReset) resetsAt = fallbackReset;
+    const statusStr = typeof obj.status === "string" ? obj.status.trim().toLowerCase() : "";
+    if (statusStr === "rejected" || statusStr === "limit_reached") {
+      limitReached = true;
+      message = "已触发官方周期限额";
+    }
+  }
+
+  if (!windows.length && !limitReached && !resetsAt) return undefined;
+  return {
+    windows,
+    ...(limitReached ? { limitReached: true } : {}),
+    ...(resetsAt ? { resetsAt } : {}),
+    ...(message ? { message } : {}),
+  };
+}
+
+function stringifyMaybe(value: unknown, maxChars = 2_000): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    return trimmed ? truncateText(trimmed, maxChars) : undefined;
+  }
+  try {
+    return truncateText(JSON.stringify(value), maxChars);
+  } catch {
+    return truncateText(String(value), maxChars);
+  }
+}
+
+export function unwrapStructuredError(value: unknown, depth = 0): string {
+  if (depth > 10 || value == null) return "";
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    for (const candidate of [obj.error, obj.message, obj.detail, obj.reason, obj.result]) {
+      const extracted = unwrapStructuredError(candidate, depth + 1);
+      if (extracted) return extracted;
+    }
+    return "";
+  }
+  if (typeof value !== "string") return String(value).trim();
+  const trimmed = stripAnsi(value).trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    const parsed = tryParseJson(trimmed);
+    if (parsed !== undefined) {
+      const extracted = unwrapStructuredError(parsed, depth + 1);
+      if (extracted) return extracted;
+    }
+  }
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    const parsed = tryParseJson(trimmed.slice(firstBrace, lastBrace + 1));
+    if (parsed !== undefined) {
+      const extracted = unwrapStructuredError(parsed, depth + 1);
+      if (extracted) return extracted;
+    }
+  }
+  return trimmed;
+}
+
+export function unwrapShellCommand(rawCommand: string): string {
+  const trimmed = rawCommand.trim();
+  // Strip common shell wrapper like: /bin/zsh -lc '...' or /bin/zsh -lc ls
+  const quoted = /^(?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)\s+-(?:l?c)\s+(['"])([\s\S]*)\1$/u.exec(trimmed);
+  if (quoted?.[2]) return quoted[2].trim();
+  const unquoted = /^(?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)\s+-(?:l?c)\s+([\s\S]+)$/u.exec(trimmed);
+  if (unquoted?.[1]) return unquoted[1].trim();
+  return trimmed;
+}
+
+function extractToolResultContent(content: unknown): string | undefined {
+  if (typeof content === "string") {
+    const trimmed = content.trim();
+    return trimmed ? truncateText(stripAnsi(trimmed), 2_400) : undefined;
+  }
+  if (Array.isArray(content)) {
+    const texts: string[] = [];
+    for (const item of content) {
+      if (typeof item === "string") texts.push(item);
+      else {
+        const rec = asRecord(item);
+        if (typeof rec?.text === "string") texts.push(rec.text);
+        else if (typeof rec?.content === "string") texts.push(rec.content);
+      }
+    }
+    const joined = texts.join("\n").trim();
+    return joined ? truncateText(stripAnsi(joined), 2_400) : undefined;
+  }
+  return stringifyMaybe(content, 2_400);
+}
+
+function extractReasoningText(item: Record<string, unknown>): string {
+  if (typeof item.text === "string" && item.text.trim()) return item.text.trim();
+  if (typeof item.thinking === "string" && item.thinking.trim()) return item.thinking.trim();
+  if (Array.isArray(item.summary)) {
+    const parts = item.summary.flatMap((part) => {
+      if (typeof part === "string" && part.trim()) return [part.trim()];
+      const rec = asRecord(part);
+      return typeof rec?.text === "string" && rec.text.trim() ? [rec.text.trim()] : [];
+    });
+    if (parts.length > 0) return parts.join("\n");
+  }
+  if (typeof item.summary === "string" && item.summary.trim()) return item.summary.trim();
+  return "";
+}
+
+function normalizeFileChanges(raw: unknown): FileChangeItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: FileChangeItem[] = [];
+  for (const item of raw) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const path = typeof rec.path === "string" ? rec.path.trim()
+      : typeof rec.file_path === "string" ? rec.file_path.trim() : "";
+    if (!path) continue;
+    const rawKind = String(rec.kind ?? rec.type ?? "update").toLowerCase();
+    const kind: FileChangeItem["kind"] =
+      rawKind === "add" || rawKind === "added" || rawKind === "create" || rawKind === "created" ? "add"
+        : rawKind === "delete" || rawKind === "deleted" || rawKind === "remove" || rawKind === "removed" ? "delete"
+          : rawKind === "rename" || rawKind === "move" || rawKind === "moved" ? "rename"
+            : "update";
+    out.push({ path, kind });
+  }
+  return out;
+}
+
+function normalizePlanItems(raw: unknown): PlanChecklistItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PlanChecklistItem[] = [];
+  for (const item of raw) {
+    const rec = asRecord(item);
+    if (!rec) continue;
+    const text = typeof rec.text === "string" ? rec.text.trim()
+      : typeof rec.content === "string" ? rec.content.trim()
+        : typeof rec.title === "string" ? rec.title.trim() : "";
+    if (!text) continue;
+    let status: PlanChecklistItem["status"] = "pending";
+    if (rec.completed === true || rec.status === "completed" || rec.status === "done") {
+      status = "completed";
+    } else if (rec.status === "in_progress" || rec.status === "running" || rec.status === "active") {
+      status = "in_progress";
+    }
+    out.push({ text, status });
+  }
+  return out;
+}
+
+export function mergeUsage(base: RunUsage | undefined, next: RunUsage | undefined): RunUsage | undefined {
+  if (!next) return base;
+  if (!base) return { ...next };
+  const merged: RunUsage = {
+    ...(base.model || next.model ? { model: next.model ?? base.model } : {}),
+    ...(next.inputTokens !== undefined || base.inputTokens !== undefined
+      ? { inputTokens: next.inputTokens ?? base.inputTokens } : {}),
+    ...(next.cachedInputTokens !== undefined || base.cachedInputTokens !== undefined
+      ? { cachedInputTokens: next.cachedInputTokens ?? base.cachedInputTokens } : {}),
+    ...(next.cacheWriteTokens !== undefined || base.cacheWriteTokens !== undefined
+      ? { cacheWriteTokens: next.cacheWriteTokens ?? base.cacheWriteTokens } : {}),
+    ...(next.outputTokens !== undefined || base.outputTokens !== undefined
+      ? { outputTokens: next.outputTokens ?? base.outputTokens } : {}),
+    ...(next.reasoningTokens !== undefined || base.reasoningTokens !== undefined
+      ? { reasoningTokens: next.reasoningTokens ?? base.reasoningTokens } : {}),
+    ...(next.costUsd !== undefined || base.costUsd !== undefined
+      ? { costUsd: next.costUsd ?? base.costUsd } : {}),
+  };
+  return Object.keys(merged).length > 0 ? merged : undefined;
+}
+
+export function accumulateUsage(base: RunUsage | undefined, delta: RunUsage | undefined): RunUsage | undefined {
+  if (!delta) return base;
+  if (!base) return { ...delta };
+  const add = (a?: number, b?: number) => (a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0));
+  return {
+    ...(delta.model || base.model ? { model: delta.model ?? base.model } : {}),
+    ...(add(base.inputTokens, delta.inputTokens) !== undefined ? { inputTokens: add(base.inputTokens, delta.inputTokens) } : {}),
+    ...(add(base.cachedInputTokens, delta.cachedInputTokens) !== undefined ? { cachedInputTokens: add(base.cachedInputTokens, delta.cachedInputTokens) } : {}),
+    ...(add(base.cacheWriteTokens, delta.cacheWriteTokens) !== undefined ? { cacheWriteTokens: add(base.cacheWriteTokens, delta.cacheWriteTokens) } : {}),
+    ...(add(base.outputTokens, delta.outputTokens) !== undefined ? { outputTokens: add(base.outputTokens, delta.outputTokens) } : {}),
+    ...(add(base.reasoningTokens, delta.reasoningTokens) !== undefined ? { reasoningTokens: add(base.reasoningTokens, delta.reasoningTokens) } : {}),
+    ...(add(base.costUsd, delta.costUsd) !== undefined ? { costUsd: add(base.costUsd, delta.costUsd) } : {}),
+  };
+}
+
+function extractUsageObject(raw: unknown, model?: string, costUsd?: number): RunUsage | undefined {
+  const obj = asRecord(raw);
+  if (!obj && costUsd === undefined) return undefined;
+  const inputTokens = asNumber(obj?.input_tokens ?? obj?.input ?? obj?.prompt_tokens ?? obj?.inputTokens);
+  const cachedInputTokens = asNumber(
+    obj?.cached_input_tokens ?? obj?.cache_read_input_tokens ?? obj?.cache_read_tokens ?? obj?.cacheReadTokens ?? obj?.cacheRead ?? obj?.cached ?? obj?.cachedInputTokens,
+  );
+  const cacheWriteTokens = asNumber(
+    obj?.cache_write_input_tokens ?? obj?.cache_creation_input_tokens ?? obj?.cacheWrite ?? obj?.cacheWriteTokens,
+  );
+  const outputTokens = asNumber(obj?.output_tokens ?? obj?.output ?? obj?.completion_tokens ?? obj?.outputTokens);
+  const reasoningTokens = asNumber(obj?.reasoning_output_tokens ?? obj?.reasoning_tokens ?? obj?.thinking_tokens ?? obj?.reasoningTokens);
+  const totalCost = costUsd ?? asNumber(asRecord(obj?.cost)?.total ?? obj?.total_cost_usd ?? obj?.costUsd);
+  const usage: RunUsage = {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+    ...(totalCost !== undefined ? { costUsd: totalCost } : {}),
+    ...(model ? { model } : {}),
+  };
+  return Object.keys(usage).length > 0 ? usage : undefined;
+}
+
+export function summarizeToolCallLabel(name: string, input?: unknown): string {
+  const rec = typeof input === "string" ? asRecord(tryParseJson(input)) : asRecord(input);
+  const lower = name.trim().toLowerCase();
+
+  if (lower === "command_execution" || lower === "bash" || lower === "run_shell_command"
+    || lower === "run_command" || lower === "shell" || lower === "execute") {
+    const cmd = typeof rec?.command === "string" ? unwrapShellCommand(rec.command)
+      : typeof rec?.cmd === "string" ? unwrapShellCommand(rec.cmd) : "";
+    if (cmd) return truncateText(cmd.split(/\r?\n/)[0]!.trim(), 84);
+    const desc = typeof rec?.description === "string" ? rec.description.trim() : "";
+    if (desc) return truncateText(desc, 84);
+    return "运行命令";
+  }
+
+  if (lower === "file_change") {
+    const changes = normalizeFileChanges(rec?.changes);
+    if (changes.length === 1) return shortPath(changes[0]!.path);
+    if (changes.length > 1) return `${shortPath(changes[0]!.path)} 等 ${changes.length} 个文件`;
+    return "修改文件";
+  }
+
+  if (lower === "edit" || lower === "multiedit" || lower === "write" || lower === "notebookedit"
+    || lower === "write_file" || lower === "replace" || lower === "edit_file" || lower === "create_file"
+    || lower === "apply_patch" || lower === "str_replace_editor" || lower === "str_replace_based_edit_tool"
+    || lower === "fs_write") {
+    const target = typeof rec?.file_path === "string" ? rec.file_path
+      : typeof rec?.path === "string" ? rec.path
+        : typeof rec?.notebook_path === "string" ? rec.notebook_path : "";
+    if (target) return shortPath(target);
+    return lower === "write" || lower === "write_file" || lower === "create_file" || lower === "fs_write" ? "写入文件" : "编辑文件";
+  }
+
+  if (lower === "read" || lower === "read_file" || lower === "view_file" || lower === "fs_read") {
+    const target = typeof rec?.file_path === "string" ? rec.file_path
+      : typeof rec?.path === "string" ? rec.path : "";
+    return target ? shortPath(target) : "读取文件";
+  }
+
+  if (lower === "grep" || lower === "search_file_content" || lower === "glob" || lower === "find_files"
+    || lower === "ls" || lower === "list_directory" || lower === "fs_search") {
+    const pattern = typeof rec?.pattern === "string" ? rec.pattern
+      : typeof rec?.query === "string" ? rec.query
+        : typeof rec?.path === "string" ? shortPath(rec.path) : "";
+    return pattern ? truncateText(pattern, 72) : name;
+  }
+
+  if (lower === "web_search" || lower === "websearch" || lower === "google_web_search") {
+    const query = typeof rec?.query === "string" ? rec.query.trim() : "";
+    return query ? truncateText(query, 72) : "搜索网页";
+  }
+
+  if (lower === "webfetch" || lower === "web_fetch" || lower === "web_read") {
+    const url = typeof rec?.url === "string" ? rec.url.trim() : "";
+    return url ? truncateText(url, 72) : "读取网页";
+  }
+
+  if (lower === "todo_list" || lower === "todowrite" || lower === "todo_write" || lower === "plan" || lower === "update_plan") {
+    return "更新任务清单";
+  }
+
+  if (lower === "independent_verify" || lower.endsWith("__independent_verify")) {
+    const focus = typeof rec?.focusPoints === "string" && rec.focusPoints.trim()
+      ? rec.focusPoints.trim()
+      : (typeof rec?.objective === "string" ? rec.objective.trim() : "");
+    return focus ? `独立上下文复核 · ${truncateText(focus, 48)}` : "独立上下文复核";
+  }
+
+  if (lower === "team_handoff" || lower.endsWith("__team_handoff")) {
+    const subject = typeof rec?.subject === "string" ? rec.subject.trim() : "";
+    const intent = typeof rec?.intent === "string" ? rec.intent.trim() : "";
+    const prefix = intent === "revision"
+      ? "交回修改"
+      : intent === "report_back"
+        ? "交回结果"
+        : "邀请伙伴协助";
+    return subject ? `${prefix} · ${truncateText(subject, 48)}` : prefix;
+  }
+
+  if (lower.startsWith("mcp__")) {
+    const parts = name.split("__").filter(Boolean);
+    if (parts.length >= 3) return `${parts[1]} · ${parts.slice(2).join("__")}`;
+  }
+
+  return name;
+}
+
+/**
+ * Parse a single structured JSON line from Codex CLI, Claude Code CLI, Gemini CLI,
+ * ACP JSON-RPC, or compatible JSONL engines into unified actions.
+ * Returns null if the line is not recognized JSON.
+ */
+export function parseStructuredCliLine(rawLine: string): ParsedStreamAction[] | null {
+  const trimmed = rawLine.trim();
+  if (!trimmed.startsWith("{")) return null;
+  let obj: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    obj = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  const actions: ParsedStreamAction[] = [];
+  const type = typeof obj.type === "string" ? obj.type : "";
+
+  // Check for ACP JSON-RPC notification frame (session/update)
+  if (obj.method === "session/update" && asRecord(obj.params)) {
+    const params = asRecord(obj.params)!;
+    const update = asRecord(params.update) ?? params;
+    const kind = String(update.sessionUpdate ?? update.type ?? "");
+    if (kind === "agent_message_chunk") {
+      const text = typeof asRecord(update.content)?.text === "string"
+        ? String(asRecord(update.content)!.text)
+        : (typeof update.text === "string" ? update.text : "");
+      if (text) actions.push({ type: "text_delta", text, isAgentMessage: true });
+      return actions;
+    }
+    if (kind === "agent_thought_chunk") {
+      const text = typeof asRecord(update.content)?.text === "string"
+        ? String(asRecord(update.content)!.text)
+        : (typeof update.text === "string" ? update.text : "");
+      if (text) actions.push({ type: "thinking", text, final: false });
+      return actions;
+    }
+    if (kind === "tool_call") {
+      const id = String(update.toolCallId ?? `acp-${Date.now()}`);
+      const acpKind = typeof update.kind === "string" ? update.kind.toLowerCase() : "";
+      const mappedName = acpKind === "execute" ? "command_execution"
+        : acpKind === "edit" || acpKind === "delete" || acpKind === "move" ? "file_change"
+          : acpKind === "read" ? "read_file"
+            : acpKind === "search" ? "grep"
+              : acpKind === "fetch" ? "web_fetch"
+                : String(update.title ?? update.name ?? "tool");
+      const label = typeof update.title === "string" && update.title.trim()
+        ? update.title.trim()
+        : summarizeToolCallLabel(mappedName, update.rawInput);
+      actions.push({
+        type: "tool_start",
+        id,
+        name: mappedName,
+        label,
+        input: stringifyMaybe(update.rawInput ?? update.locations),
+      });
+      return actions;
+    }
+    if (kind === "tool_call_update") {
+      const rawStatus = typeof update.status === "string" ? update.status.trim().toLowerCase() : "";
+      const isCancelledOrRejected = rawStatus === "cancelled"
+        || rawStatus === "canceled"
+        || rawStatus === "rejected"
+        || rawStatus === "denied";
+      const status = rawStatus === "failed" || rawStatus === "error" || isCancelledOrRejected
+        ? "failed"
+        : rawStatus === "completed"
+          ? "completed"
+          : undefined;
+      if (status) {
+        const output = extractToolResultContent(update.content) ?? stringifyMaybe(update.rawOutput ?? update.output);
+        actions.push({
+          type: "tool_end",
+          id: String(update.toolCallId ?? ""),
+          ...(typeof update.title === "string" && update.title.trim() ? { label: update.title.trim() } : {}),
+          status,
+          ...(output ? { output } : {}),
+          ...(status === "failed" ? { error: output || (isCancelledOrRejected ? "操作已拒绝或取消" : "工具执行失败") } : {}),
+        });
+      }
+      return actions;
+    }
+    if (kind === "plan" && Array.isArray(update.entries)) {
+      actions.push({
+        type: "tool_end",
+        id: "acp-plan",
+        name: "plan",
+        label: "更新任务清单",
+        status: "completed",
+        output: stringifyMaybe({ items: update.entries }),
+      });
+      return actions;
+    }
+    return actions;
+  }
+
+  // Claude Code --include-partial-messages wrapper: { type: "stream_event", event: { ... } }
+  if (type === "stream_event" && asRecord(obj.event)) {
+    return parseStructuredCliLine(JSON.stringify(obj.event));
+  }
+
+  // Passive rate-limit / quota stream events (Claude rate_limit_event, Codex token_count / rate_limits)
+  if (
+    type === "rate_limit_event"
+    || type === "token_count"
+    || obj.rate_limit_info !== undefined
+    || obj.rate_limits !== undefined
+    || obj.rateLimits !== undefined
+  ) {
+    const rateLimit = parseStreamRateLimitObject(obj);
+    if (rateLimit) {
+      actions.push({ type: "rate_limit", ...rateLimit });
+      if (type === "rate_limit_event" || type === "token_count") {
+        return actions;
+      }
+    } else if (type === "rate_limit_event") {
+      return actions;
+    }
+  }
+
+  // Session / init frames across Codex, Claude Code, Gemini CLI, Antigravity CLI
+  const topSessionId = typeof obj.thread_id === "string" ? obj.thread_id
+    : typeof obj.session_id === "string" ? obj.session_id
+      : typeof obj.sessionId === "string" ? obj.sessionId
+        : typeof obj.conversation_id === "string" ? obj.conversation_id : undefined;
+  const topModel = typeof obj.model === "string" ? obj.model : undefined;
+
+  // Antigravity CLI (`agy --output-format stream-json`) event-envelope frames
+  if (!type && typeof obj.event === "string" && obj.event) {
+    const agyEvent = obj.event;
+    if (agyEvent === "result") {
+      const resObj = asRecord(obj.result);
+      const convId = typeof resObj?.conversation_id === "string" && resObj.conversation_id.trim()
+        ? resObj.conversation_id.trim()
+        : topSessionId;
+      if (convId) actions.push({ type: "session", sessionId: convId, model: topModel });
+      const usage = extractUsageObject(resObj?.usage ?? obj.usage, topModel);
+      if (usage) actions.push({ type: "usage", usage });
+      const status = typeof resObj?.status === "string" ? resObj.status.toUpperCase() : "";
+      const errText = typeof resObj?.error === "string" && resObj.error.trim()
+        ? resObj.error.trim()
+        : undefined;
+      if (status === "ERROR" || resObj?.finished_reason === "error" || errText) {
+        const msg = errText || unwrapStructuredError(resObj ?? obj);
+        if (msg) actions.push({ type: "error", message: msg, raw: trimmed });
+      } else if (typeof resObj?.response === "string" && resObj.response.trim()) {
+        actions.push({ type: "final_result", text: resObj.response.trim() });
+      }
+      return actions;
+    }
+    if (topSessionId) actions.push({ type: "session", sessionId: topSessionId, model: topModel });
+    const text = typeof obj.text === "string" ? obj.text
+      : typeof obj.delta === "string" ? obj.delta : "";
+    if (text) {
+      actions.push({ type: "text_delta", text, isAgentMessage: true });
+    }
+    return actions;
+  }
+
+  if (type === "thread.started") {
+    actions.push({ type: "session", sessionId: topSessionId, model: topModel });
+    return actions;
+  }
+  if (type === "turn.started") {
+    actions.push({ type: "turn_start" });
+    return actions;
+  }
+  if (type === "turn.completed") {
+    const usage = extractUsageObject(obj.usage, topModel);
+    if (usage) actions.push({ type: "usage", usage });
+    return actions;
+  }
+  if (type === "turn.failed" || type === "error") {
+    const msg = unwrapStructuredError(obj.error ?? obj.message ?? obj);
+    if (msg && !(type === "error" && isTransientRetryMessage(msg))) {
+      actions.push({ type: "error", message: msg, raw: trimmed });
+    }
+    return actions;
+  }
+
+  // Codex CLI items: item.started / item.updated / item.completed
+  if (type === "item.started" || type === "item.updated" || type === "item.completed") {
+    const item = asRecord(obj.item);
+    if (!item) return actions;
+    const itemType = typeof item.type === "string" ? item.type : "";
+    const itemId = typeof item.id === "string" && item.id.trim() ? item.id.trim() : `codex-${itemType}`;
+    const isCompleted = type === "item.completed";
+
+    if (itemType === "agent_message") {
+      if (isCompleted && typeof item.text === "string" && item.text) {
+        actions.push({ type: "text_delta", text: item.text, isAgentMessage: true });
+      }
+      return actions;
+    }
+
+    if (itemType === "reasoning") {
+      const text = extractReasoningText(item);
+      if (text) actions.push({ type: "thinking", id: itemId, text, final: isCompleted });
+      return actions;
+    }
+
+    if (itemType === "command_execution") {
+      const rawCommand = typeof item.command === "string"
+        ? item.command
+        : Array.isArray(item.command) ? item.command.map(String).join(" ") : "";
+      const cleanCmd = unwrapShellCommand(rawCommand);
+      const label = truncateText(cleanCmd.split(/\r?\n/)[0]?.trim() || "运行命令", 84);
+      const exitCode = asNumber(item.exit_code);
+      const inputPayload = stringifyMaybe({
+        command: cleanCmd || rawCommand,
+        ...(exitCode !== undefined ? { exit_code: exitCode } : {}),
+      });
+      if (!isCompleted) {
+        actions.push({
+          type: "tool_start",
+          id: itemId,
+          name: "command_execution",
+          label,
+          input: inputPayload,
+        });
+      } else {
+        const failed = item.status === "failed" || item.status === "declined" || (exitCode !== undefined && exitCode !== 0);
+        const output = typeof item.aggregated_output === "string" && item.aggregated_output.trim()
+          ? truncateText(stripAnsi(item.aggregated_output), 2_400) : undefined;
+        actions.push({
+          type: "tool_end",
+          id: itemId,
+          name: "command_execution",
+          label,
+          input: inputPayload,
+          status: failed ? "failed" : "completed",
+          ...(output ? { output } : {}),
+          ...(failed ? { error: exitCode !== undefined ? `命令退出码 ${exitCode}` : "命令执行失败" } : {}),
+        });
+      }
+      return actions;
+    }
+
+    if (itemType === "file_change") {
+      const changes = normalizeFileChanges(item.changes);
+      const label = changes.length === 1
+        ? shortPath(changes[0]!.path)
+        : changes.length > 1
+          ? `${shortPath(changes[0]!.path)} 等 ${changes.length} 个文件`
+          : "修改文件";
+      const inputPayload = stringifyMaybe({ changes });
+      if (!isCompleted) {
+        actions.push({ type: "tool_start", id: itemId, name: "file_change", label, input: inputPayload });
+      } else {
+        const failed = item.status === "failed";
+        actions.push({
+          type: "tool_end",
+          id: itemId,
+          name: "file_change",
+          label,
+          input: inputPayload,
+          status: failed ? "failed" : "completed",
+          ...(failed ? { error: "文件修改未能应用" } : {}),
+        });
+      }
+      return actions;
+    }
+
+    if (itemType === "mcp_tool_call") {
+      const server = typeof item.server === "string" ? item.server.trim() : "";
+      const tool = typeof item.tool === "string" ? item.tool.trim() : "mcp_tool_call";
+      const name = server ? `mcp__${server}__${tool}` : tool;
+      const label = server ? `${server} · ${tool}` : tool;
+      const inputPayload = stringifyMaybe(item.arguments);
+      if (!isCompleted) {
+        actions.push({ type: "tool_start", id: itemId, name, label, input: inputPayload });
+      } else {
+        const errText = item.error ? unwrapStructuredError(item.error) : undefined;
+        const failed = item.status === "failed" || Boolean(errText);
+        const output = extractToolResultContent(asRecord(item.result)?.content) ?? stringifyMaybe(item.result);
+        actions.push({
+          type: "tool_end",
+          id: itemId,
+          name,
+          label,
+          input: inputPayload,
+          status: failed ? "failed" : "completed",
+          ...(output ? { output } : {}),
+          ...(failed ? { error: errText || "MCP 工具调用失败" } : {}),
+        });
+      }
+      return actions;
+    }
+
+    if (itemType === "web_search") {
+      const actionRec = asRecord(item.action);
+      const query = typeof item.query === "string" && item.query.trim()
+        ? item.query.trim()
+        : (typeof actionRec?.query === "string" ? actionRec.query.trim() : "");
+      const label = query ? truncateText(query, 72) : "搜索网页";
+      const inputPayload = stringifyMaybe(query ? { query } : item.action);
+      if (!isCompleted) {
+        actions.push({ type: "tool_start", id: itemId, name: "web_search", label, input: inputPayload });
+      } else {
+        actions.push({
+          type: "tool_end",
+          id: itemId,
+          name: "web_search",
+          label,
+          input: inputPayload,
+          status: item.status === "failed" ? "failed" : "completed",
+        });
+      }
+      return actions;
+    }
+
+    if (itemType === "todo_list") {
+      const items = normalizePlanItems(item.items);
+      const outputPayload = stringifyMaybe({ items });
+      if (!isCompleted) {
+        actions.push({ type: "tool_start", id: itemId, name: "todo_list", label: "更新任务清单" });
+      } else {
+        actions.push({
+          type: "tool_end",
+          id: itemId,
+          name: "todo_list",
+          label: "更新任务清单",
+          status: "completed",
+          output: outputPayload,
+        });
+      }
+      return actions;
+    }
+
+    if (itemType === "image_view" || itemType === "imageView") {
+      const rawPath = typeof item.path === "string" ? item.path.trim() : "";
+      const display = rawPath ? formatToolImageTitlePath(rawPath) : "";
+      const label = display ? `查看图片 ${truncateText(display, 80)}` : "查看图片";
+      if (!isCompleted) {
+        actions.push({
+          type: "tool_start",
+          id: itemId,
+          name: "image_view",
+          label,
+          ...(rawPath ? { input: rawPath } : {}),
+        });
+      } else {
+        actions.push({
+          type: "tool_end",
+          id: itemId,
+          name: "image_view",
+          label,
+          ...(rawPath ? { input: rawPath } : {}),
+          status: item.status === "failed" ? "failed" : "completed",
+        });
+      }
+      return actions;
+    }
+
+    if (itemType === "error") {
+      const msg = unwrapStructuredError(item.message ?? item.error ?? item);
+      if (msg) actions.push({ type: "error", message: msg, raw: trimmed });
+      return actions;
+    }
+
+    return actions;
+  }
+
+  // Claude Code system / assistant / user / content_block_delta / result
+  if (type === "system") {
+    const subtype = typeof obj.subtype === "string" ? obj.subtype : "";
+    if (subtype === "init" || topSessionId || topModel) {
+      actions.push({ type: "session", sessionId: topSessionId, model: topModel });
+    }
+    if (subtype === "hook_response" && (obj.outcome === "error" || (typeof obj.exit_code === "number" && obj.exit_code !== 0))) {
+      const msg = unwrapStructuredError(obj.stderr ?? obj.output ?? obj.error);
+      if (msg) actions.push({ type: "error", message: msg, raw: trimmed });
+    }
+    return actions;
+  }
+
+  if (type === "init" || type === "session") {
+    // Gemini CLI stream-json init / DeepSeek Harness (dsh --json) session
+    actions.push({ type: "session", sessionId: topSessionId, model: topModel });
+    return actions;
+  }
+
+  // DeepSeek Harness (dsh --profile headless --json) NDJSON stream events
+  if (type === "thinking") {
+    const text = typeof obj.text === "string" ? obj.text.trim()
+      : typeof obj.thinking === "string" ? obj.thinking.trim() : "";
+    if (text) actions.push({ type: "thinking", text, final: true });
+    return actions;
+  }
+
+  if (type === "text") {
+    const partText = asRecord(obj.part)?.text;
+    const text = typeof obj.text === "string" && obj.text
+      ? obj.text
+      : (typeof partText === "string" && partText ? partText : "");
+    if (text) {
+      actions.push({ type: "text_delta", text, isAgentMessage: true });
+    }
+    return actions;
+  }
+
+  if (type === "tool_call") {
+    const toolCallObj = asRecord(obj.tool_call);
+    const firstNestedKey = toolCallObj ? Object.keys(toolCallObj)[0] : undefined;
+    const nestedCall = firstNestedKey ? asRecord(toolCallObj?.[firstNestedKey]) : undefined;
+    const name = typeof obj.tool === "string" ? obj.tool
+      : typeof obj.name === "string" ? obj.name
+        : firstNestedKey ? firstNestedKey.replace(/ToolCall$/i, "") : "tool";
+    const id = typeof obj.callId === "string" && obj.callId.trim() ? obj.callId.trim()
+      : typeof obj.call_id === "string" && obj.call_id.trim() ? obj.call_id.trim()
+        : typeof obj.id === "string" && obj.id.trim() ? obj.id.trim() : `tool-${name}`;
+    const params = obj.input ?? obj.arguments ?? obj.args ?? nestedCall?.args;
+    const subtype = typeof obj.subtype === "string" ? obj.subtype.toLowerCase() : "";
+    if (subtype === "completed" || subtype === "failed" || subtype === "error") {
+      const resultRec = asRecord(nestedCall?.result);
+      const errRec = resultRec?.rejected ?? resultRec?.error ?? obj.error;
+      const failed = subtype === "failed" || subtype === "error" || Boolean(errRec);
+      const output = extractToolResultContent(resultRec?.success ?? nestedCall?.result ?? obj.result ?? obj.output);
+      actions.push({
+        type: "tool_end",
+        id,
+        name,
+        label: summarizeToolCallLabel(name, params),
+        input: stringifyMaybe(params),
+        status: failed ? "failed" : "completed",
+        ...(output ? { output } : {}),
+        ...(failed ? { error: unwrapStructuredError(errRec) || output || "工具执行失败" } : {}),
+      });
+      return actions;
+    }
+    actions.push({
+      type: "tool_start",
+      id,
+      name,
+      label: summarizeToolCallLabel(name, params),
+      input: stringifyMaybe(params),
+    });
+    return actions;
+  }
+
+  // Pi Coding Agent (--mode json) events
+  if (type === "tool_execution_start") {
+    const name = typeof obj.toolName === "string" ? obj.toolName : (typeof obj.name === "string" ? obj.name : "tool");
+    const id = typeof obj.toolCallId === "string" && obj.toolCallId.trim() ? obj.toolCallId.trim() : `pi-${name}`;
+    actions.push({
+      type: "tool_start",
+      id,
+      name,
+      label: summarizeToolCallLabel(name, obj.args),
+      input: stringifyMaybe(obj.args),
+    });
+    return actions;
+  }
+
+  if (type === "tool_execution_end") {
+    const name = typeof obj.toolName === "string" ? obj.toolName : (typeof obj.name === "string" ? obj.name : "tool");
+    const id = typeof obj.toolCallId === "string" && obj.toolCallId.trim() ? obj.toolCallId.trim() : `pi-${name}`;
+    const failed = obj.isError === true;
+    const output = extractToolResultContent(obj.result);
+    actions.push({
+      type: "tool_end",
+      id,
+      name,
+      status: failed ? "failed" : "completed",
+      ...(output ? { output } : {}),
+      ...(failed ? { error: output || "工具执行失败" } : {}),
+    });
+    return actions;
+  }
+
+  if (type === "message_update" && asRecord(obj.assistantMessageEvent)) {
+    const evt = asRecord(obj.assistantMessageEvent)!;
+    if (evt.type === "text_delta" && typeof evt.delta === "string" && evt.delta) {
+      actions.push({ type: "text_delta", text: evt.delta, isAgentMessage: true });
+    } else if (evt.type === "thinking_delta" && typeof evt.delta === "string" && evt.delta) {
+      actions.push({ type: "thinking", text: evt.delta, final: false });
+    }
+    return actions;
+  }
+
+  // OpenCode / Crush JSONL events (step_start / step_finish / text part)
+  if (type === "step_start") {
+    if (topSessionId) actions.push({ type: "session", sessionId: topSessionId, model: topModel });
+    actions.push({ type: "turn_start" });
+    return actions;
+  }
+
+  if (type === "step_finish") {
+    const part = asRecord(obj.part);
+    const cost = asNumber(part?.cost ?? obj.cost);
+    const usage = extractUsageObject(part?.tokens ?? obj.tokens ?? obj.usage, topModel, cost);
+    if (usage) actions.push({ type: "usage", usage });
+    return actions;
+  }
+
+  if (type === "status") {
+    const phase = typeof obj.phase === "string" ? obj.phase : "";
+    if (phase === "turn_start") {
+      actions.push({ type: "turn_start" });
+    } else if (phase === "step_end" && obj.usage) {
+      const usage = extractUsageObject(obj.usage, topModel);
+      if (usage) actions.push({ type: "usage", usage });
+    } else if (phase === "turn_end") {
+      const reason = asRecord(obj.reason);
+      if (reason?.kind === "error") {
+        const msg = unwrapStructuredError(reason.error ?? reason);
+        if (msg) actions.push({ type: "error", message: msg, raw: trimmed });
+      }
+    }
+    return actions;
+  }
+
+  if (type === "final") {
+    if (topSessionId) actions.push({ type: "session", sessionId: topSessionId, model: topModel });
+    const reason = asRecord(obj.reason);
+    if (reason?.kind === "error") {
+      const msg = unwrapStructuredError(reason.error ?? reason);
+      if (msg) actions.push({ type: "error", message: msg, raw: trimmed });
+    } else if (typeof obj.text === "string" && obj.text.trim()) {
+      actions.push({ type: "final_result", text: obj.text.trim() });
+    }
+    return actions;
+  }
+
+  if (type === "assistant" && asRecord(obj.message)) {
+    const message = asRecord(obj.message)!;
+    const msgModel = typeof message.model === "string" ? message.model : topModel;
+    if (topSessionId || msgModel) {
+      actions.push({ type: "session", sessionId: topSessionId, model: msgModel });
+    }
+    const content = Array.isArray(message.content) ? message.content : [];
+    for (const block of content) {
+      const part = asRecord(block);
+      if (!part) continue;
+      if (part.type === "thinking") {
+        const text = typeof part.thinking === "string" ? part.thinking.trim()
+          : (typeof part.text === "string" ? part.text.trim() : "");
+        if (text) actions.push({ type: "thinking", text, final: true });
+      } else if (part.type === "tool_use" && typeof part.name === "string") {
+        const id = typeof part.id === "string" && part.id ? part.id : `tool-${part.name}`;
+        actions.push({
+          type: "tool_start",
+          id,
+          name: part.name,
+          label: summarizeToolCallLabel(part.name, part.input),
+          input: stringifyMaybe(part.input),
+        });
+      } else if (part.type === "text" && typeof part.text === "string" && part.text) {
+        actions.push({ type: "text_delta", text: part.text, isAgentMessage: true });
+      }
+    }
+    const usage = extractUsageObject(message.usage, msgModel);
+    if (usage) actions.push({ type: "usage", usage });
+    return actions;
+  }
+
+  if (type === "user" && asRecord(obj.message)) {
+    const message = asRecord(obj.message)!;
+    const content = Array.isArray(message.content) ? message.content : [];
+    for (const block of content) {
+      const part = asRecord(block);
+      if (!part || part.type !== "tool_result") continue;
+      const toolUseId = typeof part.tool_use_id === "string" ? part.tool_use_id : "";
+      if (!toolUseId) continue;
+      const output = extractToolResultContent(part.content);
+      const isError = part.is_error === true;
+      actions.push({
+        type: "tool_end",
+        id: toolUseId,
+        status: isError ? "failed" : "completed",
+        ...(output ? { output } : {}),
+        ...(isError ? { error: output || "工具执行失败" } : {}),
+      });
+    }
+    return actions;
+  }
+
+  if (type === "content_block_delta" && asRecord(obj.delta)) {
+    const delta = asRecord(obj.delta)!;
+    if (delta.type === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking) {
+      actions.push({ type: "thinking", text: delta.thinking, final: false });
+    } else if (typeof delta.text === "string" && delta.text) {
+      actions.push({ type: "text_delta", text: delta.text, isAgentMessage: true });
+    }
+    return actions;
+  }
+
+  // Gemini CLI stream-json: message / tool_use / tool_result
+  if (type === "message") {
+    if (obj.role === "assistant" && typeof obj.content === "string" && obj.content) {
+      actions.push({ type: "text_delta", text: obj.content, isAgentMessage: true });
+    }
+    return actions;
+  }
+
+  if (type === "tool_use") {
+    const name = typeof obj.tool_name === "string" ? obj.tool_name
+      : typeof obj.name === "string" ? obj.name : "tool";
+    const id = typeof obj.tool_id === "string" ? obj.tool_id
+      : typeof obj.id === "string" ? obj.id : `tool-${name}`;
+    const params = obj.parameters ?? obj.args ?? obj.input;
+    actions.push({
+      type: "tool_start",
+      id,
+      name,
+      label: summarizeToolCallLabel(name, params),
+      input: stringifyMaybe(params),
+    });
+    return actions;
+  }
+
+  if (type === "tool_result") {
+    const id = typeof obj.callId === "string" ? obj.callId
+      : typeof obj.tool_id === "string" ? obj.tool_id
+        : typeof obj.tool_use_id === "string" ? obj.tool_use_id
+          : typeof obj.id === "string" ? obj.id : "";
+    const isError = obj.status === "error" || obj.status === "failed" || obj.is_error === true;
+    const output = extractToolResultContent(obj.output ?? obj.result ?? obj.content);
+    if (id) {
+      actions.push({
+        type: "tool_end",
+        id,
+        ...(typeof obj.tool_name === "string" ? { name: obj.tool_name } : {}),
+        status: isError ? "failed" : "completed",
+        ...(output ? { output } : {}),
+        ...(isError ? { error: unwrapStructuredError(obj.error ?? output) || "工具执行失败" } : {}),
+      });
+    }
+    return actions;
+  }
+
+  if (type === "result") {
+    if (topSessionId) actions.push({ type: "session", sessionId: topSessionId, model: topModel });
+    const costUsd = asNumber(obj.total_cost_usd);
+    const usage = extractUsageObject(obj.usage ?? obj.stats, topModel, costUsd);
+    if (usage) actions.push({ type: "usage", usage });
+    if (obj.is_error === true || obj.status === "error") {
+      const msg = unwrapStructuredError(obj.result ?? obj.error ?? obj.message ?? obj);
+      if (msg) actions.push({ type: "error", message: msg, raw: trimmed });
+    } else if (typeof obj.result === "string" && obj.result.trim()) {
+      actions.push({ type: "final_result", text: obj.result.trim() });
+    } else if (typeof obj.text === "string" && obj.text.trim()) {
+      actions.push({ type: "final_result", text: obj.text.trim() });
+    }
+    return actions;
+  }
+
+  // Fallback for recognized generic JSON stream lines
+  if (topSessionId) {
+    actions.push({ type: "session", sessionId: topSessionId, model: topModel });
+  }
+  if (typeof obj.text === "string" && obj.text) {
+    actions.push({ type: "text_delta", text: obj.text, isAgentMessage: true });
+    return actions;
+  }
+
+  // Recognized JSON frame even if no visible action (e.g. ping / metadata / content_block_stop)
+  if (type || obj.jsonrpc === "2.0" || topSessionId) {
+    return actions;
+  }
+  return null;
+}
+
+function visibleThinkingStep(step: ThinkingStep, internalLabels: ReadonlySet<string>): ThinkingStep[] {
+  const { detail } = step;
+  if (!detail) return [step];
+  const footer = detail.match(/(?:^|\n\n)准备调用「([^」\n]+(?:」、「[^」\n]+)*)」。$/u);
+  if (!footer) return [step];
+  const labels = footer[1]!.split("」、「");
+  const visible = labels.filter((label) => !internalLabels.has(label));
+  if (visible.length === labels.length) return [step];
+  if (!visible.length) return [];
+  const preparation = `准备调用「${visible.join("」、「")}」。`;
+  const note = detail.slice(0, footer.index);
+  return [{ ...step, detail: note ? `${note}\n\n${preparation}` : preparation }];
+}
+
+export function classifyToolExecution(tool: ToolExecution, fallbackOrder: number): ExecutionStep {
+  const lower = tool.name.trim().toLowerCase();
+  const parsedInput = asRecord(tryParseJson(tool.input));
+  const parsedOutput = asRecord(tryParseJson(tool.output));
+  const order = tool.order ?? fallbackOrder;
+
+  // 1. Command execution
+  if (lower === "command_execution" || lower === "bash" || lower === "run_shell_command"
+    || lower === "run_command" || lower === "shell" || lower === "execute") {
+    const rawCmd = typeof parsedInput?.command === "string" ? parsedInput.command
+      : typeof parsedInput?.cmd === "string" ? parsedInput.cmd
+        : (tool.label ?? "");
+    const cleanCmd = rawCmd ? unwrapShellCommand(rawCmd) : "";
+    const exitCode = asNumber(parsedInput?.exit_code ?? parsedOutput?.exit_code);
+    const title = cleanCmd ? truncateText(cleanCmd.split(/\r?\n/)[0]!.trim(), 96) : "运行命令";
+    return {
+      id: `tool-${tool.id}`,
+      kind: "command",
+      title,
+      command: cleanCmd || undefined,
+      exitCode,
+      status: tool.status,
+      order,
+      startedAt: tool.startedAt,
+      finishedAt: tool.finishedAt,
+      output: tool.output ? stripAnsi(tool.output) : undefined,
+      error: tool.error,
+      tool,
+    };
+  }
+
+  // 2. File change / edit / write
+  if (lower === "file_change" || lower === "edit" || lower === "multiedit" || lower === "write"
+    || lower === "notebookedit" || lower === "write_file" || lower === "replace"
+    || lower === "edit_file" || lower === "create_file" || lower === "delete_file" || lower === "apply_patch"
+    || lower === "str_replace_editor" || lower === "str_replace_based_edit_tool" || lower === "fs_write") {
+    let files = normalizeFileChanges(parsedInput?.changes ?? parsedOutput?.changes);
+    if (files.length === 0) {
+      const targetPath = typeof parsedInput?.file_path === "string" ? parsedInput.file_path
+        : typeof parsedInput?.path === "string" ? parsedInput.path
+          : typeof parsedInput?.notebook_path === "string" ? parsedInput.notebook_path : "";
+      if (targetPath) {
+        const kind: FileChangeItem["kind"] =
+          lower === "write" || lower === "write_file" || lower === "create_file" || lower === "fs_write" ? "add"
+            : lower === "delete_file" ? "delete" : "update";
+        files = [{ path: targetPath, kind }];
+      }
+    }
+    const verb = tool.status === "running" ? "正在修改" : "已修改";
+    const title = files.length === 1
+      ? `${files[0]!.kind === "add" ? "写入" : files[0]!.kind === "delete" ? "删除" : "修改"} ${shortPath(files[0]!.path)}`
+      : files.length > 1
+        ? `${verb} ${files.length} 个文件`
+        : (tool.label?.trim() || `${verb}文件`);
+    return {
+      id: `tool-${tool.id}`,
+      kind: "file_change",
+      title,
+      files: files.length > 0 ? files : undefined,
+      status: tool.status,
+      order,
+      startedAt: tool.startedAt,
+      finishedAt: tool.finishedAt,
+      input: tool.input,
+      output: tool.output,
+      error: tool.error,
+      tool,
+    };
+  }
+
+  const extractedImages = extractToolImages(tool);
+  const stepImages = extractedImages.length > 0 ? extractedImages : undefined;
+
+  // 2.5 Explicit image view (Codex image_view, view_image, etc.)
+  if (lower === "image_view" || lower === "view_image" || lower === "read_image") {
+    const firstPath = stepImages?.find((img) => img.kind === "path")?.path;
+    const titleTarget = firstPath ? formatToolImageTitlePath(firstPath) : "";
+    const title = titleTarget ? `查看图片 ${truncateText(titleTarget, 72)}` : "查看图片";
+    return {
+      id: `tool-${tool.id}`,
+      kind: "image_view",
+      title,
+      ...(stepImages ? { images: stepImages } : {}),
+      status: tool.status,
+      order,
+      startedAt: tool.startedAt,
+      finishedAt: tool.finishedAt,
+      input: tool.input,
+      output: tool.output,
+      error: tool.error,
+      tool,
+    };
+  }
+
+  // 3. File read / workspace search
+  if (lower === "read" || lower === "read_file" || lower === "view_file" || lower === "fs_read"
+    || lower === "grep" || lower === "search_file_content" || lower === "glob"
+    || lower === "find_files" || lower === "ls" || lower === "list_directory" || lower === "fs_search") {
+    const isSearch = lower === "grep" || lower === "search_file_content" || lower === "glob" || lower === "find_files" || lower === "fs_search";
+    const isList = lower === "ls" || lower === "list_directory";
+    if (!isSearch && !isList && stepImages?.length) {
+      const firstPath = stepImages[0]?.path;
+      const titleTarget = firstPath ? formatToolImageTitlePath(firstPath) : stepImages[0]!.name;
+      return {
+        id: `tool-${tool.id}`,
+        kind: "image_view",
+        title: `查看图片 ${truncateText(titleTarget, 72)}`,
+        images: stepImages,
+        status: tool.status,
+        order,
+        startedAt: tool.startedAt,
+        finishedAt: tool.finishedAt,
+        input: tool.input,
+        output: tool.output,
+        error: tool.error,
+        tool,
+      };
+    }
+    const target = typeof parsedInput?.pattern === "string" ? parsedInput.pattern
+      : typeof parsedInput?.query === "string" ? parsedInput.query
+        : typeof parsedInput?.file_path === "string" ? shortPath(parsedInput.file_path)
+          : typeof parsedInput?.path === "string" ? shortPath(parsedInput.path)
+            : (tool.label?.trim() || "");
+    const action = isSearch ? "检索" : isList ? "查看目录" : "读取";
+    const title = target ? `${action} ${truncateText(target, 80)}` : `${action}文件`;
+    return {
+      id: `tool-${tool.id}`,
+      kind: "file_read",
+      title,
+      subtitle: typeof parsedInput?.path === "string" && isSearch ? shortPath(parsedInput.path) : undefined,
+      status: tool.status,
+      order,
+      startedAt: tool.startedAt,
+      finishedAt: tool.finishedAt,
+      input: tool.input,
+      output: tool.output,
+      error: tool.error,
+      tool,
+    };
+  }
+
+  // 4. Web search / web fetch
+  if (lower === "web_search" || lower === "websearch" || lower === "google_web_search"
+    || lower === "webfetch" || lower === "web_fetch" || lower === "web_read") {
+    const isFetch = lower === "webfetch" || lower === "web_fetch" || lower === "web_read";
+    const query = typeof parsedInput?.query === "string" ? parsedInput.query.trim()
+      : typeof parsedInput?.url === "string" ? parsedInput.url.trim()
+        : (tool.label?.trim() || "");
+    const prefix = isFetch
+      ? (tool.status === "running" ? "正在读取网页" : "读取网页")
+      : (tool.status === "running" ? "正在搜索网页" : "搜索网页");
+    const title = query && query !== prefix && query !== "搜索网页"
+      ? `${prefix} · ${truncateText(query, 76)}`
+      : prefix;
+    return {
+      id: `tool-${tool.id}`,
+      kind: "web_search",
+      title,
+      status: tool.status,
+      order,
+      startedAt: tool.startedAt,
+      finishedAt: tool.finishedAt,
+      input: tool.input,
+      output: tool.output,
+      error: tool.error,
+      tool,
+    };
+  }
+
+  // 5. Plan / checklist
+  if (lower === "todo_list" || lower === "todowrite" || lower === "todo_write" || lower === "plan" || lower === "update_plan") {
+    const planItems = normalizePlanItems(
+      parsedOutput?.items ?? parsedOutput?.todos ?? parsedInput?.todos ?? parsedInput?.items,
+    );
+    const doneCount = planItems.filter((item) => item.status === "completed").length;
+    const title = planItems.length > 0
+      ? `执行计划 · ${doneCount}/${planItems.length} 已完成`
+      : (tool.label?.trim() || "更新执行计划");
+    return {
+      id: `tool-${tool.id}`,
+      kind: "plan",
+      title,
+      planItems: planItems.length > 0 ? planItems : undefined,
+      status: tool.status,
+      order,
+      startedAt: tool.startedAt,
+      finishedAt: tool.finishedAt,
+      input: tool.input,
+      output: tool.output,
+      error: tool.error,
+      tool,
+    };
+  }
+
+  // 6. MCP tool calls
+  if (lower === "mcp_tool_call" || lower.startsWith("mcp__")) {
+    const label = tool.label?.trim() || summarizeToolCallLabel(tool.name, tool.input);
+    const isScreenshot = lower.endsWith("__browser_screenshot");
+    return {
+      id: `tool-${tool.id}`,
+      kind: isScreenshot && stepImages?.length ? "image_view" : "mcp",
+      title: isScreenshot && stepImages?.length ? `页面截图 ${stepImages[0]!.name}` : label,
+      ...(stepImages ? { images: stepImages } : {}),
+      status: tool.status,
+      order,
+      startedAt: tool.startedAt,
+      finishedAt: tool.finishedAt,
+      input: tool.input,
+      output: tool.output,
+      error: tool.error,
+      tool,
+    };
+  }
+
+  // 7. Generic / built-in / extension tools
+  const displayName = tool.label?.trim() || tool.name;
+  const title = tool.status === "running"
+    ? `正在调用 ${displayName}`
+    : tool.status === "failed"
+      ? `${displayName} 失败`
+      : displayName;
+  return {
+    id: `tool-${tool.id}`,
+    kind: (lower === "reference_read" && stepImages?.length) ? "image_view" : "tool",
+    title: (lower === "reference_read" && stepImages?.length) ? `查看图片 ${stepImages[0]!.name}` : title,
+    ...(stepImages ? { images: stepImages } : {}),
+    status: tool.status,
+    order,
+    startedAt: tool.startedAt,
+    finishedAt: tool.finishedAt,
+    input: tool.input,
+    output: tool.output,
+    error: tool.error,
+    tool,
+  };
+}
+
+export function parseCliLogsToTrace(
+  logs: readonly CliLogRecord[],
+  finalReplyText?: string,
+): ParsedExecutionTrace {
+  let sessionId: string | undefined;
+  let model: string | undefined;
+  let usage: RunUsage | undefined;
+  let structuredCount = 0;
+
+  const steps: ExecutionStep[] = [];
+  const toolIndexById = new Map<string, number>();
+  const thoughtIndexById = new Map<string, number>();
+  const plainStdoutLines: string[] = [];
+  let pendingNarration: { text: string; seq: number; createdAt?: number } | undefined;
+  let orderCounter = 1;
+
+  const promotePendingNarration = () => {
+    if (!pendingNarration) return;
+    const text = pendingNarration.text.trim();
+    const { seq, createdAt } = pendingNarration;
+    pendingNarration = undefined;
+    if (!text) return;
+    steps.push({
+      id: `log-narration-${seq}`,
+      kind: "thinking",
+      title: "思考过程",
+      detail: text,
+      status: "completed",
+      order: seq,
+      startedAt: createdAt,
+      finishedAt: createdAt,
+    });
+  };
+
+  for (const entry of logs) {
+    const seq = entry.seq ?? orderCounter++;
+    const rawLine = entry.line ?? "";
+    const actions = entry.stream !== "stderr" ? parseStructuredCliLine(rawLine) : null;
+
+    if (actions !== null) {
+      structuredCount += 1;
+      for (const action of actions) {
+        switch (action.type) {
+          case "session":
+            if (action.sessionId) sessionId = action.sessionId;
+            if (action.model) model = action.model;
+            break;
+          case "usage":
+            usage = mergeUsage(usage, action.usage);
+            break;
+          case "thinking": {
+            const key = action.id ?? `thought-${thoughtIndexById.size + 1}`;
+            const existingIdx = action.id ? thoughtIndexById.get(key) : undefined;
+            if (existingIdx !== undefined) {
+              const prev = steps[existingIdx]!;
+              steps[existingIdx] = {
+                ...prev,
+                detail: action.final ? action.text : `${prev.detail ?? ""}${action.text}`,
+                status: action.final ? "completed" : "running",
+                finishedAt: action.final ? entry.createdAt : prev.finishedAt,
+              };
+            } else {
+              const idx = steps.length;
+              thoughtIndexById.set(key, idx);
+              steps.push({
+                id: `log-thinking-${key}-${seq}`,
+                kind: "thinking",
+                title: "思考过程",
+                detail: action.text,
+                status: action.final ? "completed" : "running",
+                order: seq,
+                startedAt: entry.createdAt,
+                finishedAt: action.final ? entry.createdAt : undefined,
+              });
+            }
+            break;
+          }
+          case "tool_start": {
+            promotePendingNarration();
+            const toolExec: ToolExecution = {
+              id: action.id,
+              name: action.name,
+              label: action.label,
+              input: action.input,
+              status: "running",
+              startedAt: entry.createdAt,
+              order: seq,
+            };
+            const existingIdx = toolIndexById.get(action.id);
+            const classified = classifyToolExecution(toolExec, seq);
+            if (existingIdx !== undefined) {
+              steps[existingIdx] = { ...steps[existingIdx]!, ...classified, order: steps[existingIdx]!.order };
+            } else {
+              toolIndexById.set(action.id, steps.length);
+              steps.push(classified);
+            }
+            break;
+          }
+          case "tool_end": {
+            const existingIdx = toolIndexById.get(action.id);
+            const isOneShotToolEnd = Boolean(
+              action.id
+              && action.name
+              && existingIdx === undefined
+              && action.name !== "plan"
+              && action.name !== "todo_list",
+            );
+            if (isOneShotToolEnd) {
+              promotePendingNarration();
+            }
+            const prevStep = existingIdx !== undefined ? steps[existingIdx] : undefined;
+            const prevTool = prevStep?.tool;
+            const mergedTool: ToolExecution = {
+              id: action.id,
+              name: action.name || prevTool?.name || "tool",
+              label: action.label || prevTool?.label,
+              input: action.input || prevTool?.input,
+              output: action.output ?? prevTool?.output,
+              error: action.error ?? prevTool?.error,
+              status: action.status,
+              startedAt: prevTool?.startedAt ?? entry.createdAt,
+              finishedAt: entry.createdAt,
+              order: prevStep?.order ?? seq,
+            };
+            const classified = classifyToolExecution(mergedTool, mergedTool.order ?? seq);
+            if (existingIdx !== undefined) {
+              steps[existingIdx] = classified;
+            } else {
+              toolIndexById.set(action.id, steps.length);
+              steps.push(classified);
+            }
+            break;
+          }
+          case "text_delta":
+            if (action.isAgentMessage && action.text.trim()) {
+              pendingNarration = { text: action.text.trim(), seq, createdAt: entry.createdAt };
+            }
+            break;
+          case "error":
+          case "turn_start":
+          case "final_result":
+            break;
+        }
+      }
+      continue;
+    }
+
+    // Raw stderr is process-level diagnostics (Rust tracing, approval notices, etc.),
+    // never an agent execution step. Truncated JSONL frames are also skipped.
+    if (entry.stream === "stderr") continue;
+    if (isNoiseLogLine(rawLine)) continue;
+    const cleaned = stripAnsi(rawLine).trim();
+    if (!cleaned || TRUNCATED_JSON_FRAME_RE.test(cleaned)) continue;
+    plainStdoutLines.push(cleaned);
+  }
+
+  // For plain-text CLIs (no structured JSONL), attach terminal output if it adds info beyond final reply
+  const normalizedReply = finalReplyText?.trim() ?? "";
+  if (structuredCount === 0 && plainStdoutLines.length > 0) {
+    const joined = plainStdoutLines.join("\n").trim();
+    if (joined && joined !== normalizedReply) {
+      steps.push({
+        id: "log-terminal",
+        kind: "terminal",
+        title: `终端输出 · ${plainStdoutLines.length} 行`,
+        output: truncateText(joined, 3_000),
+        status: "completed",
+        order: orderCounter++,
+      });
+    }
+  }
+
+  return {
+    steps: steps.sort((a, b) => a.order - b.order),
+    usage,
+    sessionId,
+    model: model ?? usage?.model,
+    hasRawLogs: logs.length > 0,
+    rawLogCount: logs.length,
+    structuredFromLogs: structuredCount > 0,
+  };
+}
+
+export function buildRunExecutionTrace(
+  run: Run,
+  cliLogs?: readonly CliLogRecord[],
+  finalReplyText?: string,
+  options?: { disableLogStepFallback?: boolean; approvals?: readonly ApprovalRequest[] },
+): ParsedExecutionTrace {
+  const running = run.status === "running";
+  const recordedTools = run.tools ?? [];
+  const internalLabels = new Set([INTERNAL_OVERVIEW_TOOL, LEGACY_OVERVIEW_LABEL]);
+  const visibleTools = recordedTools.filter(({ name, label }) => {
+    if (name !== INTERNAL_OVERVIEW_TOOL) return true;
+    if (label) internalLabels.add(label);
+    return false;
+  });
+
+  const visibleThinking = (run.thinking ?? []).flatMap((step) => visibleThinkingStep(step, internalLabels));
+  const phase = run.phase ?? (recordedTools.some((t) => t.status === "running") ? "tool" : "thinking");
+  const preparing = running && (phase === "thinking" || (phase === "tool" && !visibleTools.some((t) => t.status === "running")));
+  const activeThinking = preparing
+    ? visibleThinking.filter((s) => s.finishedAt === undefined).at(-1)
+    : undefined;
+
+  const runSteps: ExecutionStep[] = [];
+  for (const step of visibleThinking) {
+    const isActive = step === activeThinking;
+    const detail = step.detail?.trim() || (isActive ? run.draftText?.trim() : "") || "";
+    // Never invent placeholder text when the engine has not emitted real reasoning content.
+    if (!detail) continue;
+    runSteps.push({
+      id: `thinking-${step.id}`,
+      kind: "thinking",
+      title: isActive ? "正在思考" : "思考过程",
+      detail,
+      status: isActive ? "running" : "completed",
+      order: step.order,
+      startedAt: step.startedAt,
+      finishedAt: step.finishedAt,
+    });
+  }
+
+  visibleTools.forEach((tool, index) => {
+    runSteps.push(classifyToolExecution(tool, 10_000 + index));
+  });
+
+  runSteps.sort((a, b) => a.order - b.order);
+
+  const fromLogs = cliLogs && cliLogs.length > 0
+    ? parseCliLogsToTrace(cliLogs, finalReplyText)
+    : undefined;
+
+  // Prefer structured run steps when available; fall back to parsed CLI logs for
+  // historical runs recorded before structured persistence unless explicitly disabled
+  // (e.g. segmented runs whose earlier steps already rendered in prior timeline slices).
+  let steps = runSteps.length > 0
+    ? runSteps
+    : (options?.disableLogStepFallback ? [] : (fromLogs?.steps ?? []));
+
+  const resolvedApprovals = (options?.approvals ?? []).filter(
+    (ap): ap is ApprovalRequest & { status: Exclude<ApprovalStatus, "pending"> } => ap.status !== "pending",
+  );
+  if (resolvedApprovals.length > 0) {
+    const approvalSteps: ExecutionStep[] = resolvedApprovals.map((ap, idx) => {
+      const outcome = formatApprovalDecisionOutcome(ap);
+      const chosenLabel = ap.chosenOptionId
+        ? ap.options?.find((o) => o.id === ap.chosenOptionId)?.label?.trim()
+        : undefined;
+      const detailParts = [
+        ap.summary?.trim(),
+        chosenLabel && !outcome.label.includes(chosenLabel) ? `选择：${chosenLabel}` : "",
+        ap.decisionNote?.trim() ? `备注：${ap.decisionNote.trim()}` : "",
+      ].filter(Boolean);
+      return {
+        id: `approval-${ap.id}`,
+        kind: "approval",
+        title: ap.title,
+        status: ap.status === "rejected" ? "failed" : "completed",
+        order: 20_000 + idx,
+        startedAt: ap.createdAt,
+        finishedAt: ap.resolvedAt ?? ap.createdAt,
+        ...(detailParts.length > 0 ? { detail: detailParts.join("\n") } : {}),
+        approvalStatus: ap.status,
+        approvalOutcome: outcome.label,
+        approvalTone: outcome.tone,
+      };
+    });
+    const combined = [
+      ...steps.map((step, idx) => ({
+        step,
+        idx,
+        ts: step.startedAt ?? step.finishedAt,
+        isApproval: false,
+      })),
+      ...approvalSteps.map((step, idx) => ({
+        step,
+        idx: steps.length + idx,
+        ts: step.startedAt ?? step.finishedAt,
+        isApproval: true,
+      })),
+    ];
+    const hasComparableTimestamps = steps.some((s) => (s.startedAt ?? s.finishedAt) !== undefined);
+    if (hasComparableTimestamps) {
+      combined.sort((a, b) => {
+        if (a.ts !== undefined && b.ts !== undefined && a.ts !== b.ts) {
+          return a.ts - b.ts;
+        }
+        return a.idx - b.idx;
+      });
+    }
+    steps = combined.map((item) => item.step);
+  }
+
+  // Only surface a live thinking step when there is real streaming thought text.
+  const liveDraft = run.draftText?.trim();
+  if (running && liveDraft && !steps.some((s) => s.status === "running") && phase !== "answer") {
+    steps = [
+      ...steps,
+      {
+        id: "live-thinking",
+        kind: "thinking",
+        title: "正在思考",
+        detail: liveDraft,
+        status: "running",
+        order: Number.MAX_SAFE_INTEGER,
+        startedAt: run.createdAt,
+      },
+    ];
+  }
+
+  const mergedUsage = mergeUsage(fromLogs?.usage, run.usage);
+  const rawLogCount = cliLogs?.length ?? run.cliLogCount ?? 0;
+
+  return {
+    steps,
+    usage: mergedUsage,
+    sessionId: run.externalSessionId ?? fromLogs?.sessionId,
+    model: run.runtimeModel ?? mergedUsage?.model ?? fromLogs?.model,
+    hasRawLogs: rawLogCount > 0,
+    rawLogCount,
+    structuredFromLogs: fromLogs?.structuredFromLogs ?? false,
+  };
+}
+
+export function formatCompactTokens(count: number): string {
+  if (!Number.isFinite(count) || count < 0) return "0";
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(Math.round(count));
+}
+
+export function formatElapsedDuration(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  if (safe < 60) return `${safe} 秒`;
+  const minutes = Math.floor(safe / 60);
+  const rem = safe % 60;
+  return rem === 0 ? `${minutes} 分钟` : `${minutes} 分 ${rem} 秒`;
+}
+
+export function formatRunElapsedDuration(
+  run: Pick<Run, "status" | "createdAt" | "updatedAt">,
+): string | undefined {
+  if (run.status === "running" || run.status === "interrupted") return undefined;
+  if (run.createdAt === undefined || run.updatedAt === undefined) return undefined;
+  const ms = run.updatedAt - run.createdAt;
+  if (!Number.isFinite(ms) || ms <= 0) return undefined;
+  if (ms < 1000) {
+    const tenths = Math.max(1, Math.round(ms / 100));
+    return tenths >= 10 ? "1 秒" : `${(tenths / 10).toFixed(1)} 秒`;
+  }
+  return formatElapsedDuration(Math.round(ms / 1000));
+}
+
+export function hasMeaningfulExecutionSteps(
+  trace: ParsedExecutionTrace,
+  _runStatus?: Run["status"],
+): boolean {
+  return trace.steps.some((step) => step.kind !== "error");
+}
+
+export function summarizeExecutionTrace(
+  run: Pick<Run, "status" | "phase" | "createdAt" | "updatedAt">,
+  trace: ParsedExecutionTrace,
+  nowMs?: number,
+  options?: { includeDuration?: boolean },
+): string {
+  const running = run.status === "running";
+  const activeWorking = running && run.phase !== "answer";
+  const includeDuration = options?.includeDuration ?? true;
+  const endMs = activeWorking ? (nowMs ?? Date.now()) : (run.status === "interrupted" ? undefined : run.updatedAt);
+  const seconds = run.createdAt !== undefined && endMs !== undefined
+    ? Math.max(0, Math.floor((endMs - run.createdAt) / 1000))
+    : undefined;
+  const durationPart = includeDuration && seconds !== undefined && seconds > 0
+    ? formatElapsedDuration(seconds)
+    : undefined;
+
+  if (activeWorking) {
+    const active = [...trace.steps].reverse().find((s) => s.status === "running");
+    let head = "思考中";
+    if (active) {
+      if (active.kind === "command") head = `正在运行 ${truncateText(active.title, 44)}`;
+      else if (active.kind === "file_change") head = `正在${active.title}`;
+      else if (active.kind === "file_read") head = `正在${active.title}`;
+      else if (active.kind === "image_view") head = `正在${active.title}`;
+      else if (active.kind === "web_search") head = active.title;
+      else if (active.kind === "thinking") head = "思考中";
+      else head = active.title;
+    }
+    return seconds !== undefined && seconds >= 2 ? `${head} · ${formatElapsedDuration(seconds)}` : `${head}…`;
+  }
+
+  let thoughtCount = 0;
+  let commandCount = 0;
+  let fileChangeCount = 0;
+  let fileReadCount = 0;
+  let imageViewCount = 0;
+  let webSearchCount = 0;
+  let otherToolCount = 0;
+  let approvedApprovalCount = 0;
+  let rejectedApprovalCount = 0;
+  let expiredApprovalCount = 0;
+
+  for (const step of trace.steps) {
+    switch (step.kind) {
+      case "thinking": thoughtCount += 1; break;
+      case "command": commandCount += 1; break;
+      case "file_change": fileChangeCount += step.files?.length || 1; break;
+      case "file_read": fileReadCount += 1; break;
+      case "image_view": imageViewCount += 1; break;
+      case "web_search": webSearchCount += 1; break;
+      case "approval":
+        if (step.approvalStatus === "rejected") rejectedApprovalCount += 1;
+        else if (step.approvalStatus === "expired") expiredApprovalCount += 1;
+        else approvedApprovalCount += 1;
+        break;
+      case "mcp":
+      case "tool":
+      case "plan":
+        otherToolCount += 1;
+        break;
+      case "error":
+      case "terminal":
+        break;
+    }
+  }
+
+  const parts: string[] = [];
+  if (commandCount > 0) parts.push(`运行 ${commandCount} 条命令`);
+  if (fileChangeCount > 0) parts.push(`修改 ${fileChangeCount} 个文件`);
+  if (fileReadCount > 0) parts.push(`查阅 ${fileReadCount} 处文件`);
+  if (imageViewCount > 0) parts.push(`查看 ${imageViewCount} 张图片`);
+  if (webSearchCount > 0) parts.push(`搜索 ${webSearchCount} 次网页`);
+  if (otherToolCount > 0) parts.push(`调用 ${otherToolCount} 个工具`);
+  if (approvedApprovalCount > 0 && rejectedApprovalCount > 0) {
+    parts.push(
+      parts.length > 0
+        ? `含 ${approvedApprovalCount} 次授权、${rejectedApprovalCount} 次拒绝`
+        : `${approvedApprovalCount} 次授权、${rejectedApprovalCount} 次拒绝`,
+    );
+  } else if (approvedApprovalCount > 0) {
+    parts.push(parts.length > 0 ? `含 ${approvedApprovalCount} 次授权` : `${approvedApprovalCount} 次权限确认`);
+  } else if (rejectedApprovalCount > 0) {
+    parts.push(parts.length > 0 ? `含 ${rejectedApprovalCount} 次拒绝` : `已拒绝 ${rejectedApprovalCount} 次请求`);
+  } else if (expiredApprovalCount > 0) {
+    parts.push(parts.length > 0 ? `含 ${expiredApprovalCount} 次失效审批` : `${expiredApprovalCount} 次审批已失效`);
+  }
+
+  if (parts.length === 0 && thoughtCount > 0) {
+    if (!includeDuration) return "思考过程";
+    return durationPart ? `已思考 ${durationPart}` : "已思考";
+  }
+  if (parts.length === 0) {
+    return durationPart ? `执行过程 · ${durationPart}` : "执行过程";
+  }
+  if (durationPart) parts.push(durationPart);
+  return parts.join(" · ");
+}

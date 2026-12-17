@@ -1,0 +1,2839 @@
+import {
+  MOFLI_VALID_EYES,
+  MOFLI_VALID_MATERIALS,
+  MOFLI_VALID_SHAPE_IDS,
+  MOFLI_VALID_SKIN_IDS,
+  MOFLI_VALID_TEMPERAMENTS,
+} from "../mofli-appearance.ts";
+import { MICRO_TOOL_ALLOWED_PERMISSIONS } from "../micro-tool-runner.ts";
+import {
+  annotateKeylineMcpTool,
+  type McpRunGrant,
+  type McpToolContext,
+  type McpToolDescriptor,
+  type McpToolsetId,
+} from "./types.ts";
+import {
+  isToolReadOnlyDescriptor,
+  MCP_TOOLSET_METADATA,
+  MCP_TOOLSET_ORDER,
+} from "./toolset-registry.ts";
+
+export interface ResolvedMcpCatalog {
+  /** Tiered descriptors exposed in `tools/list` (Core + Hot-Context Auto-Mount + Gateway). */
+  exposedTools: McpToolDescriptor[];
+  /** Every canonical tool authorized for this grant (Core + Hot + On-Demand), post-readonly filter. */
+  authorizedTools: Map<string, McpToolDescriptor>;
+  /** All authorized tools grouped by on-demand toolset ID (for `keyline_toolset_help`). */
+  toolsets: Map<McpToolsetId, McpToolDescriptor[]>;
+  /** Authorized tools NOT currently exposed in `tools/list`, grouped by toolset ID. */
+  onDemandToolsets: Map<McpToolsetId, McpToolDescriptor[]>;
+}
+
+const READONLY_HIDDEN_TOOLS = new Set([
+  "skill_install",
+  "skill_bind",
+  "skill_sync",
+  "skill_upsert",
+  "skill_manage",
+  "schedule_upsert",
+  "schedule_manage",
+  "watcher_upsert",
+  "watcher_manage",
+  "quick_action_upsert",
+  "quick_action_delete",
+  "project_upsert",
+  "project_wiki_write",
+  "project_wiki_save_file",
+  "matter_extract_wiki_adr",
+  "memory_consolidate",
+  "web_watcher_upsert",
+  "web_watcher_manage",
+  "apple_calendar_create",
+  "apple_reminders_create",
+  "mcp_server_upsert",
+  "mcp_server_delete",
+  "team_upsert_agent",
+  "connector_upsert",
+  "connector_update_binding",
+  "connector_delete",
+  "connector_qr",
+  "connector_qr_begin",
+  "connector_qr_poll",
+  "feishu_bridge_sync",
+  "github_issue_comment",
+  "github_issue_create",
+  "keyline_save_micro_tool",
+  "keyline_import_tool_package",
+  "keyline_manage_tool",
+  "async_command_start",
+  "async_command_cancel",
+]);
+
+const DECISION_OPTIONS_SCHEMA = {
+  type: "array",
+  items: {
+    type: "object",
+    properties: {
+      id: { type: "string" },
+      label: { type: "string", description: "Button text (<=14 chars)." },
+      description: { type: "string" },
+      tone: { type: "string", enum: ["primary", "default", "destructive"] },
+      recommended: { type: "boolean" },
+      preferenceRule: { type: "string" },
+    },
+    required: ["id", "label"],
+    additionalProperties: false,
+  },
+} as const;
+
+const CONNECTOR_PLATFORMS = ["feishu", "dingtalk", "wechat", "wecom", "reddit", "webhook"] as const;
+
+const CONNECTOR_BINDING_PROPERTIES = {
+  enabled: { type: "boolean" },
+  modes: { type: "array", items: { type: "string", enum: ["interactive", "observe_and_digest", "draft_and_approve"] } },
+  outboundPolicy: { type: "string", enum: ["read_only", "require_approval", "auto_in_allowlist"] },
+  scope: {
+    type: "object",
+    properties: {
+      allowDm: { type: "boolean" },
+      dmPolicy: { type: "string", enum: ["owner_only", "allowlist", "open"] },
+      ownerCanonicalIds: { type: "array", items: { type: "string" } },
+      allowSenderIds: { type: "array", items: { type: "string" } },
+      groupPolicy: { type: "string", enum: ["disabled", "mention_only", "allowlist", "all_messages"] },
+      groupReplyMode: { type: "string", enum: ["mention_only", "smart_judge"] },
+      typingReaction: { type: "boolean" },
+      allowChatIds: { type: "array", items: { type: "string" } },
+      pollIntervalSec: { type: "integer" },
+    },
+    additionalProperties: false,
+  },
+  relayPolicy: {
+    type: "object",
+    properties: {
+      allowInternalCollab: { type: "boolean" },
+      allowInGroupRelay: { type: "boolean" },
+      maxGroupRelayHops: { type: "integer" },
+    },
+    additionalProperties: false,
+  },
+  triagePolicy: {
+    type: "object",
+    properties: {
+      enabled: { type: "boolean" },
+      notifyOnUrgency: { type: "string", enum: ["P0", "P1", "P2"] },
+      urgentKeywords: { type: "array", items: { type: "string" } },
+    },
+    additionalProperties: false,
+  },
+} as const;
+
+const CONNECTOR_SECRETS_SCHEMA = {
+  type: "object",
+  properties: {
+    appId: { type: "string" },
+    appSecret: { type: "string" },
+    clientId: { type: "string" },
+    clientSecret: { type: "string" },
+    robotCode: { type: "string" },
+    botToken: { type: "string" },
+    botId: { type: "string" },
+    botSecret: { type: "string" },
+    webhookUrl: { type: "string" },
+    webhookSecret: { type: "string" },
+    redditClientId: { type: "string" },
+    redditClientSecret: { type: "string" },
+    redditRefreshToken: { type: "string" },
+  },
+  additionalProperties: false,
+} as const;
+
+export function buildMcpCatalogForGrant(grant: McpRunGrant, ctx: McpToolContext): ResolvedMcpCatalog {
+  const policy = grant.agent.mcpPolicy;
+  const trustScope = grant.externalTrustScope ?? "owner";
+  const isOwner = trustScope === "owner";
+  const isReadonlyMode = grant.agent.executionSafetyMode === "readonly";
+  const inMatter = Boolean(grant.rootTaskId);
+
+  const unlocked = new Set<McpToolsetId>([
+    ...(grant.hotContext?.unlockedToolsets ?? []),
+    ...(grant.unlockedToolsets ?? []),
+  ]);
+  const hot = grant.hotContext ?? {};
+
+  const exposed: McpToolDescriptor[] = [];
+  const exposedNames = new Set<string>();
+  const authorizedTools = new Map<string, McpToolDescriptor>();
+  const toolsets = new Map<McpToolsetId, McpToolDescriptor[]>();
+
+  const register = (
+    raw: McpToolDescriptor,
+    opts: { expose: boolean; toolset?: McpToolsetId },
+  ) => {
+    if (isReadonlyMode && READONLY_HIDDEN_TOOLS.has(raw.name)) return;
+    const tool = annotateKeylineMcpTool(raw);
+    if (!authorizedTools.has(tool.name)) {
+      authorizedTools.set(tool.name, tool);
+    }
+    if (opts.toolset) {
+      const bucket = toolsets.get(opts.toolset) ?? [];
+      if (!bucket.some((t) => t.name === tool.name)) {
+        bucket.push(tool);
+        toolsets.set(opts.toolset, bucket);
+      }
+    }
+    if (opts.expose && !exposedNames.has(tool.name)) {
+      exposedNames.add(tool.name);
+      exposed.push(tool);
+    }
+  };
+
+  // =========================================================================
+  // LAYER 1: CORE ALWAYS-ON TOOLS (high-frequency, clean single-purpose)
+  // =========================================================================
+
+  // 1. Upward Management & Human-in-the-Loop
+  if (inMatter ? (policy.team || Boolean(grant.rootTaskId)) : isOwner) {
+    register(
+      {
+        name: "boss_ask_decision",
+        description: inMatter
+          ? "Escalate a blocked Matter or irreversible trade-off with 1 Decision Card (prefer judgment Yes/No, then choice with 1 recommended). After calling, summarize briefly and end your turn; Keyline wakes you once the Boss clicks."
+          : "Pop 1 Decision Card above the composer for an irreversible action or real trade-off (prefer judgment Yes/No, then choice with 1 recommended; skip for reversible defaults). Blocking: await directly without yield_time_ms or 1s polling.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ...(inMatter ? { rootTaskId: { type: "string" }, taskId: { type: "string" }, attempted: { type: "array", items: { type: "string" } } } : {}),
+            title: { type: "string", description: "Decision headline (<=60 chars)." },
+            summary: { type: "string" },
+            questionKind: { type: "string", enum: ["judgment", "choice", "input"] },
+            recommendation: { type: "string" },
+            reversibility: { type: "string", enum: ["two_way", "one_way"] },
+            preferenceKey: { type: "string", description: "Optional snake_case key for '记住此偏好'." },
+            options: DECISION_OPTIONS_SCHEMA,
+          },
+          required: ["title", "summary"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  if (isOwner) {
+    register(
+      {
+        name: "boss_request_secret",
+        description: [
+          "Pop Keyline's password-masked Blind Secret Input card so secrets never enter chat history or LLM context. Posts `summary` (+ `actionUrl`) as Markdown guidance while keeping the bottom card clean.",
+          "ALWAYS use this for any secret/token/password; NEVER open Terminal, write prompt scripts, run `security add-generic-password`, or ask the user to paste secrets in chat.",
+          "Targets: `ephemeral_secret` (PREFERRED for one-time passwords/unlocking; writes 0600 auto-wiping temp files returned in `secretFiles`, read inline e.g. `$(cat ...)` and never echo), `tool_secret` (persistent micro-tool secrets), `keychain_generic` (persistent OS Keychain item only), `mcp_secret`, `connector_secret`.",
+          "Blocking: await directly without yield_time_ms or 1s polling.",
+        ].join(" "),
+        inputSchema: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            summary: { type: "string", description: "Markdown guidance posted in thread (where to create/copy secret and scopes)." },
+            actionUrl: { type: "string" },
+            actionLabel: { type: "string" },
+            targetKind: {
+              type: "string",
+              enum: ["ephemeral_secret", "tool_secret", "keychain_generic", "mcp_secret", "connector_secret"],
+            },
+            purpose: { type: "string", description: "Short purpose for ephemeral_secret." },
+            ttlSeconds: { type: "integer", description: "Auto-wipe TTL for ephemeral_secret (60-1800, default 600)." },
+            toolId: { type: "string" },
+            projectId: { type: "string" },
+            service: { type: "string" },
+            account: { type: "string" },
+            mcpServerId: { type: "string" },
+            endpointId: { type: "string" },
+            fields: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  label: { type: "string" },
+                  placeholder: { type: "string" },
+                  hint: { type: "string" },
+                  required: { type: "boolean" },
+                  targetKey: { type: "string" },
+                  mcpFieldKind: { type: "string", enum: ["env", "header"] },
+                },
+                required: ["id", "label"],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ["title", "summary", "targetKind", "fields"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+
+    register(
+      {
+        name: "boss_request_capability",
+        description: "Request one-click owner approval to enable a missing Keyline host capability (`extensions`, `partner_admin`, `team`, `memory_write`) or tool whitelist entry. ALWAYS call this first instead of silently downgrading a micro-tool into HTML/scripts. Blocking: await directly without yield_time_ms or 1s polling.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            capability: { type: "string", enum: ["extensions", "partner_admin", "team", "memory_write"] },
+            reason: { type: "string" },
+            nextStep: { type: "string" },
+            toolId: { type: "string", description: "Specific micro-tool ID/slug if blocked by whitelist." },
+          },
+          required: ["capability", "reason"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  // 2. Artifacts & Workspace Files
+  if (policy.artifacts) {
+    register(
+      {
+        name: "artifact_list",
+        description: "List artifacts in the current channel/Matter, or pass `scope='shared'` to list files in the Matter's shared exchange directory.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            taskId: { type: "string" },
+            rootTaskId: { type: "string" },
+            scope: { type: "string", enum: ["channel", "matter", "shared"] },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+
+    register(
+      {
+        name: "artifact_read",
+        description: "Read UTF-8 text from an artifact by ID.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            artifactId: { type: "string" },
+            offset: { type: "integer" },
+            length: { type: "integer" },
+          },
+          required: ["artifactId"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+
+    register(
+      {
+        name: "artifact_materialize",
+        description: "Save an authorized artifact (image/PDF/ZIP/file) to local workspace (`cwd`, `inputs`, or `shared`) for direct inspection.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            artifactId: { type: "string" },
+            destPath: { type: "string" },
+            scope: { type: "string", enum: ["cwd", "inputs", "shared"] },
+          },
+          required: ["artifactId"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+
+    register(
+      {
+        name: "artifact_publish",
+        description: "Publish a workspace/outputs/shared file as a native Keyline artifact card (disk-backed streaming). Do not duplicate outputs/ files, do not emit `file://` Markdown links, and archive durable project assets to Project Library via `project_wiki_write`.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            path: { type: "string" },
+            name: { type: "string" },
+            mimeType: { type: "string" },
+          },
+          required: ["path"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  // 3. Unified Memory (High-freq search & save/forget in Core; conflict curation in project_admin)
+  if (policy.memoryRead) {
+    register(
+      {
+        name: "memory_search",
+        description: "Search Keyline unified long-term memory across global, agent, and channel scopes.",
+        inputSchema: {
+          type: "object",
+          properties: { query: { type: "string" } },
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  if (policy.memoryWrite && isOwner) {
+    register(
+      {
+        name: "memory_write",
+        description: "Save (`action='save'`, requires `value`) or delete (`action='forget'`) a durable preference/fact in Keyline unified long-term memory.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["save", "forget"] },
+            scope: { type: "string", enum: ["agent", "channel", "global"] },
+            key: { type: "string" },
+            value: { type: "string", description: "Required when action='save'." },
+          },
+          required: ["action", "key"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  // 4. Micro-Tools High-Freq (Use & Render in Core)
+  register(
+    {
+      name: "keyline_render_tool",
+      description: "Render a Keyline A2UI tool (`json-viewer`, `diff`, `qr-code`, `color-picker`, `calc-converter`, or installed micro-tool) as an interactive inline mini-window. Place the returned `embedSnippet` verbatim in your reply. Use `inputFilePath` for large files.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          toolId: { type: "string" },
+          input: { type: "object" },
+          inputFilePath: { type: "string" },
+          title: { type: "string" },
+          projectId: { type: "string" },
+          height: { type: "integer" },
+        },
+        required: ["toolId"],
+        additionalProperties: false,
+      },
+    },
+    { expose: true },
+  );
+
+  if (policy.extensions) {
+    register(
+      {
+        name: "keyline_list_tools",
+        description: "List Keyline 0-Token Micro-Tools allowed for this partner (defaults to global + current project; pass `includeAllProjects=true` or `projectId` to override).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: { type: "string" },
+            sourceKind: { type: "string", enum: ["builtin", "agent_authored", "community_package", "community_mcp"] },
+            projectId: { type: "string" },
+            includeAllProjects: { type: "boolean" },
+            includeDisabled: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+
+    register(
+      {
+        name: "keyline_run_tool",
+        description: "Run a registered Keyline 0-Token Micro-Tool by toolId or slug with structured JSON input. Blocking: await directly without yield_time_ms or 1s polling.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            toolId: { type: "string" },
+            input: { type: "object" },
+            projectId: { type: "string" },
+          },
+          required: ["toolId"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  // 5. Skills & Project Library High-Freq Read
+  register(
+    {
+      name: "skill_read",
+      description: "Read a Keyline skill's `SKILL.md` or bundled reference/script file (`id` + optional `filePath`). Omit `id` to list installed shared (and optional local) skills.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: { type: "string", description: "Skill ID; omit to list skills." },
+          filePath: { type: "string", description: "Relative file inside skill (default 'SKILL.md')." },
+          offset: { type: "integer" },
+          includeLocal: { type: "boolean", description: "When listing (id omitted), also scan local skill dirs." },
+        },
+        additionalProperties: false,
+      },
+    },
+    { expose: true },
+  );
+
+  if (policy.artifacts || policy.team || policy.partnerAdmin) {
+    register(
+      {
+        name: "project_wiki_list",
+        description: "List a project's Library (`AGENTS.md`, `wiki/`, assets & reference paths), or pass `query` to full-text search across project docs.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            projectId: { type: "string" },
+            query: { type: "string", description: "Optional search keywords across project docs." },
+            limit: { type: "number" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+
+    register(
+      {
+        name: "project_wiki_read",
+        description: "Read a Markdown/text document from a project's Library (`rootKey`: 'wiki', 'repo', or 'ref:<index>').",
+        inputSchema: {
+          type: "object",
+          properties: {
+            projectId: { type: "string" },
+            relativePath: { type: "string" },
+            rootKey: { type: "string" },
+          },
+          required: ["relativePath"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  // 6. Async Commands (owner)
+  if (isOwner && ctx.callbacks.asyncCommands) {
+    register(
+      {
+        name: "async_command_start",
+        description: "Run a long local shell command (>20-30s: builds, tests, deploys) in Keyline's host with 0-token exit wakeup. Returns immediately; end your turn instead of polling.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            command: { type: "string" },
+            label: { type: "string" },
+            cwd: { type: "string" },
+            timeoutSec: { type: "integer" },
+            wakeNote: { type: "string" },
+            wakeOnComplete: { type: "boolean" },
+          },
+          required: ["command"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+
+    register(
+      {
+        name: "async_command_status",
+        description: "Inspect one host async command by `jobId` or list jobs in this task/channel (do not poll in a loop).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            jobId: { type: "string" },
+            tailChars: { type: "integer" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+
+    register(
+      {
+        name: "async_command_cancel",
+        description: "Terminate a running host async command (process tree) by `jobId` and suppress wakeup.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            jobId: { type: "string" },
+            reason: { type: "string" },
+          },
+          required: ["jobId"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  // 6b. Durable Long-Lived Async Wakeup Watches (owner)
+  if (isOwner && ctx.callbacks.asyncWakeups) {
+    register(
+      {
+        name: "wakeup_watch_create",
+        description:
+          "Attach a durable long-lived async wakeup watcher to THIS task/chat (persisted across restarts, 0-token detection). Use whenever progress waits on an external condition (approval, IM/email reply, CI/deploy, API state, file drop, webhook, or timed re-check) instead of ending the turn. Pick the best `kind`: `command_poll` (periodic CLI/script probe), `http_poll` (URL/JSON/CSS check), `tool_poll` (micro-tool), `connector_event` (real-time Feishu/WeCom/DingTalk/WeChat/Slack/Email message subscription, even without @bot), `file_event`, `webhook_signal` (local callback URL + CLI wake), `timer` (scheduled/periodic re-check), `matter_event`. Attach multiple complementary watches with the same `groupId` so the first match wins.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            kind: {
+              type: "string",
+              enum: [
+                "command_poll",
+                "http_poll",
+                "tool_poll",
+                "connector_event",
+                "file_event",
+                "webhook_signal",
+                "timer",
+                "matter_event",
+              ],
+            },
+            label: { type: "string", description: "Concise human-readable label (e.g. '轮询双站 OPS 审批单状态')." },
+            wakePrompt: { type: "string", description: "Self-contained instructions for what you should verify and do when woken up." },
+            reason: { type: "string" },
+            targetAgentId: { type: "string", description: "Optional partner ID to wake (defaults to yourself)." },
+            groupId: { type: "string", description: "Optional shared group ID for racing complementary watches (first match cancels siblings)." },
+            cancelGroupOnTrigger: { type: "boolean" },
+            intervalSec: { type: "integer", description: "Polling/recheck interval in seconds (min 15, default 60)." },
+            maxDurationSec: { type: "integer", description: "Max waiting duration in seconds (default 86400 = 24h, max 2592000 = 30d)." },
+            expiresAt: { type: "integer", description: "Optional explicit deadline timestamp (ms)." },
+            onTimeout: { type: "string", enum: ["wake", "expire"], description: "Default 'wake' so you can re-remind, extend, or report." },
+            maxTriggers: { type: "integer", description: "1..20 (default 1 = one-shot)." },
+            maxConsecutiveErrors: { type: "integer", description: "1..20 (default 5 before waking to diagnose)." },
+            baselineText: { type: "string", description: "Optional initial baseline text for output_change/on_change." },
+            command: { type: "string", description: "[command_poll] Read-only shell probe command." },
+            cwd: { type: "string", description: "[command_poll] Working directory." },
+            probeTimeoutSec: { type: "integer", description: "[command_poll] Per-probe timeout in seconds (3..120, default 30)." },
+            url: { type: "string", description: "[http_poll] Target http(s) URL." },
+            method: { type: "string", enum: ["GET", "POST", "HEAD"] },
+            headers: { type: "object", additionalProperties: { type: "string" } },
+            body: { type: "string" },
+            selector: { type: "string", description: "[http_poll] Optional JSON path (e.g. 'data.status') or CSS selector (#id/.class/tag)." },
+            extractMode: { type: "string", enum: ["text", "html", "links", "json"] },
+            toolId: { type: "string", description: "[tool_poll] Keyline micro-tool ID or slug." },
+            toolInput: { type: "object" },
+            matchMode: {
+              type: "string",
+              enum: [
+                "exit_zero",
+                "exit_nonzero",
+                "regex_match",
+                "regex_not_match",
+                "output_change",
+                "status_ok",
+                "json_equals",
+                "on_non_empty",
+                "on_change",
+              ],
+            },
+            matchPattern: { type: "string", description: "Regex for regex_match/regex_not_match, or expected value for json_equals." },
+            matchFlags: { type: "string" },
+            platform: { type: "string", description: "[connector_event] e.g. feishu, wecom, dingtalk, wechat, slack, email." },
+            endpointId: { type: "string" },
+            externalChatId: { type: "string", description: "[connector_event] External chat/group ID." },
+            chatTitleContains: { type: "string", description: "[connector_event] Match group/chat title substring (e.g. '发布群')." },
+            senderMatch: { type: "string", description: "[connector_event] Sender name or open_id substring/regex." },
+            textPattern: { type: "string", description: "[connector_event] Regex matching inbound message text." },
+            includeLocalBots: { type: "boolean" },
+            targetPath: { type: "string", description: "[file_event] Local file or directory path." },
+            fileEventMode: { type: "string", enum: ["exists", "modified", "new_file"] },
+            extensions: { type: "array", items: { type: "string" } },
+            globPattern: { type: "string" },
+            delaySec: { type: "integer", description: "[timer] Relative delay in seconds." },
+            wakeAt: { type: "integer", description: "[timer] Absolute epoch ms timestamp." },
+            waitForMatterIds: { type: "array", items: { type: "string" }, description: "[matter_event] Prerequisite Matter IDs." },
+            waitMode: { type: "string", enum: ["all", "any"] },
+          },
+          required: ["kind", "label", "wakePrompt"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+
+    register(
+      {
+        name: "wakeup_watch_list",
+        description: "List active (or recent) durable async wakeup watches in this task/chat.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            includeInactive: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+
+    register(
+      {
+        name: "wakeup_watch_cancel",
+        description: "Cancel one durable async wakeup watch by `watchId`, a whole `groupId`, or all watches in this task/chat (`cancelAll: true`).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            watchId: { type: "string" },
+            groupId: { type: "string" },
+            cancelAll: { type: "boolean" },
+            reason: { type: "string" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  // 7. Basic Team Collab & Verification
+  if (policy.team) {
+    register(
+      {
+        name: "team_list_agents",
+        description: "List partners in this organization with roleTitle, skills, MCP servers, connectors, runtime/model, health, and active load.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      },
+      { expose: true },
+    );
+  }
+
+  if (!grant.taskId) {
+    register(
+      {
+        name: "matter_create",
+        description: "Start 1 tracked background Task/Matter for multi-step, long-running, or deliverable work (not for quick Q&A). Defaults owner to yourself unless another partner clearly fits better.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            brief: { type: "string" },
+            ownerAgentId: { type: "string" },
+            projectId: { type: "string" },
+            collaboratorAgentIds: { type: "array", items: { type: "string" } },
+            bossSummary: { type: "string" },
+          },
+          required: ["title", "brief"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  if (isOwner) {
+    register(
+      {
+        name: "independent_verify",
+        description: "Invite an independent reviewer into a fresh, unpolluted context to objectively audit a deliverable/code/doc. Inside a Matter, dispatches non-blocking by default (inform user and end turn); outside a Matter or with `synchronous: true`, blocks and returns the report directly.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            objective: { type: "string" },
+            deliverable: { type: "string" },
+            focusPoints: { type: "string" },
+            targetPaths: { type: "array", items: { type: "string" } },
+            documentIds: { type: "array", items: { type: "string" } },
+            reviewerAgentId: { type: "string" },
+            reviewerProviderId: { type: "string" },
+            returnToAgentId: { type: "string" },
+            readOnly: { type: "boolean" },
+            synchronous: { type: "boolean" },
+          },
+          required: ["objective"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  // =========================================================================
+  // LAYER 2A: MATTER CONTEXT AUTO-MOUNT (direct when inside a Matter)
+  // =========================================================================
+  if (policy.team) {
+    const exposeMatterTeam = inMatter;
+    const teamToolset: McpToolsetId | undefined = exposeMatterTeam ? undefined : "team_advanced";
+
+    register(
+      {
+        name: "team_handoff",
+        description: "Hand the turn in this Matter to a teammate under their own identity (`autoWake` defaults true). Cross-member handoffs default to `contextMode='clean'`; returning to an existing session defaults to `'continue'`. Leave `returnToAgentId` unset unless local follow-up must return to you; finish your turn right after calling.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            toAgentId: { type: "string" },
+            taskId: { type: "string" },
+            rootTaskId: { type: "string" },
+            subject: { type: "string" },
+            summary: { type: "string" },
+            nextAction: { type: "string" },
+            contextMode: { type: "string", enum: ["clean", "continue"] },
+            intent: { type: "string", enum: ["collaborate", "review", "revision", "report_back"] },
+            freshContext: { type: "boolean" },
+            returnToAgentId: { type: "string" },
+            artifactIds: { type: "array", items: { type: "string" } },
+            autoWake: { type: "boolean" },
+          },
+          required: ["toAgentId", "subject", "summary"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeMatterTeam, ...(teamToolset ? { toolset: teamToolset } : {}) },
+    );
+
+    register(
+      {
+        name: "team_plan_subtasks",
+        description: "Split this Matter into ordered/parallel subtasks with DAG dependencies (`dependsOnKeys`) and collaborator assignments.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            rootTaskId: { type: "string" },
+            bossSummary: { type: "string" },
+            steps: {
+              type: "array",
+              minItems: 1,
+              maxItems: 16,
+              items: {
+                type: "object",
+                properties: {
+                  key: { type: "string" },
+                  title: { type: "string" },
+                  text: { type: "string" },
+                  assigneeAgentId: { type: "string" },
+                  reviewerAgentId: { type: "string" },
+                  dependsOnKeys: { type: "array", items: { type: "string" } },
+                  priority: { type: "integer" },
+                },
+                required: ["key", "title", "text"],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ["steps"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeMatterTeam, ...(teamToolset ? { toolset: teamToolset } : {}) },
+    );
+
+    register(
+      {
+        name: "team_get_task",
+        description: "Get task status, dependencies, review history, and result artifacts.",
+        inputSchema: {
+          type: "object",
+          properties: { taskId: { type: "string" } },
+          required: ["taskId"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeMatterTeam, ...(teamToolset ? { toolset: teamToolset } : {}) },
+    );
+
+    register(
+      {
+        name: "team_subtask_recover",
+        description: "Owner recovery: retry a failed/blocked subtask (`action='retry'`, with `feedback` & optional `reassignToAgentId`) or skip/close an obsolete non-running subtask (`action='skip'`, with `reason`) to unblock downstream DAG steps.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            taskId: { type: "string" },
+            action: { type: "string", enum: ["retry", "skip"] },
+            feedback: { type: "string", description: "Improved instructions (for retry)." },
+            reason: { type: "string", description: "Skip reason (for skip)." },
+            reassignToAgentId: { type: "string" },
+            bossSummary: { type: "string" },
+          },
+          required: ["taskId", "action"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeMatterTeam, ...(teamToolset ? { toolset: teamToolset } : {}) },
+    );
+
+    if (grant.role === "reviewer" || grant.role === "leader") {
+      register(
+        {
+          name: "team_submit_review",
+          description: "Submit a formal review verdict (`approved`, `changes_requested`, or `escalated`) for a task under review.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              taskId: { type: "string" },
+              verdict: { type: "string", enum: ["approved", "changes_requested", "escalated"] },
+              summary: { type: "string" },
+              issues: { type: "array", items: { type: "string" } },
+            },
+            required: ["taskId", "verdict", "summary"],
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeMatterTeam, ...(teamToolset ? { toolset: teamToolset } : {}) },
+      );
+    }
+
+    // Low-frequency standalone channel task & mailbox primitives -> team_advanced on-demand toolset
+    const exposeTeamAdv = unlocked.has("team_advanced");
+    register(
+      {
+        name: "team_create_task",
+        description: "Create a collaborative task in this channel with assignee, optional reviewer, and upstream dependencies.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            title: { type: "string" },
+            text: { type: "string" },
+            assigneeAgentId: { type: "string" },
+            reviewerAgentId: { type: "string" },
+            dependsOnTaskIds: { type: "array", items: { type: "string" } },
+            workspaceMode: { type: "string", enum: ["shared", "isolated_dir", "git_worktree"] },
+            priority: { type: "integer" },
+          },
+          required: ["title", "text"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeTeamAdv, toolset: "team_advanced" },
+    );
+
+    register(
+      {
+        name: "team_send_mail",
+        description: "Send an async mailbox message to another partner or broadcast in the channel.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            toAgentId: { type: "string" },
+            taskId: { type: "string" },
+            kind: { type: "string", enum: ["delegate", "question", "answer", "handoff", "review_request", "status"] },
+            subject: { type: "string" },
+            body: { type: "string" },
+            artifactIds: { type: "array", items: { type: "string" } },
+            hopCount: { type: "integer" },
+            autoWake: { type: "boolean" },
+          },
+          required: ["kind", "subject", "body"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeTeamAdv, toolset: "team_advanced" },
+    );
+
+    register(
+      {
+        name: "team_read_mail",
+        description: "Read mailbox messages addressed to this partner in the current channel.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            unreadOnly: { type: "boolean" },
+            markRead: { type: "boolean" },
+            limit: { type: "integer" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeTeamAdv, toolset: "team_advanced" },
+    );
+  }
+
+  if (policy.artifacts) {
+    const exposeMatterDocs = inMatter;
+    register(
+      {
+        name: "matter_doc_read",
+        description: "Read a versioned Matter document (`plan`, `review.md`, `spec.md`) by `documentId` or `docKey`; omit both to list documents.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            documentId: { type: "string" },
+            docKey: { type: "string" },
+            rootTaskId: { type: "string" },
+            kind: { type: "string", enum: ["plan", "review", "spec", "doc"] },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeMatterDocs, ...(exposeMatterDocs ? {} : { toolset: "project_admin" }) },
+    );
+
+    register(
+      {
+        name: "matter_doc_write",
+        description: "Create or update a versioned Matter document (`docKey='plan'` with `kind='plan'` for sidebar Plan, or `review.md`/`spec.md`). Approval statuses apply only to `kind='plan'`.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            docKey: { type: "string" },
+            title: { type: "string" },
+            kind: { type: "string", enum: ["plan", "review", "spec", "doc"] },
+            format: { type: "string", enum: ["markdown", "text", "json"] },
+            content: { type: "string" },
+            status: { type: "string", enum: ["draft", "proposed", "approved", "changes_requested", "archived"] },
+            summary: { type: "string" },
+            baseRevision: { type: "integer" },
+            rootTaskId: { type: "string" },
+          },
+          required: ["docKey", "title", "content"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeMatterDocs, ...(exposeMatterDocs ? {} : { toolset: "project_admin" }) },
+    );
+  }
+
+  if (inMatter) {
+    register(
+      {
+        name: "matter_overview_curate",
+        description: "Delegate full-history deduplicated curation/rebuild of this Matter's Overview to Keyline's software Overview Curator (pass freshly verified external facts in `instruction`). Blocking (10-45s): await directly without yield_time_ms or 1s polling.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            rootTaskId: { type: "string" },
+            instruction: { type: "string" },
+            fullHistory: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+
+    register(
+      {
+        name: "matter_ledger_update",
+        description: "Apply an incremental patch to this Matter's Overview (single item, deliverable, or decision update; prefer `matter_overview_curate` for full cleanup/reorg).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            rootTaskId: { type: "string" },
+            activeFocusItemId: { type: ["string", "null"] },
+            goalSummary: { type: ["string", "null"] },
+            upsertItems: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  title: { type: "string" },
+                  status: { type: "string", enum: ["todo", "in_progress", "partial", "done", "deferred", "blocked"] },
+                  summary: { type: "string" },
+                  scopes: { type: "array", items: { type: "string" } },
+                  deliverableIds: { type: "array", items: { type: "string" } },
+                },
+                required: ["title"],
+                additionalProperties: false,
+              },
+            },
+            removeItemIds: { type: "array", items: { type: "string" } },
+            upsertDeliverables: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  kind: { type: "string", enum: ["mr", "pr", "branch", "commit", "doc", "artifact", "link"] },
+                  label: { type: "string" },
+                  scope: { type: "string" },
+                  status: { type: "string", enum: ["draft", "open", "merged", "closed", "ready", "unknown"] },
+                  href: { type: "string" },
+                  note: { type: "string" },
+                  itemIds: { type: "array", items: { type: "string" } },
+                  verified: { type: "boolean" },
+                },
+                required: ["label"],
+                additionalProperties: false,
+              },
+            },
+            removeDeliverableIds: { type: "array", items: { type: "string" } },
+            addDecisions: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  title: { type: "string" },
+                  detail: { type: "string" },
+                  kind: { type: "string", enum: ["decided", "deferred", "constraint"] },
+                  itemId: { type: "string" },
+                },
+                required: ["title"],
+                additionalProperties: false,
+              },
+            },
+            removeDecisionIds: { type: "array", items: { type: "string" } },
+            deltaSummary: { type: "string" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  // =========================================================================
+  // LAYER 2B: EXTERNAL CHANNEL / GROUP AUTO-MOUNT
+  // =========================================================================
+  const hasExternalScope = Boolean(grant.externalLink)
+    || ctx.store.connectors.listBindingsForAgent(grant.agentId).length > 0
+    || ctx.store.connectors.listChannelLinksForAgent(grant.agentId).length > 0;
+  if (hasExternalScope) {
+    register(
+      {
+        name: "partner_list_channel_threads",
+        description: "List this partner's conversations across desktop and connected external platforms.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            platform: { type: "string", enum: ["desktop", ...CONNECTOR_PLATFORMS] },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+
+    register(
+      {
+        name: "partner_search_channel_history",
+        description: "Search this partner's platform chat history (returns turns, silent observedMessages, and `attachments[].artifactId`). Always `artifact_materialize(artifactId)` on `[图片]`/`[文件]` attachments instead of stopping at placeholders.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: { type: "string" },
+            platform: { type: "string", enum: ["desktop", ...CONNECTOR_PLATFORMS] },
+            channelId: { type: "string" },
+            includeOtherChannels: { type: "boolean" },
+            limit: { type: "integer" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  if (grant.externalLink?.sourceKind === "group" && grant.externalInboundMessageId && ctx.callbacks.onSetExternalReplyMode) {
+    register(
+      {
+        name: "external_group_set_reply_mode",
+        description: grant.externalSupportsThreads
+          ? "Choose external group reply delivery: 'reply_message' (quote on main timeline), 'reply_in_thread' (open/continue topic thread), or 'new_topic' (standalone message)."
+          : "Choose external group reply delivery: 'reply_message' or 'new_topic'.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            mode: {
+              type: "string",
+              enum: grant.externalSupportsThreads
+                ? ["reply_message", "reply_in_thread", "new_topic"]
+                : ["reply_message", "new_topic"],
+            },
+            reason: { type: "string" },
+          },
+          required: ["mode"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  const relayPeers = (grant.sameGroupPeers ?? []).filter((p) => p.canRelayInGroup);
+  const hasRelayBudget = grant.relayContext ? grant.relayContext.remainingHops > 0 : true;
+  if (grant.externalLink?.sourceKind === "group" && relayPeers.length > 0 && hasRelayBudget && ctx.callbacks.onExecuteGroupRelay) {
+    register(
+      {
+        name: "external_group_relay",
+        description: "Hand off to a peer Keyline partner in the same external group via @mention relay (bounded by hop limit; prefer `team_handoff` for silent internal collab).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            toAgentId: { type: "string" },
+            message: { type: "string" },
+            handoffSummary: { type: "string" },
+          },
+          required: ["toAgentId", "message"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  // =========================================================================
+  // LAYER 2C / 3: HOT-CONTEXT OR ON-DEMAND TOOLSETS (FLAT & SINGLE-PURPOSE)
+  // =========================================================================
+
+  // --- Toolset: browser ---
+  if (ctx.callbacks.browser && isOwner) {
+    const exposeBrowser = Boolean(hot.browser || unlocked.has("browser"));
+    register(
+      {
+        name: "browser_open",
+        description: "Open a URL in Keyline's embedded multi-tab browser (isolated per task/agent). For Feishu/Lark docs when a Feishu connector exists, try `feishu_doc_read` first.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            url: { type: "string" },
+            tabId: { type: "string" },
+            profileId: { type: "string" },
+            newTab: { type: "boolean" },
+          },
+          required: ["url"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeBrowser, toolset: "browser" },
+    );
+
+    register(
+      {
+        name: "browser_tabs",
+        description: "Manage your task/agent's browser tabs: `list`, `switch` (requires `tabId`), or `close` (optional `tabId`).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["list", "switch", "close"] },
+            tabId: { type: "string" },
+          },
+          required: ["action"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeBrowser, toolset: "browser" },
+    );
+
+    register(
+      {
+        name: "browser_snapshot",
+        description: "Read page text excerpt and indexed interactive refs (`e1`, `e2`, ...). Call before click/type.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            tabId: { type: "string" },
+            maxElements: { type: "integer" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeBrowser, toolset: "browser" },
+    );
+
+    register(
+      {
+        name: "browser_click",
+        description: "Click an element by snapshot `ref` (e.g. 'e12') or CSS `selector`.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            tabId: { type: "string" },
+            ref: { type: "string" },
+            selector: { type: "string" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeBrowser, toolset: "browser" },
+    );
+
+    register(
+      {
+        name: "browser_type",
+        description: "Type text into an input/textarea/select/contenteditable by `ref` or `selector`.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            tabId: { type: "string" },
+            ref: { type: "string" },
+            selector: { type: "string" },
+            text: { type: "string" },
+            clear: { type: "boolean" },
+            submit: { type: "boolean" },
+          },
+          required: ["text"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeBrowser, toolset: "browser" },
+    );
+
+    register(
+      {
+        name: "browser_scroll",
+        description: "Scroll the webpage tab (`down`, `up`, `top`, `bottom`).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            tabId: { type: "string" },
+            direction: { type: "string", enum: ["down", "up", "top", "bottom"] },
+            amountPx: { type: "integer" },
+          },
+          required: ["direction"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeBrowser, toolset: "browser" },
+    );
+
+    register(
+      {
+        name: "browser_navigate",
+        description: "Navigate tab to `url`, or go `back`, `forward`, or `reload`.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            tabId: { type: "string" },
+            action: { type: "string", enum: ["url", "back", "forward", "reload"] },
+            url: { type: "string" },
+          },
+          required: ["action"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeBrowser, toolset: "browser" },
+    );
+
+    register(
+      {
+        name: "browser_screenshot",
+        description: "Capture a PNG screenshot of the tab and optionally publish it as an artifact (default true).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            tabId: { type: "string" },
+            saveAsArtifact: { type: "boolean" },
+            name: { type: "string" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeBrowser, toolset: "browser" },
+    );
+
+    register(
+      {
+        name: "browser_diagnostics",
+        description: "Inspect captured console errors/warnings, page exceptions, and failed (>=400) network requests.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            tabId: { type: "string" },
+            includeWarnings: { type: "boolean" },
+            limit: { type: "integer" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeBrowser, toolset: "browser" },
+    );
+
+    register(
+      {
+        name: "browser_request_takeover",
+        description: "Pause web automation and invite the human to take over in the embedded browser (login/QR, captcha, payment, confirm_submit). Blocking: await directly without yield_time_ms or 1s polling; call `browser_snapshot` after handback.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            tabId: { type: "string" },
+            reason: { type: "string", enum: ["login", "captcha", "payment", "confirm_submit", "manual_step"] },
+            summary: { type: "string" },
+          },
+          required: ["reason", "summary"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeBrowser, toolset: "browser" },
+    );
+  }
+
+  // --- Toolset: feishu ---
+  const feishuEndpoints = ctx.store.connectors.listEndpoints("feishu");
+  const hasAnyFeishuConnector = feishuEndpoints.length > 0;
+  const agentHasFeishuBinding = ctx.store.connectors
+    .listPartnerConnectors(grant.agentId)
+    .some((r) => r.endpoint.platform === "feishu" && r.binding.enabled);
+
+  if (ctx.callbacks.onFeishuDocRead && hasAnyFeishuConnector && isOwner) {
+    const exposeFeishuHot = Boolean(hot.feishu || unlocked.has("feishu"));
+    const exposeFeishuAll = unlocked.has("feishu");
+
+    register(
+      {
+        name: "feishu_doc_read",
+        description: "Read a Feishu/Lark doc, Wiki, Sheet, or Bitable via OpenAPI (prefers owner User OAuth, then Bot). ALWAYS try this FIRST for feishu.cn/larksuite.com links before `browser_open`. Honors URL `?table=&view=` & auto-paginates Bitables; returns structured permission/OAuth guidance on 99991672/99991679/1770032.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            urlOrToken: { type: "string" },
+            kind: { type: "string", enum: ["auto", "docx", "doc", "wiki", "sheet", "bitable", "file", "folder"] },
+            endpointId: { type: "string" },
+            authMode: { type: "string", enum: ["auto", "user", "bot"] },
+            maxChars: { type: "integer" },
+            tableId: { type: "string" },
+            viewId: { type: "string" },
+            sheetId: { type: "string" },
+            range: { type: "string" },
+            pageSize: { type: "integer" },
+            maxRecords: { type: "integer" },
+            pageToken: { type: "string" },
+            fieldNames: { type: "array", items: { type: "string" } },
+            filter: { type: "object" },
+            sort: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: { field_name: { type: "string" }, desc: { type: "boolean" } },
+                required: ["field_name"],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ["urlOrToken"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeFeishuHot, toolset: "feishu" },
+    );
+
+    register(
+      {
+        name: "feishu_doc_search",
+        description: "Search Feishu/Lark cloud docs, wikis, sheets, and bitables by keyword (owner User OAuth).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            query: { type: "string" },
+            docsTypes: { type: "array", items: { type: "string" } },
+            count: { type: "integer" },
+            offset: { type: "integer" },
+            endpointId: { type: "string" },
+          },
+          required: ["query"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeFeishuHot, toolset: "feishu" },
+    );
+
+    register(
+      {
+        name: "feishu_wiki_list",
+        description: "List Feishu/Lark Wiki spaces (omit `spaceId`) or child nodes inside a space.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            spaceId: { type: "string" },
+            parentNodeToken: { type: "string" },
+            pageSize: { type: "integer" },
+            endpointId: { type: "string" },
+            authMode: { type: "string", enum: ["auto", "user", "bot"] },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeFeishuHot, toolset: "feishu" },
+    );
+
+    register(
+      {
+        name: "feishu_drive_list",
+        description: "List files and folders in Feishu/Lark Drive.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            folderToken: { type: "string" },
+            pageSize: { type: "integer" },
+            endpointId: { type: "string" },
+            authMode: { type: "string", enum: ["auto", "user", "bot"] },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeFeishuHot, toolset: "feishu" },
+    );
+
+    register(
+      {
+        name: "feishu_workspace_status",
+        description: "Inspect existing Feishu connector(s), User OAuth status/scopes, and `lark-cli` / `lark-mcp` linkage (`cli.configuredForThisApp`, `cli.profileName`). Skip `feishu_bridge_sync` when already configured.",
+        inputSchema: {
+          type: "object",
+          properties: { endpointId: { type: "string" } },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeFeishuAll, toolset: "feishu" },
+    );
+
+    register(
+      {
+        name: "feishu_oauth",
+        description: "Run Feishu User OAuth 2.0 Device Flow on the EXISTING bot App ID (never creates a new bot): `action='begin'` returns a QR card; `action='poll'` (space retries >=5-10s) saves authorized user tokens.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["begin", "poll"] },
+            endpointId: { type: "string" },
+            scopes: { type: "array", items: { type: "string" } },
+            includeDefaultDocScopes: { type: "boolean" },
+            sessionId: { type: "string", description: "Required when action='poll'." },
+          },
+          required: ["action"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeFeishuAll, toolset: "feishu" },
+    );
+
+    register(
+      {
+        name: "feishu_bridge_sync",
+        description: "Reuse existing Feishu connector credentials from Keychain to sync `~/.lark-cli/config.json` (`lark_cli`) and/or register `@larksuiteoapi/lark-mcp` (`lark_mcp`). Only call when `feishu_workspace_status` shows not yet configured.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            target: { type: "string", enum: ["lark_cli", "lark_mcp", "both"] },
+            endpointId: { type: "string" },
+            profileName: { type: "string" },
+            bindToAgentId: { type: "string" },
+          },
+          required: ["target"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeFeishuAll, toolset: "feishu" },
+    );
+  } else if (ctx.callbacks.onFeishuDocRead && agentHasFeishuBinding && !isOwner) {
+    // External colleague chats: always mount strictly bot-scoped read-only feishu_doc_read
+    register(
+      {
+        name: "feishu_doc_read",
+        description: "Read a Feishu/Lark doc, Wiki, Sheet, or Bitable explicitly shared with this bot (strictly Bot identity; never accesses owner's private docs).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            urlOrToken: { type: "string" },
+            kind: { type: "string", enum: ["auto", "docx", "doc", "wiki", "sheet", "bitable"] },
+            maxChars: { type: "integer" },
+            tableId: { type: "string" },
+            viewId: { type: "string" },
+            sheetId: { type: "string" },
+            range: { type: "string" },
+            pageSize: { type: "integer" },
+            maxRecords: { type: "integer" },
+            pageToken: { type: "string" },
+            fieldNames: { type: "array", items: { type: "string" } },
+          },
+          required: ["urlOrToken"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+  }
+
+  // --- Toolset: github ---
+  if (ctx.callbacks.onGitHubStatus && isOwner) {
+    const githubEndpoints = ctx.store.connectors.listEndpoints("github").filter((ep) => ep.enabled);
+    if (githubEndpoints.length > 0) {
+      const exposeGithubHot = Boolean(hot.github || unlocked.has("github"));
+      const exposeGithubAll = unlocked.has("github");
+
+      register(
+        {
+          name: "github_repo_list",
+          description: "List accessible GitHub repositories for a connected account.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              endpointId: { type: "string" },
+              query: { type: "string" },
+              perPage: { type: "integer" },
+              page: { type: "integer" },
+            },
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeGithubHot, toolset: "github" },
+      );
+
+      register(
+        {
+          name: "github_issue_list",
+          description: "List Issues/PRs in a repo (`repo: 'owner/repo'`), or pass `query` to search GitHub Issues/PRs.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              repo: { type: "string" },
+              query: { type: "string", description: "Optional search query (runs GitHub issue search)." },
+              state: { type: "string", enum: ["open", "closed", "all"] },
+              labels: { type: "array", items: { type: "string" } },
+              perPage: { type: "integer" },
+              includePullRequests: { type: "boolean" },
+              endpointId: { type: "string" },
+            },
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeGithubHot, toolset: "github" },
+      );
+
+      register(
+        {
+          name: "github_issue_read",
+          description: "Read details and comments of a GitHub Issue or PR.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              repo: { type: "string" },
+              issueNumber: { type: "integer" },
+              includeComments: { type: "boolean" },
+              maxComments: { type: "integer" },
+              endpointId: { type: "string" },
+            },
+            required: ["repo", "issueNumber"],
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeGithubHot, toolset: "github" },
+      );
+
+      register(
+        {
+          name: "github_pr_read",
+          description: "Read Pull Request metadata, branch refs, and changed files/diff patches.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              repo: { type: "string" },
+              pullNumber: { type: "integer" },
+              includeFiles: { type: "boolean" },
+              maxFiles: { type: "integer" },
+              endpointId: { type: "string" },
+            },
+            required: ["repo", "pullNumber"],
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeGithubHot, toolset: "github" },
+      );
+
+      register(
+        {
+          name: "github_issue_comment",
+          description: "Post a Markdown comment on a GitHub Issue or PR (requires approval unless auto_reply watcher).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              repo: { type: "string" },
+              issueNumber: { type: "integer" },
+              body: { type: "string" },
+              endpointId: { type: "string" },
+            },
+            required: ["repo", "issueNumber", "body"],
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeGithubHot, toolset: "github" },
+      );
+
+      register(
+        {
+          name: "github_connections_status",
+          description: "List software-level GitHub account connections (`endpointId`, login, API base URL, scopes).",
+          inputSchema: {
+            type: "object",
+            properties: { endpointId: { type: "string" } },
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeGithubAll, toolset: "github" },
+      );
+
+      register(
+        {
+          name: "github_issue_create",
+          description: "Create a new GitHub Issue in a repository (requires owner approval).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              repo: { type: "string" },
+              title: { type: "string" },
+              body: { type: "string" },
+              labels: { type: "array", items: { type: "string" } },
+              endpointId: { type: "string" },
+            },
+            required: ["repo", "title"],
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeGithubAll, toolset: "github" },
+      );
+
+      register(
+        {
+          name: "github_watcher_list",
+          description: "List GitHub repository event watchers configured in Automation Center.",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false },
+        },
+        { expose: exposeGithubAll, toolset: "github" },
+      );
+    }
+  }
+
+  // --- Toolset: micro_tool_dev ---
+  if (policy.extensions) {
+    const exposeMicroToolDev = unlocked.has("micro_tool_dev");
+    register(
+      {
+        name: "keyline_inspect_tool_package",
+        description: "Inspect and validate a multi-file micro-tool directory (`sourceDir`) or `.kltool` archive (`archivePath`/`archiveBase64`) before installing.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            sourceDir: { type: "string" },
+            archivePath: { type: "string" },
+            archiveBase64: { type: "string" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
+    );
+
+    if (isOwner) {
+      register(
+        {
+          name: "keyline_test_micro_tool",
+          description: "Sandbox-test a multi-file micro-tool (`sourceDir`) or inline draft (`slug`+`title`+`code`). Enforces synchronous A2UI `init`/`render`; read-only `ctx.keyline.*` APIs work live. Blocking: await directly without yield_time_ms or 1s polling.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              sourceDir: { type: "string" },
+              mode: { type: "string", enum: ["auto", "schema", "a2ui"] },
+              slug: { type: "string" },
+              title: { type: "string" },
+              description: { type: "string" },
+              ui: { type: "string", enum: ["schema", "a2ui"] },
+              inputSchema: { type: "object" },
+              permissions: {
+                type: "array",
+                items: { type: "string", enum: [...MICRO_TOOL_ALLOWED_PERMISSIONS].filter((p) => p !== "process:exec") },
+              },
+              code: { type: "string" },
+              input: { type: "object" },
+              testAction: {
+                type: "object",
+                properties: {
+                  actionName: { type: "string" },
+                  sourceComponentId: { type: "string" },
+                  dataModel: { type: "object" },
+                  context: { type: "object" },
+                },
+                required: ["actionName"],
+              },
+              timeoutMs: { type: "integer" },
+              waitForUpdateMs: { type: "integer" },
+              projectId: { type: "string" },
+            },
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
+      );
+
+      register(
+        {
+          name: "keyline_save_micro_tool",
+          description: "Save/update a verified single-file 0-Token micro-tool (read skill `keyline-micro-tools` and run `keyline_test_micro_tool` first; use `keyline_import_tool_package` for multi-file/`process:exec` packages).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              slug: { type: "string" },
+              title: { type: "string" },
+              description: { type: "string" },
+              ui: { type: "string", enum: ["schema", "a2ui"] },
+              inputSchema: { type: "object" },
+              permissions: {
+                type: "array",
+                items: { type: "string", enum: [...MICRO_TOOL_ALLOWED_PERMISSIONS].filter((p) => p !== "process:exec") },
+              },
+              code: { type: "string" },
+              scopeMode: { type: "string", enum: ["global", "project", "project_bound"] },
+              projectId: { type: "string" },
+              showInLauncher: { type: "boolean", default: true },
+            },
+            required: ["slug", "title", "code"],
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
+      );
+
+      register(
+        {
+          name: "keyline_import_tool_package",
+          description: "Install/upgrade a multi-file micro-tool directory or `.kltool` archive (supports `process:exec` whitelists & Host SDK permissions; triggers owner approval when elevated). Returns `toolUrl` and `cardSnippet`. Blocking: await directly without yield_time_ms or 1s polling.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              sourceDir: { type: "string" },
+              archivePath: { type: "string" },
+              archiveBase64: { type: "string" },
+              sourceKind: { type: "string", enum: ["agent_authored", "community_package"] },
+              scopeMode: { type: "string", enum: ["global", "project", "project_bound"] },
+              projectId: { type: "string" },
+              showInLauncher: { type: "boolean" },
+              enableForSelf: { type: "boolean" },
+            },
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
+      );
+
+      register(
+        {
+          name: "keyline_export_tool_package",
+          description: "Export an installed non-builtin micro-tool as a `.kltool` ZIP v2 archive (to `outputPath` or as an artifact).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              toolId: { type: "string" },
+              outputPath: { type: "string" },
+            },
+            required: ["toolId"],
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
+      );
+
+      register(
+        {
+          name: "keyline_manage_tool",
+          description: "Enable, disable, toggle Launcher visibility, reassign scope/project, or delete an installed micro-tool (delete requires owner approval).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              toolId: { type: "string" },
+              action: { type: "string", enum: ["enable", "disable", "set_launcher", "set_project", "set_scope", "delete"] },
+              showInLauncher: { type: "boolean" },
+              scopeMode: { type: "string", enum: ["global", "project", "project_bound"] },
+              projectId: { type: "string" },
+              purgeData: { type: "boolean" },
+            },
+            required: ["toolId", "action"],
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
+      );
+    }
+  }
+
+  if ((policy.artifacts || policy.team || policy.partnerAdmin) && isOwner) {
+    register(
+      {
+        name: "matter_get_trace_for_distill",
+        description: "Extract execution-trace calls/URLs/paths and a deterministic 0-Token micro-tool draft from a Matter.",
+        inputSchema: {
+          type: "object",
+          properties: { rootTaskId: { type: "string" } },
+          additionalProperties: false,
+        },
+      },
+      { expose: unlocked.has("micro_tool_dev"), toolset: "micro_tool_dev" },
+    );
+  }
+
+  // --- Toolset: automation ---
+  if (isOwner) {
+    const exposeAutomation = unlocked.has("automation");
+    register(
+      {
+        name: "schedule_list",
+        description: "List scheduled automations (AI partner and 0-Token micro-tool schedules).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            enabledOnly: { type: "boolean" },
+            toolId: { type: "string" },
+            projectId: { type: "string" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeAutomation, toolset: "automation" },
+    );
+
+    register(
+      {
+        name: "schedule_upsert",
+        description: "Create or update a scheduled automation (AI prompt, playbook, or 0-Token micro-tool). Pass `startsAt` or `timeOfDay` ('HH:mm') + `cadence`.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            scheduleId: { type: "string" },
+            title: { type: "string" },
+            text: { type: "string" },
+            cadence: { type: "string", enum: ["once", "hourly", "daily", "weekdays", "weekly"] },
+            timeOfDay: { type: "string" },
+            weekdays: { type: "array", items: { type: "integer" } },
+            startsAt: { type: "integer" },
+            timeZone: { type: "string" },
+            targetAgentId: { type: "string" },
+            projectId: { type: "string" },
+            playbookId: { type: "string" },
+            toolId: { type: "string" },
+            toolInput: { type: "object" },
+            workflowMode: { type: "string", enum: ["single", "team_pipeline"] },
+            requireApprovalOnWrite: { type: "boolean" },
+            onlyNotifyOnChange: { type: "boolean" },
+            notifyConnectorBindingId: { type: "string" },
+            notifyExternalChatId: { type: "string" },
+          },
+          required: ["title", "cadence"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeAutomation, toolset: "automation" },
+    );
+
+    register(
+      {
+        name: "schedule_manage",
+        description: "Enable, disable, trigger (`run_now`), inspect `history`, or `delete` (requires approval) a schedule.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            scheduleId: { type: "string" },
+            action: { type: "string", enum: ["enable", "disable", "run_now", "delete", "history"] },
+            limit: { type: "integer" },
+          },
+          required: ["scheduleId", "action"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeAutomation, toolset: "automation" },
+    );
+
+    register(
+      {
+        name: "watcher_list",
+        description: "List folder watcher automations in the current organization.",
+        inputSchema: {
+          type: "object",
+          properties: { enabledOnly: { type: "boolean" } },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeAutomation, toolset: "automation" },
+    );
+
+    register(
+      {
+        name: "watcher_upsert",
+        description: "Create or update a folder watcher monitoring a local directory to trigger a micro-tool or partner prompt.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            watcherId: { type: "string" },
+            title: { type: "string" },
+            folderPath: { type: "string" },
+            extensions: { type: "array", items: { type: "string" } },
+            recursive: { type: "boolean" },
+            globPattern: { type: "string" },
+            promptTemplate: { type: "string" },
+            toolId: { type: "string" },
+            playbookId: { type: "string" },
+            targetAgentId: { type: "string" },
+            projectId: { type: "string" },
+            notifyConnectorBindingId: { type: "string" },
+            notifyExternalChatId: { type: "string" },
+          },
+          required: ["title", "folderPath"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeAutomation, toolset: "automation" },
+    );
+
+    register(
+      {
+        name: "watcher_manage",
+        description: "Enable, disable, `scan_now`, or `delete` (requires approval) a folder watcher.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            watcherId: { type: "string" },
+            action: { type: "string", enum: ["enable", "disable", "scan_now", "delete"] },
+          },
+          required: ["watcherId", "action"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeAutomation, toolset: "automation" },
+    );
+
+    register(
+      {
+        name: "web_watcher_list",
+        description: "List WebWatchers monitoring URLs with 0-Token SHA-1 diff gating.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      },
+      { expose: exposeAutomation, toolset: "automation" },
+    );
+
+    register(
+      {
+        name: "web_watcher_upsert",
+        description: "Create or update a WebWatcher monitoring a URL (optional CSS selector/JSON path) and waking a partner on change.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            title: { type: "string" },
+            url: { type: "string" },
+            selector: { type: "string" },
+            extractMode: { type: "string", enum: ["text", "html", "links", "json"] },
+            intervalMinutes: { type: "integer" },
+            promptTemplate: { type: "string" },
+          },
+          required: ["title", "url"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeAutomation, toolset: "automation" },
+    );
+
+    register(
+      {
+        name: "web_watcher_manage",
+        description: "Enable, disable, or delete a WebWatcher by ID.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            action: { type: "string", enum: ["enable", "disable", "delete"] },
+          },
+          required: ["id", "action"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeAutomation, toolset: "automation" },
+    );
+
+    register(
+      {
+        name: "quick_action_list",
+        description: "List Launcher quick actions and Playbooks.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            surface: { type: "string", enum: ["launcher", "context"] },
+            kind: { type: "string", enum: ["agent_prompt", "extension", "transform_copy"] },
+            projectId: { type: "string" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeAutomation, toolset: "automation" },
+    );
+
+    register(
+      {
+        name: "quick_action_upsert",
+        description: "Create or update a Launcher/Context quick action or Playbook.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            projectId: { type: "string" },
+            title: { type: "string" },
+            description: { type: "string" },
+            kind: { type: "string", enum: ["agent_prompt", "extension", "transform_copy"] },
+            slashSlug: { type: "string" },
+            defaultMode: { type: "string", enum: ["chat", "task"] },
+            agentId: { type: "string" },
+            promptTemplate: { type: "string" },
+            autoSend: { type: "boolean" },
+            extensionId: { type: "string" },
+            openInWindow: { type: "boolean" },
+            transform: { type: "string", enum: ["strip_formatting", "json_format", "json_minify", "url_decode", "url_encode"] },
+            showInLauncher: { type: "boolean" },
+            showInContext: { type: "boolean" },
+            acceptsInput: { type: "string", enum: ["any", "text", "image", "file", "folder", "none"] },
+            matchApps: { type: "array", items: { type: "string" } },
+            matchUrlPatterns: { type: "array", items: { type: "string" } },
+            pinned: { type: "boolean" },
+          },
+          required: ["title", "kind"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeAutomation, toolset: "automation" },
+    );
+
+    register(
+      {
+        name: "quick_action_delete",
+        description: "Delete a custom quick action / Playbook (requires approval).",
+        inputSchema: {
+          type: "object",
+          properties: { id: { type: "string" } },
+          required: ["id"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeAutomation, toolset: "automation" },
+    );
+  }
+
+  // --- Toolset: skills_admin ---
+  const exposeSkillsAdmin = unlocked.has("skills_admin");
+  register(
+    {
+      name: "skill_search_remote",
+      description: "Search SkillHub (skillhub.cn) by keyword or browse skills in a GitHub/Git repo URL.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string" },
+          limit: { type: "integer" },
+        },
+        required: ["query"],
+        additionalProperties: false,
+      },
+    },
+    { expose: exposeSkillsAdmin, toolset: "skills_admin" },
+  );
+
+  if (isOwner) {
+    register(
+      {
+        name: "skill_install",
+        description: "Install a Skill package from SkillHub, GitHub/Git URL, or local directory and bind to this partner.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            target: { type: "string" },
+            source: { type: "string", enum: ["auto", "skillhub", "git", "local"] },
+            subpath: { type: "string" },
+            ref: { type: "string" },
+            bindToSelf: { type: "boolean" },
+            agentId: { type: "string" },
+            replace: { type: "boolean" },
+          },
+          required: ["target"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeSkillsAdmin, toolset: "skills_admin" },
+    );
+
+    register(
+      {
+        name: "skill_bind",
+        description: "Enable or disable an installed skill for this partner (or another partner if `partnerAdmin`).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            skillId: { type: "string" },
+            enabled: { type: "boolean" },
+            agentId: { type: "string" },
+          },
+          required: ["skillId"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeSkillsAdmin, toolset: "skills_admin" },
+    );
+
+    register(
+      {
+        name: "skill_check_updates",
+        description: "Check GitHub/SkillHub upstream for newer versions of tracked Keyline skills.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            ids: { type: "array", items: { type: "string" } },
+            force: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeSkillsAdmin, toolset: "skills_admin" },
+    );
+
+    register(
+      {
+        name: "skill_sync",
+        description: "Sync one skill (`id`) or all outdated skills (`syncAll=true`) from upstream.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            syncAll: { type: "boolean" },
+            forceOverwriteLocal: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeSkillsAdmin, toolset: "skills_admin" },
+    );
+  }
+
+  if (policy.partnerAdmin) {
+    register(
+      {
+        name: "skill_upsert",
+        description: "Create, update, or import (`sourceDir`) a reusable shared Agent Skill folder package (follow progressive disclosure: concise SKILL.md + `files` for references/scripts).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            sourceDir: { type: "string" },
+            id: { type: "string" },
+            name: { type: "string" },
+            description: { type: "string" },
+            instructions: { type: "string" },
+            files: { type: "object", additionalProperties: { type: "string" } },
+            replace: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeSkillsAdmin, toolset: "skills_admin" },
+    );
+
+    if (isOwner) {
+      register(
+        {
+          name: "skill_manage",
+          description: "Enable, disable, or remove a skill from Keyline's shared catalog (remove requires approval).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              action: { type: "string", enum: ["enable", "disable", "remove"] },
+            },
+            required: ["id", "action"],
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeSkillsAdmin, toolset: "skills_admin" },
+      );
+    }
+  }
+
+  // --- Toolset: partner_admin (runtimes, agents, external MCP catalog) ---
+  const exposePartnerAdmin = unlocked.has("partner_admin");
+  if (policy.team || policy.partnerAdmin) {
+    register(
+      {
+        name: "runtime_list_providers",
+        description: "List local CLI/ACP runtime engines (`rt:codex`, `rt:claude`, `rt:gemini`, `rt:agy`, etc.) with health, default model, and live `models[].id`. Always check before switching partner engine/model.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            providerId: { type: "string" },
+            includeModels: { type: "boolean" },
+            refreshModels: { type: "boolean" },
+            includeUnavailable: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposePartnerAdmin, toolset: "partner_admin" },
+    );
+  }
+
+  if (policy.team || policy.extensions || policy.partnerAdmin) {
+    register(
+      {
+        name: "mcp_server_list",
+        description: "List reusable external MCP servers registered in Keyline's shared MCP catalog.",
+        inputSchema: {
+          type: "object",
+          properties: { enabledOnly: { type: "boolean" } },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposePartnerAdmin, toolset: "partner_admin" },
+    );
+
+    register(
+      {
+        name: "mcp_server_test",
+        description: "Test connectivity and list tools of a registered (`id`) or ad-hoc external MCP server.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            transport: { type: "string", enum: ["stdio", "streamable_http", "sse"] },
+            command: { type: "string" },
+            args: { type: "array", items: { type: "string" } },
+            url: { type: "string" },
+            env: { type: "object", additionalProperties: { type: "string" } },
+            headers: { type: "object", additionalProperties: { type: "string" } },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposePartnerAdmin, toolset: "partner_admin" },
+    );
+  }
+
+  if (policy.partnerAdmin) {
+    register(
+      {
+        name: "mcp_server_upsert",
+        description: "Register or update an external MCP server in Keyline's shared catalog (id cannot be 'keyline').",
+        inputSchema: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            name: { type: "string" },
+            transport: { type: "string", enum: ["stdio", "streamable_http", "sse"] },
+            command: { type: "string" },
+            args: { type: "array", items: { type: "string" } },
+            url: { type: "string" },
+            env: { type: "object", additionalProperties: { type: "string" } },
+            headers: { type: "object", additionalProperties: { type: "string" } },
+            enabled: { type: "boolean" },
+          },
+          required: ["name", "transport"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposePartnerAdmin, toolset: "partner_admin" },
+    );
+
+    if (isOwner) {
+      register(
+        {
+          name: "mcp_server_delete",
+          description: "Delete a registered external MCP server and its stored secrets (requires approval).",
+          inputSchema: {
+            type: "object",
+            properties: { id: { type: "string" } },
+            required: ["id"],
+            additionalProperties: false,
+          },
+        },
+        { expose: exposePartnerAdmin, toolset: "partner_admin" },
+      );
+    }
+
+    register(
+      {
+        name: "team_upsert_agent",
+        description: "Create or partially update a partner (read skill `keyline-partner-admin` & `references/mofli-appearance.md` for Mofli appearance palette/accessories; use `{{org_name}}` instead of hardcoding org names; check `runtime_list_providers` before changing engine/model).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            id: { type: "string", description: "Existing partner ID for partial update; omit to create." },
+            name: { type: "string" },
+            roleTitle: { type: "string" },
+            description: { type: "string" },
+            systemPrompt: { type: "string" },
+            appearance: {
+              type: "object",
+              properties: {
+                color: { type: "string" },
+                material: { type: "string", enum: [...MOFLI_VALID_MATERIALS] },
+                skin: { type: "string", enum: [...MOFLI_VALID_SKIN_IDS] },
+                shape: { type: "string", enum: [...MOFLI_VALID_SHAPE_IDS] },
+                preset: { type: "string" },
+                eyes: { type: "string", enum: [...MOFLI_VALID_EYES] },
+                temperament: { type: "string", enum: [...MOFLI_VALID_TEMPERAMENTS] },
+                accessories: { type: "array", maxItems: 4, items: { type: "string" } },
+              },
+              additionalProperties: false,
+            },
+            runtimeProviderId: { type: "string" },
+            model: { type: "string" },
+            fallbackRuntimeProviderIds: { type: "array", items: { type: "string" } },
+            skillIds: { type: "array", items: { type: "string" } },
+            extensionIds: { type: "array", items: { type: "string" } },
+            mcpServerIds: { type: "array", items: { type: "string" } },
+            team: { type: "boolean" },
+            extensions: { type: "boolean" },
+            partnerAdmin: { type: "boolean" },
+            memoryMode: { type: "string", enum: ["private_only", "read_global_write_private", "shared_global"] },
+            workspacePolicy: { type: "string", enum: ["shared", "isolated_dir", "git_worktree"] },
+            defaultCwd: { type: "string" },
+            seedFiles: {
+              type: "array",
+              maxItems: 24,
+              items: {
+                type: "object",
+                properties: { relativePath: { type: "string" }, content: { type: "string" } },
+                required: ["relativePath", "content"],
+                additionalProperties: false,
+              },
+            },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposePartnerAdmin, toolset: "partner_admin" },
+    );
+  }
+
+  // --- Toolset: connectors ---
+  if (policy.partnerAdmin) {
+    const exposeConnectors = unlocked.has("connectors");
+    register(
+      {
+        name: "connector_list",
+        description: "List native external platform connectors (Feishu, DingTalk, WeChat, WeCom, Reddit, Webhook) with status and policies (secrets redacted).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            agentId: { type: "string" },
+            platform: { type: "string", enum: [...CONNECTOR_PLATFORMS] },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeConnectors, toolset: "connectors" },
+    );
+
+    register(
+      {
+        name: "connector_list_chats",
+        description: "List discovered external chats/groups and recent inbound events for a partner (refreshes joined groups by default).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            agentId: { type: "string" },
+            platform: { type: "string", enum: [...CONNECTOR_PLATFORMS] },
+            refresh: { type: "boolean" },
+            includeRecentEvents: { type: "boolean" },
+            limit: { type: "integer" },
+          },
+          required: ["agentId"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeConnectors, toolset: "connectors" },
+    );
+
+    register(
+      {
+        name: "connector_test",
+        description: "Verify connectivity/credentials for an existing connector (`bindingId`/`endpointId`) or candidate secrets.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            bindingId: { type: "string" },
+            endpointId: { type: "string" },
+            platform: { type: "string", enum: [...CONNECTOR_PLATFORMS] },
+            domain: { type: "string" },
+            externalAppId: { type: "string" },
+            secrets: CONNECTOR_SECRETS_SCHEMA,
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeConnectors, toolset: "connectors" },
+    );
+
+    register(
+      {
+        name: "connector_upsert",
+        description: "Create or update a partner connector & binding (read skill `keyline-connectors` for platform credentials). Pass only `bindingId` + policy fields to update an existing binding in place.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            agentId: { type: "string" },
+            platform: { type: "string", enum: [...CONNECTOR_PLATFORMS] },
+            bindingId: { type: "string" },
+            endpointId: { type: "string" },
+            label: { type: "string" },
+            externalAppId: { type: "string" },
+            domain: { type: "string" },
+            robotCode: { type: "string" },
+            webhookFormat: { type: "string", enum: ["generic", "slack", "discord", "wecom"] },
+            pollUrl: { type: "string" },
+            subreddits: { type: "array", items: { type: "string" } },
+            keywords: { type: "array", items: { type: "string" } },
+            pollIntervalSec: { type: "integer" },
+            secrets: CONNECTOR_SECRETS_SCHEMA,
+            ...CONNECTOR_BINDING_PROPERTIES,
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeConnectors, toolset: "connectors" },
+    );
+
+    register(
+      {
+        name: "connector_delete",
+        description: "Remove a partner connector binding and stop its connection.",
+        inputSchema: {
+          type: "object",
+          properties: { bindingId: { type: "string" } },
+          required: ["bindingId"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeConnectors, toolset: "connectors" },
+    );
+
+    register(
+      {
+        name: "connector_qr",
+        description: "Run QR onboarding for WeChat/Feishu/DingTalk: `action='begin'` creates a BRAND-NEW bot QR card (never call for Feishu doc OAuth on an existing bot — use `feishu_oauth`); `action='poll'` (space retries >=5-10s) saves & starts the binding.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["begin", "poll"] },
+            platform: { type: "string", enum: ["feishu", "dingtalk", "wechat"] },
+            agentId: { type: "string" },
+            feishuRegion: { type: "string", enum: ["feishu", "lark"] },
+            label: { type: "string" },
+            sessionId: { type: "string", description: "Required when action='poll'." },
+          },
+          required: ["action"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeConnectors, toolset: "connectors" },
+    );
+  }
+
+  // --- Toolset: project_admin (projects, Project Library writes, ADR, memory curation) ---
+  const exposeProjectAdmin = unlocked.has("project_admin");
+  if (isOwner) {
+    register(
+      {
+        name: "project_list",
+        description: "List Task Projects / workspaces in the current organization.",
+        inputSchema: {
+          type: "object",
+          properties: { includeArchived: { type: "boolean" } },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeProjectAdmin, toolset: "project_admin" },
+    );
+
+    register(
+      {
+        name: "project_upsert",
+        description: "Create or update a Keyline Task Project (`name` optional when updating by `id`).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            name: { type: "string" },
+            description: { type: "string" },
+            color: { type: "string" },
+            defaultCwd: { type: "string" },
+            wikiDir: { type: "string" },
+            contextUrls: { type: "array", items: { type: "string" } },
+            defaultAgentId: { type: "string" },
+            archived: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeProjectAdmin, toolset: "project_admin" },
+    );
+  }
+
+  if ((policy.artifacts || policy.team || policy.partnerAdmin) && isOwner) {
+    register(
+      {
+        name: "project_wiki_write",
+        description: "Write a Markdown/text doc (`content`) or archive a durable binary/asset file (`sourcePath` or `artifactId`) into a project's Library (`AGENTS.md`, `wiki/...`, `assets/...`). Never store private keys/secrets here.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            projectId: { type: "string" },
+            relativePath: { type: "string" },
+            content: { type: "string", description: "UTF-8 text/Markdown content (for text docs)." },
+            sourcePath: { type: "string", description: "Local file path to copy/archive (for binary/non-text assets)." },
+            artifactId: { type: "string", description: "Artifact ID to copy/archive into Project Library." },
+            overwrite: { type: "boolean" },
+          },
+          required: ["relativePath"],
+          additionalProperties: false,
+        },
+      },
+      { expose: Boolean(hot.project || exposeProjectAdmin), toolset: "project_admin" },
+    );
+
+    register(
+      {
+        name: "matter_extract_wiki_adr",
+        description: "Package a completed Matter's decisions/reviews/artifacts into an ADR or Postmortem Markdown draft (optionally writing to Project Library).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            rootTaskId: { type: "string" },
+            projectId: { type: "string" },
+            kind: { type: "string", enum: ["adr", "postmortem"] },
+            relativePath: { type: "string" },
+            customMarkdown: { type: "string" },
+            writeToWiki: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeProjectAdmin, toolset: "project_admin" },
+    );
+  }
+
+  if (policy.memoryRead) {
+    register(
+      {
+        name: "memory_audit_conflicts",
+        description: "Audit unified long-term memory for cross-scope conflicts, duplicates, and stale notes.",
+        inputSchema: {
+          type: "object",
+          properties: { staleDays: { type: "integer" } },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeProjectAdmin, toolset: "project_admin" },
+    );
+  }
+
+  if (policy.memoryWrite && isOwner) {
+    register(
+      {
+        name: "memory_consolidate",
+        description: "Merge redundant memory entries, supersede an outdated entry, or archive stale notes.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["merge", "supersede", "archive_stale"] },
+            targetScope: { type: "string" },
+            targetKey: { type: "string" },
+            mergedValue: { type: "string" },
+            removeEntries: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: { scope: { type: "string" }, key: { type: "string" } },
+                required: ["scope", "key"],
+              },
+            },
+            scope: { type: "string" },
+            key: { type: "string" },
+            newValue: { type: "string" },
+            entries: {
+              type: "array",
+              items: {
+                type: "object",
+                properties: { scope: { type: "string" }, key: { type: "string" } },
+                required: ["scope", "key"],
+              },
+            },
+            reason: { type: "string" },
+          },
+          required: ["action"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeProjectAdmin, toolset: "project_admin" },
+    );
+  }
+
+  // --- Toolset: apple (macOS only) ---
+  if (isOwner && process.platform === "darwin") {
+    const exposeApple = unlocked.has("apple");
+    register(
+      {
+        name: "apple_calendar_list",
+        description: "List upcoming macOS Apple Calendar events.",
+        inputSchema: {
+          type: "object",
+          properties: { daysAhead: { type: "integer" }, calendarName: { type: "string" }, limit: { type: "integer" } },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeApple, toolset: "apple" },
+    );
+
+    register(
+      {
+        name: "apple_calendar_create",
+        description: "Create a macOS Apple Calendar event.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            calendarName: { type: "string" },
+            summary: { type: "string" },
+            startIso: { type: "string" },
+            endIso: { type: "string" },
+            location: { type: "string" },
+            notes: { type: "string" },
+          },
+          required: ["summary", "startIso", "endIso"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeApple, toolset: "apple" },
+    );
+
+    register(
+      {
+        name: "apple_reminders_list",
+        description: "List macOS Apple Reminders items.",
+        inputSchema: {
+          type: "object",
+          properties: { listName: { type: "string" }, includeCompleted: { type: "boolean" }, limit: { type: "integer" } },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeApple, toolset: "apple" },
+    );
+
+    register(
+      {
+        name: "apple_reminders_create",
+        description: "Create a macOS Apple Reminders item.",
+        inputSchema: {
+          type: "object",
+          properties: { listName: { type: "string" }, name: { type: "string" }, body: { type: "string" }, dueIso: { type: "string" } },
+          required: ["name"],
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeApple, toolset: "apple" },
+    );
+
+    register(
+      {
+        name: "apple_mail_search",
+        description: "Search recent macOS Apple Mail inbox messages.",
+        inputSchema: {
+          type: "object",
+          properties: { query: { type: "string" }, unreadOnly: { type: "boolean" }, limit: { type: "integer" } },
+          additionalProperties: false,
+        },
+      },
+      { expose: exposeApple, toolset: "apple" },
+    );
+  }
+
+  // =========================================================================
+  // LAYER 3 GATEWAY META-TOOLS (Zero-restart progressive toolset dispatch)
+  // =========================================================================
+  const onDemandToolsets = new Map<McpToolsetId, McpToolDescriptor[]>();
+  let hasOnDemandRead = false;
+  let hasOnDemandExec = false;
+
+  for (const tsId of MCP_TOOLSET_ORDER) {
+    const allInSet = toolsets.get(tsId);
+    if (!allInSet || allInSet.length === 0) continue;
+    const unexposed = allInSet.filter((t) => !exposedNames.has(t.name));
+    if (unexposed.length === 0) continue;
+    onDemandToolsets.set(tsId, unexposed);
+    for (const t of unexposed) {
+      if (isToolReadOnlyDescriptor(t) || t.name === "browser_tabs") {
+        hasOnDemandRead = true;
+      }
+      if (!isToolReadOnlyDescriptor(t)) {
+        hasOnDemandExec = true;
+      }
+    }
+  }
+
+  const availableToolsetIds = [...onDemandToolsets.keys()];
+  if (availableToolsetIds.length > 0) {
+    const summaryList = availableToolsetIds
+      .map((id) => `${id} (${MCP_TOOLSET_METADATA[id].summary})`)
+      .join("; ");
+
+    register(
+      {
+        name: "keyline_toolset_help",
+        description: `Inspect compact TypeScript signatures for an on-demand Keyline toolset before calling keyline_toolset_read / keyline_toolset_exec (zero session restart). Available: ${summaryList}.`,
+        inputSchema: {
+          type: "object",
+          properties: {
+            toolset: { type: "string", enum: availableToolsetIds },
+            tool: { type: "string", description: "Optional single tool name to inspect." },
+          },
+          required: ["toolset"],
+          additionalProperties: false,
+        },
+      },
+      { expose: true },
+    );
+
+    if (hasOnDemandRead) {
+      register(
+        {
+          name: "keyline_toolset_read",
+          description: "Invoke a read-only tool from an on-demand Keyline toolset without restarting the session (call `keyline_toolset_help` first if unsure of parameters).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              tool: { type: "string", description: "Exact read-only tool name from keyline_toolset_help." },
+              toolset: { type: "string", enum: availableToolsetIds },
+              input: { type: "object", description: "Arguments object matching the tool signature." },
+            },
+            required: ["tool"],
+            additionalProperties: false,
+          },
+        },
+        { expose: true },
+      );
+    }
+
+    if (hasOnDemandExec && !isReadonlyMode) {
+      register(
+        {
+          name: "keyline_toolset_exec",
+          description: "Invoke a write/action tool from an on-demand Keyline toolset without restarting the session (call `keyline_toolset_help` first; enforces standard Keyline policies & owner approvals).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              tool: { type: "string", description: "Exact tool name from keyline_toolset_help." },
+              toolset: { type: "string", enum: availableToolsetIds },
+              input: { type: "object", description: "Arguments object matching the tool signature." },
+            },
+            required: ["tool"],
+            additionalProperties: false,
+          },
+        },
+        { expose: true },
+      );
+    }
+  }
+
+  return {
+    exposedTools: exposed,
+    authorizedTools,
+    toolsets,
+    onDemandToolsets,
+  };
+}
+
+export function buildMcpToolsForGrant(grant: McpRunGrant, ctx: McpToolContext): McpToolDescriptor[] {
+  return buildMcpCatalogForGrant(grant, ctx).exposedTools;
+}

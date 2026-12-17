@@ -21,7 +21,14 @@ export interface ContextElement {
   readonly url: string | null;
 }
 
+export type ContextField = "application" | "location" | "window" | "windowElements" | "target" | "page"
+  | "selectedText" | "selectedImage" | "selectedFiles" | "pointerColor";
+
 export interface DesktopContext {
+  /** sRGB #RRGGBB at the original gesture point; absent when sampling is unavailable. */
+  readonly pointerColor?: string;
+  readonly missingPermissions?: readonly ContextField[];
+  readonly selectedFiles?: readonly { readonly id: string; readonly name: string; readonly type?: string }[];
   readonly appName: string;
   readonly appId: string;
   readonly region: string;
@@ -58,11 +65,14 @@ export type MatchRequest =
   | { readonly kind: "context"; readonly input: DesktopContext };
 
 export interface MatchCommand {
+  /** Optional #RRGGBB swatch in the context menu. */
+  swatch?: string;
   id: string;
   title: string;
   detail?: string;
   enterLabel?: string;
   action: { kind: "copy"; text: string; record?: JsonValue }
+    | { kind: "requestContextAccess"; input: "pointerColor" }
     | { kind: "path"; path: string; mode?: PathMode }
     | { kind: "open"; layout?: ToolLayout; state?: JsonValue };
 }
@@ -121,6 +131,8 @@ export interface MoleStatus {
 export type MoleInspection = { view: "analyze"; path?: string } | { view: "monitor" | "history"; path?: never };
 export type MoleTool = MoleInspection["view"] | "uninstall" | "purge" | "installer" | "optimize" | "slim"
   | "cleanWhitelist" | "optimizeWhitelist" | "purgePaths" | "touchId" | "completion" | "update" | "remove";
+
+export type MoleProgress = (line: string) => void;
 
 export type MoleTaskPreview =
   | { task: "uninstall" | "installer"; target: string }
@@ -212,6 +224,7 @@ export interface KeylineClient {
     search(query: string): Promise<LocalPath[]>;
     open(path: string, mode?: PathMode): Promise<void>;
   };
+  readonly screen: { pickColor(): Promise<string | null> };
   readonly files: { save(name: string, data: Blob): Promise<boolean> };
   readonly hosts: {
     status(): Promise<HostsStatus>;
@@ -223,13 +236,18 @@ export interface KeylineClient {
   readonly mole: {
     status(): Promise<MoleStatus>;
     cleanupState(): Promise<MoleCleanupState>;
-    taskInventory(input: { task: "uninstall"; refresh?: boolean } | { task: "installer" }): Promise<MoleTaskRow[]>;
-    taskPreview(input: MoleTaskPreview): Promise<MolePreview>;
+    taskInventory(input: { task: "uninstall"; refresh?: boolean } | { task: "installer" }, onProgress?: MoleProgress): Promise<MoleTaskRow[]>;
+    taskPreview(input: MoleTaskPreview, onProgress?: MoleProgress): Promise<MolePreview>;
     taskApply(input: { token: string }): Promise<UtilityCommandResult>;
     install(): Promise<UtilityInstallResult>;
-    preview(): Promise<MolePreview>;
+    preview(onProgress?: MoleProgress): Promise<MolePreview>;
     clean(input: { token: string }): Promise<UtilityCommandResult>;
-    inspect(input: MoleInspection): Promise<Record<string, unknown>>;
+    inspect(input: MoleInspection, onProgress?: MoleProgress): Promise<Record<string, unknown>>;
+    optimize(onProgress?: MoleProgress): Promise<UtilityCommandResult>;
+    slimScan(onProgress?: MoleProgress): Promise<{ token: string; rows: MoleTaskRow[]; issues: { path: string; reason: string }[] }>;
+    slimApply(input: { token: string; paths: readonly string[] }, onProgress?: MoleProgress): Promise<
+      { cancelled: true } | { code: number; output: string; rows: { path: string; bytes: number; reason: string }[] }
+    >;
     watchStatus(listener: (update: MoleMonitorUpdate) => void): () => void;
     chooseFolder(): Promise<string | null>;
     previewOptimization(): Promise<{ readonly code: number; readonly output: string }>;
@@ -247,6 +265,9 @@ export interface KeylineClient {
     read(id: string, key: string): Promise<ArrayBuffer>;
     delete(id: string): Promise<void>;
     subscribe(listener: () => void): () => void;
+  };
+  readonly agent: {
+    open(request: { prompt: string; label: string; context: JsonValue }): Promise<void>;
   };
   readonly navigation: {
     back(): void;

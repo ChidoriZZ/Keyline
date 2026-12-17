@@ -1,0 +1,563 @@
+import type {
+  InboxItem,
+  MatterDisposition,
+  MatterInteractionState,
+  MatterSummary,
+  MatterWaitingMeta,
+} from "../../packages/agent/protocol.ts";
+
+export type TasksWorkbenchView =
+  | "my_turn"
+  | "in_progress"
+  | "waiting"
+  | "automations"
+  | "closed"
+  | "all";
+
+export type { MatterInteractionState };
+
+export interface MatterInteractionContext {
+  /** Live pending approval count rendered in the current view (e.g. `pendingDecisions.length`). Falls back to `matter.pendingDecisionCount`. */
+  pendingApprovalCount?: number;
+  /** Live in-flight turn flag from `MatterXray` or active followup detection. */
+  hasActiveLeadTurn?: boolean;
+}
+
+const ACTIVE_MATTER_PHASES = new Set([
+  "triaged",
+  "planning",
+  "running",
+  "recovering",
+  "finalizing",
+]);
+
+/**
+ * Resolves the single mutually exclusive user-facing interaction state for a Matter:
+ * - `awaiting_approval`: mid-run pause awaiting permission, secret input, browser takeover,
+ *   or an explicit decision card (only shows approval dock; never shows review/closing actions).
+ * - `needs_review`: turn ended with no pending approvals; ready for review, follow-up, or closing.
+ * - `waiting`: explicitly snoozed / waiting on a timer or dependency.
+ * - `in_progress`: actively running autonomously.
+ * - `closed`: completed and closed, or cancelled.
+ */
+export function hasActiveWakeAsyncCommands(matter: MatterSummary): boolean {
+  return Boolean(matter.activeAsyncCommands?.some((c) => c.wakeOnComplete));
+}
+
+export function hasActiveWakeupWatches(matter: MatterSummary): boolean {
+  return Boolean(matter.activeWakeupWatches?.some((w) => w.status === "active"));
+}
+
+export function resolveMatterInteractionState(
+  matter: MatterSummary,
+  ctx?: MatterInteractionContext,
+): MatterInteractionState {
+  if (matter.matterPhase === "cancelled") {
+    return "closed";
+  }
+  const pendingApprovals = ctx?.pendingApprovalCount ?? matter.pendingDecisionCount;
+  if (pendingApprovals > 0) {
+    return "awaiting_approval";
+  }
+  if (
+    ctx?.hasActiveLeadTurn
+    || ACTIVE_MATTER_PHASES.has(matter.matterPhase)
+    || hasActiveWakeAsyncCommands(matter)
+    || hasActiveWakeupWatches(matter)
+  ) {
+    return "in_progress";
+  }
+  if (matter.disposition === "closed") {
+    return "closed";
+  }
+  if (matter.disposition === "waiting") {
+    return "waiting";
+  }
+  if (matter.disposition === "in_progress") {
+    return "in_progress";
+  }
+  return "needs_review";
+}
+
+/**
+ * Only finished/reviewable or snoozed matters can be marked complete;
+ * mid-run permission pauses (`awaiting_approval`) and active runs (`in_progress`) cannot.
+ */
+export function canMarkMatterComplete(state: MatterInteractionState): boolean {
+  return state === "needs_review" || state === "waiting";
+}
+
+/**
+ * Only post-turn reviewable matters (`needs_review`) can be shelved into `waiting`;
+ * already-shelved matters edit wait conditions instead of re-shelving.
+ */
+export function canShelveMatter(state: MatterInteractionState): boolean {
+  return state === "needs_review";
+}
+
+export function resolveMatterDisposition(matter: MatterSummary): MatterDisposition {
+  const state = resolveMatterInteractionState(matter);
+  if (state === "awaiting_approval" || state === "needs_review") return "needs_action";
+  return state;
+}
+
+export function getMatterDeliveredTimestamp(matter: MatterSummary): number {
+  return matter.lastDeliveredAt ?? matter.task.finishedAt ?? matter.task.updatedAt;
+}
+
+/**
+ * True only for finished-turn `needs_review` matters whose latest delivery has not yet been viewed.
+ * Mid-run `awaiting_approval` matters are NOT review deliveries and must never mark/unmark as viewed.
+ */
+export function isMatterUnseen(matter: MatterSummary): boolean {
+  if (resolveMatterInteractionState(matter) !== "needs_review") return false;
+  const viewedAt = matter.lastViewedAt ?? 0;
+  const deliveredAt = getMatterDeliveredTimestamp(matter);
+  return viewedAt < deliveredAt;
+}
+
+export function isMatterViewedPending(matter: MatterSummary): boolean {
+  if (resolveMatterInteractionState(matter) !== "needs_review") return false;
+  return !isMatterUnseen(matter);
+}
+
+export function partitionMyTurnMatters(matters: readonly MatterSummary[]): {
+  awaitingApproval: MatterSummary[];
+  unseen: MatterSummary[];
+  viewedPending: MatterSummary[];
+  allMyTurn: MatterSummary[];
+} {
+  const awaitingApproval: MatterSummary[] = [];
+  const unseen: MatterSummary[] = [];
+  const viewedPending: MatterSummary[] = [];
+  for (const m of matters) {
+    const state = resolveMatterInteractionState(m);
+    if (state === "awaiting_approval") {
+      awaitingApproval.push(m);
+    } else if (state === "needs_review") {
+      if (isMatterUnseen(m)) unseen.push(m);
+      else viewedPending.push(m);
+    }
+  }
+  const sortByReviewUrgencyAndRecency = (a: MatterSummary, b: MatterSummary) => {
+    const aUrgent = (a.matterPhase === "needs_boss" || a.matterPhase === "interrupted") ? 0 : 1;
+    const bUrgent = (b.matterPhase === "needs_boss" || b.matterPhase === "interrupted") ? 0 : 1;
+    if (aUrgent !== bUrgent) return aUrgent - bUrgent;
+    return getMatterDeliveredTimestamp(b) - getMatterDeliveredTimestamp(a);
+  };
+  awaitingApproval.sort((a, b) => getMatterDeliveredTimestamp(b) - getMatterDeliveredTimestamp(a));
+  unseen.sort(sortByReviewUrgencyAndRecency);
+  viewedPending.sort(sortByReviewUrgencyAndRecency);
+  return {
+    awaitingApproval,
+    unseen,
+    viewedPending,
+    allMyTurn: [...awaitingApproval, ...unseen, ...viewedPending],
+  };
+}
+
+/**
+ * Partitions and sorts matters for the Tasks left rail by user-attention priority:
+ * 1. `awaiting_approval` (mid-run permission/input/decision pauses, always pinned first)
+ * 2. `needs_review` (unseen urgent -> unseen normal -> seen urgent -> seen normal)
+ * 3. `in_progress` (autonomous background work needing no immediate user attention sits at the bottom of active tasks, newest updatedAt first)
+ * 4. `waiting` (separate collapsible Shelved drawer, soonest scheduled wakeAt first, unset last)
+ * 5. `closed` (separate collapsible Completed drawer, newest closedAt/updatedAt first)
+ */
+export function partitionTaskRailMatters(matters: readonly MatterSummary[]): {
+  myTurn: ReturnType<typeof partitionMyTurnMatters>;
+  waiting: MatterSummary[];
+  inProgress: MatterSummary[];
+  activeOrdered: MatterSummary[];
+  openOrdered: MatterSummary[];
+  closed: MatterSummary[];
+} {
+  const myTurn = partitionMyTurnMatters(matters);
+  const waiting: MatterSummary[] = [];
+  const inProgress: MatterSummary[] = [];
+  const closed: MatterSummary[] = [];
+  for (const m of matters) {
+    const state = resolveMatterInteractionState(m);
+    if (state === "waiting") waiting.push(m);
+    else if (state === "in_progress") inProgress.push(m);
+    else if (state === "closed") closed.push(m);
+  }
+  waiting.sort(
+    (a, b) => (a.waitingMeta?.wakeAt ?? Number.MAX_SAFE_INTEGER) - (b.waitingMeta?.wakeAt ?? Number.MAX_SAFE_INTEGER),
+  );
+  inProgress.sort((a, b) => b.task.updatedAt - a.task.updatedAt);
+  closed.sort((a, b) => (b.closedAt ?? b.task.updatedAt) - (a.closedAt ?? a.task.updatedAt));
+  return {
+    myTurn,
+    waiting,
+    inProgress,
+    activeOrdered: [...myTurn.allMyTurn, ...inProgress],
+    openOrdered: [...myTurn.allMyTurn, ...waiting, ...inProgress],
+    closed,
+  };
+}
+
+/**
+ * Whether a pending inbox item should surface as a standalone urgent item
+ * (external task-rail row, tray urgent badge, or desktop pet alert):
+ * - Pending `decision` items (approvals / escalations)
+ * - Standalone `plan_review` items created outside any top-level Matter
+ *
+ * Matter-owned plan documents (`kind === "plan_review"` with `rootTaskId`) live
+ * inside their own Matter thread and sidebar; excluding them prevents duplicate
+ * "待审方案" rows in the task rail and perpetual urgent alerts when the user
+ * continues or closes the Matter in conversation without clicking plan approval.
+ */
+export function isActionableUrgentInboxItem(
+  item: Pick<InboxItem, "kind" | "status" | "rootTaskId">,
+): boolean {
+  if (item.status !== "pending") return false;
+  if (item.kind === "decision") return true;
+  if (item.kind === "plan_review") return !item.rootTaskId;
+  return false;
+}
+
+/**
+ * Pending inbox items (approvals or plan reviews) that originate outside a top-level Matter
+ * (e.g. Feishu/WeChat outbound approval or partner direct chat approval/plan).
+ */
+export function selectExternalPendingInboxItems(
+  inboxItems: readonly InboxItem[],
+  matters: readonly MatterSummary[],
+): InboxItem[] {
+  const myTurnMatterIds = new Set(
+    matters
+      .filter((m) => {
+        const s = resolveMatterInteractionState(m);
+        return s === "awaiting_approval" || s === "needs_review";
+      })
+      .map((m) => m.task.id),
+  );
+  return inboxItems.filter((item) => {
+    if (!isActionableUrgentInboxItem(item)) return false;
+    if (item.rootTaskId && myTurnMatterIds.has(item.rootTaskId)) return false;
+    return true;
+  });
+}
+
+/**
+ * Total badge count on the primary "任务" navigation item:
+ * counts ALL matters awaiting approval or review (both unseen and viewed-pending)
+ * plus any standalone non-matter pending approvals/plan reviews.
+ */
+export function computeTasksNavBadgeSummary(
+  matters: readonly MatterSummary[],
+  inboxItems: readonly InboxItem[],
+): {
+  total: number;
+  awaitingApprovalCount: number;
+  unseenCount: number;
+  viewedPendingCount: number;
+  externalPendingCount: number;
+  hasUrgent: boolean;
+} {
+  const { awaitingApproval, unseen, viewedPending } = partitionMyTurnMatters(matters);
+  const externalPending = selectExternalPendingInboxItems(inboxItems, matters);
+  const hasUrgent = externalPending.length > 0
+    || awaitingApproval.length > 0
+    || unseen.some((m) => m.matterPhase === "needs_boss" || m.matterPhase === "interrupted")
+    || viewedPending.some((m) => m.matterPhase === "needs_boss");
+  return {
+    total: awaitingApproval.length + unseen.length + viewedPending.length + externalPending.length,
+    awaitingApprovalCount: awaitingApproval.length,
+    unseenCount: awaitingApproval.length + unseen.length + externalPending.length,
+    viewedPendingCount: viewedPending.length,
+    externalPendingCount: externalPending.length,
+    hasUrgent,
+  };
+}
+
+export type ProjectNavActivityState = "idle" | "running" | "pending";
+
+export interface ProjectNavActivitySummary {
+  state: ProjectNavActivityState;
+  pendingCount: number;
+  runningCount: number;
+}
+
+/**
+ * Summarizes live task activity per project for the sidebar indicator dot:
+ * - `"pending"`: at least one matter awaits approval or review (`awaiting_approval` / `needs_review`)
+ * - `"running"`: at least one matter is actively executing (`in_progress`) and none are pending
+ * - `"idle"` (absent): no running or confirmation-waiting matters (only waiting/closed/empty)
+ */
+export function computeProjectNavActivityMap(
+  matters: readonly MatterSummary[],
+): Map<string, ProjectNavActivitySummary> {
+  const counts = new Map<string, { pendingCount: number; runningCount: number }>();
+  for (const m of matters) {
+    const pid = m.task.projectId;
+    if (!pid) continue;
+    const state = resolveMatterInteractionState(m);
+    if (state !== "awaiting_approval" && state !== "needs_review" && state !== "in_progress") continue;
+    const prev = counts.get(pid) ?? { pendingCount: 0, runningCount: 0 };
+    if (state === "in_progress") prev.runningCount += 1;
+    else prev.pendingCount += 1;
+    counts.set(pid, prev);
+  }
+  const result = new Map<string, ProjectNavActivitySummary>();
+  for (const [pid, { pendingCount, runningCount }] of counts) {
+    const state: ProjectNavActivityState = pendingCount > 0
+      ? "pending"
+      : runningCount > 0
+        ? "running"
+        : "idle";
+    result.set(pid, { state, pendingCount, runningCount });
+  }
+  return result;
+}
+
+export function formatProjectNavStatusSummary(
+  summary?: ProjectNavActivitySummary,
+): string {
+  if (!summary) return "";
+  const parts: string[] = [];
+  if (summary.pendingCount > 0) parts.push(`${summary.pendingCount} 项待确认`);
+  if (summary.runningCount > 0) parts.push(`${summary.runningCount} 项运行中`);
+  return parts.join(" · ");
+}
+
+export function getMatterCurrentStateLine(matter: MatterSummary): string {
+  if (resolveMatterInteractionState(matter) === "awaiting_approval") {
+    return "执行暂停，等待你的授权或确认后继续";
+  }
+  const fromBoss = matter.bossSummary?.trim();
+  if (fromBoss) return fromBoss;
+  if (hasActiveWakeAsyncCommands(matter)) {
+    const wakeCmds = matter.activeAsyncCommands!.filter((c) => c.wakeOnComplete);
+    return wakeCmds.length === 1
+      ? `正在后台执行命令：${wakeCmds[0]!.label}（完成后自动续跑）`
+      : `正在后台执行 ${wakeCmds.length} 项命令（完成后自动续跑）`;
+  }
+  if (hasActiveWakeupWatches(matter)) {
+    const watches = matter.activeWakeupWatches!.filter((w) => w.status === "active");
+    return watches.length === 1
+      ? `等待唤醒中：${watches[0]!.label}（命中后自动续跑）`
+      : `等待唤醒中（${watches.length} 项监听，命中后自动续跑）`;
+  }
+  if (matter.matterPhase === "completed") return "本轮交付已完成，待你确认";
+  if (matter.matterPhase === "stopped") return "已停止当前回复，可继续补充或重试";
+  if (matter.matterPhase === "needs_boss") return "任务遇到阻塞，待你确认处理方式";
+  if (matter.matterPhase === "interrupted") return "任务已中断，已有进展已保留";
+  return "负责人正在推进执行";
+}
+
+export function formatWakeClockLabel(wakeAt: number, now = Date.now()): string {
+  const target = new Date(wakeAt);
+  const current = new Date(now);
+  const hh = String(target.getHours()).padStart(2, "0");
+  const mm = String(target.getMinutes()).padStart(2, "0");
+  const sameDay = target.getFullYear() === current.getFullYear()
+    && target.getMonth() === current.getMonth()
+    && target.getDate() === current.getDate();
+  if (sameDay) return `今天 ${hh}:${mm}`;
+  const tomorrow = new Date(current.getFullYear(), current.getMonth(), current.getDate() + 1);
+  const isTomorrow = target.getFullYear() === tomorrow.getFullYear()
+    && target.getMonth() === tomorrow.getMonth()
+    && target.getDate() === tomorrow.getDate();
+  if (isTomorrow) return `明天 ${hh}:${mm}`;
+  return `${target.getMonth() + 1}/${target.getDate()} ${hh}:${mm}`;
+}
+
+export function formatWaitingSummary(
+  meta: MatterWaitingMeta | undefined,
+  mattersById: Map<string, MatterSummary>,
+  now = Date.now(),
+): string {
+  if (!meta) return "已搁置，等待后续继续";
+  const parts: string[] = [];
+  if (meta.waitForMatterIds && meta.waitForMatterIds.length > 0) {
+    const names = meta.waitForMatterIds.map((id) => {
+      const m = mattersById.get(id);
+      return m ? `「${m.task.title}」` : "前置任务";
+    });
+    const suffix = meta.onWakeAction === "auto_resume" ? "完成后自动续跑" : "完成后提醒";
+    parts.push(`等 ${names.join("、")} ${suffix}`);
+  }
+  if (meta.wakeAt) {
+    const suffix = meta.onWakeAction === "auto_resume" ? "自动续跑" : "提醒";
+    parts.push(`${formatWakeClockLabel(meta.wakeAt, now)} ${suffix}`);
+  }
+  if (meta.reason?.trim()) {
+    parts.push(meta.reason.trim());
+  }
+  return parts.join(" · ") || "已搁置，等待后续继续";
+}
+
+export type MatterStatusIconKind =
+  | "closed"
+  | "cancelled"
+  | "decision"
+  | "interrupted"
+  | "unseen_reply"
+  | "seen_pending"
+  | "waiting"
+  | "in_progress";
+
+/**
+ * Resolves a single canonical status icon for a Matter row in the Tasks rail,
+ * combining disposition, phase, pending decisions, and unseen reply state so a
+ * row never stacks a separate unread dot next to a contradictory status glyph.
+ */
+export function resolveMatterStatusIconKind(
+  matter: MatterSummary,
+  ctx?: MatterInteractionContext,
+): MatterStatusIconKind {
+  const state = resolveMatterInteractionState(matter, ctx);
+  if (state === "closed") {
+    return matter.matterPhase === "cancelled" ? "cancelled" : "closed";
+  }
+  if (state === "waiting") {
+    return "waiting";
+  }
+  if (state === "in_progress") {
+    return "in_progress";
+  }
+  if (state === "awaiting_approval") {
+    return "decision";
+  }
+  if (matter.matterPhase === "interrupted") {
+    return "interrupted";
+  }
+  if (matter.matterPhase === "needs_boss") {
+    return "decision";
+  }
+  return isMatterUnseen(matter) ? "unseen_reply" : "seen_pending";
+}
+
+export type MatterSidebarStatusTone = "busy" | "ready" | "warn" | "purple" | "done" | "muted";
+
+export interface MatterSidebarStatusPresentation {
+  iconKind: MatterStatusIconKind;
+  iconTone: MatterSidebarStatusTone;
+  /** Short pill shown in task lists (null for closed/archived rows). */
+  railTag: { label: string; tone: Exclude<MatterSidebarStatusTone, "done"> } | null;
+  /** Concise status label for compact metadata & preview badges. */
+  statusLabel: string;
+  /** Canonical semantic tone for pills/dots representing this matter's state. */
+  statusTone: MatterSidebarStatusTone;
+}
+
+/**
+ * Resolves the canonical sidebar status presentation (icon, tone, tag, label) shared across
+ * the Tasks left rail, Partner right Tasks sidebar, and Task header badge from `MatterInteractionState`:
+ * - `awaiting_approval` -> bright amber ("warn", 「待拍板」) — mid-run permission/input/decision pause
+ * - `needs_review`:
+ *   - interrupted -> bright amber ("warn", 「已中断」)
+ *   - blocked (`needs_boss` with no live approval) -> bright amber ("warn", 「待确认」)
+ *   - unseen -> bright green ("ready", 「新回复」)
+ *   - seen -> bright purple ("purple", 「已看未处理」)
+ * - `waiting` -> faint neutral gray ("muted", 「已搁置」)
+ * - `in_progress` -> fixed bright blue ("busy", 「推进中」/ phaseLabel)
+ * - `closed` -> calm neutral gray checkmark ("done", 「已完成」) or dash ("muted", 「已终止」)
+ */
+export function resolveMatterSidebarStatus(
+  matter: MatterSummary,
+  phaseLabel: string,
+  ctx?: MatterInteractionContext,
+): MatterSidebarStatusPresentation {
+  const state = resolveMatterInteractionState(matter, ctx);
+  const iconKind = resolveMatterStatusIconKind(matter, ctx);
+
+  if (state === "closed") {
+    if (matter.matterPhase === "cancelled") {
+      return {
+        iconKind,
+        iconTone: "muted",
+        railTag: null,
+        statusLabel: "已终止",
+        statusTone: "muted",
+      };
+    }
+    return {
+      iconKind,
+      iconTone: "done",
+      railTag: null,
+      statusLabel: "已完成",
+      statusTone: "done",
+    };
+  }
+  if (state === "waiting") {
+    return {
+      iconKind,
+      iconTone: "muted",
+      railTag: { label: "已搁置", tone: "muted" },
+      statusLabel: "已搁置",
+      statusTone: "muted",
+    };
+  }
+  if (state === "in_progress") {
+    const hasRunningSubtask = Boolean(
+      matter.subtasksPreview?.some((s) => s.status === "running" || s.status === "queued"),
+    );
+    const waitingOnAsyncCommand = !ctx?.hasActiveLeadTurn
+      && matter.task.status !== "running"
+      && !hasRunningSubtask
+      && hasActiveWakeAsyncCommands(matter);
+    const waitingOnWakeupWatch = !ctx?.hasActiveLeadTurn
+      && matter.task.status !== "running"
+      && !hasRunningSubtask
+      && !waitingOnAsyncCommand
+      && hasActiveWakeupWatches(matter);
+    const activeLabel = waitingOnAsyncCommand
+      ? "后台执行中"
+      : waitingOnWakeupWatch
+        ? "等待唤醒中"
+        : (ACTIVE_MATTER_PHASES.has(matter.matterPhase) ? phaseLabel : "推进中");
+    return {
+      iconKind,
+      iconTone: "busy",
+      railTag: { label: activeLabel, tone: "busy" },
+      statusLabel: activeLabel,
+      statusTone: "busy",
+    };
+  }
+  if (state === "awaiting_approval") {
+    return {
+      iconKind,
+      iconTone: "warn",
+      railTag: { label: "待拍板", tone: "warn" },
+      statusLabel: "待拍板",
+      statusTone: "warn",
+    };
+  }
+  if (matter.matterPhase === "interrupted") {
+    return {
+      iconKind,
+      iconTone: "warn",
+      railTag: { label: "已中断", tone: "warn" },
+      statusLabel: "已中断",
+      statusTone: "warn",
+    };
+  }
+  if (matter.matterPhase === "needs_boss") {
+    return {
+      iconKind,
+      iconTone: "warn",
+      railTag: { label: "待确认", tone: "warn" },
+      statusLabel: "待确认",
+      statusTone: "warn",
+    };
+  }
+  if (isMatterUnseen(matter)) {
+    return {
+      iconKind,
+      iconTone: "ready",
+      railTag: { label: "新回复", tone: "ready" },
+      statusLabel: "新回复",
+      statusTone: "ready",
+    };
+  }
+  return {
+    iconKind,
+    iconTone: "purple",
+    railTag: { label: "已看未处理", tone: "purple" },
+    statusLabel: "已看未处理",
+    statusTone: "purple",
+  };
+}

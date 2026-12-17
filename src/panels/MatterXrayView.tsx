@@ -1,0 +1,4928 @@
+import { invoke } from "@tauri-apps/api/core";
+import {
+  memo, useCallback, useEffect, useMemo, useRef, useState,
+  type CSSProperties, type ReactNode,
+} from "react";
+import { Button, CapsuleSelect, Modal, Tooltip } from "../../packages/ui/index.js";
+import type {
+  AgentProfile, ApprovalRequest, Artifact, BackgroundTask, BrowserWorkspaceSnapshot, ExecutionSafetyMode,
+  MatterDisposition, MatterDocument, MatterInstructionDeliveryMode, MatterLedgerDeliverable, MatterLedgerItem,
+  MatterLedgerPatchInput, MatterRunSummary, MatterScopeDriftSuggestion, MatterSummary, MatterWaitingMeta, MatterXray,
+  QuickAction, Run, RuntimeProviderRecord, TaskProject, ToolRegistryRecord, WorkspaceFileEntry, WorkspaceFileSearchResult,
+} from "../../packages/agent/protocol.ts";
+import {
+  canMarkMatterComplete,
+  canShelveMatter,
+  formatWaitingSummary,
+  isMatterUnseen,
+  resolveMatterInteractionState,
+  resolveMatterSidebarStatus,
+} from "../shared/matter-disposition";
+import { dedupeTurnArtifacts } from "../shared/matter-artifacts";
+import { createImeCompositionGuard } from "../shared/ime-guard";
+import {
+  BUILTIN_SLASH_COMMANDS,
+  applyPlaybookVariables,
+  composeComposerPrompt,
+  extractPlaybookVariables,
+  parseLeadingSlashInput,
+  type ComposerDocumentItem,
+  type ComposerSkillItem,
+} from "../../packages/agent/composer-commands.ts";
+import { formatCompactTokens, formatRunElapsedDuration } from "../../packages/agent/execution-trace.ts";
+import { computeMatterDagLayout, formatDurationMs } from "../shared/matter-dag-layout";
+import {
+  buildMatterThreadModel, isActiveMatterPhase, isBossInstructionItem,
+  type MatterRunTraceSegment,
+} from "../shared/matter-thread-order";
+import {
+  classifyMatterTimelineItem,
+  collectFoldedRunApprovals,
+  groupMatterDocsByThreadEntry,
+  hasSubsequentConversationAfter,
+  resolveRootInterimBody,
+  type MatterTimelinePresentation,
+  type SystemNoticeIcon,
+} from "../shared/matter-thread-presentation";
+import { resolveAgentMatterRole, summarizeMatterSubtasks, type AgentMatterItem } from "../shared/agent-matters";
+import { buildMatterGroupRoster } from "../shared/matter-group-members";
+import type { AgentDraft, AgentDraftAttachment } from "./agent-draft";
+import { composerDraftCache, matterDraftKey } from "./draft-cache";
+import { MatterComposerRoutingStrip, MatterGroupMembersButton } from "./MatterGroupMembersButton";
+import { ActiveAsyncCommandDock } from "./ActiveAsyncCommandDock";
+import { ActiveWakeupWatchDock } from "./ActiveWakeupWatchDock";
+import type { AsyncCommandInspectSnapshot } from "../shared/async-command-presentation";
+import type { WakeupWatchCheckNowResponse } from "../shared/wakeup-watch-presentation";
+import { AgentArtifactCard, AgentArtifactPreview, ToolImagePreview, type AgentArtifactFile } from "./AgentArtifactPreview";
+import { shouldPreviewArtifactInSidebar } from "./artifact-preview-model";
+import { agentInternalLink } from "./agent-links";
+import type { ToolImageTarget } from "./agent-image";
+import { UserMessageAttachments, stripLegacyAttachmentDisplayText } from "./UserMessageAttachments";
+import {
+  IsolatedAgentComposer,
+  useIsolatedAgentDraft,
+  type AgentComposerSubmitOptions,
+} from "./AgentComposer";
+import {
+  formatRunningSendPlaceholder,
+  formatRunningSendSubmitTooltip,
+  resolveComposerSubmitDeliveryMode,
+} from "../shared/running-send-mode";
+import { useRunningSendMode } from "../shared/use-running-send-mode";
+import { applyPrefillFocusToComposer, mergePrefillIntoDraft } from "../shared/composer-prefill";
+import { UserMessageText } from "./UserMessageText";
+import { AgentMarkdown } from "./AgentMarkdown";
+import { MatterReplyInteractionProvider, type MatterNewTaskPrefill } from "./AgentSnippetCard";
+import { buildMatterPartnerSummonDraft } from "./matter-partner-summon";
+import { RuntimeRecoveryCard } from "./RuntimeRecoveryCard";
+import { DocumentSidebar, formatRelativeDay, InlineDocAttachmentCard, InlinePlanSidebarButton } from "./DocumentSidebar";
+import {
+  ConversationSidebar,
+  ConversationSidebarDrawer,
+  ConversationSidebarToggle,
+  SidebarInlineBackButton,
+  SidebarRefreshGlyph,
+  useConversationSidebar,
+  type ConversationSidebarExtension,
+} from "./ConversationSidebar";
+import { useConversationFilesExtension, type SharedArtifactItem } from "./ConversationFilesExtension";
+import { useConversationBrowserExtension } from "./ConversationBrowserExtension";
+import { useConversationToolsExtension, type ConversationSidebarToolHandoff } from "./ConversationToolsExtension";
+import { WorkspaceDiffPanel } from "./WorkspaceDiffPanel";
+import { dispatchComposerTextInsert } from "../shared/review-queue";
+import { DeskHeader } from "./DeskHeader";
+import { useConversationStreamScroll } from "./conversation-stream-scroll";
+import { ScrollToBottomButton } from "./ScrollToBottomButton";
+import { CONVERSATION_STREAM_MIN_WIDTH, solveSplitPaneWidths, useContainerWidth } from "./pane-layout";
+import { CopyActionIcon, RunExecutionTrace } from "./RunExecutionTrace";
+import { TurnDetailsButton } from "./TurnDetailsButton";
+import { resolveTurnProvider } from "../shared/turn-details-presentation";
+import {
+  MATTER_PHASE_META, MatterStatusGlyph, type CliLogEntry,
+} from "./PaperclipViews";
+import {
+  extractMatterQueueDockState,
+  type MatterQueuedFollowupItem,
+} from "../shared/matter-queue-dock";
+import { ComposerQueueTray } from "./ComposerQueueTray";
+import { ComposerApprovalDock } from "./ComposerApprovalDock";
+import { ExecutionSafetyModePicker } from "./ExecutionSafetyModePicker";
+import { TaskProjectPickerPopover } from "./TaskProjectPickerPopover";
+import { TaskActionConfirmPopover } from "./TaskActionConfirmPopover";
+import type { TaskConfirmActionKind } from "../shared/task-action-confirm";
+import { selectMoveTargetProjects } from "./task-project-move-model";
+import { selectMatterPendingApprovals, type ApprovalResolveExtra } from "../shared/approval-presentation";
+import type { PartnerCompanionScene } from "./mofli-partner";
+import { PartnerAvatar } from "./PartnerAvatar";
+import {
+  MatterLedgerContextStrip,
+  MatterLedgerOverviewBoard,
+} from "./MatterLedgerPanel";
+import {
+  resolveDefaultOverviewTab,
+  summarizeLedgerPresentation,
+  type MatterOverviewTabId,
+} from "../shared/matter-ledger-presentation";
+
+const RUN_SUMMARY_CACHE = new WeakMap<
+  MatterRunSummary,
+  {
+    whole?: Run;
+    bySegment: WeakMap<MatterRunTraceSegment, { normal?: Run; intermediate?: Run }>;
+  }
+>();
+
+function matterRunSummaryToRun(
+  summary: MatterRunSummary,
+  segment?: MatterRunTraceSegment,
+  isIntermediateSegment = false,
+): Run {
+  let entry = RUN_SUMMARY_CACHE.get(summary);
+  if (!entry) {
+    entry = { bySegment: new WeakMap() };
+    RUN_SUMMARY_CACHE.set(summary, entry);
+  }
+  if (!segment) {
+    if (entry.whole) return entry.whole;
+    const built: Run = {
+      id: summary.runId,
+      status: summary.status,
+      error: summary.error,
+      createdAt: summary.startedAt,
+      updatedAt: summary.finishedAt ?? summary.updatedAt,
+      taskId: summary.taskId,
+      agentId: summary.agentId,
+      runtimeKind: summary.runtimeKind,
+      runtimeProviderId: summary.runtimeProviderId,
+      runtimeModel: summary.runtimeModel,
+      usage: summary.usage,
+      cliLogCount: summary.cliLogCount,
+      ...(summary.thinking?.length ? { thinking: summary.thinking } : {}),
+      tools: summary.tools,
+      artifacts: [],
+    };
+    entry.whole = built;
+    return built;
+  }
+
+  let segCache = entry.bySegment.get(segment);
+  if (!segCache) {
+    segCache = {};
+    entry.bySegment.set(segment, segCache);
+  }
+  if (isIntermediateSegment) {
+    if (segCache.intermediate) return segCache.intermediate;
+    const built: Run = {
+      id: summary.runId,
+      status: segment.hasRunningStep ? "running" : "completed",
+      createdAt: segment.startedAt,
+      updatedAt: segment.endedAt,
+      taskId: summary.taskId,
+      agentId: summary.agentId,
+      runtimeKind: summary.runtimeKind,
+      runtimeProviderId: summary.runtimeProviderId,
+      runtimeModel: summary.runtimeModel,
+      cliLogCount: 0,
+      ...(segment.thinking.length ? { thinking: segment.thinking } : {}),
+      tools: segment.tools,
+      artifacts: [],
+    };
+    segCache.intermediate = built;
+    return built;
+  }
+  if (segCache.normal) return segCache.normal;
+  const thinking = segment.thinking;
+  const built: Run = {
+    id: summary.runId,
+    status: summary.status,
+    error: summary.error,
+    createdAt: summary.startedAt,
+    updatedAt: summary.finishedAt ?? summary.updatedAt,
+    taskId: summary.taskId,
+    agentId: summary.agentId,
+    runtimeKind: summary.runtimeKind,
+    runtimeProviderId: summary.runtimeProviderId,
+    runtimeModel: summary.runtimeModel,
+    usage: summary.usage,
+    cliLogCount: summary.cliLogCount,
+    ...(thinking?.length ? { thinking } : {}),
+    tools: segment.tools,
+    artifacts: [],
+  };
+  segCache.normal = built;
+  return built;
+}
+
+const exactClockFormatter = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
+function formatThreadTime(ts: number): string {
+  const diff = Date.now() - ts;
+  if (diff < 60_000) return "刚刚";
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  return exactClockFormatter.format(ts);
+}
+
+const SUBTASK_STATUS_META: Record<BackgroundTask["status"], { label: string; tone: "done" | "busy" | "warn" | "error" | "muted" }> = {
+  completed: { label: "已完成", tone: "done" },
+  running: { label: "执行中", tone: "busy" },
+  queued: { label: "排队中", tone: "muted" },
+  failed: { label: "受阻", tone: "error" },
+  interrupted: { label: "已中断", tone: "warn" },
+  stopped: { label: "已停止", tone: "muted" },
+};
+
+function SubtaskStatusGlyph({ status }: { status: BackgroundTask["status"] }) {
+  if (status === "completed") return <MatterStatusGlyph kind="closed" />;
+  if (status === "running") return <MatterStatusGlyph kind="in_progress" />;
+  if (status === "interrupted") return <MatterStatusGlyph kind="interrupted" />;
+  if (status === "queued") return <MatterStatusGlyph kind="waiting" />;
+  if (status === "stopped") return <MatterStatusGlyph kind="cancelled" />;
+  return (
+    <svg className="pp-subtask-status-icon" data-tone="error" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <circle cx="8" cy="8" r="6.25" stroke="currentColor" strokeWidth="1.45" />
+      <path d="m5.8 5.8 4.4 4.4M10.2 5.8l-4.4 4.4" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+function SystemNoticeGlyph({ icon }: { icon: SystemNoticeIcon }) {
+  switch (icon) {
+    case "resume":
+      return (
+        <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M5.2 3.8 12 8l-6.8 4.2V3.8Z" />
+        </svg>
+      );
+    case "action":
+      return (
+        <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M9.2 2.2 4.3 8.5h4l-1.5 5.3 4.9-6.3h-4l1.5-5.3Z" />
+        </svg>
+      );
+    case "clock":
+      return (
+        <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.5" />
+          <path d="M8 5v3.2l2.1 1.3" />
+        </svg>
+      );
+    case "switch":
+      return (
+        <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M3.2 5.5h9.6m0 0-2.4-2.3M12.8 5.5l-2.4 2.3M12.8 10.5H3.2m0 0 2.4-2.3M3.2 10.5l2.4 2.3" />
+        </svg>
+      );
+    case "shield":
+      return (
+        <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M8 2.2 13 4.3v3.4c0 3-2.1 5.3-5 6.1-2.9-.8-5-3.1-5-6.1V4.3L8 2.2Z" />
+          <path d="m5.8 8.1 1.5 1.5 3-3.1" />
+        </svg>
+      );
+    case "doc":
+      return (
+        <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M9.5 2.5H4.8A1.3 1.3 0 0 0 3.5 3.8v8.4a1.3 1.3 0 0 0 1.3 1.3h6.4a1.3 1.3 0 0 0 1.3-1.3V5.5L9.5 2.5Z" />
+          <path d="M9.5 2.5v3h3M6 8.6h4M6 10.9h2.6" />
+        </svg>
+      );
+    case "branch":
+      return (
+        <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <circle cx="4.5" cy="4" r="1.5" />
+          <circle cx="11.5" cy="4" r="1.5" />
+          <circle cx="4.5" cy="12" r="1.5" />
+          <path d="M4.5 5.5v5M11.5 5.5c0 2.5-2.2 3.2-7 3.2" />
+        </svg>
+      );
+    case "review":
+      return (
+        <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <circle cx="7.4" cy="7.4" r="4.2" />
+          <path d="m10.6 10.6 2.8 2.8" />
+        </svg>
+      );
+    case "retry":
+      return (
+        <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M3.2 7.2a4.8 4.8 0 1 1 1.4 3.5" />
+          <path d="M3.2 3.8v3.4h3.4" />
+        </svg>
+      );
+    case "alert":
+      return (
+        <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.5" />
+          <path d="M8 5.1v3.3" />
+          <circle cx="8" cy="10.9" r="0.65" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case "spark":
+      return (
+        <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M8 2.4 9.5 6.5 13.6 8 9.5 9.5 8 13.6 6.5 9.5 2.4 8 6.5 6.5 8 2.4Z" />
+        </svg>
+      );
+    default:
+      return (
+        <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.5" />
+          <path d="M8 7.2v3.3" />
+          <circle cx="8" cy="5.2" r="0.65" fill="currentColor" stroke="none" />
+        </svg>
+      );
+  }
+}
+
+type SystemNoticePresentation = Extract<MatterTimelinePresentation, { kind: "system_notice" }>;
+
+function ThreadSystemEventRow({ notice }: { notice: SystemNoticePresentation }) {
+  const [expanded, setExpanded] = useState(false);
+  const detailText = notice.detail?.trim() ?? "";
+  const canExpand = Boolean(detailText);
+  const inlineContent = (
+    <>
+      <span className="pp-thread-system-icon" data-tone={notice.tone}>
+        <SystemNoticeGlyph icon={notice.icon} />
+      </span>
+      {notice.badge && (
+        <span className="pp-thread-system-badge" data-tone={notice.badge.tone}>
+          {notice.badge.label}
+        </span>
+      )}
+      {notice.actorText && (
+        <span className="pp-thread-system-actor">{notice.actorText}</span>
+      )}
+      <span className="pp-thread-system-label">{notice.label}</span>
+      {notice.note && (
+        <span className="pp-thread-system-note">· {notice.note}</span>
+      )}
+      <time className="pp-thread-system-time">{formatThreadTime(notice.displayAt)}</time>
+      {canExpand && (
+        <span className="pp-trace-chev" data-open={expanded || undefined} aria-hidden="true">›</span>
+      )}
+    </>
+  );
+
+  return (
+    <div
+      className="pp-thread-system-event"
+      data-tone={notice.tone}
+      data-expanded={expanded || undefined}
+      role="status"
+    >
+      <div className="pp-thread-system-bar">
+        <span className="pp-thread-system-rule" aria-hidden="true" />
+        {canExpand ? (
+          <button
+            type="button"
+            className="pp-thread-system-trigger"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((prev) => !prev)}
+          >
+            {inlineContent}
+          </button>
+        ) : (
+          <div className="pp-thread-system-static">{inlineContent}</div>
+        )}
+        <span className="pp-thread-system-rule" aria-hidden="true" />
+      </div>
+      {expanded && canExpand && (
+        <div className="pp-thread-system-detail">{detailText}</div>
+      )}
+    </div>
+  );
+}
+
+export const MatterXrayView = memo(function MatterXrayView({
+  xray,
+  fallbackMatter,
+  allMatters = [],
+  agents,
+  projects = [],
+  approvals,
+  logsByRun,
+  embedded = false,
+  viewerAgentId,
+  switcherTasks,
+  onSelectSwitcherTask,
+  onCreateTask,
+  onChangeProject,
+  onRenameMatter,
+  onCreateProject,
+  headerLeading,
+  headerExtraActions,
+  onBack,
+  onOpenFullPage,
+  onRefresh,
+  onResolveApproval,
+  onInstructMatter,
+  onPrioritizeFollowup,
+  onCancelFollowup,
+  onStopTurn,
+  onCancelAsyncCommand,
+  onFetchAsyncCommandStatus,
+  onCancelWakeupWatch,
+  onCheckWakeupWatchNow,
+  onTriggerWakeupWatchNow,
+  onStopTask,
+  onRetryTask,
+  onDeleteTask,
+  onLoadLogs,
+  onOpenLink: onExternalOpenLink,
+  onMarkViewed,
+  onSetDisposition,
+  onRequestWait,
+  onOpenNewTask,
+  runtimeProviders = [],
+  onRetryWithRuntime,
+  queueContext,
+  availableSkills = [],
+  playbooks = [],
+  focusedApprovalId,
+  onConsumeFocusedApproval,
+  initialDocumentId,
+  onConsumeInitialDocument,
+  ownerProvider,
+  safetyOverrideMode,
+  savingPartnerSafetyMode = false,
+  onSelectSafetyMode,
+  onResetSafetyMode,
+  onSetPartnerDefaultSafetyMode,
+  browserSnapshot,
+  onBrowserSnapshotChange,
+  onOpenBrowserSettings,
+  preferredBrowserTabId,
+  browserRevealRequest,
+  onConsumeBrowserReveal,
+  browserOccluded = false,
+  tools = [],
+  companionToolRequest,
+  onConsumeCompanionToolRequest,
+  onCompanionToolStateChange,
+  onMountedMatterChange,
+  onOpenProjectTools,
+  onOpenGlobalTools,
+  onToolsChanged,
+}: {
+  xray?: MatterXray;
+  fallbackMatter?: MatterSummary;
+  allMatters?: MatterSummary[];
+  agents: AgentProfile[];
+  projects?: TaskProject[];
+  approvals: ApprovalRequest[];
+  logsByRun: Record<string, CliLogEntry[]>;
+  embedded?: boolean;
+  viewerAgentId?: string;
+  switcherTasks?: AgentMatterItem[];
+  onSelectSwitcherTask?: (nextTaskId: string) => void;
+  onCreateTask?: () => void;
+  onChangeProject?: (taskId: string, projectId: string | null) => Promise<void> | void;
+  onRenameMatter?: (taskId: string, title: string) => Promise<void> | void;
+  onCreateProject?: () => void;
+  headerLeading?: ReactNode;
+  headerExtraActions?: ReactNode;
+  onBack?: () => void;
+  onOpenFullPage?: (rootTaskId: string) => void;
+  onRefresh: (rootTaskId: string) => void;
+  onResolveApproval: (
+    id: string,
+    status: "approved" | "rejected",
+    chosenOptionId?: string,
+    note?: string,
+    extra?: ApprovalResolveExtra,
+  ) => Promise<void> | void;
+  onInstructMatter: (
+    rootTaskId: string,
+    instruction: string,
+    attachments?: AgentDraftAttachment[],
+    deliveryMode?: MatterInstructionDeliveryMode,
+  ) => Promise<void> | void;
+  onPrioritizeFollowup?: (followupTaskId: string, rootTaskId: string) => Promise<void> | void;
+  onCancelFollowup?: (followupTaskId: string, rootTaskId: string) => Promise<void> | void;
+  onStopTurn?: (rootTaskId: string) => Promise<void> | void;
+  onCancelAsyncCommand?: (jobId: string, rootTaskId: string) => Promise<void> | void;
+  onFetchAsyncCommandStatus?: (jobId: string) => Promise<AsyncCommandInspectSnapshot | null>;
+  onCancelWakeupWatch?: (watchId: string, rootTaskId: string) => Promise<void> | void;
+  onCheckWakeupWatchNow?: (watchId: string, rootTaskId: string) => Promise<WakeupWatchCheckNowResponse | null>;
+  onTriggerWakeupWatchNow?: (watchId: string, rootTaskId: string) => Promise<void> | void;
+  onStopTask: (taskId: string) => Promise<void> | void;
+  onRetryTask: (taskId: string) => void;
+  onDeleteTask?: (matter: MatterSummary) => void;
+  onLoadLogs: (runId: string) => void;
+  onOpenLink: (url: string) => void;
+  onMarkViewed?: (rootTaskId: string) => void;
+  onSetDisposition?: (rootTaskId: string, disposition: MatterDisposition, waitingMeta?: MatterWaitingMeta) => Promise<void> | void;
+  onRequestWait?: (matter: MatterSummary, preset?: { reason?: string }) => void;
+  onOpenNewTask?: (prefill: MatterNewTaskPrefill) => void;
+  runtimeProviders?: readonly RuntimeProviderRecord[];
+  onRetryWithRuntime?: (rootTaskId: string, runtimeProviderId: string) => Promise<void> | void;
+  queueContext?: {
+    currentIndex: number;
+    total: number;
+    onPrev?: () => void;
+    onNext?: () => void;
+  } | null;
+  availableSkills?: readonly ComposerSkillItem[];
+  playbooks?: readonly QuickAction[];
+  focusedApprovalId?: string | null;
+  onConsumeFocusedApproval?: () => void;
+  initialDocumentId?: string | null;
+  onConsumeInitialDocument?: () => void;
+  ownerProvider?: RuntimeProviderRecord | null;
+  safetyOverrideMode?: ExecutionSafetyMode | null;
+  savingPartnerSafetyMode?: boolean;
+  onSelectSafetyMode?: (mode: ExecutionSafetyMode) => void;
+  onResetSafetyMode?: () => void;
+  onSetPartnerDefaultSafetyMode?: (agent: AgentProfile, mode: ExecutionSafetyMode) => Promise<void> | void;
+  browserSnapshot?: BrowserWorkspaceSnapshot | null;
+  onBrowserSnapshotChange?: (next: BrowserWorkspaceSnapshot) => void;
+  onOpenBrowserSettings?: () => void;
+  preferredBrowserTabId?: string | null;
+  browserRevealRequest?: { tabId?: string; nonce: number } | null;
+  onConsumeBrowserReveal?: () => void;
+  browserOccluded?: boolean;
+  tools?: readonly ToolRegistryRecord[];
+  companionToolRequest?: {
+    toolId: string;
+    projectId?: string;
+    initialInput?: Record<string, unknown>;
+    toggle?: boolean;
+    nonce: number;
+  } | null;
+  onConsumeCompanionToolRequest?: () => void;
+  onCompanionToolStateChange?: (state: { open: boolean; toolId: string | null }) => void;
+  onMountedMatterChange?: (matterId: string | null) => void;
+  onOpenProjectTools?: (projectId: string, toolId?: string) => void;
+  onOpenGlobalTools?: (toolId: string) => void;
+  onToolsChanged?: () => void;
+}) {
+  const matter = xray?.matter ?? fallbackMatter;
+  const matterId = matter?.task.id;
+  const matterDraftPersistenceKey = matterId ? matterDraftKey(matterId) : null;
+  const {
+    store: instructionDraftStore,
+    updateDraft: setInstructionDraft,
+    hasText: instructionHasText,
+    hasAttachments: instructionHasAttachments,
+  } = useIsolatedAgentDraft(undefined, undefined, matterDraftPersistenceKey);
+  const [infoBusyKey, setInfoBusyKey] = useState<string | null>(null);
+  const [headerProjectPickerOpen, setHeaderProjectPickerOpen] = useState(false);
+  const headerProjectBtnRef = useRef<HTMLButtonElement | null>(null);
+  const closeHeaderProjectPicker = useCallback(() => setHeaderProjectPickerOpen(false), []);
+  const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
+  const headerMoreRef = useRef<HTMLDivElement | null>(null);
+  const headerMoreBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [actionConfirm, setActionConfirm] = useState<{
+    kind: TaskConfirmActionKind;
+    anchorEl: HTMLElement;
+  } | null>(null);
+  const closeActionConfirm = useCallback(() => setActionConfirm(null), []);
+  const openActionConfirm = useCallback((kind: TaskConfirmActionKind, anchorEl: HTMLElement | null) => {
+    if (!anchorEl) return;
+    setHeaderProjectPickerOpen(false);
+    setHeaderMoreOpen(false);
+    setActionConfirm((curr) => (
+      curr && curr.kind === kind && curr.anchorEl === anchorEl ? null : { kind, anchorEl }
+    ));
+  }, []);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [savingTitle, setSavingTitle] = useState(false);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const titleCommitLockRef = useRef(false);
+  const titleImeGuardRef = useRef(createImeCompositionGuard());
+  const [retryEnginePickerOpen, setRetryEnginePickerOpen] = useState(false);
+  const lastMarkedViewedKeyRef = useRef<string>("");
+  const allMattersById = useMemo(
+    () => new Map(allMatters.map((m) => [m.task.id, m])),
+    [allMatters],
+  );
+  const currentMatterForViewHook = xray?.matter ?? fallbackMatter;
+  const currentMatterIdForViewHook = currentMatterForViewHook?.task.id ?? "";
+  const currentMatterDeliveredAt = currentMatterForViewHook?.lastDeliveredAt
+    ?? currentMatterForViewHook?.task.finishedAt
+    ?? currentMatterForViewHook?.task.updatedAt
+    ?? 0;
+  const currentMatterUnseen = currentMatterForViewHook ? isMatterUnseen(currentMatterForViewHook) : false;
+
+  useEffect(() => {
+    setRetryEnginePickerOpen(false);
+    setHeaderMoreOpen(false);
+    setEditingTitle(false);
+  }, [currentMatterIdForViewHook]);
+
+  useEffect(() => {
+    if (!editingTitle) return;
+    const raf = requestAnimationFrame(() => {
+      const input = titleInputRef.current;
+      if (!input) return;
+      input.focus();
+      input.select();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [editingTitle]);
+
+  const startTitleEdit = useCallback(() => {
+    if (!onRenameMatter || !currentMatterForViewHook) return;
+    titleCommitLockRef.current = false;
+    setTitleDraft(currentMatterForViewHook.task.title);
+    setEditingTitle(true);
+  }, [currentMatterForViewHook, onRenameMatter]);
+
+  const cancelTitleEdit = useCallback(() => {
+    titleCommitLockRef.current = true;
+    setEditingTitle(false);
+  }, []);
+
+  const commitTitleEdit = useCallback(async (rawValue: string) => {
+    if (titleCommitLockRef.current) return;
+    titleCommitLockRef.current = true;
+    const trimmed = rawValue.trim();
+    const targetMatter = currentMatterForViewHook;
+    setEditingTitle(false);
+    if (!onRenameMatter || !targetMatter || !trimmed || trimmed === targetMatter.task.title) return;
+    setSavingTitle(true);
+    try {
+      await Promise.resolve(onRenameMatter(targetMatter.task.id, trimmed));
+    } finally {
+      setSavingTitle(false);
+    }
+  }, [currentMatterForViewHook, onRenameMatter]);
+
+  useEffect(() => {
+    if (!headerMoreOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (headerMoreRef.current && !headerMoreRef.current.contains(event.target as Node)) {
+        setHeaderMoreOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setHeaderMoreOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [headerMoreOpen]);
+
+  const [windowFocused, setWindowFocused] = useState<boolean>(
+    () => (typeof document !== "undefined" ? !document.hidden && document.hasFocus() : true),
+  );
+  useEffect(() => {
+    const syncFocus = () => {
+      setWindowFocused(!document.hidden && document.hasFocus());
+    };
+    window.addEventListener("focus", syncFocus);
+    window.addEventListener("blur", syncFocus);
+    document.addEventListener("visibilitychange", syncFocus);
+    return () => {
+      window.removeEventListener("focus", syncFocus);
+      window.removeEventListener("blur", syncFocus);
+      document.removeEventListener("visibilitychange", syncFocus);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!onMarkViewed || !currentMatterIdForViewHook || !currentMatterUnseen || !windowFocused) return;
+    const markKey = `${currentMatterIdForViewHook}:${currentMatterDeliveredAt}`;
+    if (lastMarkedViewedKeyRef.current === markKey) return;
+    lastMarkedViewedKeyRef.current = markKey;
+    onMarkViewed(currentMatterIdForViewHook);
+  }, [onMarkViewed, currentMatterIdForViewHook, currentMatterDeliveredAt, currentMatterUnseen, windowFocused]);
+  const [instructing, setInstructing] = useState(false);
+  const [defaultRunningSendMode] = useRunningSendMode();
+  const [busyFollowupId, setBusyFollowupId] = useState<string | null>(null);
+  const [stoppingTaskId, setStoppingTaskId] = useState<string | null>(null);
+  const [stoppingTurnMatterId, setStoppingTurnMatterId] = useState<string | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const [previewArtifact, setPreviewArtifact] = useState<AgentArtifactFile | null>(null);
+  const [previewToolImage, setPreviewToolImage] = useState<ToolImageTarget | null>(null);
+  const [composerPreviewOpen, setComposerPreviewOpen] = useState(false);
+  const [docSidebarOpen, setDocSidebarOpen] = useState(false);
+  const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const [matterDocOpenSeq, setMatterDocOpenSeq] = useState(0);
+  const [activeSidebarArtifact, setActiveSidebarArtifact] = useState<AgentArtifactFile | null>(null);
+  const [matterArtifactOpenSeq, setMatterArtifactOpenSeq] = useState(0);
+  const [embeddedPreviewArtifact, setEmbeddedPreviewArtifact] = useState<AgentArtifactFile | null>(null);
+  const [expandedSubtaskId, setExpandedSubtaskId] = useState<string | null>(null);
+  const [subtaskActionBusy, setSubtaskActionBusy] = useState<string | null>(null);
+  const [subtaskError, setSubtaskError] = useState<string>("");
+  const [addingSubtask, setAddingSubtask] = useState(false);
+  const [newSubtaskTitle, setNewSubtaskTitle] = useState("");
+  const [newSubtaskAgentId, setNewSubtaskAgentId] = useState("");
+  const [embeddedSubtasksOpen, setEmbeddedSubtasksOpen] = useState(false);
+  const [taskSwitcherOpen, setTaskSwitcherOpen] = useState(false);
+  const [switcherRoleFilter, setSwitcherRoleFilter] = useState<"all" | "owner" | "participant">("all");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const taskSwitcherRef = useRef<HTMLDivElement>(null);
+  const [overviewTab, setOverviewTab] = useState<MatterOverviewTabId | null>(null);
+  const [workspaceRefreshSeq, setWorkspaceRefreshSeq] = useState(0);
+  const [ledgerBusy, setLedgerBusy] = useState(false);
+  const [ledgerError, setLedgerError] = useState<string | null>(null);
+  const [highlightedTurnTaskId, setHighlightedTurnTaskId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const threadStreamElRef = useRef<HTMLDivElement | null>(null);
+  const [companionToolId, setCompanionToolId] = useState<string | null>(null);
+  const [companionToolHandoff, setCompanionToolHandoff] = useState<ConversationSidebarToolHandoff | null>(null);
+  const [companionToolReloadSeq, setCompanionToolReloadSeq] = useState(0);
+  const taskSidebar = useConversationSidebar({
+    widthStorageKey: "keyline.paperclip.taskRailWidth",
+    defaultWidth: 360,
+    minWidth: 280,
+    defaultExtensionId: "overview",
+  });
+  const [threadLayoutRef, threadLayoutWidth] = useContainerWidth<HTMLDivElement>();
+  const [mainHeadRef, mainHeadWidth] = useContainerWidth<HTMLDivElement>();
+
+  const taskPaneLayout = useMemo(
+    () => solveSplitPaneWidths({
+      containerWidth: threadLayoutWidth,
+      centerMin: CONVERSATION_STREAM_MIN_WIDTH,
+      right: {
+        open: !embedded && taskSidebar.open && !taskSidebar.fullscreen,
+        desired: taskSidebar.width,
+        min: 280,
+      },
+    }),
+    [threadLayoutWidth, embedded, taskSidebar.open, taskSidebar.fullscreen, taskSidebar.width],
+  );
+  const isCompactThread = !embedded && threadLayoutWidth > 0 && taskPaneLayout.centerWidth <= 420;
+  const compactHeaderActions = !embedded && mainHeadWidth > 0 && mainHeadWidth < 500;
+
+  useEffect(() => {
+    if (!compactHeaderActions) setHeaderMoreOpen(false);
+  }, [compactHeaderActions]);
+
+  const workingLedger = matter?.workingLedger;
+  const ledgerStats = useMemo(() => summarizeLedgerPresentation(workingLedger), [workingLedger]);
+  const matterProjectId = matter?.task.projectId ?? null;
+  const matterProject = useMemo(
+    () => (matterProjectId ? projects.find((p) => p.id === matterProjectId) ?? null : null),
+    [matterProjectId, projects],
+  );
+
+  const prevMatterIdRef = useRef<string | undefined>(matterId);
+  const prevProjectIdRef = useRef<string | null>(matterProjectId);
+  const taskSidebarOpenRef = useRef(taskSidebar.open);
+  taskSidebarOpenRef.current = taskSidebar.open;
+  const taskSidebarExtRef = useRef(taskSidebar.activeExtensionId);
+  taskSidebarExtRef.current = taskSidebar.activeExtensionId;
+
+  useEffect(() => {
+    if (prevMatterIdRef.current === matterId) return;
+    const prevProjId = prevProjectIdRef.current;
+    prevMatterIdRef.current = matterId;
+    prevProjectIdRef.current = matterProjectId;
+    setPreviewArtifact(null);
+    setInfoBusyKey(null);
+    setExpandedSubtaskId(null);
+    setEmbeddedSubtasksOpen(false);
+    setTaskSwitcherOpen(false);
+    setDocSidebarOpen(false);
+    setActiveDocId(null);
+    setMatterDocOpenSeq(0);
+    setActiveSidebarArtifact(null);
+    setMatterArtifactOpenSeq(0);
+    setEmbeddedPreviewArtifact(null);
+    setStoppingTaskId(null);
+    setBusyFollowupId(null);
+    setActionConfirm(null);
+    taskSidebar.setFullscreen(false);
+    const keepProjectCompanionTool = Boolean(
+      taskSidebarOpenRef.current
+      && taskSidebarExtRef.current === "tools"
+      && prevProjId
+      && prevProjId === matterProjectId,
+    );
+    if (!browserRevealRequest && !initialDocumentId && !companionToolRequest && !keepProjectCompanionTool) {
+      setCompanionToolId(null);
+      setCompanionToolHandoff(null);
+      taskSidebar.setOpen(false);
+      taskSidebar.setActiveExtensionId("overview");
+    }
+  }, [matterId, matterProjectId, browserRevealRequest, initialDocumentId, companionToolRequest, taskSidebar.setFullscreen, taskSidebar.setOpen, taskSidebar.setActiveExtensionId]);
+
+  useEffect(() => {
+    if (!taskSwitcherOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (taskSwitcherRef.current && !taskSwitcherRef.current.contains(e.target as Node)) {
+        setTaskSwitcherOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setTaskSwitcherOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [taskSwitcherOpen]);
+
+  const switcherList = useMemo(() => switcherTasks ?? [], [switcherTasks]);
+  const switcherOwnerCount = useMemo(
+    () => switcherList.filter((item) => item.role === "owner").length,
+    [switcherList],
+  );
+  const switcherParticipantCount = switcherList.length - switcherOwnerCount;
+  const filteredSwitcherList = useMemo(() => {
+    if (switcherRoleFilter === "all") return switcherList;
+    return switcherList.filter((item) => item.role === switcherRoleFilter);
+  }, [switcherList, switcherRoleFilter]);
+
+  useEffect(() => {
+    if (switcherRoleFilter === "owner" && switcherOwnerCount === 0) {
+      setSwitcherRoleFilter("all");
+    } else if (switcherRoleFilter === "participant" && switcherParticipantCount === 0) {
+      setSwitcherRoleFilter("all");
+    }
+  }, [switcherRoleFilter, switcherOwnerCount, switcherParticipantCount]);
+
+  useEffect(() => {
+    if (embedded || !onBack) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || previewArtifact || previewToolImage || composerPreviewOpen || taskSidebar.fullscreen || headerProjectPickerOpen || headerMoreOpen || actionConfirm) return;
+      if (document.fullscreenElement || (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      e.preventDefault();
+      onBack();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [embedded, onBack, previewArtifact, previewToolImage, composerPreviewOpen, taskSidebar.fullscreen, headerProjectPickerOpen, headerMoreOpen, actionConfirm]);
+
+  const agentsById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
+  const subtasks = useMemo(() => xray?.subtasks ?? [], [xray?.subtasks]);
+  const timeline = useMemo(() => xray?.timeline ?? [], [xray?.timeline]);
+  const artifacts = useMemo(
+    () => xray?.artifacts ?? matter?.task.result?.artifacts ?? [],
+    [xray?.artifacts, matter?.task.result?.artifacts],
+  );
+  const inputArtifacts = useMemo(
+    () => xray?.inputArtifacts ?? [],
+    [xray?.inputArtifacts],
+  );
+  const artifactsById = useMemo(() => new Map(artifacts.map((a) => [a.id, a])), [artifacts]);
+  const inputArtifactsById = useMemo(() => new Map(inputArtifacts.map((a) => [a.id, a])), [inputArtifacts]);
+  const turnInputAttachmentsByTaskId = useMemo(() => {
+    const map = new Map<string, Artifact[]>();
+    const resolveList = (ids?: readonly string[]): Artifact[] => {
+      if (!ids?.length) return [];
+      const seen = new Set<string>();
+      const out: Artifact[] = [];
+      for (const id of ids) {
+        if (seen.has(id)) continue;
+        const art = inputArtifactsById.get(id) ?? artifactsById.get(id);
+        if (art) {
+          seen.add(id);
+          out.push(art);
+        }
+      }
+      return out;
+    };
+    if (matter?.task.id) {
+      const rootAtts = resolveList(matter.task.attachmentIds);
+      if (rootAtts.length > 0) map.set(matter.task.id, rootAtts);
+    }
+    for (const sub of subtasks) {
+      if (sub.attachmentIds?.length) {
+        const list = resolveList(sub.attachmentIds);
+        if (list.length > 0) map.set(sub.id, list);
+      }
+    }
+    for (const ev of timeline) {
+      if (!isBossInstructionItem(ev) || !ev.artifactIds?.length) continue;
+      const followupTaskId = typeof ev.metadata?.followupTaskId === "string" ? ev.metadata.followupTaskId : undefined;
+      if (!followupTaskId) continue;
+      const resolved = resolveList(ev.artifactIds);
+      if (resolved.length === 0) continue;
+      const existing = map.get(followupTaskId) ?? [];
+      const merged = [...existing];
+      for (const art of resolved) {
+        if (!merged.some((item) => item.id === art.id)) merged.push(art);
+      }
+      map.set(followupTaskId, merged);
+    }
+    return map;
+  }, [artifactsById, inputArtifactsById, matter?.task.attachmentIds, matter?.task.id, subtasks, timeline]);
+  const matterSharedArtifacts = useMemo<SharedArtifactItem[]>(() => {
+    const ownerAgent = matter?.ownerAgentId ? agentsById.get(matter.ownerAgentId) : undefined;
+    const metaById = new Map<string, { origin: "user" | "agent"; senderName?: string; timestamp?: number }>();
+    for (const artId of matter?.task.attachmentIds ?? []) {
+      if (!metaById.has(artId)) {
+        metaById.set(artId, {
+          origin: "user",
+          senderName: "我",
+          timestamp: matter?.task.createdAt,
+        });
+      }
+    }
+    for (const ev of timeline) {
+      if (!ev.artifactIds?.length) continue;
+      const isBoss = isBossInstructionItem(ev);
+      const fromAgent = !isBoss && ev.fromAgentId ? agentsById.get(ev.fromAgentId) : undefined;
+      for (const artId of ev.artifactIds) {
+        if (!metaById.has(artId)) {
+          metaById.set(artId, {
+            origin: isBoss ? "user" : "agent",
+            senderName: isBoss ? "我" : (fromAgent?.name ?? ownerAgent?.name),
+            timestamp: ev.at,
+          });
+        }
+      }
+    }
+    for (const sub of subtasks) {
+      const subAgent = sub.assigneeAgentId ? agentsById.get(sub.assigneeAgentId) : ownerAgent;
+      for (const art of sub.result?.artifacts ?? []) {
+        if (!metaById.has(art.id)) {
+          metaById.set(art.id, {
+            origin: "agent",
+            senderName: subAgent?.name ?? ownerAgent?.name,
+            timestamp: art.createdAt || sub.finishedAt || sub.updatedAt,
+          });
+        }
+      }
+    }
+    const mergedById = new Map<string, Artifact>();
+    for (const art of artifacts) mergedById.set(art.id, art);
+    for (const art of inputArtifacts) {
+      if (!mergedById.has(art.id)) mergedById.set(art.id, art);
+      if (!metaById.has(art.id)) {
+        metaById.set(art.id, { origin: "user", senderName: "我", timestamp: art.createdAt });
+      }
+    }
+    return [...mergedById.values()]
+      .map((art): SharedArtifactItem => {
+        const meta = metaById.get(art.id);
+        return {
+          artifact: art,
+          origin: meta?.origin ?? "agent",
+          senderName: meta?.senderName ?? ownerAgent?.name,
+          timestamp: meta?.timestamp ?? art.createdAt ?? matter?.task.updatedAt,
+        };
+      })
+      .sort((a, b) => (b.timestamp ?? b.artifact.createdAt) - (a.timestamp ?? a.artifact.createdAt));
+  }, [artifacts, inputArtifacts, timeline, subtasks, agentsById, matter?.ownerAgentId, matter?.task.attachmentIds, matter?.task.createdAt, matter?.task.updatedAt]);
+  const runsByTask = xray?.runsByTask ?? {};
+  const providersById = useMemo(
+    () => new Map(runtimeProviders.map((p) => [p.id, p])),
+    [runtimeProviders],
+  );
+
+  const pendingDecisions = useMemo(() => {
+    if (!matterId) return [];
+    const live = selectMatterPendingApprovals(approvals, matterId);
+    if (live.length > 0 || approvals.length < 50) return live;
+    const fromXray = (xray?.decisions ?? []).filter((d) => d.status === "pending");
+    return [...fromXray].sort((a, b) => a.createdAt - b.createdAt);
+  }, [matterId, xray?.decisions, approvals]);
+
+  const openArtifactPreview = useCallback((art: AgentArtifactFile) => {
+    if (shouldPreviewArtifactInSidebar(art)) {
+      if (embedded) {
+        setDocSidebarOpen(false);
+        setEmbeddedPreviewArtifact(art);
+      } else {
+        setActiveDocId(null);
+        setActiveSidebarArtifact(art);
+        setMatterArtifactOpenSeq((n) => n + 1);
+        taskSidebar.openExtension("files");
+      }
+      return;
+    }
+    setPreviewArtifact(art);
+  }, [embedded, taskSidebar.openExtension]);
+
+  const artifactsByIdRef = useRef(artifactsById);
+  artifactsByIdRef.current = artifactsById;
+  const inputArtifactsByIdRef = useRef(inputArtifactsById);
+  inputArtifactsByIdRef.current = inputArtifactsById;
+  const onExternalOpenLinkRef = useRef(onExternalOpenLink);
+  onExternalOpenLinkRef.current = onExternalOpenLink;
+  const openArtifactPreviewRef = useRef(openArtifactPreview);
+  openArtifactPreviewRef.current = openArtifactPreview;
+
+  const onOpenLink = useCallback((url: string) => {
+    const internal = agentInternalLink(url);
+    if (internal?.kind === "artifact") {
+      const localArt = artifactsByIdRef.current.get(internal.id) ?? inputArtifactsByIdRef.current.get(internal.id);
+      if (localArt) {
+        openArtifactPreviewRef.current(localArt);
+        return;
+      }
+      void invoke<Artifact>("agent_artifact_get", { id: internal.id })
+        .then((file) => openArtifactPreviewRef.current(file))
+        .catch(() => onExternalOpenLinkRef.current(url));
+      return;
+    }
+    onExternalOpenLinkRef.current(url);
+  }, []);
+
+  const onOpenAgent = useCallback((agentId: string) => {
+    onOpenLink(`keyline://agent/${encodeURIComponent(agentId)}`);
+  }, [onOpenLink]);
+
+  useEffect(() => {
+    if (!initialDocumentId || !matterId) return;
+    setActiveDocId(initialDocumentId);
+    setActiveSidebarArtifact(null);
+    setEmbeddedPreviewArtifact(null);
+    if (embedded) {
+      setDocSidebarOpen(true);
+    } else {
+      setMatterDocOpenSeq((n) => n + 1);
+      taskSidebar.openExtension("files");
+    }
+    onConsumeInitialDocument?.();
+  }, [embedded, initialDocumentId, matterId, onConsumeInitialDocument, taskSidebar.openExtension]);
+
+  useEffect(() => {
+    if (embedded || !browserRevealRequest || !matterId) return;
+    taskSidebar.openExtension("browser");
+    onConsumeBrowserReveal?.();
+  }, [embedded, browserRevealRequest, matterId, taskSidebar.openExtension, onConsumeBrowserReveal]);
+
+  const handleSelectCompanionTool = useCallback((
+    toolId: string,
+    handoff?: Omit<ConversationSidebarToolHandoff, "toolId">,
+  ) => {
+    setCompanionToolId(toolId);
+    const hasHandoff = Boolean(
+      (handoff?.initialInput && Object.keys(handoff.initialInput).length > 0)
+      || handoff?.projectId,
+    );
+    setCompanionToolHandoff(hasHandoff ? { toolId, ...handoff } : null);
+    if (handoff?.initialInput && Object.keys(handoff.initialInput).length > 0) {
+      setCompanionToolReloadSeq((n) => n + 1);
+    }
+  }, []);
+
+  const taskToolsExt = useConversationToolsExtension({
+    project: matterProject,
+    projects,
+    tools,
+    selectedToolId: companionToolId,
+    toolHandoff: companionToolHandoff,
+    reloadNonce: companionToolReloadSeq,
+    onSelectToolId: handleSelectCompanionTool,
+    onOpenProjectTools,
+    onOpenGlobalTools,
+    onToolsChanged,
+    onOpenLink,
+  });
+
+  useEffect(() => {
+    if (embedded || !companionToolRequest || !matterId) return;
+    const requestedTool = tools.find(
+      (t) => t.enabled && (t.id === companionToolRequest.toolId || t.slug === companionToolRequest.toolId),
+    );
+    if (!requestedTool) {
+      onConsumeCompanionToolRequest?.();
+      return;
+    }
+    const isSameOpen = Boolean(
+      companionToolRequest.toggle
+      && taskSidebarOpenRef.current
+      && taskSidebarExtRef.current === "tools"
+      && taskToolsExt.activeTool?.id === requestedTool.id,
+    );
+    if (isSameOpen) {
+      taskSidebar.setOpen(false);
+    } else {
+      const hasInitialInput = Boolean(
+        companionToolRequest.initialInput && Object.keys(companionToolRequest.initialInput).length > 0,
+      );
+      setCompanionToolId(requestedTool.id);
+      setCompanionToolHandoff(
+        hasInitialInput || companionToolRequest.projectId
+          ? {
+              toolId: requestedTool.id,
+              ...(hasInitialInput ? { initialInput: companionToolRequest.initialInput } : {}),
+              ...(companionToolRequest.projectId ? { projectId: companionToolRequest.projectId } : {}),
+              nonce: companionToolRequest.nonce,
+            }
+          : null,
+      );
+      if (!companionToolRequest.toggle) {
+        setCompanionToolReloadSeq((n) => n + 1);
+      }
+      taskSidebar.openExtension("tools");
+    }
+    onConsumeCompanionToolRequest?.();
+  }, [
+    companionToolRequest,
+    embedded,
+    matterId,
+    onConsumeCompanionToolRequest,
+    taskSidebar.openExtension,
+    taskSidebar.setOpen,
+    taskToolsExt.activeTool?.id,
+    tools,
+  ]);
+
+  const onMountedMatterChangeRef = useRef(onMountedMatterChange);
+  onMountedMatterChangeRef.current = onMountedMatterChange;
+  useEffect(() => {
+    if (embedded) return;
+    onMountedMatterChangeRef.current?.(matterId ?? null);
+    return () => {
+      onMountedMatterChangeRef.current?.(null);
+    };
+  }, [embedded, matterId]);
+
+  useEffect(() => {
+    if (!taskToolsExt.extension && taskSidebar.activeExtensionId === "tools") {
+      taskSidebar.setActiveExtensionId("overview");
+    }
+  }, [taskSidebar.activeExtensionId, taskSidebar.setActiveExtensionId, taskToolsExt.extension]);
+
+  const onCompanionToolStateChangeRef = useRef(onCompanionToolStateChange);
+  onCompanionToolStateChangeRef.current = onCompanionToolStateChange;
+  useEffect(() => {
+    const isOpen = Boolean(!embedded && taskSidebar.open && taskSidebar.activeExtensionId === "tools" && taskToolsExt.activeTool);
+    onCompanionToolStateChangeRef.current?.({
+      open: isOpen,
+      toolId: isOpen ? (taskToolsExt.activeTool?.id ?? null) : null,
+    });
+  }, [embedded, taskSidebar.open, taskSidebar.activeExtensionId, taskToolsExt.activeTool]);
+
+  useEffect(() => () => {
+    onCompanionToolStateChangeRef.current?.({ open: false, toolId: null });
+  }, []);
+
+  const matterDocsForSidebar = useMemo(() => xray?.documents ?? [], [xray?.documents]);
+  const taskFilesRefreshToken = matter
+    ? `${matter.task.id}:${matter.task.updatedAt}:${matter.matterPhase}:${artifacts.length}:${matterDocsForSidebar.length}:${workspaceRefreshSeq}`
+    : "";
+
+  const taskFilesExtension = useConversationFilesExtension({
+    scope: "matter",
+    taskId: matterId,
+    artifacts,
+    sharedArtifacts: matterSharedArtifacts,
+    documents: matterDocsForSidebar,
+    activeDocId,
+    docOpenSeq: matterDocOpenSeq,
+    activeArtifact: activeSidebarArtifact,
+    artifactOpenSeq: matterArtifactOpenSeq,
+    agentsById,
+    defaultChannelId: matter?.task.channelId,
+    defaultRootTaskId: matterId,
+    refreshToken: taskFilesRefreshToken,
+    open: !embedded && taskSidebar.open,
+    active: !embedded && taskSidebar.activeExtensionId === "files",
+    fullscreen: taskSidebar.fullscreen,
+    showDocs: true,
+    onSelectDoc: (docId) => {
+      setActiveDocId(docId);
+      setActiveSidebarArtifact(null);
+    },
+    onSelectArtifact: (art) => {
+      setActiveSidebarArtifact(art);
+      if (art) setActiveDocId(null);
+    },
+    onDocumentChanged: (saved) => {
+      setActiveDocId(saved.id);
+      if (matterId) onRefresh(matterId);
+    },
+    onRefreshShared: () => {
+      if (matterId) onRefresh(matterId);
+    },
+    onOpenLink,
+  });
+
+  const taskBrowserExt = useConversationBrowserExtension({
+    scope: {
+      kind: "matter",
+      ...(matterId ? { taskId: matterId } : {}),
+    },
+    snapshot: browserSnapshot,
+    onSnapshotChange: onBrowserSnapshotChange,
+    preferredTabId: preferredBrowserTabId,
+    occluded: browserOccluded || Boolean(previewArtifact) || Boolean(previewToolImage) || composerPreviewOpen,
+    onOpenSettings: onOpenBrowserSettings,
+  });
+
+  const rootRunSummary = matterId ? runsByTask[matterId] : undefined;
+
+  const queueDock = useMemo(
+    () => extractMatterQueueDockState({
+      timeline,
+      runsByTask: xray?.runsByTask,
+      inputArtifactsById,
+      artifactsById,
+    }),
+    [timeline, xray?.runsByTask, inputArtifactsById, artifactsById],
+  );
+  const visibleTimeline = queueDock.visibleTimeline;
+
+  const threadModel = useMemo(
+    () => (matter
+      ? buildMatterThreadModel({ matter, timeline: visibleTimeline, rootRunSummary, runsByTask })
+      : null),
+    [matter, visibleTimeline, rootRunSummary, runsByTask],
+  );
+
+  const hasRenderedRootTurn = useMemo(
+    () => Boolean(threadModel?.entries.some(
+      (e) => e.kind === "root_report" || e.kind === "root_terminal" || e.kind === "root_interim",
+    )),
+    [threadModel],
+  );
+
+  const foldedApprovals = useMemo(
+    () => (matter
+      ? collectFoldedRunApprovals({
+          matter,
+          decisions: xray?.decisions,
+          runsByTask,
+          timeline: visibleTimeline,
+          subtasks,
+          hasRenderedRootTurn,
+        })
+      : {
+          approvalsByRunId: new Map<string, ApprovalRequest[]>(),
+          foldedDecisionIds: new Set<string>(),
+          sidebarApprovalsByRunId: new Map<string, ApprovalRequest[]>(),
+        }),
+    [matter, xray?.decisions, runsByTask, visibleTimeline, subtasks, hasRenderedRootTurn],
+  );
+
+  const entryApprovalsById = useMemo(() => {
+    const result = new Map<string, ApprovalRequest[]>();
+    if (!threadModel || !matter) return result;
+    const claimedByRun = new Map<string, Set<string>>();
+    for (const entry of threadModel.entries) {
+      if (entry.kind === "run_segment") {
+        const all = foldedApprovals.approvalsByRunId.get(entry.runId);
+        if (!all?.length) continue;
+        const claimed = claimedByRun.get(entry.runId) ?? new Set<string>();
+        const slice = all.filter((ap) => !claimed.has(ap.id) && (ap.createdAt ?? ap.resolvedAt ?? 0) <= entry.segment.endedAt);
+        for (const ap of slice) claimed.add(ap.id);
+        claimedByRun.set(entry.runId, claimed);
+        if (slice.length) result.set(entry.id, slice);
+        continue;
+      }
+      const runId = (entry.kind === "root_report" || entry.kind === "root_terminal" || entry.kind === "root_interim")
+        ? rootRunSummary?.runId
+        : (entry.kind === "timeline" && (entry.item.kind === "followup" || entry.item.kind === "subtask_event") && entry.item.taskId
+          ? runsByTask[entry.item.taskId]?.runId
+          : undefined);
+      if (!runId) continue;
+      const all = foldedApprovals.approvalsByRunId.get(runId);
+      if (!all?.length) continue;
+      const claimed = claimedByRun.get(runId);
+      const remaining = claimed ? all.filter((ap) => !claimed.has(ap.id)) : all;
+      if (remaining.length) result.set(entry.id, remaining);
+    }
+    return result;
+  }, [threadModel, matter, foldedApprovals.approvalsByRunId, rootRunSummary?.runId, runsByTask]);
+
+  const entryDocsById = useMemo(
+    () => (threadModel && matter
+      ? groupMatterDocsByThreadEntry({
+          documents: matterDocsForSidebar,
+          entries: threadModel.entries,
+          rootTaskId: matter.task.id,
+          rootRunId: rootRunSummary?.runId ?? matter.task.runId,
+          runsByTask,
+          presentationCtx: {
+            rootTaskId: matter.task.id,
+            matterTitle: matter.task.title,
+            decisions: xray?.decisions,
+            timeline: visibleTimeline,
+            foldedDecisionIds: foldedApprovals.foldedDecisionIds,
+            agentsById,
+          },
+        })
+      : new Map<string, MatterDocument[]>()),
+    [
+      threadModel,
+      matter,
+      matterDocsForSidebar,
+      rootRunSummary?.runId,
+      runsByTask,
+      xray?.decisions,
+      visibleTimeline,
+      foldedApprovals.foldedDecisionIds,
+      agentsById,
+    ],
+  );
+
+  const threadEntryCount = threadModel?.entries.length ?? 0;
+  const lastTimelineItem = visibleTimeline.length > 0 ? visibleTimeline[visibleTimeline.length - 1] : undefined;
+  const activeRunScrollSignature = Object.values(runsByTask)
+    .filter((r) => r.status === "running")
+    .map((r) => `${r.runId}:${r.tools.length}:${r.cliLogCount}:${r.updatedAt}`)
+    .join(",");
+  const threadContentVersion = [
+    xray ? "xray" : "fallback",
+    threadEntryCount,
+    matter?.task.updatedAt ?? 0,
+    matter?.bossSummary?.length ?? 0,
+    matter?.task.result?.text?.length ?? 0,
+    pendingDecisions.length,
+    xray?.documents?.length ?? 0,
+    lastTimelineItem?.id ?? "",
+    lastTimelineItem?.body?.length ?? 0,
+    activeRunScrollSignature,
+  ].join(":");
+  const threadScroll = useConversationStreamScroll({
+    resetKey: `${matterId ?? ""}:${embedded ? (docSidebarOpen || embeddedPreviewArtifact ? "doc" : "thread") : "page"}`,
+    contentVersion: threadContentVersion,
+  });
+
+  const matterSlashCommands = useMemo(
+    () => BUILTIN_SLASH_COMMANDS.filter((cmd) => cmd.kind === "mode" && cmd.id !== "review"),
+    [],
+  );
+
+  const activeMentionAgents = useMemo(
+    () => agents.filter((a) => !a.archived),
+    [agents],
+  );
+
+  const matterMentionDocs = useMemo<ComposerDocumentItem[]>(
+    () => (xray?.documents ?? []).map((doc) => ({
+      id: doc.id,
+      title: doc.title,
+      kind: doc.kind,
+    })),
+    [xray?.documents],
+  );
+
+  const handleSearchMatterWorkspaceFiles = useCallback(async (query: string): Promise<WorkspaceFileEntry[]> => {
+    if (!matterId) return [];
+    try {
+      const res = await invoke<WorkspaceFileSearchResult>("agent_workspace_rpc", {
+        method: "workspace_files_search",
+        args: { scope: "matter", taskId: matterId, query, limit: 16 },
+      });
+      return res?.entries ?? [];
+    } catch {
+      return [];
+    }
+  }, [matterId]);
+
+  const handleStopTask = useCallback(async (targetTaskId: string) => {
+    if (stoppingTaskId) return;
+    setStoppingTaskId(targetTaskId);
+    try {
+      await onStopTask(targetTaskId);
+    } finally {
+      setStoppingTaskId((curr) => (curr === targetTaskId ? null : curr));
+    }
+  }, [onStopTask, stoppingTaskId]);
+
+  const handleStopTurn = useCallback(async () => {
+    if (!matterId || stoppingTurnMatterId === matterId) return;
+    setStoppingTurnMatterId(matterId);
+    try {
+      if (onStopTurn) {
+        await onStopTurn(matterId);
+      } else {
+        await invoke("agent_workspace_rpc", {
+          method: "matter_stop_turn",
+          args: { taskId: matterId },
+        });
+        onRefresh(matterId);
+      }
+    } finally {
+      setStoppingTurnMatterId((curr) => (curr === matterId ? null : curr));
+    }
+  }, [matterId, onRefresh, onStopTurn, stoppingTurnMatterId]);
+
+  const handlePrioritizeFollowup = useCallback(async (followupTaskId: string) => {
+    if (!onPrioritizeFollowup || !matterId || busyFollowupId) return;
+    setBusyFollowupId(followupTaskId);
+    try {
+      await onPrioritizeFollowup(followupTaskId, matterId);
+      requestAnimationFrame(() => threadScroll.scrollToBottom("smooth"));
+    } finally {
+      setBusyFollowupId((curr) => (curr === followupTaskId ? null : curr));
+    }
+  }, [busyFollowupId, matterId, onPrioritizeFollowup, threadScroll]);
+
+  const handleCancelFollowup = useCallback(async (followupTaskId: string) => {
+    if (!onCancelFollowup || !matterId || busyFollowupId) return;
+    setBusyFollowupId(followupTaskId);
+    try {
+      await onCancelFollowup(followupTaskId, matterId);
+    } finally {
+      setBusyFollowupId((curr) => (curr === followupTaskId ? null : curr));
+    }
+  }, [busyFollowupId, matterId, onCancelFollowup]);
+
+  const handleEditQueuedFollowup = useCallback(async (item: MatterQueuedFollowupItem) => {
+    if (!onCancelFollowup || !matterId || busyFollowupId || !item.canRestoreToComposer) return;
+    setBusyFollowupId(item.taskId);
+    try {
+      await onCancelFollowup(item.taskId, matterId);
+      let restoredOffset = item.text.length;
+      setInstructionDraft((current) => {
+        const existing = current.text.trimEnd();
+        const nextText = existing ? `${existing}\n${item.text}` : item.text;
+        restoredOffset = nextText.length;
+        return {
+          ...current,
+          text: nextText,
+          requestId: crypto.randomUUID(),
+        };
+      });
+      requestAnimationFrame(() => {
+        applyPrefillFocusToComposer(composerRef.current, restoredOffset);
+      });
+    } finally {
+      setBusyFollowupId((curr) => (curr === item.taskId ? null : curr));
+    }
+  }, [busyFollowupId, matterId, onCancelFollowup, setInstructionDraft]);
+
+  useEffect(() => {
+    setHeaderProjectPickerOpen(false);
+    setHighlightedTurnTaskId(null);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+  }, [matterId]);
+
+  useEffect(() => () => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    setRetryEnginePickerOpen(false);
+    setOverviewTab(null);
+    setLedgerError(null);
+  }, [matterId, matter?.disposition, matter?.matterPhase]);
+
+  const handlePatchLedger = useCallback(async (patch: MatterLedgerPatchInput) => {
+    if (!matterId || ledgerBusy) return;
+    setLedgerBusy(true);
+    setLedgerError(null);
+    try {
+      await invoke("agent_workspace_rpc", {
+        method: "matter_ledger_patch",
+        args: { taskId: matterId, patch },
+      });
+      onRefresh(matterId);
+    } finally {
+      setLedgerBusy(false);
+    }
+  }, [matterId, ledgerBusy, onRefresh]);
+
+  const handleReconcileLedger = useCallback(async () => {
+    if (!matterId || ledgerBusy) return;
+    setLedgerBusy(true);
+    setLedgerError(null);
+    try {
+      await invoke("agent_workspace_rpc", {
+        method: "matter_ledger_reconcile",
+        args: { taskId: matterId },
+      });
+      onRefresh(matterId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "整理概览失败");
+      setLedgerError(msg || "整理概览失败");
+    } finally {
+      setLedgerBusy(false);
+    }
+  }, [matterId, ledgerBusy, onRefresh]);
+
+  const setThreadStreamRef = useCallback((el: HTMLDivElement | null) => {
+    threadStreamElRef.current = el;
+    threadScroll.streamRef(el);
+  }, [threadScroll.streamRef]);
+
+  const handleJumpToTurn = useCallback((targetTaskId: string) => {
+    const container = threadStreamElRef.current;
+    if (!container || !targetTaskId) return;
+    const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(targetTaskId)
+      : targetTaskId.replace(/["\\]/g, "\\$&");
+    const targetEl = container.querySelector<HTMLElement>(`[data-turn-task-id="${escaped}"]`);
+    if (!targetEl) return;
+    targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    setHighlightedTurnTaskId(targetTaskId);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedTurnTaskId((curr) => (curr === targetTaskId ? null : curr));
+      highlightTimerRef.current = null;
+    }, 1_650);
+  }, []);
+
+  const lastPrefilledTextRef = useRef<string | undefined>(undefined);
+  const lastAutoSummonTextRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    lastPrefilledTextRef.current = undefined;
+    lastAutoSummonTextRef.current = undefined;
+  }, [matterId]);
+
+  const handlePrefillComposerPrompt = useCallback((promptText: string) => {
+    const merged = mergePrefillIntoDraft(
+      instructionDraftStore.getSnapshot().text,
+      promptText,
+      lastPrefilledTextRef.current,
+    );
+    if (!merged) return;
+    lastPrefilledTextRef.current = merged.nextLastPrefilledText;
+    if (merged.mode !== "already_present") {
+      setInstructionDraft((prev) => ({
+        ...prev,
+        requestId: prev.requestId || crypto.randomUUID(),
+        text: merged.text,
+      }));
+    }
+    requestAnimationFrame(() => {
+      applyPrefillFocusToComposer(composerRef.current, merged.cursorOffset);
+    });
+    return merged.mode;
+  }, [instructionDraftStore, setInstructionDraft]);
+
+  const handleSummonPartner = useCallback((
+    partner: AgentProfile,
+    prefill?: string,
+    options?: { inferred?: boolean },
+  ) => {
+    let finalText = "";
+    setInstructionDraft((prev) => {
+      finalText = buildMatterPartnerSummonDraft(prev.text, partner, activeMentionAgents, prefill, {
+        inferred: options?.inferred,
+        lastAutoText: lastAutoSummonTextRef.current,
+      });
+      return {
+        ...prev,
+        text: finalText,
+        requestId: crypto.randomUUID(),
+      };
+    });
+    lastAutoSummonTextRef.current = finalText || undefined;
+    requestAnimationFrame(() => {
+      const el = composerRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      const end = finalText ? finalText.length : el.value.length;
+      try {
+        el.setSelectionRange(end, end);
+      } catch { /* ignore unsupported selection range */ }
+    });
+  }, [activeMentionAgents, setInstructionDraft]);
+
+  const handleContinueLedgerItem = useCallback((_item: MatterLedgerItem, promptText: string) => {
+    handlePrefillComposerPrompt(promptText);
+  }, [handlePrefillComposerPrompt]);
+
+  const groupRoster = useMemo(
+    () => (matter
+      ? buildMatterGroupRoster({
+          matter,
+          subtasks,
+          timeline,
+          runsByTask,
+          agents,
+        })
+      : { members: [], invitablePeers: [], activeMembers: [], activePeerMembers: [] }),
+    [matter, subtasks, timeline, runsByTask, agents],
+  );
+
+  const dagLayout = useMemo(
+    () => computeMatterDagLayout(subtasks, xray?.edges ?? []),
+    [subtasks, xray?.edges],
+  );
+
+  const matterUsageTotals = useMemo(() => {
+    let input = 0;
+    let output = 0;
+    let cost = 0;
+    for (const runSum of Object.values(runsByTask)) {
+      if (!runSum.usage) continue;
+      input += runSum.usage.inputTokens ?? 0;
+      output += runSum.usage.outputTokens ?? 0;
+      cost += runSum.usage.costUsd ?? 0;
+    }
+    return { totalTokens: input + output, costUsd: cost };
+  }, [runsByTask]);
+
+  if (!matter || !threadModel) {
+    if (embedded) {
+      return (
+        <div className="pp-xray-embedded">
+          {onBack && (
+            <header className="pp-xray-embedded-head">
+              <Tooltip content="返回任务列表" placement="down" renderAnchor={(props) => (
+                <button
+                  {...props}
+                  type="button"
+                  className="pp-ws-preview-back"
+                  aria-label="返回任务列表"
+                  onClick={onBack}
+                >
+                  ←
+                </button>
+              )} />
+              <span className="pp-xray-embedded-title">任务详情</span>
+            </header>
+          )}
+          <div className="pp-ws-empty">
+            <p className="pp-ws-empty-desc">正在读取任务详情…</p>
+          </div>
+        </div>
+      );
+    }
+    return (
+      <div className="pp-view-shell">
+        <DeskHeader
+          leading={headerLeading ?? (onBack ? <Button variant="glass" onClick={onBack}>← 返回任务</Button> : undefined)}
+          title="任务详情"
+          subtitle="正在读取任务进展…"
+          actions={headerExtraActions}
+        />
+        <section className="pp-xray-shell">
+          <div className="pp-empty-note">正在读取任务详情…</div>
+        </section>
+      </div>
+    );
+  }
+
+  const owner = agentsById.get(matter.ownerAgentId);
+  const phaseMeta = MATTER_PHASE_META[matter.matterPhase] ?? MATTER_PHASE_META.running;
+  const pct = matter.progressTotal > 0
+    ? Math.round((matter.progressDone / matter.progressTotal) * 100)
+    : (matter.matterPhase === "completed" ? 100 : 0);
+  const collaborators = matter.collaboratorIds
+    .map((id) => agentsById.get(id))
+    .filter((a): a is AgentProfile => Boolean(a));
+  const rootRun = rootRunSummary ? matterRunSummaryToRun(rootRunSummary) : undefined;
+  const rootLogs = rootRunSummary ? logsByRun[rootRunSummary.runId] : undefined;
+  const rootDurationLabel = rootRun ? formatRunElapsedDuration(rootRun) : undefined;
+  const hasRunningFollowup = (xray?.timeline ?? []).some(
+    (ev) => ev.kind === "followup" && (ev.subKind === "followup_running" || ev.metadata?.status === "running"),
+  );
+  const runningSubtaskTurnCount = (xray?.timeline ?? []).filter((ev) => {
+    if (ev.kind !== "subtask_event") return false;
+    const status = typeof ev.metadata?.status === "string" ? ev.metadata.status : undefined;
+    return status === "running" || ev.subKind === "running" || ev.subKind === "review_running";
+  }).length;
+  const queuedSubtaskTurnCount = (xray?.timeline ?? []).filter((ev) => {
+    if (ev.kind !== "subtask_event") return false;
+    const status = typeof ev.metadata?.status === "string" ? ev.metadata.status : undefined;
+    return status === "queued" || ev.subKind === "queued" || ev.subKind === "review_queued";
+  }).length;
+  const runningFollowupCount = (xray?.timeline ?? []).filter(
+    (ev) => ev.kind === "followup" && (ev.subKind === "followup_running" || ev.metadata?.status === "running"),
+  ).length;
+  const hasActiveLeadTurn = Boolean(
+    xray?.hasActiveLeadTurn
+    || matter.task.status === "running"
+    || hasRunningFollowup,
+  );
+  const activeRunningTurnCount = (matter.task.status === "running" ? 1 : 0) + runningFollowupCount + runningSubtaskTurnCount;
+  const hasParallelActiveTurns = activeRunningTurnCount >= 2;
+  const hasQueuedStandaloneTurn = activeRunningTurnCount === 0 && (
+    matter.task.status === "queued"
+    || queuedSubtaskTurnCount > 0
+    || (xray?.timeline ?? []).some(
+      (ev) => ev.kind === "followup" && (ev.subKind === "followup_queued" || ev.metadata?.status === "queued"),
+    )
+  );
+  const canStopCurrentTurn = hasActiveLeadTurn || runningSubtaskTurnCount > 0 || hasQueuedStandaloneTurn;
+  const interactionCtx = {
+    pendingApprovalCount: pendingDecisions.length,
+    hasActiveLeadTurn,
+  };
+  const interactionState = resolveMatterInteractionState(matter, interactionCtx);
+  const matterSidebarStatus = resolveMatterSidebarStatus(matter, phaseMeta.label, interactionCtx);
+  const isMac = typeof navigator !== "undefined" && navigator.platform.toLowerCase().includes("mac");
+
+  const handleInstructionSubmit = async (
+    submission: AgentDraft,
+    options?: AgentComposerSubmitOptions,
+  ) => {
+    if (instructing) return;
+
+    let activeCommand = submission.command ?? null;
+    let activeSkills = [...(submission.skills ?? [])];
+    let bodyText = submission.text;
+
+    if (!activeCommand && bodyText.trim().startsWith("/")) {
+      const parsed = parseLeadingSlashInput(bodyText, availableSkills, matterSlashCommands);
+      if (parsed?.kind === "builtin") {
+        if (!parsed.body && !parsed.command.allowEmptyBody && submission.attachments.length === 0) {
+          setInstructionDraft((current) => ({
+            ...current,
+            text: "",
+            command: {
+              id: parsed.command.id,
+              label: parsed.command.label,
+              title: parsed.command.title,
+              placeholderHint: parsed.command.placeholderHint,
+              allowEmptyBody: parsed.command.allowEmptyBody,
+            },
+            requestId: crypto.randomUUID(),
+          }));
+          return;
+        }
+        activeCommand = {
+          id: parsed.command.id,
+          label: parsed.command.label,
+          title: parsed.command.title,
+          placeholderHint: parsed.command.placeholderHint,
+          allowEmptyBody: parsed.command.allowEmptyBody,
+        };
+        bodyText = parsed.body;
+      } else if (parsed?.kind === "skill") {
+        if (!activeSkills.some((s) => s.id === parsed.skill.id)) {
+          activeSkills.push({
+            id: parsed.skill.id,
+            name: parsed.skill.name,
+            description: parsed.skill.description,
+          });
+        }
+        if (!parsed.body && submission.attachments.length === 0) {
+          setInstructionDraft((current) => ({
+            ...current,
+            text: "",
+            skills: activeSkills,
+            requestId: crypto.randomUUID(),
+          }));
+          return;
+        }
+        bodyText = parsed.body;
+      }
+    }
+
+    const composedText = composeComposerPrompt({
+      text: bodyText,
+      command: activeCommand,
+      skills: activeSkills,
+      contextRefs: submission.contextRefs,
+    });
+    if (!composedText && submission.attachments.length === 0) return;
+
+    const deliveryMode: MatterInstructionDeliveryMode = resolveComposerSubmitDeliveryMode({
+      hasActiveLeadTurn,
+      defaultMode: defaultRunningSendMode,
+      useAlternateMode: Boolean(options?.alternateSubmit),
+    });
+    const willDockInQueue = hasActiveLeadTurn && deliveryMode === "queue";
+    setInstructing(true);
+    if (!willDockInQueue) {
+      threadScroll.scrollToBottom("instant");
+    }
+    const submittedMatterId = matter.task.id;
+    try {
+      await onInstructMatter(submittedMatterId, composedText, submission.attachments, deliveryMode);
+      lastAutoSummonTextRef.current = undefined;
+      composerDraftCache.clearIfRequestMatches(matterDraftKey(submittedMatterId), submission.requestId);
+      if (!willDockInQueue) {
+        requestAnimationFrame(() => threadScroll.scrollToBottom("instant"));
+      }
+    } finally {
+      setInstructing(false);
+    }
+  };
+
+  const matterDocs = xray?.documents ?? [];
+  const openMatterDoc = (doc: MatterDocument) => {
+    setActiveDocId(doc.id);
+    setActiveSidebarArtifact(null);
+    setEmbeddedPreviewArtifact(null);
+    if (embedded) {
+      setDocSidebarOpen(true);
+    } else {
+      setMatterDocOpenSeq((n) => n + 1);
+      taskSidebar.openExtension("files");
+    }
+  };
+  const renderInlineMatterDocs = (docs: readonly MatterDocument[] | undefined) => {
+    if (!docs?.length) return null;
+    return (
+      <div className="pp-inline-doc-stack" aria-label="本轮产出的计划与文档">
+        {docs.map((doc) => {
+          const isDocActive = (embedded ? docSidebarOpen : (taskSidebar.open && taskSidebar.activeExtensionId === "files")) && activeDocId === doc.id;
+          return doc.kind === "plan" ? (
+            <InlinePlanSidebarButton
+              key={doc.id}
+              doc={doc}
+              active={isDocActive}
+              onOpen={openMatterDoc}
+            />
+          ) : (
+            <InlineDocAttachmentCard
+              key={doc.id}
+              doc={doc}
+              active={isDocActive}
+              onOpen={openMatterDoc}
+            />
+          );
+        })}
+      </div>
+    );
+  };
+  const isSidebarArtifactActive = (artifactId: string) => (
+    embedded
+      ? embeddedPreviewArtifact?.id === artifactId
+      : (taskSidebar.open && taskSidebar.activeExtensionId === "files" && activeSidebarArtifact?.id === artifactId)
+  );
+
+  const handleCopyText = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      window.setTimeout(() => {
+        setCopiedId((curr) => (curr === id ? null : curr));
+      }, 1500);
+    } catch { /* ignore clipboard failures */ }
+  };
+
+  const activeAsyncCommands = xray?.activeAsyncCommands ?? matter.activeAsyncCommands ?? [];
+  const hasWakeAsyncCommands = activeAsyncCommands.some((c) => c.wakeOnComplete);
+  const activeWakeupWatches = (xray?.activeWakeupWatches ?? matter.activeWakeupWatches ?? []).filter((w) => w.status === "active");
+  const hasActiveWakeupWatches = activeWakeupWatches.length > 0;
+  const isActiveMatter = isActiveMatterPhase(matter.matterPhase) || hasWakeAsyncCommands || hasActiveWakeupWatches;
+  const rootTaskStatus = matter.task.status;
+  const isRootActive = rootTaskStatus === "queued" || rootTaskStatus === "running";
+  const isRootCompleted = rootTaskStatus === "completed";
+  const isRootInterrupted = rootTaskStatus === "interrupted";
+  const isRootStopped = rootTaskStatus === "stopped";
+  const isRootFailed = rootTaskStatus === "failed";
+  const isRootIncompleteTerminal = isRootInterrupted || isRootStopped || isRootFailed;
+
+  const activeOwnerScene: PartnerCompanionScene = matter.matterPhase === "needs_boss"
+    ? "waiting"
+    : matter.matterPhase === "planning" || matter.matterPhase === "triaged"
+      ? "thinking"
+      : matter.matterPhase === "finalizing"
+        ? "responding"
+        : matter.matterPhase === "running" || matter.matterPhase === "recovering"
+          ? "tooling"
+          : isRootFailed
+            ? "failed"
+            : isRootStopped || isRootInterrupted
+              ? "interrupted"
+              : "idle";
+
+  const rootReportScene: PartnerCompanionScene = isRootFailed
+    ? "failed"
+    : isRootStopped || isRootInterrupted
+      ? "interrupted"
+      : "idle";
+
+  const interimOwnerHeaderLeading = (
+    <>
+      <PartnerAvatar
+        agent={owner}
+        size="md"
+        animated={isActiveMatter}
+        scene={activeOwnerScene}
+        fallbackLabel="PM"
+      />
+      <strong className="pp-assistant-name">{owner?.name ?? matter.ownerAgentId}</strong>
+    </>
+  );
+
+  const rootReportHeaderLeading = (
+    <>
+      <PartnerAvatar
+        agent={owner}
+        size="md"
+        animated={isRootActive}
+        scene={isRootActive ? activeOwnerScene : rootReportScene}
+        fallbackLabel="PM"
+      />
+      <strong className="pp-assistant-name">{owner?.name ?? matter.ownerAgentId}</strong>
+    </>
+  );
+
+  const rootResultPill = isRootCompleted
+    ? (threadModel.hasCollabBeforeRoot
+      ? (threadModel.hasFollowupAfterRoot
+        ? { label: "阶段汇报", tone: "ready" as const }
+        : { label: "最终汇报", tone: "ready" as const })
+      : null)
+    : isRootInterrupted
+      ? { label: "中断前进展", tone: "warn" as const }
+      : isRootStopped
+        ? { label: "停止前输出", tone: "muted" as const }
+        : isRootFailed
+          ? { label: "失败前输出", tone: "error" as const }
+          : null;
+
+  const rootReportArtifacts = dedupeTurnArtifacts(
+    artifacts.filter((art) => !threadModel.followupArtifactIds.has(art.id)),
+    { replyText: matter.task.result?.text, matterDocs },
+  );
+  const subtaskProgress = summarizeMatterSubtasks(subtasks);
+  const hasRunningSubtask = subtaskProgress.running > 0;
+  const defaultOverviewTab = resolveDefaultOverviewTab({
+    itemCount: ledgerStats.totalItems,
+    unfinishedItemCount: ledgerStats.unfinishedCount,
+    deliverableCount: ledgerStats.totalDeliverables,
+    openDeliverableCount: ledgerStats.openDeliverableCount,
+    subtaskCount: subtasks.length,
+    decisionCount: ledgerStats.decisionCount,
+  });
+  const effectiveOverviewTab: MatterOverviewTabId = overviewTab ?? defaultOverviewTab;
+  const openOverviewOnTab = (tab?: MatterOverviewTabId) => {
+    if (tab) setOverviewTab(tab);
+    if (!embedded) {
+      taskSidebar.openExtension("overview");
+    }
+  };
+  const handleToggleSubtasksOverview = () => {
+    const isOverviewOpen = taskSidebar.open && taskSidebar.activeExtensionId === "overview";
+    if (isOverviewOpen && effectiveOverviewTab === "subtasks") {
+      taskSidebar.setOpen(false);
+      return;
+    }
+    openOverviewOnTab("subtasks");
+  };
+  const hasRunningTurn = Object.values(runsByTask).some((r) => r.status === "running");
+  const isStoppingRoot = stoppingTaskId === matter.task.id;
+  const isStoppingTurn = stoppingTurnMatterId === matter.task.id;
+  const canRetryMatter = !isActiveMatter && !isRootActive && !hasRunningSubtask && !hasRunningTurn
+    && pendingDecisions.length === 0 && matter.matterPhase !== "completed" && (
+    matter.matterPhase === "cancelled"
+    || matter.matterPhase === "interrupted"
+    || matter.matterPhase === "stopped"
+    || isRootFailed
+    || isRootStopped
+    || isRootInterrupted
+  );
+  const viewerRole = viewerAgentId ? resolveAgentMatterRole(matter, viewerAgentId) : null;
+
+  const handleReassignSubtask = async (taskId: string, assigneeAgentId: string) => {
+    if (!assigneeAgentId || subtaskActionBusy) return;
+    setSubtaskActionBusy(taskId);
+    setSubtaskError("");
+    try {
+      await invoke("agent_workspace_rpc", {
+        method: "subtask_reassign",
+        args: { taskId, assigneeAgentId },
+      });
+      onRefresh(matter.task.id);
+    } catch (failure) {
+      setSubtaskError(typeof failure === "string" ? failure : "改派伙伴失败。");
+    } finally {
+      setSubtaskActionBusy(null);
+    }
+  };
+
+  const handleSkipSubtask = async (taskId: string) => {
+    if (subtaskActionBusy) return;
+    setSubtaskActionBusy(taskId);
+    setSubtaskError("");
+    try {
+      await invoke("agent_workspace_rpc", {
+        method: "subtask_skip",
+        args: { taskId },
+      });
+      onRefresh(matter.task.id);
+    } catch (failure) {
+      setSubtaskError(typeof failure === "string" ? failure : "跳过步骤失败。");
+    } finally {
+      setSubtaskActionBusy(null);
+    }
+  };
+
+  const handleAddSubtask = async () => {
+    const title = newSubtaskTitle.trim();
+    if (!title || subtaskActionBusy) return;
+    setSubtaskActionBusy("add");
+    setSubtaskError("");
+    try {
+      await invoke("agent_workspace_rpc", {
+        method: "subtask_add",
+        args: {
+          rootTaskId: matter.task.id,
+          title,
+          text: title,
+          ...(newSubtaskAgentId ? { assigneeAgentId: newSubtaskAgentId } : {}),
+        },
+      });
+      setNewSubtaskTitle("");
+      setAddingSubtask(false);
+      onRefresh(matter.task.id);
+    } catch (failure) {
+      setSubtaskError(typeof failure === "string" ? failure : "追加步骤失败。");
+    } finally {
+      setSubtaskActionBusy(null);
+    }
+  };
+
+  const renderSubtaskAccordionList = () => {
+    const reviewsByTask = xray?.reviewsByTask ?? {};
+    const activePartnerChoices = agents.filter((a) => !a.archived);
+    return (
+    <div className="pp-subtask-side-list">
+      {(matterUsageTotals.totalTokens > 0 || matterUsageTotals.costUsd > 0) && (
+        <div style={{ fontSize: 11.5, color: "var(--muted)", padding: "2px 4px 6px", display: "flex", gap: 8, alignItems: "center" }}>
+          <span>累计消耗：</span>
+          {matterUsageTotals.totalTokens > 0 && (
+            <span className="pp-mono">{formatCompactTokens(matterUsageTotals.totalTokens)} tok</span>
+          )}
+          {matterUsageTotals.costUsd > 0 && (
+            <span className="pp-mono">
+              {matterUsageTotals.costUsd < 0.01 ? `$${matterUsageTotals.costUsd.toFixed(4)}` : `$${matterUsageTotals.costUsd.toFixed(2)}`}
+            </span>
+          )}
+        </div>
+      )}
+
+      {dagLayout.nodes.length > 0 && (
+        <div
+          style={{
+            overflowX: "auto",
+            padding: "8px 4px",
+            marginBottom: 8,
+            borderRadius: 10,
+            border: "1px solid var(--border-subtle, rgba(127,127,127,0.16))",
+            background: "var(--surface-soft, rgba(127,127,127,0.04))",
+          }}
+          aria-label="协作依赖 DAG 图"
+        >
+          <div style={{ position: "relative", width: dagLayout.width, height: dagLayout.height }}>
+            <svg
+              width={dagLayout.width}
+              height={dagLayout.height}
+              style={{ position: "absolute", inset: 0, pointerEvents: "none" }}
+              aria-hidden="true"
+            >
+              {dagLayout.edges.map((edge) => (
+                <path
+                  key={edge.key}
+                  d={edge.path}
+                  fill="none"
+                  stroke="currentColor"
+                  strokeOpacity={edge.kind === "review" ? 0.45 : 0.32}
+                  strokeWidth={1.4}
+                  strokeDasharray={edge.kind === "review" ? "4 3" : undefined}
+                />
+              ))}
+            </svg>
+            {dagLayout.nodes.map((node) => {
+              const stMeta = SUBTASK_STATUS_META[node.task.status] ?? SUBTASK_STATUS_META.queued;
+              const nodeAssignee = node.task.assigneeAgentId ? agentsById.get(node.task.assigneeAgentId) : undefined;
+              const nodeReviews = reviewsByTask[node.id] ?? [];
+              const selected = expandedSubtaskId === node.id;
+              return (
+                <button
+                  key={node.id}
+                  type="button"
+                  onClick={() => setExpandedSubtaskId(selected ? null : node.id)}
+                  style={{
+                    position: "absolute",
+                    left: node.x,
+                    top: node.y,
+                    width: node.width,
+                    height: node.height,
+                    textAlign: "left",
+                    padding: "8px 10px",
+                    borderRadius: 9,
+                    border: selected
+                      ? "1.5px solid var(--accent, #2563eb)"
+                      : "1px solid var(--border-subtle, rgba(127,127,127,0.2))",
+                    background: "var(--surface, #fff)",
+                    display: "flex",
+                    flexDirection: "column",
+                    justifyContent: "space-between",
+                    cursor: "pointer",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <SubtaskStatusGlyph status={node.task.status} />
+                    <span style={{ fontSize: 12, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {node.task.title}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11, color: "var(--muted)" }}>
+                    <span>{nodeAssignee?.name ?? stMeta.label}</span>
+                    {nodeReviews.length > 0 ? (
+                      <span>审校 {nodeReviews.length} 轮</span>
+                    ) : (
+                      <span>{stMeta.label}</span>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {subtaskError && <p className="pp-subtask-side-err" role="alert">{subtaskError}</p>}
+
+      {subtasks.map((sub) => {
+        const stMeta = SUBTASK_STATUS_META[sub.status] ?? SUBTASK_STATUS_META.queued;
+        const assignee = sub.assigneeAgentId ? agentsById.get(sub.assigneeAgentId) : undefined;
+        const subRunSummary = runsByTask[sub.id];
+        const subRun = subRunSummary ? matterRunSummaryToRun(subRunSummary) : undefined;
+        const subLogs = subRunSummary ? logsByRun[subRunSummary.runId] : undefined;
+        const subReviews = reviewsByTask[sub.id] ?? [];
+        const expanded = expandedSubtaskId === sub.id;
+        return (
+          <div key={sub.id} className="pp-subtask-side-item" data-expanded={expanded || undefined} data-status={sub.status}>
+            <button
+              type="button"
+              className="pp-subtask-side-head"
+              aria-expanded={expanded}
+              onClick={() => setExpandedSubtaskId(expanded ? null : sub.id)}
+            >
+              <SubtaskStatusGlyph status={sub.status} />
+              <span className="pp-subtask-side-title">{sub.title}</span>
+              <span className="pp-subtask-side-meta">
+                {subReviews.length > 0 ? `${assignee?.name ?? stMeta.label} · 审校 ${subReviews.length}` : (assignee?.name ?? stMeta.label)}
+              </span>
+            </button>
+            {expanded && (
+              <div className="pp-subtask-side-body">
+                <div className="pp-subtask-side-status">
+                  <span>{stMeta.label}</span>
+                  {subRunSummary && (
+                    <span className="pp-mono">{formatDurationMs(subRunSummary.durationMs)}</span>
+                  )}
+                </div>
+                {sub.text && <p className="pp-subtask-side-desc">{sub.text}</p>}
+                {sub.error && (
+                  <p className="pp-subtask-side-err">{sub.error}</p>
+                )}
+                {subReviews.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, margin: "6px 0", fontSize: 11.5 }}>
+                    {subReviews.map((rev) => {
+                      const reviewer = agentsById.get(rev.reviewerAgentId);
+                      const vLabel = rev.verdict === "approved"
+                        ? "通过"
+                        : rev.verdict === "changes_requested"
+                          ? "打回修改"
+                          : rev.verdict === "escalated"
+                            ? "升级拍板"
+                            : "审校中";
+                      return (
+                        <div
+                          key={rev.id}
+                          style={{
+                            padding: "5px 8px",
+                            borderRadius: 7,
+                            background: "var(--surface-soft, rgba(127,127,127,0.08))",
+                          }}
+                        >
+                          <strong>第 {rev.round} 轮审校 · {vLabel}</strong>
+                          {reviewer && <span style={{ color: "var(--muted)" }}> ({reviewer.name})</span>}
+                          {rev.summary && <div style={{ color: "var(--muted)", marginTop: 2 }}>{rev.summary}</div>}
+                          {rev.issues?.length > 0 && (
+                            <div style={{ color: "var(--muted)", marginTop: 2 }}>问题：{rev.issues.join("；")}</div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+                {(() => {
+                  const subRunApprovals = subRunSummary
+                    ? foldedApprovals.sidebarApprovalsByRunId.get(subRunSummary.runId)
+                    : undefined;
+                  if (!subRun || (subRun.tools.length === 0 && (subRun.cliLogCount ?? 0) === 0 && !(subRunApprovals?.length))) {
+                    return null;
+                  }
+                  return (
+                    <RunExecutionTrace
+                      run={subRun}
+                      cliLogs={subLogs}
+                      approvals={subRunApprovals}
+                      showDiagnostics
+                      onLoadLogs={onLoadLogs}
+                      onOpenLink={onOpenLink}
+                      onPreviewArtifact={openArtifactPreview}
+                      onPreviewToolImage={setPreviewToolImage}
+                    />
+                  );
+                })()}
+                {sub.status !== "completed" && (
+                  <div className="pp-subtask-side-actions" style={{ flexWrap: "wrap", gap: 6 }}>
+                    {sub.status === "running" && (
+                      <Button
+                        variant="glass"
+                        size="small"
+                        data-destructive=""
+                        disabled={stoppingTaskId === sub.id}
+                        onClick={() => { void handleStopTask(sub.id); }}
+                      >
+                        {stoppingTaskId === sub.id ? "停止中…" : "停止"}
+                      </Button>
+                    )}
+                    {(sub.status === "failed" || sub.status === "stopped" || sub.status === "interrupted") && (
+                      <Button variant="glass" size="small" onClick={() => onRetryTask(sub.id)}>
+                        重试
+                      </Button>
+                    )}
+                    {sub.status !== "running" && activePartnerChoices.length > 1 && (
+                      <select
+                        aria-label="改派伙伴"
+                        disabled={subtaskActionBusy === sub.id}
+                        value={sub.assigneeAgentId ?? ""}
+                        style={{ fontSize: 11.5, padding: "2px 6px", borderRadius: 6 }}
+                        onChange={(e) => {
+                          if (e.target.value && e.target.value !== sub.assigneeAgentId) {
+                            void handleReassignSubtask(sub.id, e.target.value);
+                          }
+                        }}
+                      >
+                        {activePartnerChoices.map((ag) => (
+                          <option key={ag.id} value={ag.id}>改派：{ag.name}</option>
+                        ))}
+                      </select>
+                    )}
+                    {sub.status !== "running" && (
+                      <Button
+                        variant="text"
+                        size="small"
+                        disabled={subtaskActionBusy === sub.id}
+                        onClick={() => { void handleSkipSubtask(sub.id); }}
+                      >
+                        跳过步骤
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
+
+      <div style={{ marginTop: 8 }}>
+        {addingSubtask ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: 8, borderRadius: 8, background: "var(--surface-soft, rgba(127,127,127,0.06))" }}>
+            <input
+              type="text"
+              className="pp-set-input"
+              style={{ fontSize: 12, padding: "4px 8px" }}
+              value={newSubtaskTitle}
+              placeholder="输入追加子步骤目标…"
+              onChange={(e) => setNewSubtaskTitle(e.target.value)}
+            />
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <select
+                aria-label="指派伙伴"
+                value={newSubtaskAgentId}
+                style={{ fontSize: 11.5, padding: "2px 6px", borderRadius: 6 }}
+                onChange={(e) => setNewSubtaskAgentId(e.target.value)}
+              >
+                <option value="">默认由负责人承接</option>
+                {activePartnerChoices.map((ag) => (
+                  <option key={ag.id} value={ag.id}>{ag.name}</option>
+                ))}
+              </select>
+              <div style={{ display: "inline-flex", gap: 6 }}>
+                <Button variant="text" size="small" onClick={() => setAddingSubtask(false)}>取消</Button>
+                <Button
+                  variant="filled"
+                  size="small"
+                  disabled={!newSubtaskTitle.trim() || subtaskActionBusy === "add"}
+                  onClick={() => { void handleAddSubtask(); }}
+                >
+                  添加
+                </Button>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <Button variant="text" size="small" onClick={() => setAddingSubtask(true)}>
+            + 追加子步骤
+          </Button>
+        )}
+      </div>
+    </div>
+    );
+  };
+
+  const handleSendLedgerPrompt = async (promptText: string) => {
+    if (!promptText.trim() || instructing) return;
+    setInstructing(true);
+    threadScroll.scrollToBottom("instant");
+    try {
+      const deliveryMode: MatterInstructionDeliveryMode = resolveComposerSubmitDeliveryMode({
+        hasActiveLeadTurn,
+        defaultMode: defaultRunningSendMode,
+        useAlternateMode: false,
+      });
+      await onInstructMatter(matter.task.id, promptText.trim(), [], deliveryMode);
+      requestAnimationFrame(() => threadScroll.scrollToBottom("instant"));
+    } finally {
+      setInstructing(false);
+    }
+  };
+
+  const handleOpenLedgerDeliverable = (del: MatterLedgerDeliverable) => {
+    if (del.href?.startsWith("keyline://doc/")) {
+      const docId = del.href.slice("keyline://doc/".length).trim();
+      const matchedDoc = matterDocs.find((d) => d.id === docId);
+      if (matchedDoc) {
+        openMatterDoc(matchedDoc);
+        return;
+      }
+    }
+    if (del.href) {
+      onOpenLink(del.href);
+      return;
+    }
+    if (!embedded) {
+      taskSidebar.openExtension("overview");
+    }
+  };
+
+  const handleOpenLedgerOverview = () => {
+    const preferredTab: MatterOverviewTabId = ledgerStats.totalItems > 0
+      ? "items"
+      : ledgerStats.totalDeliverables > 0
+        ? "deliverables"
+        : defaultOverviewTab;
+    openOverviewOnTab(preferredTab);
+  };
+
+  const handleOpenNewTaskFromMatter = useCallback((prefill: MatterNewTaskPrefill) => {
+    if (!onOpenNewTask) return;
+    onOpenNewTask({
+      ...prefill,
+      ...(matter?.task.id ? { sourceMatterId: prefill.sourceMatterId ?? matter.task.id } : {}),
+      ...(matter?.task.title ? { sourceMatterTitle: prefill.sourceMatterTitle ?? matter.task.title } : {}),
+    });
+  }, [matter?.task.id, matter?.task.title, onOpenNewTask]);
+
+  const handleSplitDriftToNewTask = useCallback((drift: MatterScopeDriftSuggestion) => {
+    const turnAtts = drift.sourceTaskId ? turnInputAttachmentsByTaskId.get(drift.sourceTaskId) : undefined;
+    handleOpenNewTaskFromMatter({
+      title: drift.suggestedTitle,
+      text: drift.suggestedBrief,
+      ...(drift.suggestedProjectId ? { projectId: drift.suggestedProjectId } : {}),
+      ...(drift.suggestedAgentId ? { agentId: drift.suggestedAgentId } : {}),
+      ...(turnAtts?.length ? { attachments: turnAtts } : {}),
+      sourceDriftId: drift.id,
+    });
+  }, [handleOpenNewTaskFromMatter, turnInputAttachmentsByTaskId]);
+
+  const handleSplitLedgerItemToNewTask = useCallback((item: MatterLedgerItem) => {
+    const turnAtts = item.sourceTaskId ? turnInputAttachmentsByTaskId.get(item.sourceTaskId) : undefined;
+    const parts = [item.title];
+    if (item.summary?.trim()) parts.push(item.summary.trim());
+    if (matter?.task.title) parts.push(`（拆自原任务「${matter.task.title}」）`);
+    handleOpenNewTaskFromMatter({
+      title: item.title,
+      text: parts.join("\n\n"),
+      ...(matter?.task.projectId ? { projectId: matter.task.projectId } : {}),
+      ...(turnAtts?.length ? { attachments: turnAtts } : {}),
+    });
+  }, [handleOpenNewTaskFromMatter, matter?.task.projectId, matter?.task.title, turnInputAttachmentsByTaskId]);
+
+  const hasMultiTurnHistory = Boolean(
+    matter.task.result?.text?.trim()
+    || timeline.some((ev) => ev.kind === "followup" && ev.body.trim()),
+  );
+
+  const threadColumnNode = (
+    <MatterReplyInteractionProvider
+      matterId={matter.task.id}
+      projectId={matter.task.projectId ?? undefined}
+      matterClosed={interactionState === "closed"}
+      matterWaiting={interactionState === "waiting"}
+      workingLedger={workingLedger}
+      busy={ledgerBusy || instructing}
+      onPatchLedger={handlePatchLedger}
+      onSendPrompt={handleSendLedgerPrompt}
+      onPrefillPrompt={handlePrefillComposerPrompt}
+      onSummonPartner={handleSummonPartner}
+      onOpenLedger={handleOpenLedgerOverview}
+      onOpenNewTask={onOpenNewTask ? handleOpenNewTaskFromMatter : undefined}
+      onCloseMatter={onSetDisposition && canMarkMatterComplete(interactionState)
+        ? () => onSetDisposition(matter.task.id, "closed")
+        : undefined}
+      onWaitMatter={onSetDisposition && canShelveMatter(interactionState)
+        ? (preset) => onSetDisposition(
+            matter.task.id,
+            "waiting",
+            preset?.reason ? { reason: preset.reason, setAt: Date.now() } : undefined,
+          )
+        : undefined}
+    >
+    <div className="pp-task-thread-col" data-compact-stream={isCompactThread || undefined}>
+      <MatterLedgerContextStrip
+        ledger={workingLedger}
+        overviewOpen={!embedded && taskSidebar.open && taskSidebar.activeExtensionId === "overview"}
+        onOpenDeliverable={handleOpenLedgerDeliverable}
+        onOpenOverviewTab={embedded
+          ? (onOpenFullPage ? () => onOpenFullPage(matter.task.id) : undefined)
+          : (tab) => {
+              const isOverviewOpen = taskSidebar.open && taskSidebar.activeExtensionId === "overview";
+              if (isOverviewOpen && effectiveOverviewTab === tab) {
+                taskSidebar.setOpen(false);
+              } else {
+                openOverviewOnTab(tab);
+              }
+            }}
+      />
+      <div className="pp-task-thread-viewport">
+        <div
+          ref={setThreadStreamRef}
+          className="pp-task-thread-stream"
+          role="region"
+          aria-label="任务对话与进展记录"
+          onScroll={threadScroll.handleScroll}
+        >
+          <div ref={threadScroll.contentRef} className="pp-task-thread-inner">
+          {/* Initial User Prompt */}
+          {(() => {
+            const initialAttachments = (matter.task.attachmentIds ?? [])
+              .map((id) => inputArtifactsById.get(id) ?? artifactsById.get(id))
+              .filter((a): a is Artifact => Boolean(a));
+            const initialText = stripLegacyAttachmentDisplayText(matter.task.text, initialAttachments.length > 0);
+            return (
+              <article className="pp-user-msg-wrap" aria-label="任务要求">
+                {initialAttachments.length > 0 && (
+                  <UserMessageAttachments
+                    attachments={initialAttachments}
+                    onOpenPreview={openArtifactPreview}
+                  />
+                )}
+                {(initialText.trim() || initialAttachments.length === 0) && (
+                  <div className="pp-chat-user-bubble">
+                    <UserMessageText
+                      text={initialText || matter.task.text}
+                      agents={agents}
+                      commands={BUILTIN_SLASH_COMMANDS}
+                      playbooks={playbooks}
+                      skills={availableSkills}
+                      onOpenAgent={onOpenAgent}
+                      onOpenLink={onOpenLink}
+                    />
+                  </div>
+                )}
+                <div className="pp-user-foot">
+                  {initialText.trim() && (
+                    <div className="pp-user-actions">
+                      <Tooltip content={copiedId === "task-brief" ? "已复制" : "复制"} placement="up" renderAnchor={(props) => (
+                        <button
+                          {...props}
+                          type="button"
+                          className="pp-msg-action-btn pp-msg-icon-btn"
+                          data-copied={copiedId === "task-brief" || undefined}
+                          aria-label={copiedId === "task-brief" ? "已复制" : "复制"}
+                          onClick={() => { void handleCopyText("task-brief", initialText); }}
+                        >
+                          <CopyActionIcon copied={copiedId === "task-brief"} />
+                        </button>
+                      )} />
+                    </div>
+                  )}
+                  <time className="pp-msg-rel-time">{formatThreadTime(matter.task.createdAt)}</time>
+                </div>
+              </article>
+            );
+          })()}
+
+          {/* Unified Chronological Thread Stream (Collaboration + Root Turn + User Follow-ups + Follow-up Replies) */}
+          {threadModel.entries.map((entry, entryIndex) => {
+            if (entry.kind === "run_segment") {
+              const segAgent = entry.agentId ? agentsById.get(entry.agentId) : owner;
+              const segRun = matterRunSummaryToRun(entry.runSummary, entry.segment, true);
+              const segApprovals = entryApprovalsById.get(entry.id);
+              const segHeader = (
+                <>
+                  <PartnerAvatar agent={segAgent} size="xs" fallbackLabel="PM" />
+                  <strong className="pp-assistant-name">{segAgent?.name ?? owner?.name ?? matter.ownerAgentId}</strong>
+                </>
+              );
+              return (
+                <article
+                  key={entry.id}
+                  data-turn-segment="true"
+                  className="pp-assistant-msg"
+                  aria-label={`${segAgent?.name ?? "负责人"}阶段执行过程`}
+                >
+                  <RunExecutionTrace
+                    run={segRun}
+                    approvals={segApprovals}
+                    hasVisibleReply
+                    disableLogStepFallback
+                    onOpenLink={onOpenLink}
+                    onPreviewArtifact={openArtifactPreview}
+                    onPreviewToolImage={setPreviewToolImage}
+                    headerLeading={segHeader}
+                  />
+                </article>
+              );
+            }
+
+            if (entry.kind === "root_interim") {
+              const segmentedRootRun = rootRunSummary
+                ? matterRunSummaryToRun(rootRunSummary, entry.runSegment)
+                : undefined;
+              const rootEntryApprovals = entryApprovalsById.get(entry.id);
+              const rootInterimBody = resolveRootInterimBody({
+                isRootActive,
+                hasRootRun: Boolean(segmentedRootRun),
+                taskStatus: matter.task.status,
+                bossSummary: matter.bossSummary,
+              });
+              return (
+                <article
+                  key={entry.id}
+                  data-turn-kind="owner"
+                  className="pp-assistant-msg"
+                  aria-label={owner?.name ?? "负责人"}
+                >
+                  {segmentedRootRun ? (
+                    <RunExecutionTrace
+                      run={segmentedRootRun}
+                      cliLogs={rootLogs}
+                      approvals={rootEntryApprovals}
+                      hasVisibleReply={false}
+                      disableLogStepFallback={Boolean(entry.hasPriorSegments)}
+                      onLoadLogs={onLoadLogs}
+                      onOpenLink={onOpenLink}
+                      onPreviewArtifact={openArtifactPreview}
+                      onPreviewToolImage={setPreviewToolImage}
+                      headerLeading={interimOwnerHeaderLeading}
+                    />
+                  ) : (
+                    <div className="pp-assistant-header">
+                      {interimOwnerHeaderLeading}
+                      <span className="pp-phase-pill" data-tone={phaseMeta.tone}>
+                        <span>{phaseMeta.label}</span>
+                      </span>
+                    </div>
+                  )}
+                  {rootInterimBody?.kind === "summary" ? (
+                    <div className="pp-assistant-body">
+                      <AgentMarkdown
+                        text={rootInterimBody.text}
+                        incomplete={isActiveMatter}
+                        onOpenLink={onOpenLink}
+                      />
+                    </div>
+                  ) : rootInterimBody?.kind === "status_note" ? (
+                    <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
+                      {rootInterimBody.text}
+                    </div>
+                  ) : null}
+                  {renderInlineMatterDocs(entryDocsById.get(entry.id))}
+                  {(!isActiveMatter || (isRootActive && hasParallelActiveTurns)) && (
+                    <div className="pp-assistant-foot">
+                      {((!isActiveMatter && rootRunSummary && rootRunSummary.status !== "running")
+                        || (isRootActive && hasParallelActiveTurns)) && (
+                        <div className="pp-assistant-actions">
+                          {!isActiveMatter && rootRunSummary && rootRunSummary.status !== "running" && (
+                            <TurnDetailsButton
+                              matterRun={rootRunSummary}
+                              provider={resolveTurnProvider(rootRunSummary.runtimeProviderId, providersById, owner, ownerProvider)}
+                              agent={owner}
+                            />
+                          )}
+                          {isRootActive && hasParallelActiveTurns && (
+                            <button
+                              type="button"
+                              className="pp-xray-mini-btn"
+                              disabled={isStoppingRoot}
+                              onClick={() => { void handleStopTask(matter.task.id); }}
+                            >
+                              {isStoppingRoot ? "停止中…" : "停止"}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {!isActiveMatter && (
+                        <div className="pp-msg-meta">
+                          <time className="pp-msg-rel-time">{formatThreadTime(matter.task.updatedAt)}</time>
+                          {rootDurationLabel && (
+                            <span className="pp-msg-duration">· 耗时 {rootDurationLabel}</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </article>
+              );
+            }
+
+            if (entry.kind === "root_terminal") {
+              const segmentedRootRun = rootRunSummary
+                ? matterRunSummaryToRun(rootRunSummary, entry.runSegment)
+                : undefined;
+              const rootEntryApprovals = entryApprovalsById.get(entry.id);
+              const showRootRecoveryCard = (isRootInterrupted || isRootFailed)
+                && !threadModel.hasFollowupAfterRoot
+                && interactionState === "needs_review";
+              const availableRetryProviders = runtimeProviders.filter((p) => p.available);
+              return (
+                <article
+                  key={entry.id}
+                  data-turn-kind="owner"
+                  className="pp-assistant-msg"
+                  aria-label={owner?.name ?? "负责人"}
+                >
+                  {segmentedRootRun ? (
+                    <RunExecutionTrace
+                      run={segmentedRootRun}
+                      cliLogs={rootLogs}
+                      approvals={rootEntryApprovals}
+                      hasVisibleReply={false}
+                      disableLogStepFallback={Boolean(entry.hasPriorSegments)}
+                      onLoadLogs={onLoadLogs}
+                      onOpenLink={onOpenLink}
+                      onPreviewArtifact={openArtifactPreview}
+                      onPreviewToolImage={setPreviewToolImage}
+                      headerLeading={rootReportHeaderLeading}
+                    />
+                  ) : (
+                    <div className="pp-assistant-header">{rootReportHeaderLeading}</div>
+                  )}
+                  {showRootRecoveryCard ? (
+                    <RuntimeRecoveryCard
+                      status={isRootFailed ? "failed" : "interrupted"}
+                      error={matter.task.error}
+                      onContinue={() => onRetryTask(matter.task.id)}
+                      availableProviders={availableRetryProviders}
+                      currentProviderId={ownerProvider?.id}
+                      onRetryWithProvider={onRetryWithRuntime
+                        ? (providerId) => onRetryWithRuntime(matter.task.id, providerId)
+                        : undefined}
+                    />
+                  ) : (
+                    <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
+                      {matter.task.error?.trim() || (
+                        isRootStopped
+                          ? (matter.matterPhase === "cancelled" ? "任务已终止" : "已停止本轮回复")
+                          : isRootFailed
+                            ? "任务未能完成"
+                            : "运行已中断"
+                      )}
+                    </div>
+                  )}
+                  {renderInlineMatterDocs(entryDocsById.get(entry.id))}
+                  <div className="pp-assistant-foot">
+                    <div className="pp-assistant-actions">
+                      {rootRunSummary && rootRunSummary.status !== "running" && (
+                        <TurnDetailsButton
+                          matterRun={rootRunSummary}
+                          provider={resolveTurnProvider(rootRunSummary.runtimeProviderId, providersById, owner, ownerProvider)}
+                          agent={owner}
+                        />
+                      )}
+                      {isRootStopped && !threadModel.hasFollowupAfterRoot && interactionState === "needs_review" && (
+                        <button
+                          type="button"
+                          className="pp-xray-mini-btn"
+                          onClick={() => onRetryTask(matter.task.id)}
+                        >
+                          重试
+                        </button>
+                      )}
+                    </div>
+                    <div className="pp-msg-meta">
+                      <time className="pp-msg-rel-time">{formatThreadTime(threadModel.rootReportAt)}</time>
+                      {rootDurationLabel && (
+                        <span className="pp-msg-duration">· 耗时 {rootDurationLabel}</span>
+                      )}
+                    </div>
+                  </div>
+                </article>
+              );
+            }
+
+            if (entry.kind === "root_report" && matter.task.result?.text) {
+              const segmentedRootRun = rootRunSummary
+                ? matterRunSummaryToRun(rootRunSummary, entry.runSegment)
+                : undefined;
+              const rootEntryApprovals = entryApprovalsById.get(entry.id);
+              const showRootRecoveryCard = (isRootInterrupted || isRootFailed)
+                && !threadModel.hasFollowupAfterRoot
+                && interactionState === "needs_review";
+              const availableRetryProviders = runtimeProviders.filter((p) => p.available);
+              return (
+                <article
+                  key={entry.id}
+                  data-turn-task-id={matter.task.id}
+                  data-turn-kind="owner"
+                  data-ledger-highlighted={highlightedTurnTaskId === matter.task.id || undefined}
+                  className={threadModel.prevBeforeRootIsCollab ? "pp-assistant-msg pp-thread-final-report" : "pp-assistant-msg"}
+                  aria-label={`${owner?.name ?? "负责人"}回复`}
+                >
+                  {segmentedRootRun ? (
+                    <RunExecutionTrace
+                      run={segmentedRootRun}
+                      cliLogs={rootLogs}
+                      approvals={rootEntryApprovals}
+                      finalReplyText={matter.task.result.text}
+                      hasVisibleReply
+                      disableLogStepFallback={Boolean(entry.hasPriorSegments)}
+                      onLoadLogs={onLoadLogs}
+                      onOpenLink={onOpenLink}
+                      onPreviewArtifact={openArtifactPreview}
+                      onPreviewToolImage={setPreviewToolImage}
+                      headerLeading={(
+                        <>
+                          {rootReportHeaderLeading}
+                          {rootResultPill && (
+                            <span className="pp-handoff-kind-pill" data-tone={rootResultPill.tone}>{rootResultPill.label}</span>
+                          )}
+                        </>
+                      )}
+                    />
+                  ) : (
+                    <div className="pp-assistant-header">
+                      {rootReportHeaderLeading}
+                      {rootResultPill && (
+                        <span className="pp-handoff-kind-pill" data-tone={rootResultPill.tone}>{rootResultPill.label}</span>
+                      )}
+                    </div>
+                  )}
+                  <div className="pp-assistant-body">
+                    <AgentMarkdown
+                      text={matter.task.result.text}
+                      incomplete={false}
+                      superseded={threadModel.hasFollowupAfterRoot || hasSubsequentConversationAfter(threadModel.entries, entryIndex)}
+                      turnAttachments={turnInputAttachmentsByTaskId.get(matter.task.id)}
+                      onOpenLink={onOpenLink}
+                    />
+                    {isRootIncompleteTerminal && !showRootRecoveryCard && (
+                      <p className="pp-assistant-terminal-note" role="status">
+                        {matter.task.error?.trim() || (
+                          isRootInterrupted
+                            ? "任务因应用关闭或重启而中断，以上为中断前的阶段进展。"
+                            : isRootStopped
+                              ? (matter.matterPhase === "cancelled"
+                                ? "任务已终止，未完成最终交付。"
+                                : "已停止本轮回复，可继续补充指示或重试。")
+                              : "任务未能完成，以上为失败前的阶段输出。"
+                        )}
+                      </p>
+                    )}
+                  </div>
+                  {showRootRecoveryCard && (
+                    <RuntimeRecoveryCard
+                      status={isRootFailed ? "failed" : "interrupted"}
+                      error={matter.task.error}
+                      onContinue={() => onRetryTask(matter.task.id)}
+                      availableProviders={availableRetryProviders}
+                      currentProviderId={ownerProvider?.id}
+                      onRetryWithProvider={onRetryWithRuntime
+                        ? (providerId) => onRetryWithRuntime(matter.task.id, providerId)
+                        : undefined}
+                    />
+                  )}
+                  {rootReportArtifacts.length > 0 && (
+                    <div className="agent-artifacts">
+                      {rootReportArtifacts.map((art) => (
+                        <AgentArtifactCard
+                          key={art.id}
+                          artifact={art}
+                          active={isSidebarArtifactActive(art.id)}
+                          onOpenPreview={openArtifactPreview}
+                        />
+                      ))}
+                    </div>
+                  )}
+                  {renderInlineMatterDocs(entryDocsById.get(entry.id))}
+                  <div className="pp-assistant-foot">
+                    <div className="pp-assistant-actions">
+                      <Tooltip content={copiedId === "final-report" ? "已复制" : "复制正文"} placement="up" renderAnchor={(props) => (
+                        <button
+                          {...props}
+                          type="button"
+                          className="pp-msg-action-btn pp-msg-icon-btn"
+                          data-copied={copiedId === "final-report" || undefined}
+                          aria-label={copiedId === "final-report" ? "已复制" : "复制正文"}
+                          onClick={() => { void handleCopyText("final-report", matter.task.result?.text ?? ""); }}
+                        >
+                          <CopyActionIcon copied={copiedId === "final-report"} />
+                        </button>
+                      )} />
+                      {rootRunSummary && rootRunSummary.status !== "running" && (
+                        <TurnDetailsButton
+                          matterRun={rootRunSummary}
+                          provider={resolveTurnProvider(rootRunSummary.runtimeProviderId, providersById, owner, ownerProvider)}
+                          agent={owner}
+                        />
+                      )}
+                      {isRootStopped && !threadModel.hasFollowupAfterRoot && interactionState === "needs_review" && (
+                        <button
+                          type="button"
+                          className="pp-xray-mini-btn"
+                          onClick={() => onRetryTask(matter.task.id)}
+                        >
+                          重试
+                        </button>
+                      )}
+                    </div>
+                    <div className="pp-msg-meta">
+                      <time className="pp-msg-rel-time">{formatThreadTime(threadModel.rootReportAt)}</time>
+                      {rootDurationLabel && (
+                        <span className="pp-msg-duration">· 耗时 {rootDurationLabel}</span>
+                      )}
+                    </div>
+                  </div>
+                </article>
+              );
+            }
+
+            if (entry.kind !== "timeline") return null;
+            const ev = entry.item;
+            const presentation = classifyMatterTimelineItem(ev, {
+              rootTaskId: matter.task.id,
+              matterTitle: matter.task.title,
+              decisions: xray?.decisions,
+              timeline: visibleTimeline,
+              foldedDecisionIds: foldedApprovals.foldedDecisionIds,
+              agentsById,
+            });
+
+            if (presentation.kind === "hidden") {
+              return null;
+            }
+
+            if (presentation.kind === "system_notice") {
+              return <ThreadSystemEventRow key={ev.id} notice={presentation} />;
+            }
+
+            if (presentation.kind === "user_bubble") {
+              const rawBossText = ev.body || ev.title;
+              const bossAttachments = (ev.artifactIds ?? [])
+                .map((id) => inputArtifactsById.get(id) ?? artifactsById.get(id))
+                .filter((a): a is Artifact => Boolean(a));
+              const bossText = stripLegacyAttachmentDisplayText(
+                rawBossText,
+                bossAttachments.length > 0,
+                ev.metadata?.emptyText === true,
+              );
+              const deliveryMode = typeof ev.metadata?.deliveryMode === "string" ? ev.metadata.deliveryMode : undefined;
+              const bossDisplayAt = typeof ev.metadata?.displayAt === "number" ? ev.metadata.displayAt : ev.at;
+              return (
+                <article key={ev.id} className="pp-user-msg-wrap" aria-label="补充说明">
+                  {bossAttachments.length > 0 && (
+                    <UserMessageAttachments
+                      attachments={bossAttachments}
+                      onOpenPreview={openArtifactPreview}
+                    />
+                  )}
+                  {(bossText.trim() || bossAttachments.length === 0) && (
+                    <div className="pp-chat-user-bubble">
+                      <UserMessageText
+                        text={bossText || rawBossText}
+                        agents={agents}
+                        commands={BUILTIN_SLASH_COMMANDS}
+                        playbooks={playbooks}
+                        skills={availableSkills}
+                        onOpenAgent={onOpenAgent}
+                        onOpenLink={onOpenLink}
+                      />
+                    </div>
+                  )}
+                  <div className="pp-user-foot">
+                    {bossText.trim() && (
+                      <div className="pp-user-actions">
+                        <Tooltip content="填入输入框修改重问" placement="up" renderAnchor={(props) => (
+                          <button
+                            {...props}
+                            type="button"
+                            className="pp-msg-action-btn pp-msg-icon-btn"
+                            aria-label="填入输入框修改重问"
+                            onClick={() => { dispatchComposerTextInsert(bossText); }}
+                          >
+                            <svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                              <path d="M11.2 2.4a1.6 1.6 0 0 1 2.3 2.3L5.6 12.6 2.5 13.5l.9-3.1 7.8-8Z" />
+                            </svg>
+                          </button>
+                        )} />
+                        <Tooltip content={copiedId === ev.id ? "已复制" : "复制"} placement="up" renderAnchor={(props) => (
+                          <button
+                            {...props}
+                            type="button"
+                            className="pp-msg-action-btn pp-msg-icon-btn"
+                            data-copied={copiedId === ev.id || undefined}
+                            aria-label={copiedId === ev.id ? "已复制" : "复制"}
+                            onClick={() => { void handleCopyText(ev.id, bossText); }}
+                          >
+                            <CopyActionIcon copied={copiedId === ev.id} />
+                          </button>
+                        )} />
+                      </div>
+                    )}
+                    {deliveryMode === "steer" && (
+                      <span className="pp-delivery-tag" data-tone="accent">已实时插话</span>
+                    )}
+                    {deliveryMode === "interrupt" && (
+                      <span className="pp-delivery-tag" data-tone="accent">已立即插入</span>
+                    )}
+                    <time className="pp-msg-rel-time">{formatThreadTime(bossDisplayAt)}</time>
+                  </div>
+                </article>
+              );
+            }
+
+            if (presentation.kind === "followup") {
+              const followupAgent = ev.fromAgentId ? agentsById.get(ev.fromAgentId) : owner;
+              const followupEntryApprovals = entryApprovalsById.get(entry.id);
+              const hasSubsequentConversation = hasSubsequentConversationAfter(threadModel.entries, entryIndex);
+              const followupStatus = (
+                typeof ev.metadata?.status === "string"
+                  ? ev.metadata.status
+                  : ev.subKind === "followup_completed"
+                    ? "completed"
+                    : ev.subKind === "followup_running"
+                      ? "running"
+                      : ev.subKind === "followup_queued"
+                        ? "queued"
+                        : ev.subKind === "followup_failed"
+                          ? "failed"
+                          : ev.subKind === "followup_stopped"
+                            ? "stopped"
+                            : "interrupted"
+              ) as BackgroundTask["status"];
+              const followupRunSummary = ev.taskId ? runsByTask[ev.taskId] : undefined;
+              const followupRun = followupRunSummary
+                ? matterRunSummaryToRun(followupRunSummary, entry.runSegment)
+                : undefined;
+              const followupLogs = followupRunSummary ? logsByRun[followupRunSummary.runId] : undefined;
+              const followupDurationLabel = followupRun ? formatRunElapsedDuration(followupRun) : undefined;
+              const followupDisplayAt = typeof ev.metadata?.displayAt === "number" ? ev.metadata.displayAt : ev.at;
+              const followupError = typeof ev.metadata?.error === "string" ? ev.metadata.error : followupRunSummary?.error;
+              const followupBody = ev.body.trim();
+              const isFollowupActive = followupStatus === "queued" || followupStatus === "running";
+              const isFollowupSwitching = followupStatus === "queued"
+                && (ev.metadata?.deliveryMode === "interrupt" || ev.metadata?.switching === true);
+              const isFollowupInterrupted = followupStatus === "interrupted";
+              const isFollowupStopped = followupStatus === "stopped";
+              const isFollowupFailed = followupStatus === "failed";
+              const isFollowupIncompleteTerminal = isFollowupInterrupted || isFollowupStopped || isFollowupFailed;
+              const followupScene: PartnerCompanionScene = followupStatus === "queued"
+                ? "thinking"
+                : followupStatus === "running"
+                  ? (followupBody ? "responding" : "tooling")
+                  : isFollowupFailed
+                    ? "failed"
+                    : isFollowupStopped || isFollowupInterrupted
+                      ? "interrupted"
+                      : "idle";
+              const followupPill = isFollowupSwitching
+                ? { label: "切换中", tone: "accent" as const }
+                : followupStatus === "queued"
+                  ? { label: "排队中", tone: "muted" as const }
+                  : followupStatus === "running" && !followupRun
+                    ? { label: "执行中", tone: "accent" as const }
+                    : isFollowupInterrupted && followupBody
+                      ? { label: "中断前进展", tone: "warn" as const }
+                      : isFollowupStopped && followupBody
+                        ? { label: "停止前输出", tone: "muted" as const }
+                        : isFollowupFailed && followupBody
+                          ? { label: "失败前输出", tone: "error" as const }
+                          : null;
+              const followupArtifacts = dedupeTurnArtifacts(
+                (ev.artifactIds ?? [])
+                  .map((id) => artifactsById.get(id))
+                  .filter((a): a is Artifact => Boolean(a)),
+                { replyText: ev.body, matterDocs },
+              );
+              const isInterveningFollowupAgent = Boolean(followupAgent && owner && followupAgent.id !== owner.id);
+              const followupHeader = (
+                <>
+                  <PartnerAvatar
+                    agent={followupAgent}
+                    size="md"
+                    animated={isFollowupActive}
+                    scene={followupScene}
+                    fallbackLabel="PM"
+                  />
+                  <strong className="pp-assistant-name">{followupAgent?.name ?? owner?.name ?? matter.ownerAgentId}</strong>
+                  {followupPill && (
+                    <span className="pp-handoff-kind-pill" data-tone={followupPill.tone}>
+                      {followupPill.label}
+                    </span>
+                  )}
+                </>
+              );
+
+              return (
+                <article
+                  key={ev.id}
+                  data-turn-task-id={ev.taskId}
+                  data-turn-kind={isInterveningFollowupAgent ? "peer" : "owner"}
+                  data-ledger-highlighted={Boolean(ev.taskId && highlightedTurnTaskId === ev.taskId) || undefined}
+                  className="pp-assistant-msg"
+                  aria-label={`${followupAgent?.name ?? "负责人"}跟进回复`}
+                >
+                  {followupRun ? (
+                    <RunExecutionTrace
+                      run={followupRun}
+                      cliLogs={followupLogs}
+                      approvals={followupEntryApprovals}
+                      finalReplyText={followupBody || undefined}
+                      hasVisibleReply={Boolean(followupBody)}
+                      disableLogStepFallback={Boolean(entry.hasPriorSegments)}
+                      onLoadLogs={onLoadLogs}
+                      onOpenLink={onOpenLink}
+                      onPreviewArtifact={openArtifactPreview}
+                      onPreviewToolImage={setPreviewToolImage}
+                      headerLeading={followupHeader}
+                    />
+                  ) : (
+                    <div className="pp-assistant-header">{followupHeader}</div>
+                  )}
+                  {(() => {
+                    const showFollowupRecoveryCard = (isFollowupInterrupted || isFollowupFailed)
+                      && Boolean(ev.taskId)
+                      && !hasSubsequentConversation
+                      && interactionState === "needs_review";
+                    const availableRetryProviders = runtimeProviders.filter((p) => p.available);
+                    return (
+                      <>
+                        {followupBody ? (
+                          <div className="pp-assistant-body">
+                            <AgentMarkdown
+                              text={ev.body}
+                              incomplete={isFollowupActive}
+                              superseded={hasSubsequentConversation}
+                              turnAttachments={ev.taskId ? turnInputAttachmentsByTaskId.get(ev.taskId) : undefined}
+                              onOpenLink={onOpenLink}
+                            />
+                            {isFollowupIncompleteTerminal && !showFollowupRecoveryCard && (
+                              <p className="pp-assistant-terminal-note" role="status">
+                                {followupError?.trim() || (
+                                  isFollowupInterrupted
+                                    ? "因应用关闭或重启而中断，以上为中断前的进展。"
+                                    : isFollowupStopped
+                                      ? "已停止。"
+                                      : "未能完成，以上为失败前的输出。"
+                                )}
+                              </p>
+                            )}
+                          </div>
+                        ) : isFollowupActive && !followupRun ? (
+                          isFollowupSwitching ? (
+                            <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
+                              正在切入你的最新消息…
+                            </div>
+                          ) : followupStatus === "queued" ? (
+                            <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
+                              排队等待开始处理…
+                            </div>
+                          ) : (
+                            <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
+                              正在处理中…
+                            </div>
+                          )
+                        ) : isFollowupIncompleteTerminal && !showFollowupRecoveryCard ? (
+                          <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
+                            {followupError?.trim() || (
+                              isFollowupStopped
+                                ? "已停止"
+                                : isFollowupFailed
+                                  ? "未能顺利完成"
+                                  : "运行已中断"
+                            )}
+                          </div>
+                        ) : null}
+                        {showFollowupRecoveryCard && ev.taskId && (
+                          <RuntimeRecoveryCard
+                            status={isFollowupFailed ? "failed" : "interrupted"}
+                            error={followupError}
+                            onContinue={() => onRetryTask(ev.taskId!)}
+                            availableProviders={availableRetryProviders}
+                            currentProviderId={ownerProvider?.id}
+                            onRetryWithProvider={onRetryWithRuntime
+                              ? (providerId) => onRetryWithRuntime(matter.task.id, providerId)
+                              : undefined}
+                          />
+                        )}
+                      </>
+                    );
+                  })()}
+                  {followupArtifacts.length > 0 && (
+                    <div className="agent-artifacts">
+                      {followupArtifacts.map((art) => (
+                        <AgentArtifactCard
+                          key={art.id}
+                          artifact={art}
+                          active={isSidebarArtifactActive(art.id)}
+                          onOpenPreview={openArtifactPreview}
+                        />
+                      ))}
+                    </div>
+                  )}
+                  {renderInlineMatterDocs(entryDocsById.get(entry.id))}
+                  {(!isFollowupActive || (hasParallelActiveTurns && Boolean(ev.taskId))) && (
+                    <div className="pp-assistant-foot">
+                      <div className="pp-assistant-actions">
+                        {!isFollowupActive && followupBody && (
+                          <Tooltip content={copiedId === ev.id ? "已复制" : "复制正文"} placement="up" renderAnchor={(props) => (
+                            <button
+                              {...props}
+                              type="button"
+                              className="pp-msg-action-btn pp-msg-icon-btn"
+                              data-copied={copiedId === ev.id || undefined}
+                              aria-label={copiedId === ev.id ? "已复制" : "复制正文"}
+                              onClick={() => { void handleCopyText(ev.id, ev.body); }}
+                            >
+                              <CopyActionIcon copied={copiedId === ev.id} />
+                            </button>
+                          )} />
+                        )}
+                        {!isFollowupActive && followupRunSummary && followupRunSummary.status !== "running" && (
+                          <TurnDetailsButton
+                            matterRun={followupRunSummary}
+                            provider={resolveTurnProvider(followupRunSummary.runtimeProviderId, providersById, followupAgent ?? owner, ownerProvider)}
+                            agent={followupAgent ?? owner}
+                          />
+                        )}
+                        {isFollowupActive && hasParallelActiveTurns && ev.taskId && (
+                          <button
+                            type="button"
+                            className="pp-xray-mini-btn"
+                            disabled={stoppingTaskId === ev.taskId}
+                            onClick={() => { void handleStopTask(ev.taskId!); }}
+                          >
+                            {stoppingTaskId === ev.taskId ? "停止中…" : "停止"}
+                          </button>
+                        )}
+                        {!isFollowupActive && isFollowupStopped && ev.taskId && !hasSubsequentConversation && interactionState === "needs_review" && (
+                          <button
+                            type="button"
+                            className="pp-xray-mini-btn"
+                            onClick={() => onRetryTask(ev.taskId!)}
+                          >
+                            重试
+                          </button>
+                        )}
+                      </div>
+                      {!isFollowupActive && (
+                        <div className="pp-msg-meta">
+                          <time className="pp-msg-rel-time">{formatThreadTime(followupDisplayAt)}</time>
+                          {followupDurationLabel && (
+                            <span className="pp-msg-duration">· 耗时 {followupDurationLabel}</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </article>
+              );
+            }
+
+            const fromAgent = ev.fromAgentId ? agentsById.get(ev.fromAgentId) : owner;
+            const toAgent = ev.toAgentId ? agentsById.get(ev.toAgentId) : undefined;
+            const kindMeta = presentation.badge;
+            const isSubtaskOrReviewTurn = ev.kind === "subtask_event";
+            const isReviewTurn = presentation.turnKind === "review";
+            const turnStatus = presentation.taskStatus;
+            const isTurnActive = isSubtaskOrReviewTurn && (turnStatus === "queued" || turnStatus === "running");
+            const isTurnFailed = isSubtaskOrReviewTurn && turnStatus === "failed";
+            const isTurnStopped = isSubtaskOrReviewTurn && turnStatus === "stopped";
+            const isTurnInterrupted = isSubtaskOrReviewTurn && turnStatus === "interrupted";
+            const isTurnIncompleteTerminal = isTurnFailed || isTurnStopped || isTurnInterrupted;
+            const linkedRunSummary = isSubtaskOrReviewTurn && ev.taskId && ev.taskId !== matter.task.id
+              ? runsByTask[ev.taskId]
+              : undefined;
+            const linkedRun = linkedRunSummary ? matterRunSummaryToRun(linkedRunSummary) : undefined;
+            const linkedLogs = linkedRunSummary ? logsByRun[linkedRunSummary.runId] : undefined;
+            const linkedApprovals = entryApprovalsById.get(entry.id);
+            const linkedDurationLabel = linkedRun ? formatRunElapsedDuration(linkedRun) : undefined;
+            const rawTurnBody = (ev.body ?? "").trim();
+            const bodyText = isSubtaskOrReviewTurn ? rawTurnBody : (rawTurnBody || ev.title);
+            const turnError = typeof ev.metadata?.error === "string" ? ev.metadata.error : linkedRunSummary?.error;
+            const turnDisplayAt = typeof ev.metadata?.displayAt === "number" ? ev.metadata.displayAt : ev.at;
+            const turnScene: PartnerCompanionScene = !isSubtaskOrReviewTurn
+              ? "idle"
+              : turnStatus === "queued"
+                ? "thinking"
+                : turnStatus === "running"
+                  ? (rawTurnBody ? "responding" : "tooling")
+                  : isTurnFailed
+                    ? "failed"
+                    : isTurnStopped || isTurnInterrupted
+                      ? "interrupted"
+                      : "idle";
+            const linkedArtifacts = dedupeTurnArtifacts(
+              (ev.artifactIds ?? [])
+                .map((id) => artifactsById.get(id))
+                .filter((a): a is Artifact => Boolean(a)),
+              { replyText: bodyText || ev.title, matterDocs },
+            );
+            const showTrace = Boolean(
+              linkedRun && (
+                isTurnActive
+                || linkedRun.tools.length > 0
+                || (linkedRun.thinking?.length ?? 0) > 0
+                || (linkedRun.cliLogCount ?? 0) > 0
+                || (linkedApprovals?.length ?? 0) > 0
+              ),
+            );
+            const normalizedItemTitle = (ev.title ?? "").trim();
+            const isRelayTurn = typeof ev.metadata?.relayIntent === "string" && ev.metadata.relayIntent.length > 0;
+            const redundantReviewTitle = isReviewTurn && (
+              normalizedItemTitle === `独立复核：${matter.task.title}`
+              || normalizedItemTitle === `独立复核：${matter.task.title}`.trim()
+            );
+            const showItemTitle = Boolean(
+              normalizedItemTitle
+              && normalizedItemTitle !== bodyText
+              && !redundantReviewTitle
+              && !isRelayTurn
+              && (isSubtaskOrReviewTurn || Boolean(ev.body)),
+            );
+            const isStoppingThisTurn = Boolean(ev.taskId && stoppingTaskId === ev.taskId);
+            const actorHeader = (
+              <>
+                <PartnerAvatar
+                  agent={fromAgent}
+                  size="md"
+                  animated={isTurnActive}
+                  scene={turnScene}
+                  fallbackLabel="AI"
+                />
+                <strong className="pp-assistant-name">{fromAgent?.name ?? ev.fromAgentId ?? "伙伴"}</strong>
+                {toAgent && (
+                  <span className="pp-thread-to-chip">→ {toAgent.name}</span>
+                )}
+                {kindMeta && (
+                  <span className="pp-handoff-kind-pill" data-tone={kindMeta.tone}>
+                    {kindMeta.label}
+                  </span>
+                )}
+              </>
+            );
+            return (
+              <article
+                key={ev.id}
+                data-turn-task-id={ev.taskId}
+                data-turn-kind={isReviewTurn ? "review" : isSubtaskOrReviewTurn ? "subtask" : "peer"}
+                data-ledger-highlighted={Boolean(ev.taskId && highlightedTurnTaskId === ev.taskId) || undefined}
+                className="pp-assistant-msg"
+                aria-label={fromAgent?.name ?? "伙伴"}
+              >
+                {showTrace && linkedRun ? (
+                  <RunExecutionTrace
+                    run={linkedRun}
+                    cliLogs={linkedLogs}
+                    approvals={linkedApprovals}
+                    finalReplyText={bodyText || undefined}
+                    hasVisibleReply={Boolean(bodyText)}
+                    onLoadLogs={onLoadLogs}
+                    onOpenLink={onOpenLink}
+                    onPreviewArtifact={openArtifactPreview}
+                    onPreviewToolImage={setPreviewToolImage}
+                    headerLeading={actorHeader}
+                  />
+                ) : (
+                  <div className="pp-assistant-header">{actorHeader}</div>
+                )}
+                {showItemTitle && (
+                  <div className="pp-thread-item-title">{normalizedItemTitle}</div>
+                )}
+                {bodyText ? (
+                  <div className="pp-assistant-body">
+                    <AgentMarkdown
+                      text={bodyText}
+                      incomplete={isTurnActive}
+                      superseded={hasSubsequentConversationAfter(threadModel.entries, entryIndex)}
+                      onOpenLink={onOpenLink}
+                    />
+                    {isTurnIncompleteTerminal && (
+                      <p className="pp-assistant-terminal-note" role="status">
+                        {turnError?.trim() || (
+                          isTurnInterrupted
+                            ? "因应用关闭或重启而中断，以上为中断前的进展。"
+                            : isTurnStopped
+                              ? "已停止。"
+                              : "未能完成，以上为失败前的输出。"
+                        )}
+                      </p>
+                    )}
+                  </div>
+                ) : isTurnActive && !showTrace ? (
+                  <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
+                    {turnStatus === "queued" ? "排队等待开始处理…" : "正在处理中…"}
+                  </div>
+                ) : isTurnIncompleteTerminal ? (
+                  <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
+                    {turnError?.trim() || (
+                      isTurnStopped
+                        ? "已停止"
+                        : isTurnFailed
+                          ? "未能顺利完成"
+                          : "运行已中断"
+                    )}
+                  </div>
+                ) : null}
+                {linkedArtifacts.length > 0 && (
+                  isSubtaskOrReviewTurn ? (
+                    <div className="agent-artifacts">
+                      {linkedArtifacts.map((art) => (
+                        <AgentArtifactCard
+                          key={art.id}
+                          artifact={art}
+                          active={isSidebarArtifactActive(art.id)}
+                          onOpenPreview={openArtifactPreview}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="pp-handoff-artifacts">
+                      {linkedArtifacts.map((art) => (
+                        <button
+                          key={art.id}
+                          type="button"
+                          className="pp-xray-mini-btn"
+                          onClick={() => openArtifactPreview(art)}
+                        >
+                          📎 {art.name}
+                        </button>
+                      ))}
+                    </div>
+                  )
+                )}
+                {renderInlineMatterDocs(entryDocsById.get(entry.id))}
+                {(!isTurnActive || (hasParallelActiveTurns && Boolean(ev.taskId))) && (
+                  <div className="pp-assistant-foot">
+                    <div className="pp-assistant-actions">
+                      {!isTurnActive && bodyText && (
+                        <Tooltip content={copiedId === ev.id ? "已复制" : "复制"} placement="up" renderAnchor={(props) => (
+                          <button
+                            {...props}
+                            type="button"
+                            className="pp-msg-action-btn pp-msg-icon-btn"
+                            data-copied={copiedId === ev.id || undefined}
+                            aria-label={copiedId === ev.id ? "已复制" : "复制"}
+                            onClick={() => { void handleCopyText(ev.id, bodyText); }}
+                          >
+                            <CopyActionIcon copied={copiedId === ev.id} />
+                          </button>
+                        )} />
+                      )}
+                      {!isTurnActive && linkedRunSummary && linkedRunSummary.status !== "running" && (
+                        <TurnDetailsButton
+                          matterRun={linkedRunSummary}
+                          provider={resolveTurnProvider(linkedRunSummary.runtimeProviderId, providersById, fromAgent)}
+                          agent={fromAgent}
+                        />
+                      )}
+                      {isTurnActive && hasParallelActiveTurns && ev.taskId && (
+                        <button
+                          type="button"
+                          className="pp-xray-mini-btn"
+                          disabled={isStoppingThisTurn}
+                          onClick={() => { void handleStopTask(ev.taskId!); }}
+                        >
+                          {isStoppingThisTurn ? "停止中…" : "停止"}
+                        </button>
+                      )}
+                      {!isTurnActive && isTurnIncompleteTerminal && ev.taskId && (
+                        <button
+                          type="button"
+                          className="pp-xray-mini-btn"
+                          onClick={() => onRetryTask(ev.taskId!)}
+                        >
+                          重试
+                        </button>
+                      )}
+                    </div>
+                    {!isTurnActive && (
+                      <div className="pp-msg-meta">
+                        <time className="pp-msg-rel-time">{formatThreadTime(turnDisplayAt)}</time>
+                        {linkedDurationLabel && (
+                          <span className="pp-msg-duration">· 耗时 {linkedDurationLabel}</span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </article>
+            );
+          })}
+          </div>
+        </div>
+        {threadScroll.showLatest && (
+          <ScrollToBottomButton onClick={() => threadScroll.scrollToBottom("smooth")} />
+        )}
+      </div>
+
+      {/* Pinned Thread Composer */}
+      <div className="pp-task-thread-composer">
+        <WorkspaceDiffPanel
+          className="pp-matter-diff-panel"
+          taskId={matter.task.id}
+          refreshSeq={workspaceRefreshSeq}
+          compact={embedded}
+          collapsible
+          defaultCollapsed
+          onApplied={() => {
+            setWorkspaceRefreshSeq((n) => n + 1);
+            onRefresh(matter.task.id);
+          }}
+        />
+        {interactionState === "awaiting_approval" && (
+          <ComposerApprovalDock
+            className="pp-matter-approval-dock"
+            approvals={pendingDecisions}
+            agentsById={agentsById}
+            focusedApprovalId={focusedApprovalId}
+            onConsumeFocusedApproval={onConsumeFocusedApproval}
+            onResolve={onResolveApproval}
+            onSecretSubmitted={() => onRefresh(matter.task.id)}
+            onOpenLink={onOpenLink}
+            contextTitle={matter.task.title}
+            showAgentBadge
+          />
+        )}
+        {activeAsyncCommands.length > 0 && (
+          <ActiveAsyncCommandDock
+            className="pp-matter-async-dock"
+            commands={activeAsyncCommands}
+            partnerName={owner?.name}
+            onCancelCommand={async (jobId) => {
+              if (onCancelAsyncCommand) {
+                await onCancelAsyncCommand(jobId, matter.task.id);
+              } else {
+                await invoke("agent_workspace_rpc", { method: "async_command_cancel", args: { jobId } });
+                onRefresh(matter.task.id);
+              }
+            }}
+            onFetchStatus={onFetchAsyncCommandStatus
+              ?? ((jobId) => invoke<AsyncCommandInspectSnapshot | null>("agent_workspace_rpc", {
+                method: "async_command_status",
+                args: { jobId, tailChars: 4_000 },
+              }))}
+          />
+        )}
+        {activeWakeupWatches.length > 0 && (
+          <ActiveWakeupWatchDock
+            className="pp-matter-async-dock"
+            watches={activeWakeupWatches}
+            partnerName={owner?.name}
+            onCancelWatch={async (watchId) => {
+              if (onCancelWakeupWatch) {
+                await onCancelWakeupWatch(watchId, matter.task.id);
+              } else {
+                await invoke("agent_workspace_rpc", { method: "wakeup_watch_cancel", args: { watchId } });
+                onRefresh(matter.task.id);
+              }
+            }}
+            onCheckWatchNow={async (watchId) => {
+              if (onCheckWakeupWatchNow) {
+                return onCheckWakeupWatchNow(watchId, matter.task.id);
+              }
+              const res = await invoke<WakeupWatchCheckNowResponse | null>("agent_workspace_rpc", {
+                method: "wakeup_watch_check_now",
+                args: { watchId },
+              });
+              onRefresh(matter.task.id);
+              return res;
+            }}
+            onTriggerWatchNow={async (watchId) => {
+              if (onTriggerWakeupWatchNow) {
+                await onTriggerWakeupWatchNow(watchId, matter.task.id);
+              } else {
+                await invoke("agent_workspace_rpc", { method: "wakeup_watch_trigger_now", args: { watchId } });
+                onRefresh(matter.task.id);
+              }
+            }}
+          />
+        )}
+        {queueDock.queuedItems.length > 0 && (
+          <ComposerQueueTray
+            className="pp-matter-queue-tray"
+            items={queueDock.queuedItems}
+            agentsById={agentsById}
+            busyTaskId={busyFollowupId}
+            onPrioritize={onPrioritizeFollowup ? handlePrioritizeFollowup : undefined}
+            onCancel={onCancelFollowup ? handleCancelFollowup : undefined}
+            onEditItem={onCancelFollowup ? handleEditQueuedFollowup : undefined}
+            onOpenPreview={openArtifactPreview}
+          />
+        )}
+        {(() => {
+          const composerStateTone: "waiting" | "closed" | "cancelled" | undefined = interactionState === "waiting"
+            ? "waiting"
+            : interactionState === "closed"
+              ? (matter.matterPhase === "cancelled" ? "cancelled" : "closed")
+              : undefined;
+          const waitingSummaryText = interactionState === "waiting"
+            ? formatWaitingSummary(matter.waitingMeta, allMattersById)
+            : "";
+          const composerHintText = composerStateTone === "waiting"
+            ? (waitingSummaryText && waitingSummaryText !== "已搁置，等待后续继续"
+                ? `${waitingSummaryText} · 直接发送将自动解除搁置并推进`
+                : "直接发送消息将自动解除搁置并继续推进")
+            : composerStateTone === "cancelled"
+              ? "直接发送消息将自动重新打开并继续推进"
+              : composerStateTone === "closed"
+                ? "直接发送消息将自动重新打开并继续推进"
+                : "";
+          const hasCustomWaitingCondition = Boolean(
+            matter.waitingMeta?.wakeAt
+            || (matter.waitingMeta?.waitForMatterIds && matter.waitingMeta.waitForMatterIds.length > 0)
+            || matter.waitingMeta?.reason?.trim(),
+          );
+          const composerStatusBanner = composerStateTone ? (
+            <div
+              className="pp-composer-state-strip"
+              data-tone={composerStateTone}
+              role="status"
+            >
+              <div className="pp-composer-state-main">
+                <span className="pp-composer-state-badge" data-tone={composerStateTone}>
+                  {composerStateTone === "waiting" ? (
+                    <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <circle cx="8" cy="8" r="5.6" />
+                      <path d="M8 5v3.1l2.1 1.2" />
+                    </svg>
+                  ) : composerStateTone === "closed" ? (
+                    <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <circle cx="8" cy="8" r="5.8" />
+                      <path d="M5.4 8.2 7.2 10l3.5-3.7" />
+                    </svg>
+                  ) : (
+                    <svg width="11.5" height="11.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+                      <circle cx="8" cy="8" r="5.8" />
+                      <path d="M5.5 8h5" />
+                    </svg>
+                  )}
+                  <span>
+                    {composerStateTone === "waiting" ? "已搁置" : composerStateTone === "cancelled" ? "已终止" : "已完成"}
+                  </span>
+                </span>
+                <span className="pp-composer-state-hint" title={composerHintText}>
+                  {composerHintText}
+                </span>
+              </div>
+              <div className="pp-composer-state-actions">
+                {composerStateTone === "waiting" && onRequestWait && (
+                  <button
+                    type="button"
+                    className="pp-composer-state-action"
+                    disabled={instructing}
+                    onClick={() => onRequestWait(matter)}
+                  >
+                    {hasCustomWaitingCondition ? "修改条件" : "设置条件"}
+                  </button>
+                )}
+                {onSetDisposition && (
+                  <button
+                    type="button"
+                    className="pp-composer-state-action"
+                    disabled={instructing}
+                    aria-haspopup="dialog"
+                    onClick={(e) => {
+                      openActionConfirm(composerStateTone === "waiting" ? "resume" : "reopen", e.currentTarget);
+                    }}
+                  >
+                    {composerStateTone === "waiting" ? "恢复" : "重新打开"}
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : undefined;
+          const activePeerNames = groupRoster.activePeerMembers
+            .slice(0, 2)
+            .map((m) => m.agent.name)
+            .join("、");
+          const idlePlaceholder = activePeerNames
+            ? `${activePeerNames} 工作中 · 可随时补充说明，或 @ 其他伙伴…`
+            : groupRoster.members.length > 1
+              ? `发消息给 ${owner?.name ?? "负责人"}，或 @ 指定伙伴发言…`
+              : `发消息给 ${owner?.name ?? "负责人"}，或 @ 拉其他伙伴加入…`;
+          return (
+        <>
+          <MatterComposerRoutingStrip
+            draftStore={instructionDraftStore}
+            agents={activeMentionAgents}
+            ownerId={owner?.id ?? matter.ownerAgentId}
+            ownerName={owner?.name ?? "负责人"}
+          />
+        <IsolatedAgentComposer
+          className="pp-matter-composer"
+          composer={composerRef}
+          draftStore={instructionDraftStore}
+          stateTone={composerStateTone}
+          statusBanner={composerStatusBanner}
+          leadingAction={onSelectSafetyMode ? (
+            <div className="pp-composer-leading-group">
+              <ExecutionSafetyModePicker
+                partnerName={owner?.name}
+                partnerDefaultMode={owner?.executionSafetyMode}
+                sessionOverrideMode={safetyOverrideMode}
+                scopeLabel="当前任务"
+                provider={ownerProvider}
+                disabled={instructing}
+                savingDefault={savingPartnerSafetyMode}
+                onSelectMode={onSelectSafetyMode}
+                onResetToDefault={onResetSafetyMode}
+                onSetAsPartnerDefault={
+                  owner && onSetPartnerDefaultSafetyMode
+                    ? (mode) => onSetPartnerDefaultSafetyMode(owner, mode)
+                    : undefined
+                }
+              />
+            </div>
+          ) : undefined}
+          mentionAgents={activeMentionAgents}
+          mentionPartnerMap={agentsById}
+          slashCommands={matterSlashCommands}
+          playbooks={playbooks}
+          projects={projects}
+          activeProjectId={matter?.task.projectId}
+          availableSkills={availableSkills}
+          mentionDocuments={matterMentionDocs}
+          onSearchWorkspaceFiles={handleSearchMatterWorkspaceFiles}
+          onOpenLink={onOpenLink}
+          onPreviewOpenChange={setComposerPreviewOpen}
+          onSelectPlaybook={(pb, rem) => {
+            const template = pb.promptTemplate ?? "";
+            if (!template) return;
+            const vars = extractPlaybookVariables(template);
+            const nextText = (vars.length === 1 && rem.trim()) || vars.length === 0
+              ? applyPlaybookVariables(template, {}, rem)
+              : (rem.trim() ? `${template}\n\n${rem.trim()}` : template);
+            setInstructionDraft((current) => ({
+              ...current,
+              text: nextText,
+              requestId: crypto.randomUUID(),
+            }));
+            requestAnimationFrame(() => composerRef.current?.focus({ preventScroll: true }));
+          }}
+          showCommandButtons
+          label="任务补充指示"
+          placeholder={hasActiveLeadTurn
+            ? formatRunningSendPlaceholder(defaultRunningSendMode, isMac)
+            : hasWakeAsyncCommands
+              ? `后台命令执行中，完成后自动续跑；也可随时补充指示给 ${owner?.name ?? "负责人"}…`
+              : interactionState === "waiting"
+                ? `任务已搁置 — 直接输入并发送，将自动解除搁置并交给 ${owner?.name ?? "负责人"} 继续推进…`
+                : interactionState === "closed"
+                  ? (matter.matterPhase === "cancelled"
+                      ? `任务已终止 — 直接输入并发送，将自动重新打开并交给 ${owner?.name ?? "负责人"} 继续推进…`
+                      : `任务已完成 — 直接输入并发送，将自动重新打开并交给 ${owner?.name ?? "负责人"} 继续推进…`)
+                  : idlePlaceholder}
+          submitTooltip={hasActiveLeadTurn
+            ? formatRunningSendSubmitTooltip(defaultRunningSendMode, isMac)
+            : interactionState === "waiting"
+              ? "发送并自动解除搁置"
+              : interactionState === "closed"
+                ? "发送并自动重新打开任务"
+                : undefined}
+          submitKeyShortcuts={hasActiveLeadTurn
+            ? (isMac ? "Enter Meta+Enter" : "Enter Control+Enter")
+            : undefined}
+          pending={instructing}
+          available={!instructing}
+          showStop={canStopCurrentTurn && !instructionHasText && !instructionHasAttachments}
+          runActions={canStopCurrentTurn && !instructionHasText && !instructionHasAttachments ? (
+            <Tooltip
+              content={isStoppingTurn ? "正在停止回复" : "停止当前回复"}
+              placement="up"
+              renderAnchor={(props) => (
+                <Button
+                  {...props}
+                  variant="filled"
+                  iconOnly
+                  disabled={isStoppingTurn}
+                  aria-label={isStoppingTurn ? "正在停止回复" : "停止当前回复"}
+                  onClick={() => { void handleStopTurn(); }}
+                >
+                  <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+                    <rect x="4" y="4" width="8" height="8" rx="1.5" />
+                  </svg>
+                </Button>
+              )}
+            />
+          ) : undefined}
+          onSubmit={handleInstructionSubmit}
+          onOpenTask={() => {}}
+          onOpenMessage={() => {}}
+        />
+        </>
+          );
+        })()}
+      </div>
+    </div>
+    </MatterReplyInteractionProvider>
+  );
+
+  const previewModalNode = (
+    <>
+      {previewArtifact && (
+        <Modal
+          open
+          className="agent-artifact-modal agent-preview-modal"
+          title={previewArtifact.name}
+          onCancel={() => setPreviewArtifact(null)}
+        >
+          <AgentArtifactPreview
+            artifact={previewArtifact}
+            onClose={() => setPreviewArtifact(null)}
+            onOpenLink={onOpenLink}
+          />
+        </Modal>
+      )}
+      {previewToolImage && (
+        <Modal
+          open
+          className="agent-artifact-modal agent-preview-modal"
+          title={previewToolImage.name}
+          onCancel={() => setPreviewToolImage(null)}
+        >
+          <ToolImagePreview
+            target={previewToolImage}
+            onClose={() => setPreviewToolImage(null)}
+            onOpenLink={onOpenLink}
+          />
+        </Modal>
+      )}
+      {actionConfirm && (
+        <TaskActionConfirmPopover
+          open
+          kind={actionConfirm.kind}
+          isActive={isActiveMatter}
+          anchorEl={actionConfirm.anchorEl}
+          align="end"
+          busy={Boolean(infoBusyKey) || isStoppingRoot}
+          onConfirm={async () => {
+            if (actionConfirm.kind === "stop") {
+              await handleStopTask(matter.task.id);
+              return;
+            }
+            if (!onSetDisposition) return;
+            if (actionConfirm.kind === "shelve") {
+              await onSetDisposition(matter.task.id, "waiting");
+            } else if (actionConfirm.kind === "complete") {
+              await onSetDisposition(matter.task.id, "closed");
+            } else {
+              await onSetDisposition(matter.task.id, "needs_action");
+            }
+          }}
+          onSecondaryAction={
+            actionConfirm.kind === "shelve" && onRequestWait
+              ? () => onRequestWait(matter)
+              : undefined
+          }
+          onClose={closeActionConfirm}
+        />
+      )}
+    </>
+  );
+
+  if (embedded) {
+    const hasTaskSwitcher = Boolean(onSelectSwitcherTask);
+    return (
+      <div className="pp-xray-embedded" aria-label={`任务详情：${matter.task.title}`}>
+        <header className="pp-xray-embedded-head">
+          <div className="pp-xray-embedded-head-main">
+            {onBack && (
+              <Tooltip content="返回任务列表" placement="down" renderAnchor={(props) => (
+                <button
+                  {...props}
+                  type="button"
+                  className="pp-ws-preview-back"
+                  aria-label="返回任务列表"
+                  onClick={onBack}
+                >
+                  <svg aria-hidden="true" width="13.5" height="13.5" viewBox="0 0 16 16" fill="none"
+                    stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M12.5 8H3.8M7.5 4.2 3.7 8l3.8 3.8" />
+                  </svg>
+                </button>
+              )} />
+            )}
+            {hasTaskSwitcher ? (
+              <div
+                className="pp-xray-switcher"
+                ref={taskSwitcherRef}
+                data-ws-popover={taskSwitcherOpen ? "open" : undefined}
+              >
+                <button
+                  type="button"
+                  className="pp-xray-switcher-trigger"
+                  aria-haspopup="menu"
+                  aria-expanded={taskSwitcherOpen}
+                  data-open={taskSwitcherOpen || undefined}
+                  title={`${matter.task.title}\n点击切换任务`}
+                  onClick={() => setTaskSwitcherOpen((v) => !v)}
+                >
+                  <MatterStatusGlyph kind={resolveMatterSidebarStatus(matter, phaseMeta.label).iconKind} />
+                  <span className="pp-xray-embedded-title">{matter.task.title}</span>
+                  <svg
+                    aria-hidden="true"
+                    className="pp-xray-switcher-chev"
+                    data-open={taskSwitcherOpen || undefined}
+                    width="12"
+                    height="12"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="m4.2 6.2 3.8 3.8 3.8-3.8" />
+                  </svg>
+                </button>
+                {taskSwitcherOpen && (
+                  <div className="pp-xray-switcher-menu" role="menu" aria-label="切换任务">
+                    {switcherOwnerCount > 0 && switcherParticipantCount > 0 ? (
+                      <div className="pp-xray-switcher-filters" role="group" aria-label="按参与角色筛选">
+                        <button
+                          type="button"
+                          className="pp-ws-task-filter-btn"
+                          data-active={switcherRoleFilter === "all" || undefined}
+                          onClick={() => setSwitcherRoleFilter("all")}
+                        >
+                          全部 {switcherList.length}
+                        </button>
+                        <button
+                          type="button"
+                          className="pp-ws-task-filter-btn"
+                          data-active={switcherRoleFilter === "owner" || undefined}
+                          onClick={() => setSwitcherRoleFilter("owner")}
+                        >
+                          负责 {switcherOwnerCount}
+                        </button>
+                        <button
+                          type="button"
+                          className="pp-ws-task-filter-btn"
+                          data-active={switcherRoleFilter === "participant" || undefined}
+                          onClick={() => setSwitcherRoleFilter("participant")}
+                        >
+                          参与 {switcherParticipantCount}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="pp-xray-switcher-caption">
+                        参与的任务 ({switcherList.length})
+                      </div>
+                    )}
+                    <div className="pp-xray-switcher-list">
+                      {filteredSwitcherList.length === 0 ? (
+                        <div className="pp-xray-switcher-empty">暂无其他关联任务</div>
+                      ) : (
+                        filteredSwitcherList.map((item) => {
+                          const itemPhase = MATTER_PHASE_META[item.matter.matterPhase] ?? MATTER_PHASE_META.running;
+                          const itemSidebarStatus = resolveMatterSidebarStatus(item.matter, itemPhase.label);
+                          const itemOwner = agentsById.get(item.matter.ownerAgentId);
+                          const isCurrent = item.matter.task.id === matter.task.id;
+                          const metaParts: string[] = [itemSidebarStatus.statusLabel];
+                          if (item.matter.progressTotal > 1) {
+                            metaParts.push(`${item.matter.progressDone}/${item.matter.progressTotal}`);
+                          }
+                          if (item.role === "participant" && itemOwner) {
+                            metaParts.push(`由 ${itemOwner.name} 负责`);
+                          }
+                          metaParts.push(formatRelativeDay(item.matter.task.updatedAt));
+                          return (
+                            <button
+                              key={item.matter.task.id}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={isCurrent}
+                              className="pp-xray-switcher-item"
+                              data-active={isCurrent || undefined}
+                              onClick={() => {
+                                setTaskSwitcherOpen(false);
+                                if (!isCurrent) onSelectSwitcherTask?.(item.matter.task.id);
+                              }}
+                            >
+                              <span className="pp-xray-switcher-item-glyph" aria-hidden="true">
+                                <MatterStatusGlyph kind={itemSidebarStatus.iconKind} />
+                              </span>
+                              <span className="pp-xray-switcher-item-copy">
+                                <span className="pp-xray-switcher-item-top">
+                                  <span className="pp-xray-switcher-item-title">{item.matter.task.title}</span>
+                                  <span className="pp-ws-role-badge" data-role={item.role}>
+                                    {item.role === "owner" ? "负责人" : "参与"}
+                                  </span>
+                                </span>
+                                <span className="pp-xray-switcher-item-meta">{metaParts.join(" · ")}</span>
+                              </span>
+                              {isCurrent && (
+                                <span className="pp-xray-switcher-item-check" aria-hidden="true">✓</span>
+                              )}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                    {(onCreateTask || onBack) && (
+                      <div className="pp-xray-switcher-foot">
+                        {onCreateTask && (
+                          <button
+                            type="button"
+                            className="pp-xray-switcher-foot-btn"
+                            onClick={() => {
+                              setTaskSwitcherOpen(false);
+                              onCreateTask();
+                            }}
+                          >
+                            + 新建任务
+                          </button>
+                        )}
+                        {onBack && (
+                          <button
+                            type="button"
+                            className="pp-xray-switcher-foot-btn"
+                            onClick={() => {
+                              setTaskSwitcherOpen(false);
+                              onBack();
+                            }}
+                          >
+                            返回任务列表
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+                <MatterStatusGlyph kind={resolveMatterSidebarStatus(matter, phaseMeta.label).iconKind} />
+                <h3 className="pp-xray-embedded-title" title={matter.task.title}>{matter.task.title}</h3>
+              </>
+            )}
+            {viewerRole && (
+              <span className="pp-ws-role-badge" data-role={viewerRole}>
+                {viewerRole === "owner" ? "负责人" : "参与"}
+              </span>
+            )}
+          </div>
+          <div className="pp-xray-embedded-head-actions">
+            {(matterDocs.length > 0 || docSidebarOpen || embeddedPreviewArtifact) && (
+              <button
+                type="button"
+                className="pp-xray-mini-btn"
+                data-active={(docSidebarOpen || Boolean(embeddedPreviewArtifact)) || undefined}
+                onClick={() => {
+                  if (embeddedPreviewArtifact) {
+                    setEmbeddedPreviewArtifact(null);
+                  } else {
+                    setDocSidebarOpen((v) => !v);
+                  }
+                }}
+              >
+                {docSidebarOpen || embeddedPreviewArtifact ? "返回进展" : `文档 (${matterDocs.length})`}
+              </button>
+            )}
+            {isActiveMatter && (
+              <Tooltip content="终止任务" placement="down" renderAnchor={(props) => (
+                <button
+                  {...props}
+                  type="button"
+                  className="pp-xray-mini-btn"
+                  data-destructive=""
+                  disabled={isStoppingRoot}
+                  aria-haspopup="dialog"
+                  aria-label={isStoppingRoot ? "正在终止任务" : "终止任务"}
+                  onClick={(e) => { openActionConfirm("stop", e.currentTarget); }}
+                >
+                  {isStoppingRoot ? "终止中…" : "终止"}
+                </button>
+              )} />
+            )}
+            {canRetryMatter && (
+              <button
+                type="button"
+                className="pp-xray-mini-btn"
+                onClick={() => onRetryTask(matter.task.id)}
+              >
+                重启
+              </button>
+            )}
+            {onDeleteTask && (
+              <Tooltip content="删除任务" placement="down" renderAnchor={(props) => (
+                <button
+                  {...props}
+                  type="button"
+                  className="pp-ws-icon-btn pp-ws-icon-btn-destructive"
+                  aria-label="删除任务"
+                  onClick={() => onDeleteTask(matter)}
+                >
+                  <svg aria-hidden="true" width="13.5" height="13.5" viewBox="0 0 16 16" fill="none"
+                    stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M3 4.2h10M6.2 4.2V3a.8.8 0 0 1 .8-.8h2a.8.8 0 0 1 .8.8v1.2M4.3 4.2l.6 8.3a1.1 1.1 0 0 0 1.1 1h4a1.1 1.1 0 0 0 1.1-1l.6-8.3" />
+                  </svg>
+                </button>
+              )} />
+            )}
+            {onOpenFullPage && (
+              <Tooltip content="在任务页打开" placement="down" renderAnchor={(props) => (
+                <button
+                  {...props}
+                  type="button"
+                  className="pp-ws-icon-btn"
+                  aria-label="在任务页打开"
+                  onClick={() => onOpenFullPage(matter.task.id)}
+                >
+                  <svg aria-hidden="true" width="13.5" height="13.5" viewBox="0 0 16 16" fill="none"
+                    stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M9.5 3h3.5v3.5M13 3l-5.5 5.5M11.5 9.2v2.6a1.2 1.2 0 0 1-1.2 1.2H4.2A1.2 1.2 0 0 1 3 11.8V5.7a1.2 1.2 0 0 1 1.2-1.2h2.6" />
+                  </svg>
+                </button>
+              )} />
+            )}
+          </div>
+        </header>
+
+        <div className="pp-xray-embedded-meta">
+          <span className="pp-xray-embedded-meta-item">
+            {(() => {
+              const embeddedStatus = resolveMatterSidebarStatus(matter, phaseMeta.label, interactionCtx);
+              return (
+                <span className="pp-phase-pill" data-tone={embeddedStatus.statusTone}>
+                  <span>{embeddedStatus.statusLabel}</span>
+                </span>
+              );
+            })()}
+          </span>
+          <MatterGroupMembersButton
+            roster={groupRoster}
+            disabled={instructing}
+            onMentionPartner={(partner) => handleSummonPartner(partner)}
+            onStopTask={(taskId) => { void handleStopTask(taskId); }}
+          />
+          {rootRunSummary && (
+            <span className="pp-xray-embedded-meta-item pp-mono">
+              {formatDurationMs(rootRunSummary.durationMs)}
+            </span>
+          )}
+          {subtasks.length > 0 && (
+            <button
+              type="button"
+              className="pp-xray-embedded-sub-toggle"
+              aria-expanded={embeddedSubtasksOpen}
+              onClick={() => setEmbeddedSubtasksOpen((v) => !v)}
+            >
+              <span>{subtaskProgress.headerChipLabel}</span>
+              <span className="pp-xray-embedded-sub-chev" data-open={embeddedSubtasksOpen || undefined} aria-hidden="true">›</span>
+            </button>
+          )}
+        </div>
+
+        {subtasks.length > 0 && embeddedSubtasksOpen && (
+          <div className="pp-xray-embedded-subtasks">
+            {renderSubtaskAccordionList()}
+          </div>
+        )}
+
+        {embeddedPreviewArtifact ? (
+          <div className="pp-xray-embedded-doc-pane">
+            <AgentArtifactPreview
+              compact
+              artifact={embeddedPreviewArtifact}
+              leadingAction={(
+                <SidebarInlineBackButton
+                  label="返回进展"
+                  onClick={() => setEmbeddedPreviewArtifact(null)}
+                />
+              )}
+              onOpenLink={onOpenLink}
+            />
+          </div>
+        ) : docSidebarOpen ? (
+          <div className="pp-xray-embedded-doc-pane">
+            <DocumentSidebar
+              embedded
+              documents={matterDocs}
+              activeDocId={activeDocId}
+              agentsById={agentsById}
+              defaultChannelId={matter.task.channelId}
+              defaultRootTaskId={matter.task.id}
+              projectId={matter.task.projectId}
+              pinnedDocIds={projects.find((p) => p.id === matter.task.projectId)?.pinnedDocIds ?? []}
+              onSelectDoc={setActiveDocId}
+              onClose={() => setDocSidebarOpen(false)}
+              onDocumentChanged={(saved) => {
+                setActiveDocId(saved.id);
+                onRefresh(matter.task.id);
+              }}
+              onOpenLink={onOpenLink}
+            />
+          </div>
+        ) : (
+          threadColumnNode
+        )}
+
+        {previewModalNode}
+      </div>
+    );
+  }
+
+  const taskOverviewExtension: ConversationSidebarExtension = {
+    id: "overview",
+    label: "概览",
+    badge: subtaskProgress.overviewBadgeCount ?? (ledgerStats.unfinishedCount > 0 ? ledgerStats.unfinishedCount : undefined),
+    renderHeaderActions: ({ usesExternalHeader }) => (
+      <Tooltip content="刷新任务信息" placement="down" renderAnchor={(props) => (
+        <button
+          {...props}
+          type="button"
+          className={usesExternalHeader ? "pp-topbar-icon-btn" : "pp-ws-icon-btn"}
+          aria-label="刷新任务信息"
+          onClick={() => {
+            setWorkspaceRefreshSeq((n) => n + 1);
+            onRefresh(matter.task.id);
+          }}
+        >
+          <SidebarRefreshGlyph />
+        </button>
+      )} />
+    ),
+    renderContent: ({ isSplitView }) => (
+      <div className="pp-ws-body pp-task-overview-body" data-split={isSplitView || undefined}>
+        <div className="pp-task-overview-inner">
+          <MatterLedgerOverviewBoard
+            matterKey={matter.task.id}
+            ledger={workingLedger}
+            activeTab={effectiveOverviewTab}
+            onSelectTab={setOverviewTab}
+            subtaskCount={subtasks.length}
+            subtaskCountLabel={subtaskProgress.overviewCountLabel}
+            hasRunningSubtask={hasRunningSubtask}
+            matterProgressLabel={matter.progressTotal > 1 ? `${matter.progressDone}/${matter.progressTotal} (${pct}%)` : undefined}
+            matterProgressPct={matter.progressTotal > 1 ? pct : undefined}
+            matterProgressTone={phaseMeta.tone === "ready" ? "done" : phaseMeta.tone === "warn" || phaseMeta.tone === "muted" ? phaseMeta.tone : "busy"}
+            busy={ledgerBusy || instructing}
+            curating={Boolean(xray?.overviewCurating || matter?.overviewCurating || ledgerBusy)}
+            curateError={ledgerError}
+            canSendPrompt={!instructing}
+            hasMultiTurnHistory={hasMultiTurnHistory}
+            onPatchLedger={handlePatchLedger}
+            onReconcileFromHistory={handleReconcileLedger}
+            onJumpToTurn={handleJumpToTurn}
+            onContinueItem={handleContinueLedgerItem}
+            onSplitItem={onOpenNewTask ? handleSplitLedgerItemToNewTask : undefined}
+            onSplitDrift={onOpenNewTask ? handleSplitDriftToNewTask : undefined}
+            onSendLedgerPrompt={handleSendLedgerPrompt}
+            onOpenDeliverable={handleOpenLedgerDeliverable}
+            renderSubtasks={() => renderSubtaskAccordionList()}
+            renderTaskInfo={() => (
+              <div className="pp-xray-card">
+                <div className="pp-kv-row">
+                  <span className="pp-kv-key">状态</span>
+                  <span className="pp-kv-val">{matterSidebarStatus.statusLabel}</span>
+                </div>
+                <div className="pp-kv-row">
+                  <span className="pp-kv-key">负责人</span>
+                  <span className="pp-kv-val">{owner?.name ?? matter.ownerAgentId}</span>
+                </div>
+                {(projects.length > 0 || matter.task.projectId) && (() => {
+                  const currentProj = matter.task.projectId
+                    ? projects.find((p) => p.id === matter.task.projectId)
+                    : undefined;
+                  const selectableProjects = projects.filter((p) => !p.archived || p.id === currentProj?.id);
+                  return (
+                    <div className="pp-kv-row pp-kv-row-select">
+                      <span className="pp-kv-key">项目</span>
+                      {onChangeProject ? (
+                        <CapsuleSelect
+                          variant="compact"
+                          className="pp-xray-project-select"
+                          aria-label="所属项目"
+                          selectedLabel={currentProj ? currentProj.name : "未分类"}
+                          value={currentProj ? currentProj.id : ""}
+                          onChange={(e) => {
+                            const nextId = e.target.value || null;
+                            void onChangeProject(matter.task.id, nextId);
+                          }}
+                        >
+                          <option value="">未分类</option>
+                          {selectableProjects.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.archived ? `${p.name}（已归档）` : p.name}
+                            </option>
+                          ))}
+                        </CapsuleSelect>
+                      ) : (
+                        <span className="pp-kv-val pp-xray-project-val">
+                          {currentProj ? (
+                            <>
+                              <span className="pp-project-dot-xs" style={{ background: currentProj.color }} aria-hidden="true" />
+                              <span>{currentProj.name}</span>
+                            </>
+                          ) : "未分类"}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
+                {collaborators.length > 0 && (
+                  <div className="pp-kv-row">
+                    <span className="pp-kv-key">协助伙伴</span>
+                    <span className="pp-kv-val">
+                      {collaborators.map((ag) => ag.name).join("、")}
+                    </span>
+                  </div>
+                )}
+                {interactionState === "waiting" && (
+                  <div className="pp-kv-row">
+                    <span className="pp-kv-key">搁置条件</span>
+                    <span className="pp-kv-val">{formatWaitingSummary(matter.waitingMeta, allMattersById)}</span>
+                  </div>
+                )}
+                {rootRunSummary && (
+                  <div className="pp-kv-row">
+                    <span className="pp-kv-key">耗时</span>
+                    <span className="pp-kv-val pp-mono">{formatDurationMs(rootRunSummary.durationMs)}</span>
+                  </div>
+                )}
+                {(() => {
+                  const availableRetryProviders = runtimeProviders.filter((p) => p.available);
+                  const canSwitchEngine = Boolean(onRetryWithRuntime)
+                    && availableRetryProviders.length >= 2
+                    && interactionState === "needs_review";
+                  const canShelveFromInfo = canShelveMatter(interactionState) && Boolean(onSetDisposition);
+                  const canEditWaitingFromInfo = interactionState === "waiting" && Boolean(onRequestWait);
+                  const canResumeFromInfo = interactionState === "waiting" && Boolean(onSetDisposition);
+                  const hasCustomWaiting = Boolean(
+                    matter.waitingMeta?.wakeAt
+                    || (matter.waitingMeta?.waitForMatterIds && matter.waitingMeta.waitForMatterIds.length > 0)
+                    || matter.waitingMeta?.reason?.trim(),
+                  );
+                  const runInfoAction = async (key: string, fn: () => Promise<void> | void) => {
+                    if (infoBusyKey) return;
+                    setInfoBusyKey(key);
+                    try {
+                      await fn();
+                    } finally {
+                      setInfoBusyKey((curr) => (curr === key ? null : curr));
+                    }
+                  };
+                  const canTerminateFromInfo = interactionState !== "closed";
+                  const hasAnyAction = canTerminateFromInfo || canRetryMatter || canResumeFromInfo || canShelveFromInfo || canEditWaitingFromInfo || canSwitchEngine || Boolean(onDeleteTask);
+                  if (!hasAnyAction) return null;
+                  return (
+                    <>
+                      <div className="pp-insp-actions" style={{ marginTop: 12, marginBottom: 0 }}>
+                        {canTerminateFromInfo && (
+                          <Button
+                            variant="glass"
+                            data-destructive=""
+                            disabled={isStoppingRoot}
+                            aria-haspopup="dialog"
+                            onClick={(e) => { openActionConfirm("stop", e.currentTarget); }}
+                          >
+                            {isStoppingRoot ? "终止中…" : "终止任务"}
+                          </Button>
+                        )}
+                        {canRetryMatter && (
+                          <button type="button" className="pp-btn-primary" onClick={() => onRetryTask(matter.task.id)}>
+                            重启任务
+                          </button>
+                        )}
+                        {canSwitchEngine && (
+                          <Button
+                            variant="glass"
+                            disabled={Boolean(infoBusyKey)}
+                            onClick={() => setRetryEnginePickerOpen((v) => !v)}
+                          >
+                            换引擎重做
+                          </Button>
+                        )}
+                        {canResumeFromInfo && onSetDisposition && (
+                          <Button
+                            variant="glass"
+                            disabled={Boolean(infoBusyKey)}
+                            aria-haspopup="dialog"
+                            onClick={(e) => { openActionConfirm("resume", e.currentTarget); }}
+                          >
+                            {infoBusyKey === "resume" ? "恢复中…" : "恢复处理"}
+                          </Button>
+                        )}
+                        {canShelveFromInfo && onSetDisposition && (
+                          <Button
+                            variant="glass"
+                            disabled={Boolean(infoBusyKey)}
+                            aria-haspopup="dialog"
+                            onClick={(e) => { openActionConfirm("shelve", e.currentTarget); }}
+                          >
+                            {infoBusyKey === "shelve" ? "搁置中…" : "搁置任务"}
+                          </Button>
+                        )}
+                        {canEditWaitingFromInfo && onRequestWait && (
+                          <Button
+                            variant="glass"
+                            disabled={Boolean(infoBusyKey)}
+                            onClick={() => onRequestWait(matter)}
+                          >
+                            {hasCustomWaiting ? "修改搁置条件" : "设置搁置条件"}
+                          </Button>
+                        )}
+                        {onDeleteTask && (
+                          <Button
+                            variant="glass"
+                            data-destructive=""
+                            onClick={() => onDeleteTask(matter)}
+                          >
+                            删除任务
+                          </Button>
+                        )}
+                      </div>
+                      {retryEnginePickerOpen && canSwitchEngine && onRetryWithRuntime && (
+                        <div className="pp-handoff-engine-drawer" style={{ marginTop: 10 }}>
+                          <span className="pp-handoff-engine-label">选择引擎重跑：</span>
+                          {availableRetryProviders.map((p) => {
+                            const isCurrent = ownerProvider?.id === p.id;
+                            return (
+                              <Button
+                                key={p.id}
+                                variant="glass"
+                                size="small"
+                                disabled={Boolean(infoBusyKey)}
+                                onClick={() => {
+                                  setRetryEnginePickerOpen(false);
+                                  void runInfoAction(`retry:${p.id}`, () => onRetryWithRuntime(matter.task.id, p.id));
+                                }}
+                              >
+                                {infoBusyKey === `retry:${p.id}` ? "派发中…" : `${p.name}${isCurrent ? "（当前）" : ""}`}
+                              </Button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+            )}
+          />
+        </div>
+      </div>
+    ),
+  };
+
+  const taskSidebarExtensions: ConversationSidebarExtension[] = [
+    taskOverviewExtension,
+    taskFilesExtension,
+    taskBrowserExt.extension,
+    ...(taskToolsExt.extension ? [taskToolsExt.extension] : []),
+  ];
+
+  return (
+    <div className="pp-view-shell">
+      <DeskHeader
+        mainHeadRef={mainHeadRef}
+        compact={compactHeaderActions}
+        leading={headerLeading ?? (onBack ? (
+          <div className="pp-xray-header-leading-group">
+            <Tooltip content="返回任务列表 (Esc)" placement="down" delay="slow" renderAnchor={(props) => (
+              <Button {...props} variant="glass" onClick={onBack}>
+                ← 任务
+              </Button>
+            )} />
+            {queueContext && queueContext.total > 1 && (
+              <div className="pp-queue-stepper" aria-label="待处理队列切换">
+                <button
+                  type="button"
+                  className="pp-queue-stepper-btn"
+                  disabled={!queueContext.onPrev}
+                  title="上一条待处理任务"
+                  aria-label="上一条待处理任务"
+                  onClick={queueContext.onPrev}
+                >
+                  ↑
+                </button>
+                <span className="pp-queue-stepper-count pp-mono">
+                  {queueContext.currentIndex + 1}/{queueContext.total}
+                </span>
+                <button
+                  type="button"
+                  className="pp-queue-stepper-btn"
+                  disabled={!queueContext.onNext}
+                  title="下一条待处理任务"
+                  aria-label="下一条待处理任务"
+                  onClick={queueContext.onNext}
+                >
+                  ↓
+                </button>
+              </div>
+            )}
+          </div>
+        ) : undefined)}
+        title={editingTitle ? (
+          <input
+            ref={titleInputRef}
+            type="text"
+            className="pp-shell-title-input"
+            aria-label="编辑任务标题"
+            maxLength={240}
+            disabled={savingTitle}
+            value={titleDraft}
+            onChange={(e) => setTitleDraft(e.target.value)}
+            onCompositionStart={() => titleImeGuardRef.current.onCompositionStart()}
+            onCompositionEnd={(e) => titleImeGuardRef.current.onCompositionEnd(e)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (titleImeGuardRef.current.shouldIgnoreKeyDown(e)) return;
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void commitTitleEdit(titleDraft);
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                cancelTitleEdit();
+              }
+            }}
+            onBlur={() => {
+              titleImeGuardRef.current.onBlur();
+              void commitTitleEdit(titleDraft);
+            }}
+          />
+        ) : onRenameMatter ? (
+          <span
+            className="pp-shell-title-editable"
+            title={`${matter.task.title}\n双击重命名`}
+            onDoubleClick={(e) => {
+              e.stopPropagation();
+              startTitleEdit();
+            }}
+          >
+            {matter.task.title}
+          </span>
+        ) : (
+          matter.task.title
+        )}
+        badge={(() => {
+          const sidebarStatus = resolveMatterSidebarStatus(matter, phaseMeta.label, interactionCtx);
+          const statusPill = (
+            <span className="pp-phase-pill" data-tone={sidebarStatus.statusTone}>
+              {sidebarStatus.statusTone === "done" ? (
+                <svg className="pp-phase-pill-check" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M3.4 8.3 6.5 11.4 12.6 4.8" />
+                </svg>
+              ) : (
+                <span className="pp-dot" data-state={sidebarStatus.statusTone === "muted" ? "offline" : sidebarStatus.statusTone} />
+              )}
+              <span>{sidebarStatus.statusLabel}</span>
+            </span>
+          );
+          const isOverviewOpen = taskSidebar.open && taskSidebar.activeExtensionId === "overview";
+          return (
+            <>
+              {statusPill}
+              <MatterGroupMembersButton
+                roster={groupRoster}
+                compact={compactHeaderActions}
+                disabled={instructing}
+                onMentionPartner={(partner) => handleSummonPartner(partner)}
+                onStopTask={(taskId) => { void handleStopTask(taskId); }}
+              />
+              {subtasks.length > 0 && (
+                <Tooltip
+                  content={isOverviewOpen ? "收起右侧概览与子任务" : "查看子任务（展开右侧概览）"}
+                  placement="down"
+                  renderAnchor={(props) => (
+                    <button
+                      {...props}
+                      type="button"
+                      className="pp-header-subtasks-btn"
+                      data-active={isOverviewOpen || undefined}
+                      data-running={hasRunningSubtask || undefined}
+                      aria-expanded={isOverviewOpen}
+                      onClick={handleToggleSubtasksOverview}
+                    >
+                      <span>{subtaskProgress.headerChipLabel}</span>
+                      <span className="pp-header-subtasks-chev" data-open={isOverviewOpen || undefined} aria-hidden="true">›</span>
+                    </button>
+                  )}
+                />
+              )}
+              {ledgerStats.headerChipLabel && (
+                <Tooltip
+                  content={isOverviewOpen ? "收起右侧任务概览" : "展开右侧任务概览"}
+                  placement="down"
+                  renderAnchor={(props) => (
+                    <button
+                      {...props}
+                      type="button"
+                      className="pp-header-subtasks-btn"
+                      data-active={isOverviewOpen || undefined}
+                      aria-expanded={isOverviewOpen}
+                      onClick={() => {
+                        if (isOverviewOpen && effectiveOverviewTab !== "subtasks") {
+                          taskSidebar.setOpen(false);
+                        } else {
+                          handleOpenLedgerOverview();
+                        }
+                      }}
+                    >
+                      <span>{ledgerStats.headerChipLabel}</span>
+                      <span className="pp-header-subtasks-chev" data-open={isOverviewOpen || undefined} aria-hidden="true">›</span>
+                    </button>
+                  )}
+                />
+              )}
+            </>
+          );
+        })()}
+        actions={(() => {
+          const showShelveAction = canShelveMatter(interactionState) && Boolean(onSetDisposition);
+          const showResumeWaitingAction = interactionState === "waiting" && Boolean(onSetDisposition);
+          const showEditWaitingAction = interactionState === "waiting" && Boolean(onRequestWait);
+          const hasHeaderWaitingCondition = Boolean(
+            matter.waitingMeta?.wakeAt
+            || (matter.waitingMeta?.waitForMatterIds && matter.waitingMeta.waitForMatterIds.length > 0)
+            || matter.waitingMeta?.reason?.trim(),
+          );
+          const showReopenClosedAction = interactionState === "closed" && Boolean(onSetDisposition);
+          const showMarkCompleteAction = canMarkMatterComplete(interactionState) && Boolean(onSetDisposition);
+          const currentHeaderProj = matter.task.projectId
+            ? projects.find((p) => p.id === matter.task.projectId)
+            : undefined;
+          const selectableHeaderProjects = selectMoveTargetProjects(projects, matter.task.projectId ?? null);
+          const showHeaderProjectBtn = Boolean(
+            onChangeProject && (selectableHeaderProjects.length > 0 || currentHeaderProj || onCreateProject),
+          );
+          const hasOverflowTaskActions = showHeaderProjectBtn
+            || showShelveAction
+            || showResumeWaitingAction
+            || showEditWaitingAction
+            || showReopenClosedAction
+            || showMarkCompleteAction
+            || matterDocs.length > 0;
+          if (compactHeaderActions) {
+            return (
+              <>
+                {hasOverflowTaskActions && (
+                  <div className="pp-header-more" ref={headerMoreRef}>
+                    <Tooltip content="更多任务操作" placement="down" renderAnchor={(props) => (
+                      <button
+                        {...props}
+                        ref={headerMoreBtnRef}
+                        type="button"
+                        className="pp-topbar-icon-btn"
+                        data-active={headerMoreOpen || undefined}
+                        aria-label="更多任务操作"
+                        aria-haspopup="menu"
+                        aria-expanded={headerMoreOpen}
+                        onClick={() => {
+                          setActionConfirm(null);
+                          setHeaderMoreOpen((open) => !open);
+                        }}
+                      >
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                          <circle cx="8" cy="4.25" r="1.05" />
+                          <circle cx="8" cy="8" r="1.05" />
+                          <circle cx="8" cy="11.75" r="1.05" />
+                        </svg>
+                      </button>
+                    )} />
+                    {headerMoreOpen && (
+                      <div className="pp-header-menu" role="menu" aria-label="任务操作">
+                        {onRenameMatter && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="pp-header-menu-item"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              startTitleEdit();
+                            }}
+                          >
+                            <span className="pp-header-menu-copy">
+                              <span className="pp-header-menu-title">重命名任务</span>
+                            </span>
+                          </button>
+                        )}
+                        {showHeaderProjectBtn && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="pp-header-menu-item"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              setHeaderProjectPickerOpen(true);
+                            }}
+                          >
+                            <span className="pp-header-menu-copy">
+                              <span className="pp-header-menu-title">
+                                {currentHeaderProj ? `所属项目：${currentHeaderProj.name}` : "移入项目"}
+                              </span>
+                            </span>
+                          </button>
+                        )}
+                        {showShelveAction && onSetDisposition && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="pp-header-menu-item"
+                            onClick={() => {
+                              openActionConfirm("shelve", headerMoreBtnRef.current);
+                            }}
+                          >
+                            <span className="pp-header-menu-copy">
+                              <span className="pp-header-menu-title">搁置任务</span>
+                            </span>
+                          </button>
+                        )}
+                        {showResumeWaitingAction && onSetDisposition && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="pp-header-menu-item"
+                            onClick={() => {
+                              openActionConfirm("resume", headerMoreBtnRef.current);
+                            }}
+                          >
+                            <span className="pp-header-menu-copy">
+                              <span className="pp-header-menu-title">恢复任务</span>
+                            </span>
+                          </button>
+                        )}
+                        {showEditWaitingAction && onRequestWait && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="pp-header-menu-item"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              onRequestWait(matter);
+                            }}
+                          >
+                            <span className="pp-header-menu-copy">
+                              <span className="pp-header-menu-title">
+                                {hasHeaderWaitingCondition ? "修改搁置条件" : "设置搁置条件"}
+                              </span>
+                            </span>
+                          </button>
+                        )}
+                        {showReopenClosedAction && onSetDisposition && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="pp-header-menu-item"
+                            onClick={() => {
+                              openActionConfirm("reopen", headerMoreBtnRef.current);
+                            }}
+                          >
+                            <span className="pp-header-menu-copy">
+                              <span className="pp-header-menu-title">重新打开</span>
+                            </span>
+                          </button>
+                        )}
+                        {showMarkCompleteAction && onSetDisposition && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="pp-header-menu-item"
+                            onClick={() => {
+                              openActionConfirm("complete", headerMoreBtnRef.current);
+                            }}
+                          >
+                            <span className="pp-header-menu-copy">
+                              <span className="pp-header-menu-title">标记完成</span>
+                            </span>
+                          </button>
+                        )}
+                        {matterDocs.length > 0 && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            className="pp-header-menu-item"
+                            onClick={() => {
+                              setHeaderMoreOpen(false);
+                              const target = matterDocs.find((d) => d.id === activeDocId) ?? matterDocs[0];
+                              if (target) openMatterDoc(target);
+                            }}
+                          >
+                            <span className="pp-header-menu-copy">
+                              <span className="pp-header-menu-title">文档 ({matterDocs.length})</span>
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+                {headerExtraActions}
+              </>
+            );
+          }
+          return (
+            <>
+              {showHeaderProjectBtn && (
+                <Tooltip
+                  content={currentHeaderProj ? `所属项目：${currentHeaderProj.name}（点击切换）` : "将任务移入项目"}
+                  placement="down"
+                  renderAnchor={(props) => (
+                    <button
+                      {...props}
+                      ref={headerProjectBtnRef}
+                      type="button"
+                      className="pp-header-project-btn"
+                      data-assigned={Boolean(currentHeaderProj) || undefined}
+                      data-open={headerProjectPickerOpen || undefined}
+                      aria-haspopup="menu"
+                      aria-expanded={headerProjectPickerOpen}
+                      aria-label={currentHeaderProj ? `当前所属项目 ${currentHeaderProj.name}，切换项目` : "将任务移入项目"}
+                      onClick={() => {
+                        setActionConfirm(null);
+                        setHeaderProjectPickerOpen((v) => !v);
+                      }}
+                    >
+                      {currentHeaderProj ? (
+                        <>
+                          <span
+                            className="pp-project-dot-xs"
+                            style={{ background: currentHeaderProj.color }}
+                            aria-hidden="true"
+                          />
+                          <span className="pp-header-project-label">{currentHeaderProj.name}</span>
+                          <svg
+                            className="pp-header-project-caret"
+                            width="10"
+                            height="10"
+                            viewBox="0 0 12 12"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.5"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="m3 4.5 3 3 3-3" />
+                          </svg>
+                        </>
+                      ) : (
+                        <>
+                          <svg
+                            width="12"
+                            height="12"
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.45"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <path d="M2.2 4.4c0-.66.54-1.2 1.2-1.2h2.7l1.35 1.4h5.15c.66 0 1.2.54 1.2 1.2v5.8c0 .66-.54 1.2-1.2 1.2H3.4c-.66 0-1.2-.54-1.2-1.2V4.4Z" />
+                            <path d="M6.3 8.7h3.8m0 0-1.35-1.35M10.1 8.7l-1.35 1.35" />
+                          </svg>
+                          <span className="pp-header-project-label">移入项目</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                />
+              )}
+              {showShelveAction && onSetDisposition && (
+                <Button
+                  variant="glass"
+                  aria-haspopup="dialog"
+                  aria-expanded={actionConfirm?.kind === "shelve"}
+                  onClick={(e) => { openActionConfirm("shelve", e.currentTarget); }}
+                >
+                  搁置
+                </Button>
+              )}
+              {showResumeWaitingAction && onSetDisposition && (
+                <Button
+                  variant="glass"
+                  aria-haspopup="dialog"
+                  aria-expanded={actionConfirm?.kind === "resume"}
+                  onClick={(e) => { openActionConfirm("resume", e.currentTarget); }}
+                >
+                  恢复
+                </Button>
+              )}
+              {showReopenClosedAction && onSetDisposition && (
+                <Button
+                  variant="glass"
+                  aria-haspopup="dialog"
+                  aria-expanded={actionConfirm?.kind === "reopen"}
+                  onClick={(e) => { openActionConfirm("reopen", e.currentTarget); }}
+                >
+                  重新打开
+                </Button>
+              )}
+              {showMarkCompleteAction && onSetDisposition && (
+                <Button
+                  variant="glass"
+                  aria-haspopup="dialog"
+                  aria-expanded={actionConfirm?.kind === "complete"}
+                  onClick={(e) => { openActionConfirm("complete", e.currentTarget); }}
+                >
+                  标记完成
+                </Button>
+              )}
+              {matterDocs.length > 0 && (
+                <Button
+                  variant="glass"
+                  onClick={() => {
+                    const target = matterDocs.find((d) => d.id === activeDocId) ?? matterDocs[0];
+                    if (target) openMatterDoc(target);
+                  }}
+                >
+                  文档 ({matterDocs.length})
+                </Button>
+              )}
+              {headerExtraActions}
+            </>
+          );
+        })()}
+        sidePane={{
+          open: taskSidebar.open,
+          width: taskPaneLayout.rightWidth,
+          fullscreen: taskSidebar.fullscreen,
+          resizing: taskSidebar.resizing,
+          onSlotChange: taskSidebar.setHeaderSlotEl,
+        }}
+        pinnedActions={(
+          <ConversationSidebarToggle
+            open={taskSidebar.open}
+            attentionDot={taskBrowserExt.hasAwaitingTakeover}
+            ariaLabelOpen="展开右侧栏"
+            ariaLabelClose="收起右侧栏"
+            onToggle={() => taskSidebar.setOpen(!taskSidebar.open)}
+          />
+        )}
+      />
+
+      <div className="pp-xray-split-wrap">
+        <section className="pp-xray-shell" aria-label={`任务详情：${matter.task.title}`}>
+          <div
+            ref={threadLayoutRef}
+            className="pp-xray-thread-layout"
+            data-rail-open={taskSidebar.open || undefined}
+            style={{ "--pp-ws-sidebar-width": `${taskPaneLayout.rightWidth}px` } as CSSProperties}
+          >
+            {/* Main Column: Unified Conversational Task Thread + Composer */}
+            {threadColumnNode}
+
+            {/* Unified Right Conversation Sidebar (Extensions: 概览 / 文件 / 浏览器) */}
+            <ConversationSidebarDrawer
+              open={taskSidebar.open}
+              fullscreen={taskSidebar.fullscreen}
+              resizing={taskSidebar.resizing}
+            >
+              <ConversationSidebar
+                open={taskSidebar.open}
+                contextLabel={matter.task.title}
+                extensions={taskSidebarExtensions}
+                activeExtensionId={taskSidebar.activeExtensionId}
+                onActiveExtensionChange={taskSidebar.setActiveExtensionId}
+                headerSlot={taskSidebar.headerSlotEl}
+                width={taskPaneLayout.rightWidth}
+                minWidth={280}
+                maxWidth={taskPaneLayout.maxRight}
+                onWidthChange={(next) => taskSidebar.persistWidth(next, taskPaneLayout.maxRight)}
+                onResizingChange={taskSidebar.setResizing}
+                onResetWidth={() => taskSidebar.resetWidth(taskPaneLayout.maxRight)}
+                fullscreen={taskSidebar.fullscreen}
+                onToggleFullscreen={taskSidebar.toggleFullscreen}
+              />
+            </ConversationSidebarDrawer>
+          </div>
+        </section>
+      </div>
+
+      {previewModalNode}
+
+      {onChangeProject && (
+        <TaskProjectPickerPopover
+          open={headerProjectPickerOpen}
+          anchorEl={headerProjectBtnRef.current ?? headerMoreBtnRef.current}
+          align="end"
+          ariaLabel={`选择「${matter.task.title}」所属项目`}
+          sectionTitle="移动到项目"
+          currentProjectId={matter.task.projectId ?? null}
+          projects={projects}
+          onSelectProject={(projectId) => {
+            void onChangeProject(matter.task.id, projectId);
+          }}
+          onCreateProject={onCreateProject}
+          onClose={closeHeaderProjectPicker}
+        />
+      )}
+    </div>
+  );
+});

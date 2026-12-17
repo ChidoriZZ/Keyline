@@ -1,978 +1,3412 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ClipboardEvent,
+  type DragEvent,
+  type FormEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+} from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { ActionCapsule, Button, Menu } from "../../packages/ui/index.js";
-import type { ExtensionHandoff } from "../../packages/agent/protocol.ts";
-import { getClipboardImage } from "../shared/clipboard-image";
-import { createCommandUse, keepCommandOrder, launcherPreferenceScopes, rankCommands, useCommandPreferences,
-  type CommandUse } from "../shared/command-preferences";
-import { searchEntries } from "../shared/search";
-import { ShortcutKeys } from "../shared/ShortcutKeys";
-import type { JsonValue, SearchContext } from "../../packages/sdk/index.js";
-import { applicationCommand, executeRaycastCommand, menuCommandId as rowId, raycastMenuCommand, requiresArguments,
-  type Application, type MenuCommand as Result, type PackageViewCommand } from "../extensions/commands";
-import { ExtensionActionMenu } from "../extensions/ExtensionActionMenu";
-import { ExtensionIcon } from "../extensions/ExtensionIcon";
-import { PinExtensionNavigation } from "../extensions/ExtensionViewHeader";
-import { loadRegisteredExtensions, matchCommands, matchExtensionInput, openExtensionWithInput, restorePackageView, searchMatcherCandidates, searchRegisteredActions,
-  type MatcherResult, type RegisteredExtension } from "../extensions/registry";
-import { ExtensionView } from "../extensions/raycast/ExtensionView";
-import { closeExtensionSession } from "../extensions/raycast/session";
-import type { ExtensionCommand, OpenView, ViewAction } from "../extensions/raycast/types";
-import { readContextSelection, type ContextHandoff } from "./context-handoff";
-import { createSelectionGlass } from "./selection-glass";
-import { addAgentDraftInput, emptyAgentDraft, type AgentDraft } from "./agent-draft";
-import { AgentOpening } from "./AgentLoading";
-import { readAgentImage } from "./agent-image";
-import "./launcher.css";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Tooltip } from "../../packages/ui/index.js";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import remend from "remend";
 
-const AgentView = lazy(() => import("./AgentView").then(({ AgentView }) => ({ default: AgentView })));
+const LAUNCHER_REMARK_PLUGINS = [remarkGfm];
 
-type SelectionMove = { source: "keyboard"; wrapped: boolean } | { source: "pointer" };
-type Selection = { index: number; resultId?: string; move?: SelectionMove; deliberate?: boolean };
-type SearchMatches = { input: SearchContext; candidates: RegisteredExtension[]; matches: ReadonlyMap<string, MatcherResult>; complete: boolean };
-type ResultFeedback = { id: string; input: SearchContext; text: string };
-type LockedResults = { input: SearchContext; groups: string[]; entries: string[] };
-const MAX_SEARCH_IMAGE_BYTES = 16 * 1024 * 1024;
-const TEXT_MATCH_DELAY = 90;
-const RESULT_FEEDBACK_DURATION = 1600;
-
-function selectionIndex(selection: Selection, count: number, indices: ReadonlyMap<string, number>) {
-  const index = selection.resultId === undefined ? undefined : indices.get(selection.resultId);
-  return index ?? Math.min(selection.index, Math.max(0, count - 1));
-}
-
-function searchFieldValue(query: string) {
-  // Keep visible selection offsets aligned with the original, including CRLF.
-  return query.replace(/[\r\n]/g, " ");
-}
-
-function editSearchQuery(query: string, value: string) {
-  const previous = searchFieldValue(query);
-  if (previous === query) return value;
-
-  // Apply edits to the source so adjacent pasted lines keep their line breaks.
-  let start = 0;
-  while (start < previous.length && start < value.length && previous[start] === value[start]) start++;
-  let oldEnd = previous.length;
-  let newEnd = value.length;
-  while (oldEnd > start && newEnd > start && previous[oldEnd - 1] === value[newEnd - 1]) {
-    oldEnd--;
-    newEnd--;
-  }
-  return query.slice(0, start) + value.slice(start, newEnd) + query.slice(oldEnd);
-}
-
-const ResultRow = memo(function ResultRow({ entry, index, selected, feedback }: {
-  entry: Result; index: number; selected: boolean; feedback?: string;
+const QuickPeekMarkdown = memo(function QuickPeekMarkdown({
+  output,
+  streaming,
+}: {
+  output: string;
+  streaming: boolean;
 }) {
   return (
-    <div id={rowId(entry)} data-result-index={index} role="option" aria-selected={selected} className="app-row"
-      onMouseDown={(event) => event.preventDefault()}>
-      <span className={`app-icon ${entry.kind !== "app" && !entry.iconDataUrl ? "extension-icon" : ""}`} aria-hidden="true">
-        {entry.kind === "app"
-          ? entry.application.icon ? <img src={entry.application.icon} alt="" draggable={false} /> : Array.from(entry.name)[0]?.toLocaleUpperCase()
-          : <ExtensionIcon dataUrl={entry.iconDataUrl} />}
-      </span>
-      <span className="app-name" title={entry.detail}>
-        <span className="app-name-text">{entry.name}</span>
-        {entry.subtitle &&
-          <span className="app-name-detail">{entry.subtitle}</span>}
-      </span>
-      <span className="app-location" data-feedback={feedback ? "success" : undefined}>{feedback ?? entry.location}</span>
-    </div>
+    <Markdown remarkPlugins={LAUNCHER_REMARK_PLUGINS}>
+      {streaming ? remend(output) : output}
+    </Markdown>
   );
 });
+import { stageFileViaTauriChunks } from "./workspace-window-helpers";
+import { DraftAttachmentPreview, FileTypeIcon } from "./AgentArtifactPreview";
+import { detectArtifactPreviewKind } from "./artifact-preview-model";
+import type {
+  AgentProfile, ApprovalRequest, Channel, Organization, QuickAction, RuntimeProviderRecord, TaskProject, ToolRegistryRecord,
+} from "../../packages/agent/protocol.ts";
+import { reconcileValue } from "../shared/structural-share";
+import {
+  effectiveToolScopeMode,
+  filterPlaybooksForProject,
+  matchProjectFromDesktopContext,
+  selectPlaybooksForFlash,
+  selectToolsForLauncher,
+} from "../shared/capability-scope";
+import {
+  findTrailingMentionQuery,
+  matchAgentMentionQuery,
+  resolveMentionToken,
+} from "../../packages/agent/agent-mention.ts";
+import {
+  applyPlaybookVariables,
+  extractPlaybookVariables,
+  matchPlaybookQuery,
+  playbookSlashLabel,
+} from "../../packages/agent/composer-commands.ts";
+import { getClipboardImage } from "../shared/clipboard-image";
+import {
+  inspectClipboardPreview,
+  type ClipboardPreview,
+  type ClipboardQuickSuggestion,
+} from "../shared/quick-tools";
+import {
+  rankLocalHits,
+  shouldQueryLocalDesktop,
+  type LauncherAppItem,
+  type LauncherFileItem,
+  type LauncherLocalHit,
+  type LauncherSystemAction,
+  type LauncherSystemIconKind,
+} from "../shared/launcher-local-search";
+import { findBuiltinTool } from "../../packages/agent/builtin-tools.ts";
+import { openPinnedToolWindow, toolSupportsA2UIPanel } from "../shared/tool-launcher";
+import { useImeCompositionGuard } from "../shared/useImeGuard";
+import { useVoiceDictation } from "../shared/useVoiceDictation";
+import { PermissionPromptBanner } from "../shared/PermissionPromptBanner";
+import {
+  detectSystemPermissionFromMessage,
+  type SystemPermissionKind,
+} from "../shared/system-permissions";
+import { PartnerAvatar } from "./PartnerAvatar";
+import "./launcher.css";
 
-function hitRow(target: EventTarget, viewport: HTMLDivElement | null) {
-  if (!(target instanceof Element)) return;
-  const row = target.closest<HTMLElement>("[data-result-index]");
-  if (row && viewport?.contains(row)) return { row, index: Number(row.dataset.resultIndex) };
+type DispatchMode = "task" | "peek" | "chat";
+
+interface DispatchOverview {
+  organizations?: Organization[];
+  activeOrgId?: string | null;
+  channels: Channel[];
+  agents: AgentProfile[];
+  secretaryAgentId?: string;
+  providers: RuntimeProviderRecord[];
+  approvals: ApprovalRequest[];
+  projects?: TaskProject[];
+  quickActions?: QuickAction[];
+  tools?: ToolRegistryRecord[];
+  activeRunCounts: { total: number; byAgent: Record<string, number> };
 }
 
-function SearchIcon() {
-  return (
-    <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none">
-      <circle cx="10.8" cy="10.8" r="6.3" stroke="currentColor" strokeWidth="1.75" />
-      <path d="m15.6 15.6 4.2 4.2" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
-    </svg>
-  );
+interface MentionOption {
+  kind: "auto" | "agent" | "channel";
+  id: string;
+  title: string;
+  subtitle: string;
+  badge: string;
+  agent?: AgentProfile;
+  agentId?: string;
+  channelId?: string;
 }
 
-function SearchImagePreview({ image }: { image: File }) {
-  const [preview, setPreview] = useState<{ image: File; url: string }>();
-
-  useEffect(() => {
-    const url = URL.createObjectURL(image);
-    setPreview({ image, url });
-    return () => URL.revokeObjectURL(url);
-  }, [image]);
-
-  const removalHint = "输入框为空时按退格键移除图片";
-  return (
-    <span id="search-image-preview" className="search-image-thumbnail" role="img"
-      aria-label={`已粘贴图片。${removalHint}`} title={removalHint}>
-      {preview?.image === image ? (
-        <img key={preview.url} src={preview.url} alt="" draggable={false} onError={() => {
-          setPreview((current) => current === preview ? undefined : current);
-        }} />
-      ) : <span aria-hidden="true">图片</span>}
-    </span>
-  );
+interface LauncherAttachment {
+  id: string;
+  contextId?: string;
+  nativeId?: string;
+  name: string;
+  mime: string;
+  size: number;
+  base64?: string;
+  isImage: boolean;
+  textExcerpt?: string;
+  truncated?: boolean;
+  previewUrl?: string;
+  source: "screenshot" | "paste" | "drop";
 }
 
-function KeylineIcon() {
-  return (
-    <svg aria-hidden="true" width="17" height="17" viewBox="0 0 20 20" fill="none">
-      <rect x="1.8" y="3.2" width="16.4" height="13.6" rx="2.9" stroke="currentColor" strokeWidth="1.3" />
-      <path d="m5.4 8 2.6 2-2.6 2m5 0h3.8" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
+interface DroppedFilePayload {
+  contextId: string;
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+  base64?: string;
+  isImage: boolean;
+  textExcerpt?: string;
+  truncated?: boolean;
 }
 
-function describeError(error: unknown) {
-  return typeof error === "string" ? error : "操作失败，请重试。";
+interface QuickStreamEvent {
+  streamId: string;
+  actionId?: string;
+  agentId?: string;
+  agentName?: string;
+  type: "delta" | "done" | "error" | "aborted";
+  delta?: string;
+  text?: string;
+  error?: string;
 }
 
-function revealRowInList(viewport: HTMLDivElement, row: HTMLElement, smooth: boolean, frame: RefObject<number | null>) {
-  const style = getComputedStyle(viewport);
-  const start = viewport.scrollTop;
-  const top = row.offsetTop - (parseFloat(style.scrollPaddingTop) || 0);
-  const bottom = row.offsetTop + row.offsetHeight - viewport.clientHeight
-    + (parseFloat(style.scrollPaddingBottom) || 0);
-  const limit = viewport.scrollHeight - viewport.clientHeight;
-  const target = Math.max(0, Math.min(limit, top, Math.max(start, bottom)));
-  if (Math.abs(target - start) < 0.5) return;
-  if (!smooth) {
-    viewport.scrollTo({ top: target, behavior: "instant" });
-    return;
+interface QuickPeekState {
+  streamId: string;
+  title: string;
+  actionId: string;
+  agentId?: string;
+  agentName?: string;
+  prompt: string;
+  displayPrompt: string;
+  status: "running" | "streaming" | "done" | "error";
+  output: string;
+  history: Array<{ role: "user" | "assistant"; content: string }>;
+  copied?: boolean;
+}
+
+const LAUNCHER_PEEK_TWEAK_CHIPS = ["更精简", "展开细节", "转成清单", "翻译成英文"] as const;
+
+interface QuickChipSpec {
+  id: string;
+  label: string;
+  actionId: string;
+  kind: "peek" | "tool_qr_decode";
+}
+
+type DrawerKind = "partners" | "playbooks" | "local";
+
+type LocalDrawerEntry =
+  | { kind: "app"; id: string; app: LauncherAppItem; strong: boolean }
+  | { kind: "system"; id: string; action: LauncherSystemAction; strong: boolean }
+  | { kind: "tool"; id: string; tool: ToolRegistryRecord }
+  | { kind: "file"; id: string; file: LauncherFileItem }
+  | { kind: "ai_fallback"; id: string; query: string };
+
+interface DrawerSnapshot {
+  kind: DrawerKind;
+  mentions: MentionOption[];
+  playbooks: QuickAction[];
+  localEntries: LocalDrawerEntry[];
+  hasDesktopHits: boolean;
+  strongPrimaryMatch: boolean;
+  state: "open" | "closing";
+}
+
+function renderSystemActionIcon(kind: LauncherSystemIconKind) {
+  switch (kind) {
+    case "screenshot":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2.5 5.2V3.5a1 1 0 0 1 1-1h1.7M10.8 2.5h1.7a1 1 0 0 1 1 1v1.7M13.5 10.8v1.7a1 1 0 0 1-1 1h-1.7M5.2 13.5H3.5a1 1 0 0 1-1-1v-1.7" />
+          <circle cx="8" cy="8" r="2.1" />
+        </svg>
+      );
+    case "appearance":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="8" cy="8" r="5.5" />
+          <path d="M8 2.5a5.5 5.5 0 0 1 0 11Z" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case "lock":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3.4" y="7" width="9.2" height="6.5" rx="1.6" />
+          <path d="M5.4 7V5.2a2.6 2.6 0 0 1 5.2 0V7" />
+        </svg>
+      );
+    case "settings":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <circle cx="8" cy="8" r="2.2" />
+          <path d="M8 2.4v1.4M8 12.2v1.4M2.4 8h1.4M12.2 8h1.4M4 4l1 1M11 11l1 1M12 4l-1 1M5 11l-1 1" />
+        </svg>
+      );
+    case "trash":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M2.8 4.4h10.4M6.2 4.4V3.1a.9.9 0 0 1 .9-.9h1.8a.9.9 0 0 1 .9.9v1.3" />
+          <path d="M4.2 4.4 4.8 12.6a1.1 1.1 0 0 0 1.1 1h4.2a1.1 1.1 0 0 0 1.1-1l.6-8.2" />
+        </svg>
+      );
+    case "desk":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="2.5" y="2.8" width="11" height="10.4" rx="2" />
+          <path d="M6.2 2.8v10.4" />
+        </svg>
+      );
+    case "preferences":
+      return (
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3 4.8h10M3 8h10M3 11.2h10" />
+          <circle cx="5.6" cy="4.8" r="1.2" fill="var(--dl-surface)" />
+          <circle cx="10.4" cy="8" r="1.2" fill="var(--dl-surface)" />
+          <circle cx="6.8" cy="11.2" r="1.2" fill="var(--dl-surface)" />
+        </svg>
+      );
+  }
+}
+
+interface HighlightMetrics {
+  top: number;
+  height: number;
+  visible: boolean;
+  animate: boolean;
+}
+
+const MAX_ATTACHMENTS = 6;
+const MAX_IMAGE_PREVIEW_BYTES = 8 * 1024 * 1024;
+const COMPACT_HEIGHT = 110;
+const SINGLE_IMAGE_EXTRA_HEIGHT = 40;
+const MULTI_FILES_EXTRA_HEIGHT = 76;
+const PLAYBOOK_VARS_EXTRA_HEIGHT = 188;
+const MAX_EXPANDED_HEIGHT = 472;
+const DRAWER_CLOSE_MS = 200;
+
+function toBase64(buffer: ArrayBuffer) {
+  const bytes = new Uint8Array(buffer);
+  let text = "";
+  for (let offset = 0; offset < bytes.length; offset += 8192) {
+    text += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
+  }
+  return btoa(text);
+}
+
+function formatBytesCompact(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function fileToAttachment(file: File, source: "paste" | "drop"): Promise<LauncherAttachment> {
+  const mime = file.type || (/\.(png|jpe?g|gif|webp)$/i.test(file.name) ? "image/png" : "application/octet-stream");
+  const isImage = /^image\/(png|jpeg|gif|webp)$/i.test(mime);
+  let contextId: string | undefined;
+  let nativeId: string | undefined;
+  let base64: string | undefined;
+  let textExcerpt: string | undefined;
+  let truncated = false;
+
+  if (isTauri()) {
+    const staged = await stageFileViaTauriChunks(file);
+    contextId = staged.contextId;
+    nativeId = staged.id;
+    if (isImage && file.size <= MAX_IMAGE_PREVIEW_BYTES) {
+      base64 = toBase64(await file.arrayBuffer());
+    } else if (!isImage) {
+      const prefix = new Uint8Array(await file.slice(0, 64 * 1024).arrayBuffer());
+      let hasNul = false;
+      for (let i = 0; i < Math.min(prefix.length, 4096); i += 1) {
+        if (prefix[i] === 0) {
+          hasNul = true;
+          break;
+        }
+      }
+      if (!hasNul) {
+        try {
+          const decoded = new TextDecoder("utf-8", { fatal: false }).decode(prefix);
+          textExcerpt = decoded.slice(0, 14_000);
+          truncated = file.size > 64 * 1024 || decoded.length > 14_000;
+        } catch { /* binary */ }
+      }
+    }
+  } else {
+    const buf = await file.arrayBuffer();
+    base64 = toBase64(buf);
+    if (!isImage && buf.byteLength <= 256 * 1024) {
+      const view = new Uint8Array(buf);
+      let hasNul = false;
+      for (let i = 0; i < Math.min(view.length, 4096); i += 1) {
+        if (view[i] === 0) {
+          hasNul = true;
+          break;
+        }
+      }
+      if (!hasNul) {
+        try {
+          const decoded = new TextDecoder("utf-8", { fatal: true }).decode(view);
+          textExcerpt = decoded.slice(0, 14_000);
+          truncated = decoded.length > 14_000;
+        } catch { /* binary */ }
+      }
+    }
   }
 
-  const started = performance.now();
-  const duration = Math.min(185, 105 + Math.abs(target - start) * 0.2);
-  let previous = start;
-  const tick = (now: number) => {
-    frame.current = null;
-    if (Math.abs(viewport.scrollTop - previous) > 1) return;
-    const progress = Math.min((now - started) / duration, 1);
-    const top = start + (target - start) * (1 - (1 - progress) ** 3);
-    viewport.scrollTo({ top, behavior: "instant" });
-    previous = viewport.scrollTop;
-    if (progress < 1) frame.current = requestAnimationFrame(tick);
+  return {
+    id: crypto.randomUUID(),
+    ...(contextId ? { contextId, nativeId } : {}),
+    name: file.name || (isImage ? "image.png" : "file"),
+    mime,
+    size: file.size,
+    base64,
+    isImage,
+    textExcerpt,
+    truncated,
+    previewUrl: isImage && base64 ? `data:${mime};base64,${base64}` : undefined,
+    source,
   };
-  frame.current = requestAnimationFrame(tick);
+}
+
+function droppedToAttachment(item: DroppedFilePayload): LauncherAttachment {
+  return {
+    id: crypto.randomUUID(),
+    contextId: item.contextId,
+    nativeId: item.id,
+    name: item.name,
+    mime: item.mime,
+    size: item.size,
+    base64: item.base64,
+    isImage: item.isImage,
+    textExcerpt: item.textExcerpt,
+    truncated: item.truncated,
+    previewUrl: item.isImage && item.base64 ? `data:${item.mime};base64,${item.base64}` : undefined,
+    source: "drop",
+  };
 }
 
 export function Launcher() {
-  const [apps, setApps] = useState<Application[] | null>(null);
-  const [extensions, setExtensions] = useState<ExtensionCommand[]>([]);
-  const [query, setQuery] = useState("");
-  const [searchImage, setSearchImage] = useState<File>();
-  const [agentOpen, setAgentOpen] = useState(false);
-  const [agentDraft, setAgentDraft] = useState<AgentDraft>(emptyAgentDraft);
-  const [agentSearchSubmission, setAgentSearchSubmission] = useState<AgentDraft>();
-  const [openView, setOpenView] = useState<OpenView | null>(null);
-  const [selection, setSelection] = useState<Selection>({ index: 0 });
-  const selectionIntent = useRef(selection);
-  const chooseResult = useCallback((index: number, move?: SelectionMove, resultId?: string, deliberate = resultId !== undefined) => {
-    const next = { index, move, resultId, deliberate };
-    selectionIntent.current = next;
-    setSelection(next);
-  }, []);
-  const [catalogError, setCatalogError] = useState("");
-  const [actionError, setActionError] = useState("");
-  const [message, setMessage] = useState("");
-  const [resultFeedback, setResultFeedback] = useState<ResultFeedback>();
+  const [text, setText] = useState("");
+  const [attachments, setAttachments] = useState<LauncherAttachment[]>([]);
+  const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null);
+  const [mode, setMode] = useState<DispatchMode>("task");
+  const [overview, setOverview] = useState<DispatchOverview | null>(null);
+  const [selectedTarget, setSelectedTarget] = useState<{ agentId?: string; channelId?: string; label?: string }>({});
+  const [manualPickerOpen, setManualPickerOpen] = useState(false);
+  const [mentionIdx, setMentionIdx] = useState(0);
+  const [playbookIdx, setPlaybookIdx] = useState(0);
+  const [localIdx, setLocalIdx] = useState(-1);
+  const [appCatalog, setAppCatalog] = useState<LauncherAppItem[]>([]);
+  const [localFiles, setLocalFiles] = useState<LauncherFileItem[]>([]);
   const [busy, setBusy] = useState(false);
-  const [shortcutReady, setShortcutReady] = useState(true);
-  const [registered, setRegistered] = useState<RegisteredExtension[]>([]);
-  const [searchMatches, setSearchMatches] = useState<SearchMatches>();
-  const [panelActive, setPanelActive] = useState(true);
-  const [registeredView, setRegisteredView] = useState<{
-    action: PackageViewCommand; state?: JsonValue; backToAgent?: boolean;
+  const [dragActive, setDragActive] = useState(false);
+  const [feedback, setFeedback] = useState<{
+    tone: "ok" | "error";
+    text: string;
+    permissionKind?: SystemPermissionKind;
   } | null>(null);
+  const [quickPeek, setQuickPeek] = useState<QuickPeekState | null>(null);
+  const [peekContentHeight, setPeekContentHeight] = useState(0);
+  const [clipboardPreview, setClipboardPreview] = useState<ClipboardPreview | null>(null);
+  const [frontmostCtx, setFrontmostCtx] = useState<{
+    appName: string;
+    appId: string;
+    windowTitle?: string | null;
+    pageUrl?: string | null;
+    documentPath?: string | null;
+  } | null>(null);
+  const [dismissedClipboardSeq, setDismissedClipboardSeq] = useState<number | null>(null);
+  const [instantCopied, setInstantCopied] = useState(false);
+  const [footerRevealedByTab, setFooterRevealedByTab] = useState(false);
+  const [resumeSyncNonce, setResumeSyncNonce] = useState(0);
+  const [pendingPlaybookVars, setPendingPlaybookVars] = useState<{
+    playbook: QuickAction;
+    vars: string[];
+    values: Record<string, string>;
+    trailingBody: string;
+  } | null>(null);
+
+  const [renderedDrawer, setRenderedDrawer] = useState<DrawerSnapshot | null>(null);
+  const [highlight, setHighlight] = useState<HighlightMetrics>({ top: 0, height: 0, visible: false, animate: false });
+
+  const mainRef = useRef<HTMLElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const peekBodyRef = useRef<HTMLDivElement>(null);
+  const peekInnerRef = useRef<HTMLDivElement>(null);
+  const prevPeekOpenRef = useRef(false);
+  const textRef = useRef(text);
+  textRef.current = text;
+  const activeStreamIdRef = useRef<string | null>(null);
+  const rowRefs = useRef<(HTMLElement | null)[]>([]);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const keyboardNavRef = useRef(false);
+  const prevHighlightDrawerKindRef = useRef<DrawerKind | null>(null);
+  const lastTargetHeightRef = useRef<number | null>(null);
+  const animateResizeReadyRef = useRef(false);
+  const fileSearchSeqRef = useRef(0);
+  const catalogLoadedRef = useRef(false);
+  const catalogRetryTimerRef = useRef<number | null>(null);
+  const selectedLocalIdRef = useRef<string | null>(null);
+  const launcherIme = useImeCompositionGuard();
+  const mac = navigator.platform.startsWith("Mac");
+
+  const abortQuickPeekStream = useCallback(() => {
+    const sid = activeStreamIdRef.current;
+    if (!sid) return;
+    activeStreamIdRef.current = null;
+    void invoke("agent_workspace_rpc", {
+      method: "context_quick_abort",
+      args: { streamId: sid },
+    }).catch(() => {});
+  }, []);
+
+  const voice = useVoiceDictation({
+    getCurrentText: () => textRef.current,
+    onTextChange: (next) => {
+      setText(next);
+      if (feedback) setFeedback(null);
+    },
+  });
+
+  const voiceRef = useRef(voice);
+  voiceRef.current = voice;
+
+  useEffect(() => {
+    const stopVoiceOnHide = () => {
+      if (document.hidden && voiceRef.current.listening) {
+        voiceRef.current.stop();
+      }
+    };
+    const stopVoiceOnBlur = () => {
+      if (voiceRef.current.listening) {
+        voiceRef.current.stop();
+      }
+    };
+    document.addEventListener("visibilitychange", stopVoiceOnHide);
+    window.addEventListener("blur", stopVoiceOnBlur);
+    return () => {
+      document.removeEventListener("visibilitychange", stopVoiceOnHide);
+      window.removeEventListener("blur", stopVoiceOnBlur);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (voice.error) {
+      setFeedback({
+        tone: "error",
+        text: voice.error,
+        permissionKind: voice.permissionKind ?? detectSystemPermissionFromMessage(voice.error) ?? undefined,
+      });
+    }
+  }, [voice.error, voice.permissionKind]);
+
+  const overviewInFlightRef = useRef<Promise<void> | null>(null);
+  const overviewPendingRef = useRef(false);
+
+  const refreshOverview = useCallback(async () => {
+    if (!isTauri()) return;
+    if (overviewInFlightRef.current) {
+      overviewPendingRef.current = true;
+      return overviewInFlightRef.current;
+    }
+    let task: Promise<void> | null = null;
+    task = (async () => {
+      try {
+        const next = await invoke<DispatchOverview>("agent_workspace_rpc", {
+          method: "channel_workspace_bundle",
+          args: {},
+        });
+        setOverview((prev) => (prev ? reconcileValue(prev, next) : next));
+      } catch { /* non-fatal */ } finally {
+        if (overviewInFlightRef.current === task) {
+          overviewInFlightRef.current = null;
+          if (overviewPendingRef.current) {
+            overviewPendingRef.current = false;
+            void refreshOverview();
+          }
+        }
+      }
+    })();
+    overviewInFlightRef.current = task;
+    return task;
+  }, []);
+
+  const refreshAppCatalog = useCallback(async (allowRetry = true) => {
+    if (!isTauri()) return;
+    try {
+      const list = await invoke<LauncherAppItem[] | null>("app_catalog");
+      if (Array.isArray(list)) {
+        catalogLoadedRef.current = true;
+        if (catalogRetryTimerRef.current !== null) {
+          window.clearTimeout(catalogRetryTimerRef.current);
+          catalogRetryTimerRef.current = null;
+        }
+        setAppCatalog(list);
+      } else if (list === null && allowRetry && catalogRetryTimerRef.current === null) {
+        catalogRetryTimerRef.current = window.setTimeout(() => {
+          catalogRetryTimerRef.current = null;
+          if (!catalogLoadedRef.current) {
+            void refreshAppCatalog(false);
+          }
+        }, 900);
+      }
+    } catch { /* non-fatal */ }
+  }, []);
+
+  // Native Tauri file drag-and-drop into Launcher
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    let unlisten: UnlistenFn | undefined;
+    void getCurrentWindow()
+      .onDragDropEvent((event) => {
+        if (!active) return;
+        const payload = event.payload;
+        if (payload.type === "enter" || payload.type === "over") {
+          setDragActive(true);
+        } else if (payload.type === "leave") {
+          setDragActive(false);
+        } else if (payload.type === "drop") {
+          setDragActive(false);
+          const paths = payload.paths ?? [];
+          if (!paths.length) return;
+          void invoke<DroppedFilePayload[]>("read_dropped_files", { paths })
+            .then((loaded) => {
+              if (!active || !Array.isArray(loaded) || loaded.length === 0) return;
+              const items = loaded.map(droppedToAttachment);
+              setAttachments((prev) => [...prev, ...items].slice(0, MAX_ATTACHMENTS));
+              setFeedback(null);
+              requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+            })
+            .catch((err: unknown) => {
+              if (!active) return;
+              setFeedback({ tone: "error", text: typeof err === "string" ? err : "无法读取拖入的文件。" });
+            });
+        }
+      })
+      .then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!isTauri()) return;
-    const requests = new Set<AbortController>();
-    const listening = listen<{ id: string; extensionId: string; input: string }>("agent-extension-match", ({ payload }) => {
-      const controller = new AbortController();
-      requests.add(controller);
-      const timeout = setTimeout(() => controller.abort(), 6500);
-      void matchExtensionInput(payload.extensionId, payload.input, controller.signal).then(
-        (result) => invoke("agent_extension_match_reply", { id: payload.id, result }),
-        (error: unknown) => invoke("agent_extension_match_reply", {
-          id: payload.id, error: error instanceof Error ? error.message.slice(0, 240) : "无法匹配此扩展。",
-        }),
-      ).catch(console.error).finally(() => {
-        requests.delete(controller);
-        clearTimeout(timeout);
-      });
-    });
-    return () => {
-      for (const request of requests) request.abort();
-      void listening.then((unlisten) => unlisten());
-    };
-  }, []);
-  const [argumentCommand, setArgumentCommand] = useState<ExtensionCommand | null>(null);
-  const [lockedResults, setLockedResults] = useState<LockedResults>();
-  const [actionsOpen, setActionsOpen] = useState(false);
-  const [brandMenuOpen, setBrandMenuOpen] = useState(false);
-  const input = useRef<HTMLInputElement>(null);
-  const list = useRef<HTMLDivElement>(null);
-  const selectionGlass = useRef<HTMLDivElement>(null);
-  const glassMotion = useMemo(createSelectionGlass, []);
-  const motionPreference = useMemo(() => matchMedia("(prefers-reduced-motion: reduce)"), []);
-  const pending = useRef(false);
-  const argumentUse = useRef<CommandUse | undefined>(undefined);
-  const { history, refresh: refreshPreferences, record: recordUse, beginDetail, stopDetail,
-    detailReady, currentDetail, recordDetail } = useCommandPreferences();
-  const generation = useRef(0);
-  const composing = useRef(false);
-  const pointerPosition = useRef<{ x: number; y: number } | null>(null);
-  const scrollFrame = useRef<number | null>(null);
-  const stopListScroll = useCallback(() => {
-    if (scrollFrame.current === null) return;
-    cancelAnimationFrame(scrollFrame.current);
-    scrollFrame.current = null;
-  }, []);
-  const listVisible = !argumentCommand && !openView && !registeredView && !agentOpen;
-  const searchContext = useMemo<SearchContext>(() => ({ query, image: searchImage }), [query, searchImage]);
-  const matcherCandidates = useMemo(() => searchMatcherCandidates(registered, searchContext), [registered, searchContext]);
-  const currentMatches = searchMatches?.input === searchContext && searchMatches.candidates === matcherCandidates
-    ? searchMatches : undefined;
-  const matchesByExtension = currentMatches?.matches;
-  const matching = panelActive && listVisible && matcherCandidates.length > 0 && !currentMatches?.complete;
-  useEffect(() => {
-    if (!matching) return;
-    const controller = new AbortController();
-    const publish = (matches: ReadonlyMap<string, MatcherResult>, complete = false) => {
-      if (!controller.signal.aborted) setSearchMatches({ input: searchContext, candidates: matcherCandidates, matches, complete });
-    };
-    const run = () => {
-      void matchCommands(matcherCandidates, { kind: "search", input: searchContext }, publish, controller.signal)
-        .then((matches) => publish(matches, true));
-    };
-    const timer = searchContext.image ? undefined : window.setTimeout(run, TEXT_MATCH_DELAY);
-    if (timer === undefined) run();
-    return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [matcherCandidates, matching, searchContext]);
-
-  const { resultGroups, results, resultIndices, preferenceScopes } = useMemo(() => {
-    const matches = searchImage && !query.trim() ? [] : searchEntries([
-      ...extensions.map((command) => raycastMenuCommand(command, "launcher")),
-      ...(apps ?? []).map(applicationCommand),
-    ], query);
-    const { commands, suggestions, attachmentMatches } = searchRegisteredActions(registered, searchContext, matchesByExtension);
-    const candidates = [
-      ...attachmentMatches.map((entry) => ({ entry, score: 0 })),
-      ...commands.map(({ entry, score }) => ({ entry, score: 10 + score })),
-      ...matches.map(({ entry, score }) => ({ entry, score: 20 + score })),
-      ...suggestions.map((entry) => ({ entry, score: 30 })),
-    ];
-    const preferenceScopes = launcherPreferenceScopes(searchContext, [...attachmentMatches, ...suggestions],
-      matcherCandidates.length === 0 || currentMatches?.complete === true);
-    const entries = candidates.map(({ entry }) => entry);
-    const scores = new Map(candidates.map(({ entry, score }) => [entry, score]));
-    const held = lockedResults?.input === searchContext ? lockedResults : undefined;
-    const rank = (choices: Result[]) => held
-      ? keepCommandOrder(choices, held.entries)
-      : rankCommands(choices, preferenceScopes, history, (entry) => scores.get(entry) ?? 0);
-    const appGroup = { id: "applications", title: "应用", entries: rank(entries.filter((entry) => entry.kind === "app")) };
-    const extensionGroup = { id: "commands", title: "扩展命令", entries: rank(entries.filter((entry) => entry.kind !== "app")) };
-    const browsing = !query.trim() && !searchImage;
-    const groups = !browsing && entries[0]?.kind === "app" ? [appGroup, extensionGroup] : [extensionGroup, appGroup];
-    const resultGroups = groups.filter((group) => group.entries.length);
-    if (held && !browsing) {
-      const position = (id: string) => held.groups.indexOf(id) < 0 ? held.groups.length : held.groups.indexOf(id);
-      resultGroups.sort((left, right) => position(left.id) - position(right.id));
-    }
-    const results = resultGroups.flatMap<Result>((group) => group.entries);
-    return { resultGroups, results, resultIndices: new Map(results.map((entry, index) => [rowId(entry), index])), preferenceScopes };
-  }, [apps, currentMatches?.complete, extensions, history, lockedResults, matcherCandidates.length,
-    matchesByExtension, query, registered, searchContext, searchImage]);
-  const lastSelection = useRef<{ selection: Selection; groups: typeof resultGroups } | null>(null);
-  const selectedIndex = selectionIndex(selection, results.length, resultIndices);
-  const selected = results[selectedIndex];
-  const selectedRowId = selected && rowId(selected);
-  const enterLabel = selected?.enterLabel ?? "打开";
-  const visibleFeedback = listVisible && resultFeedback?.input === searchContext && resultIndices.has(resultFeedback.id)
-    ? resultFeedback : undefined;
-  const canOpen = Boolean(selected && !argumentCommand && !busy);
-  const showActions = actionsOpen && canOpen;
-  const mac = navigator.platform.startsWith("Mac");
-  const focusSearchOnWindowFocus = useEffectEvent(() => {
-    if (!showActions && !brandMenuOpen) input.current?.focus({ preventScroll: true });
-  });
-
-  useLayoutEffect(() => {
-    if (lockedResults?.input !== searchContext) return;
-    const entries = results.map(rowId);
-    if (entries.length !== lockedResults.entries.length || entries.some((id, index) => id !== lockedResults.entries[index])) {
-      setLockedResults({ input: searchContext, groups: resultGroups.map((group) => group.id), entries });
-    }
-  }, [lockedResults, results, resultGroups, searchContext]);
-
-  function lockResults() {
-    if (lockedResults?.input === searchContext || !results.length) return;
-    setLockedResults({ input: searchContext, groups: resultGroups.map((group) => group.id), entries: results.map(rowId) });
-  }
-
-  useEffect(() => {
-    if (!resultFeedback) return;
-    const timer = window.setTimeout(() => setResultFeedback((current) =>
-      current === resultFeedback ? undefined : current), RESULT_FEEDBACK_DURATION);
-    return () => window.clearTimeout(timer);
-  }, [resultFeedback]);
-
-  useEffect(() => {
-    if (!isTauri()) {
-      setCatalogError("请在 Keyline 桌面应用中搜索本机应用。");
-      return;
-    }
     let mounted = true;
-    let extensionRequest = 0;
     const listeners: UnlistenFn[] = [];
-    const refreshExtensions = async () => {
-      const request = ++extensionRequest;
-      const [commands, registrations] = await Promise.allSettled([
-        invoke<ExtensionCommand[]>("raycast_commands"),
-        loadRegisteredExtensions(),
-      ]);
-      if (!mounted || request !== extensionRequest) return;
-      if (commands.status === "fulfilled") setExtensions(commands.value);
-      else setActionError(describeError(commands.reason));
-      if (registrations.status === "fulfilled") setRegistered(registrations.value);
+    const shotToAttachment = (shot: { name: string; mimeType: string; base64: string }): LauncherAttachment => {
+      const mime = shot.mimeType || "image/png";
+      return {
+        id: crypto.randomUUID(),
+        name: shot.name || "screenshot.png",
+        mime,
+        size: Math.floor((shot.base64.length * 3) / 4),
+        base64: shot.base64,
+        isImage: true,
+        previewUrl: `data:${mime};base64,${shot.base64}`,
+        source: "screenshot",
+      };
     };
-    const refreshCatalog = async () => {
-      try {
-        const entries = await invoke<Application[] | null>("app_catalog");
-        if (mounted && entries !== null) setApps(entries);
-      } catch (error) {
-        if (mounted) setCatalogError(describeError(error));
-      }
+    const consumePendingScreenshot = () => {
+      void invoke<{ name: string; mimeType: string; base64: string } | null>("take_pending_screenshot")
+        .then((shot) => {
+          if (!mounted || !shot?.base64) return;
+          setAttachments([shotToAttachment(shot)]);
+          setFooterRevealedByTab(false);
+          setQuickPeek(null);
+          setFeedback(null);
+          requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+        })
+        .catch(() => {});
     };
-    const endPanelSession = () => {
-      glassMotion.stop();
-      stopListScroll();
-      stopDetail();
-      argumentUse.current = undefined;
-      ++generation.current;
-      pending.current = false;
-      setBusy(false);
-      setOpenView(null);
-      setAgentOpen(false);
-      setAgentSearchSubmission(undefined);
-      setRegisteredView(null);
-      setActionsOpen(false);
-      setBrandMenuOpen(false);
-      setSearchImage(undefined);
-      setSearchMatches(undefined);
-      setLockedResults(undefined);
-      setResultFeedback(undefined);
-      setPanelActive(false);
-    };
-    const onPanelOpened = () => {
-      endPanelSession();
-      setPanelActive(true);
-      void refreshPreferences();
-      setQuery("");
-      chooseResult(0);
-      setArgumentCommand(null);
-      setActionError("");
-      setMessage("");
-      composing.current = false;
-      list.current?.scrollTo({ top: 0, behavior: "instant" });
-      input.current?.focus();
-    };
-    const openContextHandoff = async () => {
-      let request = generation.current;
-      let receiving = false;
-      const isCurrent = () => mounted && request === generation.current;
-      try {
-        const handoff = await invoke<ContextHandoff | null>("take_context_handoff");
-        if (!handoff || !isCurrent()) return;
-        onPanelOpened();
-        request = generation.current;
-        const { target, snapshot } = handoff;
-        if (target.kind === "agent") {
-          const image = snapshot.appId === "com.apple.finder" && snapshot.selectedFiles?.length ? undefined : snapshot.selectedImage;
-          setAgentDraft((draft) => addAgentDraftInput(draft, snapshot.selectedText ?? "", [
-            ...(image ? [{ ...image, contextId: snapshot.contextId }] : []),
-            ...(snapshot.selectedFiles ?? []).map((file) => ({ ...file, contextId: snapshot.contextId })),
-          ]));
-          setAgentOpen(true);
-          return;
-        }
-        if (target.kind === "raycast") {
-          setOpenView(target.view);
-          return;
-        }
-        receiving = true;
-        pending.current = true;
-        setBusy(true);
-        const [context, registrations] = await Promise.all([
-          readContextSelection(snapshot),
-          loadRegisteredExtensions(),
-        ]);
-        if (!isCurrent()) return;
-        if (snapshot.selectedImage && !context.selectedImage) throw "无法读取随境图片。";
-        setQuery(context.selectedText ?? "");
-        setSearchImage(context.selectedImage);
-        const action = restorePackageView(registrations, target.command, context);
-        if (!action) throw "找不到这项随境操作。";
-        setRegisteredView({ action, state: target.state });
-      } catch (error) {
-        if (isCurrent()) setActionError(describeError(error));
-      } finally {
-        if (receiving && isCurrent()) {
-          pending.current = false;
-          setBusy(false);
-        }
-      }
-    };
-    const keep = (unlisten: UnlistenFn) => mounted ? listeners.push(unlisten) : unlisten();
-
-    void Promise.all([
-      listen("catalog-ready", () => { void refreshCatalog(); }).then(keep),
-      listen("panel-opened", onPanelOpened).then(keep),
-      listen("context-handoff-ready", () => { void openContextHandoff(); }).then(keep),
-      listen("panel-closed", endPanelSession).then(keep),
-      listen("keyline-extensions-changed", () => { void refreshExtensions(); }).then(keep),
-      listen("ai-config-changed", () => { void refreshExtensions(); }).then(keep),
-      listen<{ ready: boolean }>("launcher-shortcut-changed", ({ payload }) => setShortcutReady(payload.ready)).then(keep),
-    ]).then(() => {
+    const resetBar = () => {
       if (!mounted) return;
-      void refreshCatalog();
-      void refreshExtensions();
-      void refreshPreferences();
-      void openContextHandoff();
-    }).catch((error: unknown) => {
-      if (mounted) setCatalogError(describeError(error));
-    });
-    void invoke<boolean>("shortcut_ready").then((ready) => {
-      if (mounted) setShortcutReady(ready);
-    }).catch(() => {});
-    const focusInput = () => focusSearchOnWindowFocus();
-    window.addEventListener("focus", focusInput);
-    focusInput();
-    return () => {
-      mounted = false;
-      listeners.forEach((unlisten) => unlisten());
-      window.removeEventListener("focus", focusInput);
-    };
-  }, [chooseResult, glassMotion, refreshPreferences, stopDetail, stopListScroll]);
-
-  useLayoutEffect(() => {
-    const previous = lastSelection.current;
-    if (listVisible && selection !== selectionIntent.current && previous?.groups === resultGroups) return;
-    stopListScroll();
-    const viewport = list.current;
-    const glass = selectionGlass.current;
-    const row = selectedRowId && document.getElementById(selectedRowId);
-    if (!viewport || !glass || !row || row.offsetParent !== viewport) {
-      glassMotion.reset();
-      lastSelection.current = null;
-      return;
-    }
-
-    const move = previous?.selection === selection ? undefined : selection.move;
-    const motionAllowed = !motionPreference.matches;
-    const source = motionAllowed && previous?.groups === resultGroups && !(move?.source === "keyboard" && move.wrapped)
-      ? move?.source : undefined;
-    // Use list coordinates so opening the panel and scrolling don't shift the target offsets.
-    glassMotion.place(glass, row.offsetTop, row.offsetHeight, source);
-    lastSelection.current = { selection, groups: resultGroups };
-    if (move?.source !== "pointer") {
-      revealRowInList(viewport, row, motionAllowed && move?.source === "keyboard", scrollFrame);
-    }
-  }, [glassMotion, listVisible, motionPreference, resultGroups, selectedRowId, selection, stopListScroll]);
-
-  useLayoutEffect(() => {
-    const viewport = list.current;
-    const glass = selectionGlass.current;
-    if (!viewport || !glass) return;
-    const resize = new ResizeObserver(() => {
-      const index = selectionIndex(selectionIntent.current, results.length, resultIndices);
-      const row = viewport.querySelector<HTMLElement>(`[data-result-index="${index}"]`);
-      if (row?.offsetParent === viewport) glassMotion.place(glass, row.offsetTop, row.offsetHeight);
-    });
-    resize.observe(viewport, { box: "border-box" });
-    viewport.querySelectorAll(".launcher-result-group").forEach((group) => resize.observe(group, { box: "border-box" }));
-    return () => resize.disconnect();
-  }, [glassMotion, listVisible, resultGroups, resultIndices, results.length]);
-
-  useEffect(() => {
-    const updateMotion = () => {
-      if (!motionPreference.matches) return;
-      glassMotion.stop();
-      stopListScroll();
-    };
-    motionPreference.addEventListener("change", updateMotion);
-    return () => {
-      motionPreference.removeEventListener("change", updateMotion);
-      glassMotion.reset();
-      stopListScroll();
-    };
-  }, [glassMotion, motionPreference, stopListScroll]);
-
-  useEffect(() => {
-    if (!argumentCommand && !openView && !registeredView) input.current?.focus();
-  }, [argumentCommand, openView, registeredView]);
-
-  async function action(work: (isCurrent: () => boolean) => Promise<void>) {
-    if (pending.current) return;
-    pending.current = true;
-    const request = generation.current;
-    const isCurrent = () => generation.current === request;
-    setBusy(true);
-    setMessage("");
-    setResultFeedback(undefined);
-    setActionError("");
-    try {
-      await work(isCurrent);
-    } catch (error) {
-      if (isCurrent()) setActionError(describeError(error));
-    } finally {
-      if (isCurrent()) {
-        pending.current = false;
-        setBusy(false);
+      abortQuickPeekStream();
+      if (voiceRef.current.listening) {
+        voiceRef.current.stop();
       }
-    }
-  }
-
-  function runExtension(command: ExtensionCommand, args?: Record<string, string>, viewAction?: ViewAction,
-    entry?: Result, selection?: CommandUse) {
-    const existingUse = currentDetail();
-    void action(async (isCurrent) => {
-      const result = await executeRaycastCommand(command, {
-        surface: "launcher", args, action: viewAction, openView,
-      });
-      if (viewAction && !result.view?.result.confirmation) recordUse(existingUse);
-      else if (!result.view) recordUse(selection);
-      if (!isCurrent()) {
-        if (result.view) await closeExtensionSession(result.view.session);
+      animateResizeReadyRef.current = false;
+      lastTargetHeightRef.current = null;
+      lastPointerRef.current = null;
+      keyboardNavRef.current = false;
+      setText("");
+      setAttachments([]);
+      setRenderedDrawer(null);
+      setSelectedTarget({});
+      setManualPickerOpen(false);
+      setPendingPlaybookVars(null);
+      setQuickPeek(null);
+      setFooterRevealedByTab(false);
+      setDragActive(false);
+      setMentionIdx(0);
+      setPlaybookIdx(0);
+      setLocalIdx(-1);
+      selectedLocalIdRef.current = null;
+      fileSearchSeqRef.current += 1;
+      setLocalFiles([]);
+      setFeedback(null);
+      setInstantCopied(false);
+      setBusy(false);
+      void refreshOverview();
+      if (!catalogLoadedRef.current) {
+        void refreshAppCatalog(true);
+      }
+      void invoke<ClipboardPreview>("launcher_clipboard_preview")
+        .then((preview) => {
+          if (mounted) setClipboardPreview(preview ?? null);
+        })
+        .catch(() => {
+          if (mounted) setClipboardPreview(null);
+        });
+      void invoke<{
+        appName: string;
+        appId: string;
+        windowTitle?: string | null;
+        pageUrl?: string | null;
+        documentPath?: string | null;
+      } | null>("launcher_frontmost_context")
+        .then((ctx) => {
+          if (mounted) setFrontmostCtx(ctx ?? null);
+        })
+        .catch(() => {
+          if (mounted) setFrontmostCtx(null);
+        });
+      consumePendingScreenshot();
+      requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+    };
+    let overviewTimer: number | null = null;
+    let hiddenWarmupTimer: number | null = null;
+    let lastOverviewSyncAt = 0;
+    const scheduleOverviewRefresh = () => {
+      if (document.hidden) return;
+      const now = Date.now();
+      const elapsed = now - lastOverviewSyncAt;
+      if (elapsed >= 350 && overviewTimer === null) {
+        lastOverviewSyncAt = now;
+        void refreshOverview();
         return;
       }
-      argumentUse.current = undefined;
-      setArgumentCommand(null);
-      if (result.view) {
-        setOpenView(result.view);
-        if (!viewAction) {
-          beginDetail(selection);
-          detailReady();
+      if (overviewTimer === null) {
+        overviewTimer = window.setTimeout(() => {
+          overviewTimer = null;
+          if (!mounted || document.hidden) return;
+          lastOverviewSyncAt = Date.now();
+          void refreshOverview();
+        }, Math.max(150, 350 - elapsed));
+      }
+    };
+    const keep = (fn: UnlistenFn) => (mounted ? listeners.push(fn) : fn());
+    const cancelHiddenWarmup = () => {
+      if (hiddenWarmupTimer !== null) {
+        window.clearTimeout(hiddenWarmupTimer);
+        hiddenWarmupTimer = null;
+      }
+    };
+    void Promise.all([
+      listen("panel-opened", () => {
+        cancelHiddenWarmup();
+        resetBar();
+      }).then(keep),
+      listen("panel-resumed", () => {
+        if (!mounted) return;
+        cancelHiddenWarmup();
+        animateResizeReadyRef.current = false;
+        lastTargetHeightRef.current = null;
+        setResumeSyncNonce((n) => n + 1);
+        void refreshOverview();
+        void invoke<{
+          appName: string;
+          appId: string;
+          windowTitle?: string | null;
+          pageUrl?: string | null;
+          documentPath?: string | null;
+        } | null>("launcher_frontmost_context")
+          .then((ctx) => {
+            if (mounted) setFrontmostCtx(ctx ?? null);
+          })
+          .catch(() => {
+            if (mounted) setFrontmostCtx(null);
+          });
+        if (!catalogLoadedRef.current) {
+          void refreshAppCatalog(true);
+        }
+        requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+      }).then(keep),
+      listen("catalog-ready", () => {
+        if (!mounted) return;
+        void refreshAppCatalog(false);
+      }).then(keep),
+      listen<{ name: string; mimeType: string; base64: string }>("launcher-screenshot-captured", ({ payload }) => {
+        if (!mounted || !payload?.base64) return;
+        void invoke("take_pending_screenshot").catch(() => {});
+        abortQuickPeekStream();
+        setAttachments([shotToAttachment(payload)]);
+        setFooterRevealedByTab(false);
+        setQuickPeek(null);
+        setFeedback(null);
+        requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+      }).then(keep),
+      listen("agent-event", scheduleOverviewRefresh).then(keep),
+      listen<QuickStreamEvent>("quick-stream", ({ payload }) => {
+        if (!mounted || !payload?.streamId || payload.streamId !== activeStreamIdRef.current) return;
+        const agentPatch = {
+          ...(payload.agentId ? { agentId: payload.agentId } : {}),
+          ...(payload.agentName ? { agentName: payload.agentName } : {}),
+        };
+        if (payload.type === "delta" && typeof payload.text === "string") {
+          setQuickPeek((prev) => (prev && prev.streamId === payload.streamId
+            ? { ...prev, ...agentPatch, status: "streaming", output: payload.text!, copied: false }
+            : prev));
+          requestAnimationFrame(() => {
+            const el = peekBodyRef.current;
+            if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 96) {
+              el.scrollTop = el.scrollHeight;
+            }
+          });
+        } else if (payload.type === "done" && typeof payload.text === "string") {
+          activeStreamIdRef.current = null;
+          setQuickPeek((prev) => (prev && prev.streamId === payload.streamId
+            ? { ...prev, ...agentPatch, status: "done", output: payload.text!.trim() || prev.output || "未生成可用内容。" }
+            : prev));
+        } else if (payload.type === "aborted") {
+          activeStreamIdRef.current = null;
+          setQuickPeek((prev) => {
+            if (!prev || prev.streamId !== payload.streamId) return prev;
+            const partial = payload.text?.trim() || prev.output;
+            return partial ? { ...prev, ...agentPatch, status: "done", output: partial } : null;
+          });
+        } else if (payload.type === "error") {
+          activeStreamIdRef.current = null;
+          setQuickPeek((prev) => (prev && prev.streamId === payload.streamId
+            ? { ...prev, ...agentPatch, status: "error", output: payload.error || "快答失败，请重试。" }
+            : prev));
+        }
+      }).then(keep),
+    ]).then(() => {
+      if (!mounted) return;
+      if (!document.hidden) {
+        void refreshOverview();
+        void refreshAppCatalog(true);
+        void invoke<{
+          appName: string;
+          appId: string;
+          windowTitle?: string | null;
+          pageUrl?: string | null;
+          documentPath?: string | null;
+        } | null>("launcher_frontmost_context")
+          .then((ctx) => {
+            if (mounted) setFrontmostCtx(ctx ?? null);
+          })
+          .catch(() => {
+            if (mounted) setFrontmostCtx(null);
+          });
+        consumePendingScreenshot();
+        inputRef.current?.focus({ preventScroll: true });
+      } else {
+        // Hidden at cold boot: defer warm-up past first paint so workspace startup stays silky,
+        // while still pre-warming the app catalog & overview before first Cmd+Space open.
+        hiddenWarmupTimer = window.setTimeout(() => {
+          hiddenWarmupTimer = null;
+          if (!mounted) return;
+          if (!catalogLoadedRef.current) void refreshAppCatalog(true);
+          void refreshOverview();
+        }, 2_500);
+      }
+    }).catch(() => {});
+    return () => {
+      mounted = false;
+      cancelHiddenWarmup();
+      if (overviewTimer !== null) {
+        window.clearTimeout(overviewTimer);
+        overviewTimer = null;
+      }
+      if (catalogRetryTimerRef.current !== null) {
+        window.clearTimeout(catalogRetryTimerRef.current);
+        catalogRetryTimerRef.current = null;
+      }
+      abortQuickPeekStream();
+      listeners.forEach((fn) => fn());
+    };
+  }, [abortQuickPeekStream, refreshAppCatalog, refreshOverview]);
+
+  const activeAgents = useMemo(
+    () => (overview?.agents ?? []).filter((a) => !a.archived),
+    [overview?.agents],
+  );
+
+  const defaultAgent = useMemo(
+    () => activeAgents.find((a) => a.id === overview?.secretaryAgentId || a.isSecretary) ?? activeAgents[0] ?? null,
+    [activeAgents, overview?.secretaryAgentId],
+  );
+
+  const selectedAgent = useMemo(
+    () => (selectedTarget.agentId ? activeAgents.find((a) => a.id === selectedTarget.agentId) ?? null : null),
+    [activeAgents, selectedTarget.agentId],
+  );
+
+  const displayAgent = selectedAgent ?? defaultAgent;
+
+  // Parse trailing @mention token (Chinese name or pinyin) for interactive picker
+  const trailingMention = useMemo(() => findTrailingMentionQuery(text), [text]);
+  const mentionQuery = trailingMention ? trailingMention.query : null;
+
+  const providersById = useMemo(
+    () => new Map((overview?.providers ?? []).map((p) => [p.id, p])),
+    [overview?.providers],
+  );
+
+  const mentionOptions = useMemo<MentionOption[]>(() => {
+    const query = mentionQuery !== null ? mentionQuery : manualPickerOpen ? "" : null;
+    if (query === null || !overview) return [];
+    const ranked: { option: MentionOption; rank: number }[] = [];
+    for (const ag of activeAgents) {
+      const rank = matchAgentMentionQuery(ag, query);
+      if (rank < Infinity) {
+        const p = providersById.get(ag.runtimeProviderId);
+        ranked.push({
+          rank,
+          option: {
+            kind: "agent",
+            id: `ag:${ag.id}`,
+            title: ag.name,
+            subtitle: ag.roleTitle || ag.description,
+            badge: p ? (p.preset?.toUpperCase() ?? "CLI") : "未绑定",
+            agent: ag,
+            agentId: ag.id,
+          },
+        });
+      }
+    }
+    ranked.sort((a, b) => a.rank - b.rank);
+    const results = ranked.slice(0, 6).map((item) => item.option);
+    if (manualPickerOpen && mentionQuery === null && selectedTarget.agentId) {
+      results.unshift({
+        kind: "auto",
+        id: "auto:route",
+        title: "自动指派伙伴",
+        subtitle: "由系统按任务内容匹配最合适的负责人",
+        badge: "AUTO",
+      });
+    }
+    return results;
+  }, [activeAgents, manualPickerOpen, mentionQuery, overview, providersById, selectedTarget.agentId]);
+
+  const pickerOpen = (mentionQuery !== null || manualPickerOpen) && mentionOptions.length > 0;
+
+  // Match /Playbooks when user types leading "/"
+  const slashMatch = useMemo(() => {
+    if (pickerOpen || pendingPlaybookVars) return null;
+    const m = text.match(/^\/([^\s]*)(?:\s+([\s\S]*))?$/u);
+    if (!m) return null;
+    return { query: m[1] ?? "", trailing: (m[2] ?? "").trim() };
+  }, [pickerOpen, pendingPlaybookVars, text]);
+
+  const projectsById = useMemo(
+    () => new Map((overview?.projects ?? []).map((p) => [p.id, p])),
+    [overview?.projects],
+  );
+
+  const matchedDesktopProject = useMemo(
+    () => matchProjectFromDesktopContext(frontmostCtx, overview?.projects ?? []),
+    [frontmostCtx, overview?.projects],
+  );
+
+  const activeDesktopProjectId = matchedDesktopProject?.project.id ?? null;
+
+  const playbookMatches = useMemo<QuickAction[]>(() => {
+    if (!slashMatch) return [];
+    const eligible = selectPlaybooksForFlash(
+      (overview?.quickActions ?? []).filter(
+        (qa) => qa.kind === "agent_prompt" && qa.showInContext !== false && qa.showInLauncher !== false && Boolean(qa.promptTemplate?.trim()),
+      ),
+      overview?.projects ?? [],
+      {
+        query: slashMatch.query,
+        activeProjectId: activeDesktopProjectId,
+        appName: frontmostCtx?.appName,
+        appId: frontmostCtx?.appId,
+        pageUrl: frontmostCtx?.pageUrl,
+      },
+    );
+    return eligible
+      .map((pb, idx) => ({ pb, rank: matchPlaybookQuery(pb, slashMatch.query), idx }))
+      .filter((item) => item.rank < Infinity)
+      .sort((a, b) => {
+        const aProj = activeDesktopProjectId && a.pb.projectId === activeDesktopProjectId ? 0 : 1;
+        const bProj = activeDesktopProjectId && b.pb.projectId === activeDesktopProjectId ? 0 : 1;
+        return a.rank - b.rank || aProj - bProj || a.pb.sortOrder - b.pb.sortOrder || a.idx - b.idx;
+      })
+      .slice(0, 6)
+      .map((item) => item.pb);
+  }, [activeDesktopProjectId, frontmostCtx?.appId, frontmostCtx?.appName, frontmostCtx?.pageUrl, overview?.projects, overview?.quickActions, slashMatch]);
+
+  const playbooksDrawerOpen = Boolean(slashMatch && playbookMatches.length > 0 && !slashMatch.trailing);
+
+  // Match Dual-Use Micro-Tools when user types a short tool keyword (prioritizing matched desktop project tools)
+  const toolMatches = useMemo<ToolRegistryRecord[]>(() => {
+    if (pickerOpen || playbooksDrawerOpen || pendingPlaybookVars || quickPeek || selectedTarget.agentId || selectedTarget.channelId || attachments.length > 0) {
+      return [];
+    }
+    const q = text.trim().toLowerCase();
+    if (!q || q.startsWith("@") || q.startsWith("/") || q.length > 36) return [];
+    const candidates = selectToolsForLauncher(overview?.tools ?? [], overview?.projects ?? [], {
+      query: q,
+      activeProjectId: activeDesktopProjectId,
+      appName: frontmostCtx?.appName,
+      appId: frontmostCtx?.appId,
+      pageUrl: frontmostCtx?.pageUrl,
+    });
+    const scored: { tool: ToolRegistryRecord; rank: number }[] = [];
+    for (const tool of candidates) {
+      const title = tool.title.toLowerCase();
+      const slug = tool.slug.toLowerCase();
+      const id = tool.id.toLowerCase();
+      const desc = tool.description.toLowerCase();
+      const projName = (tool.projectId ? projectsById.get(tool.projectId)?.name ?? "" : "").toLowerCase();
+      const keywords = (findBuiltinTool(tool.id)?.keywords ?? []).map((k) => k.toLowerCase());
+      let rank = Infinity;
+      if (title === q || slug === q || keywords.includes(q)) rank = 0;
+      else if (title.startsWith(q) || slug.startsWith(q) || projName.startsWith(q) || keywords.some((k) => k.startsWith(q))) rank = 1;
+      else if (title.includes(q) || slug.includes(q) || id.includes(q) || (projName && projName.includes(q)) || keywords.some((k) => k.includes(q))) rank = 2;
+      else if (q.length >= 2 && desc.includes(q)) rank = 3;
+      if (rank < Infinity) scored.push({ tool, rank });
+    }
+    scored.sort((a, b) => {
+      const aHit = activeDesktopProjectId && (a.tool.projectId === activeDesktopProjectId || effectiveToolScopeMode(a.tool) === "project_bound") ? 0 : 1;
+      const bHit = activeDesktopProjectId && (b.tool.projectId === activeDesktopProjectId || effectiveToolScopeMode(b.tool) === "project_bound") ? 0 : 1;
+      return a.rank - b.rank || aHit - bHit || (b.tool.humanRunCount + b.tool.agentRunCount) - (a.tool.humanRunCount + a.tool.agentRunCount);
+    });
+    return scored.slice(0, 4).map((item) => item.tool);
+  }, [activeDesktopProjectId, frontmostCtx?.appId, frontmostCtx?.appName, frontmostCtx?.pageUrl, pickerOpen, playbooksDrawerOpen, pendingPlaybookVars, quickPeek, selectedTarget.agentId, selectedTarget.channelId, attachments.length, text, overview?.tools, overview?.projects, projectsById]);
+
+  const enabledBuiltinIds = useMemo(() => new Set(
+    (overview?.tools ?? [])
+      .filter((t) => t.enabled && t.sourceKind === "builtin")
+      .map((t) => t.id),
+  ), [overview?.tools]);
+
+  // 0-Token Instant Local Layer: instant math / timestamp / color / JSON / URL on typed input OR clipboard preview when empty
+  const instantLocalResult = useMemo<{ source: "typed" | "clipboard"; rawText: string; item: ClipboardQuickSuggestion } | null>(() => {
+    if (pickerOpen || playbooksDrawerOpen || pendingPlaybookVars || quickPeek || attachments.length > 0) {
+      return null;
+    }
+    const matchesInstant = (hit: ClipboardQuickSuggestion | null): hit is ClipboardQuickSuggestion => {
+      if (!hit) return false;
+      if ((hit.kind === "math" || hit.kind === "unit" || hit.kind === "datetime" || hit.kind === "decode" || hit.kind === "timestamp" || hit.kind === "color" || hit.kind === "json") && hit.copyText) {
+        return true;
+      }
+      if (hit.kind === "url" && enabledBuiltinIds.has("keyline.qr-code")) {
+        return true;
+      }
+      return false;
+    };
+    const clean = text.trim();
+    if (clean) {
+      if (clean.startsWith("@") || clean.startsWith("/")) return null;
+      const hit = inspectClipboardPreview({ sequence: 0, kind: "text", text: clean });
+      if (matchesInstant(hit)) {
+        return { source: "typed", rawText: clean, item: hit };
+      }
+      return null;
+    }
+    if (clipboardPreview && clipboardPreview.sequence !== dismissedClipboardSeq) {
+      const hit = inspectClipboardPreview(clipboardPreview);
+      if (matchesInstant(hit)) {
+        return { source: "clipboard", rawText: clipboardPreview.text ?? "", item: hit };
+      }
+    }
+    return null;
+  }, [
+    attachments.length,
+    clipboardPreview,
+    dismissedClipboardSeq,
+    enabledBuiltinIds,
+    pendingPlaybookVars,
+    pickerOpen,
+    playbooksDrawerOpen,
+    quickPeek,
+    text,
+  ]);
+
+  // Contextual strip when Launcher opens from a matched desktop project that has its own tools or shortcuts
+  const matchedProjectQuickStrip = useMemo(() => {
+    if (
+      !matchedDesktopProject
+      || text.trim().length > 0
+      || pickerOpen
+      || playbooksDrawerOpen
+      || pendingPlaybookVars
+      || quickPeek
+      || attachments.length > 0
+      || instantLocalResult
+    ) {
+      return null;
+    }
+    const project = matchedDesktopProject.project;
+    const tools = (overview?.tools ?? [])
+      .filter((t) => t.enabled && t.showInLauncher && t.sourceKind !== "builtin")
+      .filter((t) => t.projectId === project.id || effectiveToolScopeMode(t) === "project_bound")
+      .slice(0, 3);
+    const projectPlaybookCount = filterPlaybooksForProject(
+      (overview?.quickActions ?? []).filter((qa) => qa.kind === "agent_prompt" && qa.showInContext !== false && qa.showInLauncher !== false),
+      project.id,
+    ).length;
+    if (tools.length === 0 && projectPlaybookCount === 0) return null;
+    return {
+      project,
+      reason: matchedDesktopProject.reason,
+      tools,
+      playbookCount: projectPlaybookCount,
+    };
+  }, [
+    attachments.length,
+    instantLocalResult,
+    matchedDesktopProject,
+    overview?.quickActions,
+    overview?.tools,
+    pendingPlaybookVars,
+    pickerOpen,
+    playbooksDrawerOpen,
+    quickPeek,
+    text,
+  ]);
+
+  // Unified Desktop Entry: local apps (0ms) + system actions (0ms) + debounced local file search (150ms)
+  const localQueryEligible = useMemo(
+    () => shouldQueryLocalDesktop(text, {
+      hasAttachments: attachments.length > 0,
+      pickerOpen,
+      playbooksDrawerOpen,
+      quickPeekOpen: Boolean(quickPeek),
+      hasSelectedTarget: Boolean(selectedTarget.agentId || selectedTarget.channelId),
+      pendingPlaybookVars: Boolean(pendingPlaybookVars),
+      hasInstantLocalResult: Boolean(instantLocalResult && instantLocalResult.source === "typed"),
+    }),
+    [
+      attachments.length,
+      instantLocalResult,
+      pendingPlaybookVars,
+      pickerOpen,
+      playbooksDrawerOpen,
+      quickPeek,
+      selectedTarget.agentId,
+      selectedTarget.channelId,
+      text,
+    ],
+  );
+
+  useEffect(() => {
+    const trimmed = text.trim();
+    if (!isTauri() || !localQueryEligible || trimmed.length < 2) {
+      fileSearchSeqRef.current += 1;
+      setLocalFiles((prev) => (prev.length > 0 ? [] : prev));
+      return;
+    }
+    const seq = ++fileSearchSeqRef.current;
+    const timer = window.setTimeout(() => {
+      void invoke<LauncherFileItem[]>("launcher_search_files", { query: trimmed, limit: 6 })
+        .then((hits) => {
+          if (fileSearchSeqRef.current === seq) {
+            setLocalFiles(Array.isArray(hits) ? hits : []);
+          }
+        })
+        .catch(() => {
+          if (fileSearchSeqRef.current === seq) {
+            setLocalFiles([]);
+          }
+        });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [localQueryEligible, text]);
+
+  const rankedLocal = useMemo(() => {
+    if (!localQueryEligible) {
+      return { hits: [] as LauncherLocalHit[], strongPrimaryMatch: false, primaryHit: null };
+    }
+    return rankLocalHits({
+      apps: appCatalog,
+      files: localFiles,
+      query: text,
+      isMac: mac,
+      maxApps: 4,
+      maxFiles: 4,
+      maxSystem: 3,
+      maxTotal: 6,
+    });
+  }, [appCatalog, localFiles, localQueryEligible, mac, text]);
+
+  const localDrawerEntries = useMemo<LocalDrawerEntry[]>(() => {
+    if (pickerOpen || playbooksDrawerOpen || pendingPlaybookVars || quickPeek) {
+      return [];
+    }
+    const strongDesktop: LocalDrawerEntry[] = [];
+    const secondaryDesktop: LocalDrawerEntry[] = [];
+    const fileEntries: LocalDrawerEntry[] = [];
+    for (const hit of rankedLocal.hits) {
+      if (hit.kind === "app") {
+        const entry: LocalDrawerEntry = { kind: "app", id: hit.id, app: hit.app, strong: hit.strong };
+        if (hit.strong) strongDesktop.push(entry);
+        else secondaryDesktop.push(entry);
+      } else if (hit.kind === "system") {
+        const entry: LocalDrawerEntry = { kind: "system", id: hit.id, action: hit.action, strong: hit.strong };
+        if (hit.strong) strongDesktop.push(entry);
+        else secondaryDesktop.push(entry);
+      } else {
+        fileEntries.push({ kind: "file", id: hit.id, file: hit.file });
+      }
+    }
+    const toolEntries: LocalDrawerEntry[] = toolMatches.slice(0, 3).map((tool) => ({
+      kind: "tool",
+      id: `tool:${tool.id}`,
+      tool,
+    }));
+    const merged = [...strongDesktop, ...toolEntries, ...secondaryDesktop, ...fileEntries].slice(0, 6);
+    if (merged.length === 0) return [];
+    const trimmed = text.trim();
+    if (rankedLocal.hits.length > 0 && trimmed) {
+      merged.push({ kind: "ai_fallback", id: "ai:fallback", query: trimmed });
+    }
+    return merged;
+  }, [
+    pendingPlaybookVars,
+    pickerOpen,
+    playbooksDrawerOpen,
+    quickPeek,
+    rankedLocal.hits,
+    text,
+    toolMatches,
+  ]);
+
+  const hasDesktopHits = rankedLocal.hits.length > 0;
+  const localDrawerOpen = !pickerOpen && !playbooksDrawerOpen && !pendingPlaybookVars && !quickPeek && localDrawerEntries.length > 0;
+
+  const handleCopyInstantResult = useCallback(async () => {
+    const copyText = instantLocalResult?.item.copyText;
+    if (!copyText) return;
+    try {
+      await invoke("copy_text", { text: copyText });
+    } catch {
+      try { await navigator.clipboard.writeText(copyText); } catch { /* ignore */ }
+    }
+    setInstantCopied(true);
+    setFeedback({ tone: "ok", text: `已复制：${copyText.slice(0, 48)}` });
+    window.setTimeout(() => setInstantCopied(false), 1400);
+  }, [instantLocalResult]);
+
+  // Zero-typing chips for screenshot / image / dropped files
+  const attachmentChips = useMemo<QuickChipSpec[]>(() => {
+    if (attachments.length === 0 || quickPeek || pendingPlaybookVars) return [];
+    const hasOnlyImages = attachments.every((a) => a.isImage);
+    if (hasOnlyImages) {
+      return [
+        ...(enabledBuiltinIds.has("keyline.qr-code")
+          ? [{ id: "qr-decode", label: "识别二维码", actionId: "qr_decode", kind: "tool_qr_decode" as const }]
+          : []),
+        { id: "ocr", label: "提取文字", actionId: "ocr_image", kind: "peek" },
+        { id: "translate-img", label: "翻译图文", actionId: "translate_image", kind: "peek" },
+        { id: "explain-img", label: "解释界面", actionId: "explain_image", kind: "peek" },
+      ];
+    }
+    return [
+      { id: "sum-file", label: "总结文件", actionId: "summarize_file", kind: "peek" },
+      { id: "explain-file", label: "解释问题", actionId: "explain_error", kind: "peek" },
+    ];
+  }, [attachments, enabledBuiltinIds, pendingPlaybookVars, quickPeek]);
+
+  useEffect(() => {
+    setMentionIdx(0);
+    keyboardNavRef.current = false;
+  }, [mentionQuery, manualPickerOpen]);
+
+  useEffect(() => {
+    setPlaybookIdx(0);
+    keyboardNavRef.current = false;
+  }, [slashMatch?.query, playbooksDrawerOpen]);
+
+  useEffect(() => {
+    const nextIdx = localDrawerOpen && rankedLocal.strongPrimaryMatch ? 0 : -1;
+    setLocalIdx(nextIdx);
+    selectedLocalIdRef.current = nextIdx >= 0 ? (localDrawerEntries[nextIdx]?.id ?? null) : null;
+    keyboardNavRef.current = false;
+  }, [text, rankedLocal.strongPrimaryMatch, localDrawerOpen]);
+
+  // Preserve highlighted row by ID if async file search appends/shifts entries for the same query
+  useEffect(() => {
+    if (!localDrawerOpen) {
+      selectedLocalIdRef.current = null;
+      return;
+    }
+    const targetId = selectedLocalIdRef.current;
+    if (!targetId) return;
+    const foundIdx = localDrawerEntries.findIndex((entry) => entry.id === targetId);
+    if (foundIdx >= 0 && foundIdx !== localIdx) {
+      setLocalIdx(foundIdx);
+    } else if (foundIdx === -1 && localIdx >= localDrawerEntries.length) {
+      setLocalIdx(localDrawerEntries.length - 1);
+    }
+  }, [localDrawerEntries, localDrawerOpen, localIdx]);
+
+  // Keep drawer mounted with fade-out during animated native window collapse
+  useEffect(() => {
+    if (pickerOpen) {
+      setRenderedDrawer({
+        kind: "partners",
+        mentions: mentionOptions,
+        playbooks: [],
+        localEntries: [],
+        hasDesktopHits: false,
+        strongPrimaryMatch: false,
+        state: "open",
+      });
+      return;
+    }
+    if (playbooksDrawerOpen) {
+      setRenderedDrawer({
+        kind: "playbooks",
+        mentions: [],
+        playbooks: playbookMatches,
+        localEntries: [],
+        hasDesktopHits: false,
+        strongPrimaryMatch: false,
+        state: "open",
+      });
+      return;
+    }
+    if (localDrawerOpen) {
+      setRenderedDrawer({
+        kind: "local",
+        mentions: [],
+        playbooks: [],
+        localEntries: localDrawerEntries,
+        hasDesktopHits,
+        strongPrimaryMatch: rankedLocal.strongPrimaryMatch,
+        state: "open",
+      });
+      return;
+    }
+    setRenderedDrawer((prev) => (prev ? { ...prev, state: "closing" } : null));
+    const timer = window.setTimeout(() => {
+      setRenderedDrawer((prev) => (prev?.state === "closing" ? null : prev));
+    }, DRAWER_CLOSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [
+    hasDesktopHits,
+    localDrawerEntries,
+    localDrawerOpen,
+    mentionOptions,
+    pickerOpen,
+    playbookMatches,
+    playbooksDrawerOpen,
+    rankedLocal.strongPrimaryMatch,
+  ]);
+
+  // Animate native macOS window height smoothly on expand/collapse
+  const previewAttachment = useMemo(
+    () => (previewAttachmentId ? attachments.find((a) => a.id === previewAttachmentId) ?? null : null),
+    [attachments, previewAttachmentId],
+  );
+  useEffect(() => {
+    if (previewAttachmentId && !previewAttachment) {
+      setPreviewAttachmentId(null);
+    }
+  }, [previewAttachment, previewAttachmentId]);
+
+  const singleImageAttachment = attachments.length === 1 && attachments[0]!.isImage ? attachments[0]! : null;
+  const isCleanScreenshotMode = Boolean(
+    singleImageAttachment
+    && singleImageAttachment.source === "screenshot"
+    && !text.trim()
+    && !previewAttachment
+    && !quickPeek
+    && !renderedDrawer
+    && !pendingPlaybookVars
+    && !feedback
+    && !footerRevealedByTab
+    && !manualPickerOpen
+    && !selectedTarget.label,
+  );
+  // Measure live Quick Peek reading content height so the window hugs short & long answers seamlessly.
+  // Keep ResizeObserver alive across streaming chunks instead of tearing down on every token.
+  const peekOpen = Boolean(quickPeek);
+  useLayoutEffect(() => {
+    if (!peekOpen) {
+      setPeekContentHeight(0);
+      return;
+    }
+    const el = peekInnerRef.current;
+    if (!el) return;
+    let rafId = 0;
+    const measure = () => {
+      rafId = 0;
+      const next = Math.ceil(el.getBoundingClientRect().height);
+      setPeekContentHeight((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    const observer = new ResizeObserver(() => {
+      if (rafId === 0) rafId = requestAnimationFrame(measure);
+    });
+    observer.observe(el);
+    return () => {
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
+  }, [peekOpen, quickPeek?.streamId]);
+
+  const lastResumeSyncNonceRef = useRef(resumeSyncNonce);
+  useEffect(() => {
+    if (!isTauri()) return;
+    const forceSync = resumeSyncNonce !== lastResumeSyncNonceRef.current;
+    lastResumeSyncNonceRef.current = resumeSyncNonce;
+    const attachExtra = attachments.length === 0 || isCleanScreenshotMode
+      ? 0
+      : singleImageAttachment
+        ? (peekOpen || previewAttachment ? 36 : SINGLE_IMAGE_EXTRA_HEIGHT)
+        : (peekOpen || previewAttachment ? 40 : MULTI_FILES_EXTRA_HEIGHT);
+    const instantExtra = instantLocalResult ? 44 : 0;
+    const projectStripExtra = matchedProjectQuickStrip ? 40 : 0;
+    const baseHeight = COMPACT_HEIGHT + attachExtra + instantExtra + projectStripExtra;
+    let targetHeight = baseHeight;
+    if (previewAttachment) {
+      targetHeight = MAX_EXPANDED_HEIGHT;
+    } else if (pendingPlaybookVars) {
+      targetHeight = Math.min(
+        MAX_EXPANDED_HEIGHT,
+        baseHeight + Math.max(PLAYBOOK_VARS_EXTRA_HEIGHT, 96 + pendingPlaybookVars.vars.length * 58),
+      );
+    } else if (peekOpen) {
+      const desiredPeek = Math.max(76, Math.min(340, peekContentHeight > 0 ? peekContentHeight + 28 : 84));
+      targetHeight = Math.min(MAX_EXPANDED_HEIGHT, baseHeight + desiredPeek);
+    } else if (pickerOpen) {
+      targetHeight = Math.min(MAX_EXPANDED_HEIGHT, baseHeight + 36 + mentionOptions.length * 46);
+    } else if (playbooksDrawerOpen) {
+      targetHeight = Math.min(MAX_EXPANDED_HEIGHT, baseHeight + 36 + playbookMatches.length * 46);
+    } else if (localDrawerOpen) {
+      const fallbackGap = hasDesktopHits ? 8 : 0;
+      targetHeight = Math.min(MAX_EXPANDED_HEIGHT, baseHeight + 36 + localDrawerEntries.length * 46 + fallbackGap);
+    }
+    const peekToggled = peekOpen !== prevPeekOpenRef.current;
+    prevPeekOpenRef.current = peekOpen;
+    const shouldAnimate = animateResizeReadyRef.current
+      && lastTargetHeightRef.current !== null
+      && lastTargetHeightRef.current !== targetHeight
+      && (!peekOpen || peekToggled);
+    const applyHeight = (nextHeight: number, animate: boolean) => {
+      if (!forceSync && lastTargetHeightRef.current === nextHeight) {
+        animateResizeReadyRef.current = true;
+        return;
+      }
+      lastTargetHeightRef.current = nextHeight;
+      animateResizeReadyRef.current = true;
+      const width = Math.max(540, Math.min(820, window.innerWidth || 640));
+      void invoke("resize_launcher", { width, height: nextHeight, animate }).catch(() => {});
+    };
+    const frame = requestAnimationFrame(() => {
+      let resolvedHeight = targetHeight;
+      const isCompactLayout = !previewAttachment && !peekOpen && !pendingPlaybookVars && !pickerOpen && !playbooksDrawerOpen && !localDrawerOpen;
+      if (isCompactLayout && mainRef.current) {
+        let naturalHeight = 0;
+        for (const child of Array.from(mainRef.current.children)) {
+          if (child instanceof HTMLElement && !child.classList.contains("dispatch-drop-overlay")) {
+            naturalHeight += child.offsetHeight;
+          }
+        }
+        if (naturalHeight > 0) {
+          resolvedHeight = Math.max(COMPACT_HEIGHT, Math.min(MAX_EXPANDED_HEIGHT, Math.ceil(naturalHeight)));
         }
       }
-      if (result.message && entry && !result.view) {
-        setResultFeedback({ id: rowId(entry), input: searchContext, text: result.message });
-      } else {
-        setMessage(result.message || "");
-      }
+      applyHeight(resolvedHeight, shouldAnimate);
     });
-  }
+    return () => cancelAnimationFrame(frame);
+  }, [
+    attachments.length,
+    feedback,
+    hasDesktopHits,
+    instantLocalResult,
+    isCleanScreenshotMode,
+    localDrawerEntries.length,
+    localDrawerOpen,
+    matchedProjectQuickStrip,
+    mentionOptions.length,
+    peekContentHeight,
+    peekOpen,
+    pendingPlaybookVars,
+    pickerOpen,
+    playbookMatches.length,
+    playbooksDrawerOpen,
+    previewAttachment,
+    resumeSyncNonce,
+    singleImageAttachment,
+  ]);
 
-  function showArguments(command: ExtensionCommand, selection?: CommandUse) {
-    argumentUse.current = selection;
-    setArgumentCommand(command);
-    setActionError("");
-    setMessage("");
-  }
+  // Measure active row for single smooth sliding highlight indicator
+  const activeDrawerKind = renderedDrawer?.state === "open" ? renderedDrawer.kind : null;
+  const activeHighlightIdx = activeDrawerKind === "partners"
+    ? mentionIdx
+    : activeDrawerKind === "playbooks"
+      ? playbookIdx
+      : activeDrawerKind === "local"
+        ? localIdx
+        : -1;
+  const activeItemCount = activeDrawerKind === "partners"
+    ? (renderedDrawer?.mentions.length ?? 0)
+    : activeDrawerKind === "playbooks"
+      ? (renderedDrawer?.playbooks.length ?? 0)
+      : activeDrawerKind === "local"
+        ? (renderedDrawer?.localEntries.length ?? 0)
+        : 0;
 
-  function activate(entry: Result, deliberate: boolean) {
-    if (pending.current) return;
-    stopListScroll();
-    lockResults();
-    setActionsOpen(false);
-    const selection = createCommandUse(entry, preferenceScopes, results.length, deliberate);
-    if ("run" in entry) {
-      void action(async (isCurrent) => {
-        const text = await entry.run();
-        recordUse(selection);
-        if (isCurrent() && text) setResultFeedback({ id: rowId(entry), input: searchContext, text });
+  useLayoutEffect(() => {
+    if (!activeDrawerKind || activeHighlightIdx < 0 || activeHighlightIdx >= activeItemCount) {
+      prevHighlightDrawerKindRef.current = activeDrawerKind;
+      setHighlight((prev) => (prev.visible ? { ...prev, visible: false } : prev));
+      return;
+    }
+    const el = rowRefs.current[activeHighlightIdx];
+    if (!el) return;
+    const sameDrawer = prevHighlightDrawerKindRef.current === activeDrawerKind;
+    prevHighlightDrawerKindRef.current = activeDrawerKind;
+    const nextTop = el.offsetTop;
+    const nextHeight = el.offsetHeight;
+    setHighlight((prev) => {
+      const nextAnimate = sameDrawer && prev.visible;
+      if (
+        prev.visible
+        && prev.top === nextTop
+        && prev.height === nextHeight
+        && prev.animate === nextAnimate
+      ) {
+        return prev;
+      }
+      return {
+        top: nextTop,
+        height: nextHeight,
+        visible: true,
+        animate: nextAnimate,
+      };
+    });
+    if (keyboardNavRef.current) {
+      el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }, [activeDrawerKind, activeHighlightIdx, activeItemCount, renderedDrawer?.mentions, renderedDrawer?.playbooks, renderedDrawer?.localEntries]);
+
+  const handleRowPointerMove = useCallback(
+    (event: MouseEvent<HTMLElement>, idx: number, kind: DrawerKind) => {
+      const prev = lastPointerRef.current;
+      if (!prev) {
+        lastPointerRef.current = { x: event.clientX, y: event.clientY };
+        return;
+      }
+      if (Math.abs(event.clientX - prev.x) < 2 && Math.abs(event.clientY - prev.y) < 2) {
+        return;
+      }
+      lastPointerRef.current = { x: event.clientX, y: event.clientY };
+      keyboardNavRef.current = false;
+      if (kind === "partners") {
+        setMentionIdx((current) => (current === idx ? current : idx));
+      } else if (kind === "playbooks") {
+        setPlaybookIdx((current) => (current === idx ? current : idx));
+      } else {
+        selectedLocalIdRef.current = renderedDrawer?.localEntries[idx]?.id ?? null;
+        setLocalIdx((current) => (current === idx ? current : idx));
+      }
+    },
+    [renderedDrawer?.localEntries],
+  );
+
+  const openDesk = useCallback(async (target: Record<string, unknown> = {}) => {
+    abortQuickPeekStream();
+    try {
+      await invoke("agent_workspace_open", { target });
+    } catch (failure) {
+      setFeedback({ tone: "error", text: typeof failure === "string" ? failure : "无法打开指挥台。" });
+    }
+  }, [abortQuickPeekStream]);
+
+  const dismiss = useCallback(() => {
+    abortQuickPeekStream();
+    setPreviewAttachmentId(null);
+    if (voiceRef.current.listening) {
+      voiceRef.current.stop();
+    }
+    void invoke("dismiss_launcher").catch(() => {});
+  }, [abortQuickPeekStream]);
+
+  const handleOpenInstantTool = useCallback(async () => {
+    if (!instantLocalResult) return;
+    const { item, rawText } = instantLocalResult;
+    try {
+      if (item.kind === "json" && enabledBuiltinIds.has("keyline.json-viewer")) {
+        await openPinnedToolWindow({
+          toolId: "keyline.json-viewer",
+          initialInput: { text: rawText || item.copyText || "" },
+        });
+        setText("");
+        dismiss();
+      } else if (item.kind === "url" && enabledBuiltinIds.has("keyline.qr-code")) {
+        await openPinnedToolWindow({
+          toolId: "keyline.qr-code",
+          initialInput: { mode: "generate", text: rawText.trim() },
+        });
+        setText("");
+        dismiss();
+      }
+    } catch {
+      setFeedback({ tone: "error", text: "无法打开微工具窗口。" });
+    }
+  }, [dismiss, enabledBuiltinIds, instantLocalResult]);
+
+  const resolveToolLaunchContext = useCallback((tool: ToolRegistryRecord) => {
+    const mode = effectiveToolScopeMode(tool);
+    const projectId = mode === "project_bound"
+      ? (matchedDesktopProject?.project.id ?? undefined)
+      : (tool.projectId ?? undefined);
+    const proj = projectId ? projectsById.get(projectId) : undefined;
+    return {
+      projectId,
+      title: proj ? `${proj.name} · ${tool.title}` : tool.title,
+    };
+  }, [matchedDesktopProject?.project.id, projectsById]);
+
+  const launchToolInCenter = useCallback(async (tool: ToolRegistryRecord) => {
+    try {
+      const { projectId, title } = resolveToolLaunchContext(tool);
+      if (toolSupportsA2UIPanel(tool)) {
+        await openPinnedToolWindow({
+          toolId: tool.id,
+          title,
+          ...(projectId ? { projectId } : {}),
+        });
+        dismiss();
+        return;
+      }
+      await openDesk({ toolId: tool.id });
+      dismiss();
+    } catch (failure) {
+      setFeedback({ tone: "error", text: typeof failure === "string" ? failure : "无法打开微工具。" });
+    }
+  }, [dismiss, openDesk, resolveToolLaunchContext]);
+
+  const popOutToolWindow = useCallback(async (tool: ToolRegistryRecord) => {
+    try {
+      if (!toolSupportsA2UIPanel(tool)) {
+        await launchToolInCenter(tool);
+        return;
+      }
+      const { projectId, title } = resolveToolLaunchContext(tool);
+      await openPinnedToolWindow({
+        toolId: tool.id,
+        title,
+        ...(projectId ? { projectId } : {}),
       });
-    } else if ("open" in entry) {
-      beginDetail(selection);
-      setRegisteredView({ action: entry });
-    } else if (requiresArguments(entry.command)) {
-      showArguments(entry.command, selection);
+      dismiss();
+    } catch (failure) {
+      setFeedback({ tone: "error", text: typeof failure === "string" ? failure : "无法打开独立工具窗口。" });
+    }
+  }, [dismiss, launchToolInCenter, resolveToolLaunchContext]);
+
+  const pickMention = (opt: MentionOption) => {
+    if (trailingMention) {
+      const cleaned = `${text.slice(0, trailingMention.start)}${text.slice(trailingMention.end)}`.trim();
+      setText(cleaned ? `${cleaned} ` : "");
+    }
+    setManualPickerOpen(false);
+    if (opt.kind === "auto") {
+      setSelectedTarget({});
     } else {
-      runExtension(entry.command, undefined, undefined, entry, selection);
+      setSelectedTarget({ agentId: opt.agentId, channelId: opt.channelId, label: opt.title });
     }
-  }
+    requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+  };
 
-  function openSelected(deliberate = false) {
-    const entry = results[selectionIndex(selectionIntent.current, results.length, resultIndices)];
-    if (!entry || !canOpen) return;
-    restoreSearchFocus();
-    activate(entry, deliberate || selectionIntent.current.deliberate === true);
-  }
+  const resolveRecipient = (rawText: string) => {
+    let body = rawText.trim();
+    let agentId = selectedTarget.agentId;
+    let channelId = selectedTarget.channelId;
+    let label = selectedTarget.label;
+    let explicit = Boolean(agentId || channelId);
 
-  function restoreSearchFocus() {
-    const field = input.current;
-    if (field && document.activeElement !== field) field.focus({ preventScroll: true });
-  }
-
-  function changeActionsVisibility(open: boolean) {
-    if (open) {
-      lockResults();
-      setBrandMenuOpen(false);
-    }
-    else restoreSearchFocus();
-    setActionsOpen(open);
-  }
-
-  function toggleActions() {
-    if (canOpen) changeActionsVisibility(!showActions);
-  }
-
-  function resetSearchResults() {
-    stopListScroll();
-    list.current?.scrollTo({ top: 0, behavior: "instant" });
-    chooseResult(0);
-    setLockedResults(undefined);
-    setActionError("");
-    setActionsOpen(false);
-    setMessage("");
-    setResultFeedback(undefined);
-  }
-
-  function pasteIntoSearch(event: ClipboardEvent<HTMLInputElement>) {
-    const image = getClipboardImage(event.clipboardData);
-    if (!image) {
-      const field = event.currentTarget;
-      const text = event.clipboardData.getData("text/plain");
-      if (!text || (!/[\r\n]/.test(text) && query === field.value)) return;
-      const start = field.selectionStart ?? field.value.length;
-      const end = field.selectionEnd ?? start;
-      event.preventDefault();
-      field.setRangeText(searchFieldValue(text), start, end, "end");
-      setQuery(query.slice(0, start) + text + query.slice(end));
-      resetSearchResults();
-      return;
-    }
-    event.preventDefault();
-    if (!image.size || image.size > MAX_SEARCH_IMAGE_BYTES) {
-      setActionError("请粘贴不超过 16 MB 的有效图片。");
-      return;
-    }
-    setSearchImage(image);
-    resetSearchResults();
-  }
-
-  function removeSearchImage() {
-    setSearchImage(undefined);
-    resetSearchResults();
-    input.current?.focus({ preventScroll: true });
-  }
-
-  function openAgent(mode: "open" | "draft" | "send" = "open") {
-    if (pending.current) return;
-    stopListScroll();
-    setActionsOpen(false);
-    setBrandMenuOpen(false);
-    if (mode !== "open") {
-      const attachments = searchImage ? [{
-        id: crypto.randomUUID(), name: searchImage.name, type: searchImage.type, file: searchImage,
-      }] : [];
-      if (mode === "send" && (query.trim() || attachments.length)) {
-        setAgentSearchSubmission({ requestId: crypto.randomUUID(), text: query, attachments });
-      } else if (mode === "draft") {
-        setAgentDraft((draft) => addAgentDraftInput(draft, query, attachments));
+    const leading = body.match(/^@([^\s@,，。！？!?:：;；()（）[\]【】]+)(?:\s+([\s\S]*))?$/u);
+    if (leading && overview) {
+      const token = leading[1];
+      const matchedAgent = resolveMentionToken(overview.agents, token);
+      if (matchedAgent) {
+        agentId = matchedAgent.id;
+        channelId = undefined;
+        label = matchedAgent.name;
+        body = (leading[2] ?? "").trim();
+        explicit = true;
       }
     }
-    setAgentOpen(true);
-  }
+    if (!agentId && !channelId) {
+      agentId = defaultAgent?.id;
+      channelId = undefined;
+      label = defaultAgent?.name ?? "伙伴";
+    }
+    return { body, agentId, channelId, label: label ?? "伙伴", explicit };
+  };
 
-  function dismiss() {
-    if (pending.current) return;
-    stopListScroll();
-    if (argumentCommand) {
-      argumentUse.current = undefined;
-      setArgumentCommand(null);
-      setActionError("");
+  const runQuickPeek = useCallback(async (opts: {
+    title: string;
+    actionId: string;
+    prompt: string;
+    customPrompt?: string;
+    agentId?: string;
+    isFollowUp?: boolean;
+  }) => {
+    abortQuickPeekStream();
+    const streamId = crypto.randomUUID();
+    const images = attachments
+      .filter((a) => a.isImage && a.base64)
+      .slice(0, 4)
+      .map((a) => ({ name: a.name, mime: a.mime, base64: a.base64! }));
+    const files = attachments
+      .filter((a) => !a.isImage)
+      .slice(0, 4)
+      .map((a) => ({
+        name: a.name,
+        mime: a.mime,
+        sizeBytes: a.size,
+        ...(a.textExcerpt ? { textExcerpt: a.textExcerpt, truncated: a.truncated } : { binary: true }),
+      }));
+
+    const prevPeek = opts.isFollowUp ? quickPeek : null;
+    const nextHistory = prevPeek && prevPeek.output.trim()
+      ? [...prevPeek.history, { role: "assistant" as const, content: prevPeek.output.trim() }]
+      : [];
+
+    activeStreamIdRef.current = streamId;
+    setFeedback(null);
+    setQuickPeek({
+      streamId,
+      title: opts.title,
+      actionId: opts.actionId,
+      prompt: prevPeek ? prevPeek.prompt : opts.prompt,
+      displayPrompt: opts.prompt.trim() || opts.title,
+      status: "running",
+      output: "",
+      history: nextHistory,
+    });
+    setText("");
+
+    try {
+      const res = await invoke<{ result: string; aborted?: boolean; agentId?: string; agentName?: string }>("agent_workspace_rpc", {
+        method: "context_quick_run",
+        args: {
+          streamId,
+          actionId: opts.actionId,
+          ...(opts.agentId ?? prevPeek?.agentId ? { agentId: opts.agentId ?? prevPeek?.agentId } : {}),
+          ...(prevPeek
+            ? {
+                text: prevPeek.prompt || "请处理附带内容。",
+                followUp: {
+                  previousOutput: prevPeek.output,
+                  instruction: opts.prompt,
+                  history: nextHistory,
+                },
+              }
+            : {
+                ...(opts.prompt ? { text: opts.prompt } : {}),
+              }),
+          ...(opts.customPrompt ? { customPrompt: opts.customPrompt } : {}),
+          ...(images.length > 0 ? { images } : {}),
+          ...(files.length > 0 ? { files } : {}),
+        },
+      });
+      if (activeStreamIdRef.current === streamId) activeStreamIdRef.current = null;
+      if (res?.aborted) return;
+      setQuickPeek((prev) => (prev && prev.streamId === streamId
+        ? {
+            ...prev,
+            ...(res?.agentId ? { agentId: res.agentId } : {}),
+            ...(res?.agentName ? { agentName: res.agentName } : {}),
+            status: "done",
+            output: res?.result?.trim() || prev.output || "未生成可用内容。",
+            history: opts.isFollowUp
+              ? [...nextHistory, { role: "user", content: opts.prompt }]
+              : prev.history,
+          }
+        : prev));
+    } catch (failure) {
+      if (activeStreamIdRef.current === streamId) activeStreamIdRef.current = null;
+      setQuickPeek((prev) => (prev && prev.streamId === streamId
+        ? {
+            ...prev,
+            status: "error",
+            output: typeof failure === "string"
+              ? failure
+              : "快答失败，请检查伙伴绑定的本地 CLI / ACP 执行引擎是否已安装并完成登录。",
+          }
+        : prev));
+    }
+  }, [abortQuickPeekStream, attachments, quickPeek]);
+
+  const triggerAttachmentChip = useCallback(async (chip: QuickChipSpec) => {
+    if (busy || attachments.length === 0) return;
+    if (chip.kind === "tool_qr_decode") {
+      const firstImg = attachments.find((a) => a.isImage && a.base64);
+      if (!firstImg?.base64) return;
+      try {
+        await openPinnedToolWindow({
+          toolId: "keyline.qr-code",
+          initialInput: {
+            mode: "decode",
+            imageBase64: firstImg.base64,
+            imageMime: firstImg.mime || "image/png",
+            imageName: firstImg.name || "截图.png",
+          },
+        });
+        setText("");
+        setAttachments([]);
+        dismiss();
+      } catch {
+        setFeedback({ tone: "error", text: "无法打开二维码识别窗口。" });
+      }
       return;
     }
-    void action(() => invoke("dismiss_launcher"));
-  }
+    await runQuickPeek({
+      title: chip.label,
+      actionId: chip.actionId,
+      prompt: text.trim(),
+    });
+  }, [attachments, busy, dismiss, runQuickPeek, text]);
 
-  function handlePointerMove(event: ReactPointerEvent<HTMLElement>) {
-    if (event.pointerType !== "mouse" || event.buttons !== 0) return;
-    const { clientX: x, clientY: y } = event;
-    // Scrolling can put another row under the cursor without the mouse moving.
-    if (pointerPosition.current?.x === x && pointerPosition.current.y === y) return;
-    pointerPosition.current = { x, y };
-    if (showActions) return;
-    const hit = hitRow(event.target, list.current);
-    const entry = hit && results[hit.index];
-    if (!hit || !entry) return;
-    lockResults();
-    stopListScroll();
-    const id = rowId(entry);
-    if (selectionIndex(selectionIntent.current, results.length, resultIndices) === hit.index) {
-      if (selectionIntent.current.resultId !== id) chooseResult(hit.index, undefined, id, false);
+  const dispatchPayload = useCallback(async (opts: {
+    body: string;
+    targetMode: DispatchMode;
+    agentId?: string;
+    channelId?: string;
+    projectId?: string;
+    label: string;
+    explicit: boolean;
+    forceOpenDesk: boolean;
+  }) => {
+    if ((opts.targetMode === "peek" || quickPeek) && !opts.forceOpenDesk) {
+      const isFollowUp = Boolean(quickPeek && quickPeek.status === "done" && opts.body);
+      await runQuickPeek({
+        title: isFollowUp ? quickPeek!.title : "原地快答",
+        actionId: isFollowUp ? quickPeek!.actionId : "quick_peek",
+        prompt: opts.body,
+        ...(opts.explicit && opts.agentId ? { agentId: opts.agentId } : {}),
+        isFollowUp,
+      });
       return;
     }
-    const glass = selectionGlass.current;
-    if (glass && hit.row.offsetParent === list.current) {
-      // The next animation frame can use this target even if React hasn't committed the selection yet.
-      glassMotion.place(glass, hit.row.offsetTop, hit.row.offsetHeight, motionPreference.matches ? undefined : "pointer");
-    }
-    chooseResult(hit.index, { source: "pointer" }, id);
-  }
 
-  function handleKeys(event: KeyboardEvent<HTMLElement>) {
-    if (event.defaultPrevented || composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    setBusy(true);
+    setFeedback(null);
+    setManualPickerOpen(false);
+    try {
+      const deskAttachments = attachments.map((att, idx) => (
+        att.contextId && att.nativeId
+          ? {
+              id: att.nativeId,
+              name: att.name,
+              type: att.mime,
+              contextId: att.contextId,
+            }
+          : {
+              id: `dispatch-${Date.now()}-${idx}`,
+              name: att.name,
+              type: att.mime,
+              base64: att.base64 ?? "",
+            }
+      ));
+      const rpcAttachments = attachments.map((att) => (
+        att.contextId && att.nativeId
+          ? { contextId: att.contextId, id: att.nativeId }
+          : { name: att.name, mime: att.mime, base64: att.base64 ?? "" }
+      ));
+
+      if (opts.targetMode === "chat" || (opts.forceOpenDesk && opts.targetMode !== "task")) {
+        await openDesk({
+          section: "chat",
+          ...(opts.agentId ? { agentId: opts.agentId } : {}),
+          ...(opts.channelId ? { channelId: opts.channelId } : {}),
+          draftText: opts.body,
+          sendImmediately: true,
+          ...(deskAttachments.length > 0 ? { attachments: deskAttachments } : {}),
+        });
+        return;
+      }
+
+      const created = await invoke<{ task: { id: string }; ownerAgentId: string }>("agent_workspace_rpc", {
+        method: "matter_create",
+        args: {
+          requestId: crypto.randomUUID(),
+          title: opts.body.slice(0, 48) || (attachments[0] ? `处理：${attachments[0].name}` : "快捷任务"),
+          autoTitle: true,
+          text: opts.body || "请处理附带的文件或图片内容并交付结论。",
+          ...(opts.projectId ? { projectId: opts.projectId } : {}),
+          ...(opts.channelId ? { channelId: opts.channelId } : {}),
+          ...(opts.explicit && opts.agentId ? { ownerAgentId: opts.agentId } : {}),
+          ...(rpcAttachments.length > 0 ? { attachments: rpcAttachments } : {}),
+        },
+      });
+      if (opts.forceOpenDesk) {
+        await openDesk({ section: "tasks", taskId: created.task.id });
+        return;
+      }
+      const assignedName = overview?.agents.find((a) => a.id === created.ownerAgentId)?.name ?? opts.label;
+      setFeedback({
+        tone: "ok",
+        text: opts.explicit
+          ? `已交由「${assignedName}」执行`
+          : `已自动指派「${assignedName}」执行`,
+      });
+      setText("");
+      setAttachments([]);
+      window.setTimeout(() => {
+        dismiss();
+      }, 650);
+    } catch (failure) {
+      setFeedback({ tone: "error", text: typeof failure === "string" ? failure : "派发失败，请重试。" });
+    } finally {
+      setBusy(false);
+    }
+  }, [attachments, dismiss, openDesk, overview?.agents, quickPeek, runQuickPeek]);
+
+  const executePlaybook = useCallback((playbook: QuickAction, trailingBody = "", forceOpenDesk = false) => {
+    const template = playbook.promptTemplate ?? "";
+    const vars = extractPlaybookVariables(template);
+    const trimmed = trailingBody.trim();
+    if (vars.length > 1 || (vars.length === 1 && !trimmed)) {
+      const init: Record<string, string> = {};
+      if (vars.length === 1 && trimmed) init[vars[0]!] = trimmed;
+      setPendingPlaybookVars({ playbook, vars, values: init, trailingBody: trimmed });
+      setText("");
+      return;
+    }
+    const rendered = applyPlaybookVariables(
+      template,
+      vars.length === 1 ? { [vars[0]!]: trimmed } : {},
+      vars.length === 1 ? "" : trimmed,
+    );
+    const pbProject = playbook.projectId ? projectsById.get(playbook.projectId) : undefined;
+    const projectAgent = pbProject?.defaultAgentId
+      ? activeAgents.find((a) => a.id === pbProject.defaultAgentId)
+      : undefined;
+    const pbAgent = (playbook.agentId ? activeAgents.find((a) => a.id === playbook.agentId) : undefined) ?? projectAgent;
+    const targetMode: DispatchMode = mode === "peek"
+      ? "peek"
+      : playbook.defaultMode === "task"
+        ? "task"
+        : "chat";
+    setText("");
+    setPendingPlaybookVars(null);
+    void dispatchPayload({
+      body: rendered,
+      targetMode,
+      agentId: pbAgent?.id ?? selectedTarget.agentId ?? defaultAgent?.id,
+      channelId: pbAgent ? undefined : selectedTarget.channelId,
+      ...(pbProject ? { projectId: pbProject.id } : {}),
+      label: pbAgent?.name ?? selectedTarget.label ?? defaultAgent?.name ?? "伙伴",
+      explicit: Boolean(pbAgent || selectedTarget.agentId),
+      forceOpenDesk,
+    });
+  }, [activeAgents, defaultAgent, dispatchPayload, mode, projectsById, selectedTarget]);
+
+  const dispatch = async (forceOpenDesk = false) => {
+    if (busy) return;
+    if (quickPeek && !text.trim()) {
+      if (forceOpenDesk) await handleContinuePeekInDesk();
+      return;
+    }
+    // Check if user typed `/slug arg` directly and pressed Enter
+    if (slashMatch) {
+      const exact = (overview?.quickActions ?? []).find(
+        (qa) => qa.kind === "agent_prompt" && qa.showInContext !== false && qa.showInLauncher !== false
+          && ((qa.slashSlug ?? "").toLowerCase() === slashMatch.query.toLowerCase() || qa.title.toLowerCase() === slashMatch.query.toLowerCase()),
+      ) ?? playbookMatches[0];
+      if (exact && (slashMatch.trailing || playbooksDrawerOpen)) {
+        executePlaybook(exact, slashMatch.trailing, forceOpenDesk);
+        return;
+      }
+    }
+    const { body, agentId, channelId, label, explicit } = resolveRecipient(text);
+    if (!body && attachments.length === 0) {
+      await openDesk({ section: "tasks" });
+      return;
+    }
+    await dispatchPayload({
+      body,
+      targetMode: mode,
+      agentId,
+      channelId,
+      label,
+      explicit,
+      forceOpenDesk,
+    });
+  };
+
+  const handleContinuePeekInDesk = async () => {
+    if (!quickPeek) return;
+    const promptLine = quickPeek.prompt
+      ? `【我的提问】\n${quickPeek.prompt}\n\n`
+      : "";
+    const handoffText = `${promptLine}【闪派快答结果（${quickPeek.title}）】\n${quickPeek.output}\n\n请基于以上内容继续帮我深化或展开。`;
+    await openDesk({
+      section: "chat",
+      ...(selectedTarget.agentId ?? quickPeek.agentId ? { agentId: selectedTarget.agentId ?? quickPeek.agentId } : {}),
+      draftText: handoffText,
+      sendImmediately: false,
+      ...(attachments.length > 0
+        ? {
+            attachments: attachments.map((att, idx) => (
+              att.contextId && att.nativeId
+                ? {
+                    id: att.nativeId,
+                    name: att.name,
+                    type: att.mime,
+                    contextId: att.contextId,
+                  }
+                : {
+                    id: `peek-${Date.now()}-${idx}`,
+                    name: att.name,
+                    type: att.mime,
+                    base64: att.base64 ?? "",
+                  }
+            )),
+          }
+        : {}),
+    });
+  };
+
+  const handleDispatchPeekAsTask = async () => {
+    if (!quickPeek || busy) return;
+    const promptLine = quickPeek.prompt ? `原始需求：${quickPeek.prompt}\n\n` : "";
+    const body = `${promptLine}【闪派快答草稿】\n${quickPeek.output}\n\n请基于以上内容作为正式后台任务继续推进并交付完整结果。`;
+    const targetAgentId = selectedTarget.agentId ?? quickPeek.agentId;
+    await dispatchPayload({
+      body,
+      targetMode: "task",
+      agentId: targetAgentId,
+      channelId: selectedTarget.channelId,
+      label: selectedTarget.label ?? quickPeek.agentName ?? "伙伴",
+      explicit: Boolean(targetAgentId),
+      forceOpenDesk: false,
+    });
+  };
+
+  const handleCycleOrganization = async () => {
+    const orgs = overview?.organizations ?? [];
+    if (orgs.length < 2) return;
+    const currentIdx = orgs.findIndex((o) => o.id === overview?.activeOrgId);
+    const nextOrg = orgs[(currentIdx + 1) % orgs.length];
+    if (!nextOrg) return;
+    try {
+      await invoke("agent_workspace_rpc", {
+        method: "organization_set_active",
+        args: { orgId: nextOrg.id },
+      });
+      setSelectedTarget({});
+      setFeedback({ tone: "ok", text: `已切换组织：${nextOrg.name}` });
+      await refreshOverview();
+    } catch {
+      // ignore
+    }
+  };
+
+  const handlePaste = (event: ClipboardEvent<HTMLInputElement>) => {
+    const pastedImg = getClipboardImage(event.clipboardData);
+    if (!pastedImg) return;
+    event.preventDefault();
+    if (!pastedImg.size) {
+      setFeedback({ tone: "error", text: "粘贴的图片为空。" });
+      return;
+    }
+    void fileToAttachment(pastedImg, "paste").then((att) => {
+      setAttachments((prev) => [...prev, att].slice(0, MAX_ATTACHMENTS));
+      setFeedback(null);
+    }).catch(() => {
+      setFeedback({ tone: "error", text: "无法读取粘贴的图片。" });
+    });
+  };
+
+  const handleHtmlDragOver = (event: DragEvent<HTMLElement>) => {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    setDragActive(true);
+  };
+
+  const handleHtmlDragLeave = (event: DragEvent<HTMLElement>) => {
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    setDragActive(false);
+  };
+
+  const handleHtmlDrop = (event: DragEvent<HTMLElement>) => {
+    if (isTauri()) return; // Tauri native onDragDropEvent handles OS file paths cleanly
+    event.preventDefault();
+    setDragActive(false);
+    const files = Array.from(event.dataTransfer?.files ?? []).slice(0, MAX_ATTACHMENTS);
+    if (!files.length) return;
+    void Promise.all(files.map((f) => fileToAttachment(f, "drop")))
+      .then((loaded) => {
+        setAttachments((prev) => [...prev, ...loaded].slice(0, MAX_ATTACHMENTS));
+        setFeedback(null);
+      })
+      .catch(() => {
+        setFeedback({ tone: "error", text: "无法读取拖入的文件。" });
+      });
+  };
+
+  const handlePlaybookVarsSubmit = (e?: FormEvent) => {
+    e?.preventDefault();
+    if (!pendingPlaybookVars) return;
+    const { playbook, values, trailingBody } = pendingPlaybookVars;
+    const rendered = applyPlaybookVariables(playbook.promptTemplate ?? "", values, trailingBody);
+    if (!rendered.trim()) return;
+    const pbAgent = playbook.agentId ? activeAgents.find((a) => a.id === playbook.agentId) : undefined;
+    const targetMode: DispatchMode = mode === "peek"
+      ? "peek"
+      : playbook.defaultMode === "task"
+        ? "task"
+        : "chat";
+    setPendingPlaybookVars(null);
+    void dispatchPayload({
+      body: rendered,
+      targetMode,
+      agentId: pbAgent?.id ?? selectedTarget.agentId ?? defaultAgent?.id,
+      channelId: pbAgent ? undefined : selectedTarget.channelId,
+      label: pbAgent?.name ?? selectedTarget.label ?? defaultAgent?.name ?? "伙伴",
+      explicit: Boolean(pbAgent || selectedTarget.agentId),
+      forceOpenDesk: false,
+    });
+  };
+
+  const executeLocalEntry = async (entry: LocalDrawerEntry, mod: boolean) => {
+    if (busy) return;
+    if (entry.kind === "app") {
+      try {
+        await invoke("launch_app", { id: entry.app.id });
+        setText("");
+        setLocalFiles([]);
+      } catch (failure) {
+        setFeedback({ tone: "error", text: typeof failure === "string" ? failure : "无法启动该应用。" });
+      }
+      return;
+    }
+    if (entry.kind === "file") {
+      try {
+        await invoke("launcher_open_path", { path: entry.file.path, reveal: mod });
+        setText("");
+        setLocalFiles([]);
+      } catch (failure) {
+        setFeedback({
+          tone: "error",
+          text: typeof failure === "string"
+            ? failure
+            : (mod ? "无法在访达中定位该路径。" : "无法打开该本地文件。"),
+        });
+      }
+      return;
+    }
+    if (entry.kind === "system") {
+      if (entry.action.id === "open_desk") {
+        setText("");
+        setLocalFiles([]);
+        await openDesk({ section: "tasks" });
+        return;
+      }
+      if (entry.action.id === "open_preferences") {
+        setText("");
+        setLocalFiles([]);
+        await openDesk({ section: "settings" });
+        return;
+      }
+      try {
+        await invoke("launcher_run_system_action", { actionId: entry.action.id });
+        setText("");
+        setLocalFiles([]);
+      } catch (failure) {
+        setFeedback({ tone: "error", text: typeof failure === "string" ? failure : "无法执行该系统动作。" });
+      }
+      return;
+    }
+    if (entry.kind === "tool") {
+      if (mod && toolSupportsA2UIPanel(entry.tool)) {
+        await popOutToolWindow(entry.tool);
+      } else {
+        await launchToolInCenter(entry.tool);
+      }
+      return;
+    }
+    await dispatch(mod);
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (launcherIme.shouldIgnoreKeyDown(event)) return;
+    const mod = mac ? event.metaKey : event.ctrlKey;
+
     if (event.key === "Escape") {
       event.preventDefault();
-      if (event.repeat) return;
-      if (showActions) toggleActions();
-      else dismiss();
+      if (previewAttachment) {
+        setPreviewAttachmentId(null);
+        requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+        return;
+      }
+      if (pendingPlaybookVars) {
+        setPendingPlaybookVars(null);
+        requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+        return;
+      }
+      if (quickPeek) {
+        if (quickPeek.status === "running" || quickPeek.status === "streaming") {
+          abortQuickPeekStream();
+        } else {
+          setQuickPeek(null);
+          requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+        }
+        return;
+      }
+      if (manualPickerOpen) {
+        setManualPickerOpen(false);
+        return;
+      }
+      dismiss();
       return;
     }
-    if ((mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
-        && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k" && canOpen) {
+
+    if (pendingPlaybookVars) return;
+    if (previewAttachment && (event.target as HTMLElement | null)?.closest?.(".dispatch-attach-preview")) return;
+
+    // ⌘1~4 triggers zero-typing attachment quick chips when visible
+    if (mod && attachmentChips.length > 0 && ["1", "2", "3", "4"].includes(event.key)) {
+      const idx = Number(event.key) - 1;
+      const chip = attachmentChips[idx];
+      if (chip) {
+        event.preventDefault();
+        void triggerAttachmentChip(chip);
+        return;
+      }
+    }
+
+    if (mod && event.key === ",") {
       event.preventDefault();
-      if (!event.repeat) toggleActions();
+      void openDesk({ section: "settings" });
       return;
     }
-    if (showActions || argumentCommand || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    if (event.key === "Tab" && event.target === input.current && !pending.current) {
+    if (
+      mod
+      && event.key.toLowerCase() === "c"
+      && quickPeek?.status === "done"
+      && quickPeek.output
+      && !text
+      && !window.getSelection()?.toString()
+    ) {
       event.preventDefault();
-      if (!event.repeat) openAgent("send");
+      void invoke("copy_text", { text: quickPeek.output })
+        .then(() => setQuickPeek((prev) => (prev ? { ...prev, copied: true } : prev)))
+        .catch(() => {});
       return;
     }
-    if (event.key === "Backspace" && event.target === input.current && searchImage && !query) {
-      event.preventDefault();
-      if (!event.repeat) removeSearchImage();
-      return;
+    if (pickerOpen) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        keyboardNavRef.current = true;
+        setMentionIdx((i) => (i + 1) % mentionOptions.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        keyboardNavRef.current = true;
+        setMentionIdx((i) => (i - 1 + mentionOptions.length) % mentionOptions.length);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        const opt = mentionOptions[mentionIdx];
+        if (opt) pickMention(opt);
+        return;
+      }
     }
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      if (results.length === 0 || pending.current) return;
-      event.preventDefault();
-      lockResults();
-      if (results.length === 1) return;
-      const step = event.key === "ArrowDown" ? 1 : -1;
-      const next = selectionIndex(selectionIntent.current, results.length, resultIndices) + step;
-      const index = (next + results.length) % results.length;
-      chooseResult(index, { source: "keyboard", wrapped: next < 0 || next === results.length }, rowId(results[index]));
-    } else if (event.key === "Enter" && selected && event.target === input.current) {
-      event.preventDefault();
-      if (!event.repeat) openSelected();
+    if (playbooksDrawerOpen) {
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        keyboardNavRef.current = true;
+        setPlaybookIdx((i) => (i + 1) % playbookMatches.length);
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        keyboardNavRef.current = true;
+        setPlaybookIdx((i) => (i - 1 + playbookMatches.length) % playbookMatches.length);
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        const chosen = playbookMatches[playbookIdx];
+        if (chosen) executePlaybook(chosen, slashMatch?.trailing ?? "", mod);
+        return;
+      }
     }
-  }
-
-  async function openAgentExtension(handoff: ExtensionHandoff) {
-    const [extension] = await loadRegisteredExtensions(handoff.extensionId);
-    if (!extension) throw new Error("扩展已停用或移除。");
-    const image = handoff.image && await readAgentImage(handoff.image);
-    setRegisteredView({ action: openExtensionWithInput(extension, { query: handoff.input, image }), backToAgent: true });
-    setAgentOpen(false);
-  }
-
-  if (agentOpen) {
-    const back = () => {
-      setAgentSearchSubmission(undefined);
-      setAgentOpen(false);
-      requestAnimationFrame(restoreSearchFocus);
-    };
-    const takeSearchSubmission = (submission: AgentDraft) => {
-      setAgentSearchSubmission(undefined);
-      setQuery((current) => current === submission.text ? "" : current);
-      setSearchImage((current) => current === submission.attachments[0]?.file ? undefined : current);
-      resetSearchResults();
-    };
-    return <Suspense fallback={<AgentOpening onBack={back} />}>
-      <AgentView draft={agentDraft} onDraftChange={setAgentDraft}
-        searchSubmission={agentSearchSubmission} onTakeSearchSubmission={takeSearchSubmission}
-        onBack={back} onOpenExtension={openAgentExtension} />
-    </Suspense>;
-  }
-
-  if (registeredView) return <PinExtensionNavigation value={isTauri() ? {
-    launch: (state) => registeredView.action.pinnedLaunch(state === undefined ? registeredView.state : state),
-    onPinned: (state) => {
-      // A body that cannot export its draft keeps the original view available.
-      if (state === undefined) return;
-      stopDetail();
-      setRegisteredView(null);
-    },
-  } : null}>
-    {registeredView.action.render({
-      surface: "launcher", state: registeredView.state, onReady: detailReady, onUse: recordDetail,
-      onBack: () => {
-        stopDetail();
-        setRegisteredView(null);
-        if (registeredView.backToAgent) setAgentOpen(true);
-      },
-    })}
-  </PinExtensionNavigation>;
-
-  if (openView) {
-    return <PinExtensionNavigation value={isTauri() ? {
-      disabled: busy || Boolean(openView.result.confirmation),
-      launch: () => ({
-        kind: "raycast", command: openView.command, arguments: openView.arguments,
-        sourceSession: openView.session, result: openView.result,
-      }),
-      onPinned: () => {
-        stopDetail();
-        setOpenView(null);
-      },
-    } : null}><ExtensionView
-      view={openView}
-      busy={busy}
-      error={actionError}
-      onBack={() => {
-        stopDetail();
-        void action(async (isCurrent) => {
-          await closeExtensionSession(openView.session);
-          if (isCurrent()) setOpenView(null);
+    if (localDrawerOpen) {
+      const total = localDrawerEntries.length;
+      const fallbackIdx = localDrawerEntries.findIndex((entry) => entry.kind === "ai_fallback");
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        keyboardNavRef.current = true;
+        setLocalIdx((i) => {
+          const next = i + 1 >= total ? 0 : i + 1;
+          selectedLocalIdRef.current = localDrawerEntries[next]?.id ?? null;
+          return next;
         });
-      }}
-      onAction={(request) => runExtension(openView.command, openView.arguments, request)}
-      onCancelConfirmation={() => setOpenView((current) => current && ({
-        ...current, result: { ...current.result, confirmation: undefined },
-      }))}
-    /></PinExtensionNavigation>;
-  }
+        return;
+      }
+      if (event.key === "ArrowUp") {
+        event.preventDefault();
+        keyboardNavRef.current = true;
+        setLocalIdx((i) => {
+          const next = i <= 0 ? (rankedLocal.strongPrimaryMatch ? total - 1 : -1) : i - 1;
+          selectedLocalIdRef.current = next >= 0 ? (localDrawerEntries[next]?.id ?? null) : null;
+          return next;
+        });
+        return;
+      }
+      if (event.key === "Tab") {
+        if (localIdx >= 0 && localDrawerEntries[localIdx]?.kind !== "ai_fallback") {
+          event.preventDefault();
+          keyboardNavRef.current = true;
+          setFooterRevealedByTab(true);
+          const next = fallbackIdx >= 0 ? fallbackIdx : -1;
+          selectedLocalIdRef.current = next >= 0 ? (localDrawerEntries[next]?.id ?? null) : null;
+          setLocalIdx(next);
+          return;
+        }
+      }
+      if (event.key === "Enter" && !event.repeat && localIdx >= 0) {
+        const chosen = localDrawerEntries[localIdx];
+        if (chosen) {
+          event.preventDefault();
+          if (voice.listening) voice.stop();
+          void executeLocalEntry(chosen, mod);
+          return;
+        }
+      }
+    }
+    if (event.key === "Tab") {
+      event.preventDefault();
+      setFooterRevealedByTab(true);
+      setMode((m) => (m === "task" ? "peek" : m === "peek" ? "chat" : "task"));
+      return;
+    }
+    if (event.key === "Backspace" && !text && attachments.length > 0) {
+      event.preventDefault();
+      setAttachments((prev) => prev.slice(0, -1));
+      return;
+    }
+    if (event.key === "Backspace" && !text && (selectedTarget.agentId || selectedTarget.channelId)) {
+      event.preventDefault();
+      setSelectedTarget({});
+      return;
+    }
+    if (event.key === "Enter" && !event.repeat) {
+      event.preventDefault();
+      if (voice.listening) voice.stop();
+      void dispatch(mod);
+    }
+  };
 
-  const emptyText = matching ? "正在匹配扩展…" : searchImage
-    ? "没有找到可处理此图片的扩展。"
-    : catalogError || (apps === null ? "正在读取本机应用…" : query.trim() ? "没有找到匹配的应用或命令。" : "没有可用的应用或扩展命令。");
+  const activeRuns = overview?.activeRunCounts.total ?? 0;
+  const pendingApprovals = overview?.approvals.length ?? 0;
+  const isEmptyInput = !text.trim() && attachments.length === 0;
+  const isPeekStreaming = quickPeek?.status === "running" || quickPeek?.status === "streaming";
+  const activeLocalEntry = renderedDrawer?.kind === "local" && localIdx >= 0
+    ? renderedDrawer.localEntries[localIdx] ?? null
+    : null;
+
+  const placeholder = quickPeek
+    ? "继续追问一句…"
+    : singleImageAttachment?.source === "screenshot"
+      ? "问这张截图，或按 Esc 直接粘贴…"
+      : attachments.length > 0
+        ? "输入指令，或直接点击下方快捷处理…"
+        : selectedTarget.label
+          ? `给 ${selectedTarget.label} ${mode === "task" ? "交代任务" : mode === "peek" ? "原地快问" : "发消息"}…`
+          : mode === "peek"
+            ? "搜应用、文件或快速提问，输入 / 用常用流程…"
+            : mode === "task"
+              ? "搜应用、文件或交代任务，输入 @ 选伙伴、/ 用流程…"
+              : `搜应用、文件或给 ${displayAgent?.name ?? "伙伴"} 发消息…`;
+
   return (
-    <main className="launcher" onKeyDown={handleKeys} onPointerMove={handlePointerMove}>
-      <div className="search-field">
-        <span className="search-icon">{argumentCommand ? <ExtensionIcon dataUrl={argumentCommand.iconDataUrl} /> : <SearchIcon />}</span>
-        {!argumentCommand && searchImage && <SearchImagePreview image={searchImage} />}
-        {argumentCommand ? <span className="command-title">{argumentCommand.name}</span> : (
-          <input
-            ref={input}
-            value={searchFieldValue(query)}
-            role="combobox"
-            aria-label="搜索应用或命令"
-            aria-describedby={searchImage ? "search-image-preview" : undefined}
-            aria-controls="app-results"
-            aria-expanded={results.length > 0}
-            aria-activedescendant={selectedRowId}
-            aria-autocomplete="list"
-            placeholder="搜索应用或命令…"
-            autoComplete="off"
-            autoCapitalize="off"
-            spellCheck={false}
-            onCompositionStart={() => { composing.current = true; }}
-            onCompositionEnd={() => { composing.current = false; }}
-            onPaste={pasteIntoSearch}
-            onChange={(event) => {
-              const value = event.target.value;
-              setQuery((previous) => editSearchQuery(previous, value));
-              resetSearchResults();
-            }}
+    <main
+      ref={mainRef}
+      className="launcher dispatch-bar"
+      data-drag-active={dragActive || undefined}
+      onKeyDown={handleKeyDown}
+      onDragOver={handleHtmlDragOver}
+      onDragLeave={handleHtmlDragLeave}
+      onDrop={handleHtmlDrop}
+    >
+      {dragActive && (
+        <div className="dispatch-drop-overlay" aria-hidden="true">
+          <span>松手添加到当前指令（支持图片与文件）</span>
+        </div>
+      )}
+
+      <div className="dispatch-input-row search-field">
+        {selectedTarget.label ? (
+          <div key={`chip:${selectedTarget.agentId ?? selectedTarget.label}`} className="dispatch-target-chip">
+            <button
+              type="button"
+              className="dispatch-target-chip-main"
+              title="点击切换伙伴"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setManualPickerOpen((v) => !v)}
+            >
+              <PartnerAvatar agent={selectedAgent} size="xs" fallbackLabel={selectedTarget.label.slice(0, 1)} />
+              <span className="dispatch-target-chip-name">{selectedTarget.label}</span>
+            </button>
+            <Tooltip content="恢复自动指派 (Backspace)" placement="down" renderAnchor={(props) => (
+              <button
+                {...props}
+                type="button"
+                className="dispatch-target-chip-clear"
+                aria-label="清除指定伙伴"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setSelectedTarget({})}
+              >
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
+                  <path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5" />
+                </svg>
+              </button>
+            )} />
+          </div>
+        ) : (
+          <Tooltip content="当前自动指派伙伴 · 点击指定伙伴，或输入 @" placement="down" renderAnchor={(props) => (
+            <button
+              {...props}
+              key="avatar-auto"
+              type="button"
+              className="dispatch-partner-btn"
+              data-active={manualPickerOpen || undefined}
+              aria-label="选择伙伴"
+              aria-haspopup="listbox"
+              aria-expanded={manualPickerOpen}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => setManualPickerOpen((v) => !v)}
+            >
+              <PartnerAvatar
+                agent={displayAgent}
+                size="sm"
+                fallbackLabel={displayAgent?.name?.slice(0, 1) ?? "K"}
+              />
+            </button>
+          )} />
+        )}
+
+        <input
+          ref={inputRef}
+          className="dispatch-input"
+          value={text}
+          aria-label="向伙伴交代任务、原地快问或发消息"
+          placeholder={placeholder}
+          autoComplete="off"
+          autoCapitalize="off"
+          spellCheck={false}
+          onCompositionStart={launcherIme.onCompositionStart}
+          onCompositionEnd={launcherIme.onCompositionEnd}
+          onBlur={launcherIme.onBlur}
+          onPaste={handlePaste}
+          onChange={(e) => {
+            setText(e.target.value);
+            if (manualPickerOpen) setManualPickerOpen(false);
+            if (feedback) setFeedback(null);
+          }}
+        />
+
+        <div className="dispatch-input-actions">
+          <Tooltip content={voice.listening ? "点击停止语音输入" : "语音输入"} placement="down" renderAnchor={(props) => (
+            <button
+              {...props}
+              type="button"
+              className="dispatch-icon-btn"
+              data-listening={voice.listening || undefined}
+              aria-label={voice.listening ? "停止语音输入" : "开始语音输入"}
+              aria-pressed={voice.listening}
+              disabled={busy}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => voice.toggle()}
+            >
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="5.8" y="2.2" width="4.4" height="7.2" rx="2.2" />
+                <path d="M3.5 7.8a4.5 4.5 0 0 0 9 0M8 12.3v1.8M5.8 14.1h4.4" />
+              </svg>
+            </button>
+          )} />
+          <Tooltip
+            content={isEmptyInput
+              ? "回车打开指挥台"
+              : mode === "peek"
+                ? "回车原地快答（不切窗）"
+                : mode === "task"
+                  ? `回车后台派单 · ${mac ? "⌘↵" : "Ctrl+↵"} 派单并打开`
+                  : "回车立即进入对话"}
+            placement="down"
+            renderAnchor={(props) => (
+              <button
+                {...props}
+                type="button"
+                className="dispatch-send-btn"
+                data-ready={!isEmptyInput || undefined}
+                disabled={busy}
+                aria-label={isEmptyInput ? "打开指挥台" : mode === "task" ? "派发后台任务" : mode === "peek" ? "原地快答" : "发送消息"}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  if (voice.listening) voice.stop();
+                  void dispatch(false);
+                }}
+              >
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M8 12.5V3.5M4.4 7.1 8 3.5l3.6 3.6" />
+                </svg>
+              </button>
+            )}
           />
-        )}
-        {!argumentCommand && selected?.kind === "extension" && selected.command.arguments.length > 0 && (
-          <Button variant="text" disabled={busy} onClick={() => {
-            lockResults();
-            showArguments(selected.command, createCommandUse(selected, preferenceScopes, results.length, true));
-          }}>参数</Button>
-        )}
-        {!argumentCommand && <Button variant="text" className="launcher-agent-shortcut" aria-keyshortcuts="Tab"
-          disabled={busy} onClick={() => openAgent("draft")}>
-          Agent <ShortcutKeys keys={["Tab"]} aria-hidden />
-        </Button>}
-        {argumentCommand && <Button variant="text" disabled={busy}
-          aria-label="返回搜索" onClick={dismiss}>返回</Button>}
+        </div>
       </div>
 
-      {argumentCommand ? (
-        <form className="command-arguments" onSubmit={(event) => {
-          event.preventDefault();
-          const fields = new FormData(event.currentTarget);
-          const args = Object.fromEntries(argumentCommand.arguments.map((arg) => [arg.name, String(fields.get(arg.name) ?? "")]));
-          runExtension(argumentCommand, args, undefined, undefined, argumentUse.current);
-        }}>
-          {argumentCommand.arguments.map((arg, index) => (
-            <label key={arg.name}>
-              <span>{arg.name}{arg.required ? "" : " (可选)"}</span>
-              <input name={arg.name} placeholder={arg.placeholder} required={arg.required} autoFocus={index === 0} autoComplete="off" />
-            </label>
-          ))}
-          <Button variant="filled" type="submit" disabled={busy}>运行命令</Button>
-        </form>
-      ) : (
-        <div ref={list} id="app-results" role="listbox" aria-label="搜索结果" className="app-list"
-          onWheel={stopListScroll} onPointerDown={stopListScroll} onClick={(event) => {
-            const hit = hitRow(event.target, list.current);
-            if (!hit) return;
-            const entry = results[hit.index];
-            if (!entry) return;
-            chooseResult(hit.index, undefined, rowId(entry));
-            activate(entry, true);
-          }}>
-          <div ref={selectionGlass} className="launcher-selection-glass" aria-hidden="true" />
-          {resultGroups.map((group) => (
-            <div className="launcher-result-group" key={group.id} role="group" aria-labelledby={`results-${group.id}`}>
-              <div className="results-header">
-                <span id={`results-${group.id}`}>{group.title}</span>
-                <span>{group.entries.length} 项</span>
+      {/* 0-Token Instant Local Result Strip (Math / Timestamp / Color / JSON / Clipboard) */}
+      {instantLocalResult && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            padding: "6px 14px",
+            borderTop: "1px solid var(--keyline-border, rgba(128,128,128,0.14))",
+            background: "rgba(99, 102, 241, 0.06)",
+            fontSize: 12,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+            <span
+              style={{
+                flexShrink: 0,
+                padding: "1px 6px",
+                borderRadius: 999,
+                fontSize: 10.5,
+                fontWeight: 600,
+                background: "rgba(99, 102, 241, 0.16)",
+                color: "var(--keyline-accent, #6366f1)",
+              }}
+            >
+              {instantLocalResult.source === "clipboard" ? `剪贴板 · ${instantLocalResult.item.badge}` : `本地直算 · ${instantLocalResult.item.badge}`}
+            </span>
+            {instantLocalResult.item.swatch && (
+              <span
+                aria-hidden="true"
+                style={{
+                  width: 14,
+                  height: 14,
+                  borderRadius: 4,
+                  flexShrink: 0,
+                  background: instantLocalResult.item.swatch,
+                  border: "1px solid rgba(128,128,128,0.35)",
+                }}
+              />
+            )}
+            <span
+              style={{
+                fontWeight: 600,
+                whiteSpace: "nowrap",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+              }}
+              title={instantLocalResult.item.title}
+            >
+              {instantLocalResult.item.title}
+            </span>
+          </div>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {((instantLocalResult.item.kind === "json" && enabledBuiltinIds.has("keyline.json-viewer"))
+              || (instantLocalResult.item.kind === "url" && enabledBuiltinIds.has("keyline.qr-code"))) && (
+              <button
+                type="button"
+                className="dispatch-zero-chip"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => { void handleOpenInstantTool(); }}
+              >
+                {instantLocalResult.item.kind === "json" ? "JSON 工具 ↗" : "生成二维码 ↗"}
+              </button>
+            )}
+            {instantLocalResult.item.copyText && (
+              <button
+                type="button"
+                className="dispatch-zero-chip"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => { void handleCopyInstantResult(); }}
+              >
+                {instantCopied ? "✓ 已复制" : (instantLocalResult.item.copyLabel || "复制结果")}
+              </button>
+            )}
+            {instantLocalResult.source === "clipboard" && clipboardPreview && (
+              <Tooltip content="忽略此剪贴板预览" placement="down" renderAnchor={(props) => (
+                <button
+                  {...props}
+                  type="button"
+                  className="dispatch-shot-rm"
+                  aria-label="忽略此剪贴板预览"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => setDismissedClipboardSeq(clipboardPreview.sequence)}
+                >
+                  ×
+                </button>
+              )} />
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Matched Desktop Project Quick Strip (surfaces project tools & shortcuts without cluttering everyday use) */}
+      {matchedProjectQuickStrip && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            padding: "6px 14px",
+            borderTop: "1px solid var(--keyline-border, rgba(128,128,128,0.14))",
+            background: "color-mix(in srgb, var(--keyline-surface-control, rgba(128,128,128,0.08)) 68%, transparent)",
+            fontSize: 12,
+          }}
+        >
+          <div
+            style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flexShrink: 0 }}
+            title={`当前窗口已自动匹配项目「${matchedProjectQuickStrip.project.name}」（${matchedProjectQuickStrip.reason}）`}
+          >
+            <span
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: "50%",
+                background: matchedProjectQuickStrip.project.color,
+                flexShrink: 0,
+              }}
+              aria-hidden="true"
+            />
+            <span style={{ fontWeight: 600, color: "var(--keyline-text-primary)" }}>
+              {matchedProjectQuickStrip.project.name}
+            </span>
+          </div>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, overflow: "hidden" }}>
+            {matchedProjectQuickStrip.tools.map((tool) => (
+              <button
+                key={tool.id}
+                type="button"
+                className="dispatch-zero-chip"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => { void launchToolInCenter(tool); }}
+              >
+                {tool.title} ↗
+              </button>
+            ))}
+            {matchedProjectQuickStrip.playbookCount > 0 && (
+              <button
+                type="button"
+                className="dispatch-zero-chip"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setText("/");
+                  setPlaybookIdx(0);
+                  requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+                }}
+              >
+                / {matchedProjectQuickStrip.playbookCount} 条指令
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Unified Minimal Screenshot / Attachment Strip */}
+      {attachments.length > 0 && (
+        <div className="dispatch-attach-region" data-clean-shot={isCleanScreenshotMode || undefined}>
+          {singleImageAttachment ? (
+            <div className="dispatch-shot-strip">
+              <div
+                className="dispatch-shot-pill"
+                data-preview-active={previewAttachmentId === singleImageAttachment.id || undefined}
+                title={singleImageAttachment.source === "screenshot"
+                  ? "点击预览截图 · 截图已写入剪贴板 · 按 Backspace 移除"
+                  : `点击预览 ${singleImageAttachment.name} · 按 Backspace 移除`}
+              >
+                <button
+                  type="button"
+                  className="dispatch-shot-preview-btn"
+                  aria-label={`预览${singleImageAttachment.source === "screenshot" ? "截图" : singleImageAttachment.name}`}
+                  aria-pressed={previewAttachmentId === singleImageAttachment.id}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    setPreviewAttachmentId((curr) => (curr === singleImageAttachment.id ? null : singleImageAttachment.id));
+                  }}
+                >
+                  <span className="dispatch-shot-thumb">
+                    {singleImageAttachment.previewUrl
+                      ? <img src={singleImageAttachment.previewUrl} alt="" draggable={false} />
+                      : <span>图</span>}
+                  </span>
+                  <span className="dispatch-shot-label">
+                    {singleImageAttachment.source === "screenshot" ? "截图" : "图片"}
+                  </span>
+                </button>
+                <Tooltip content="移除图片 (Backspace)" placement="down" renderAnchor={(props) => (
+                  <button
+                    {...props}
+                    type="button"
+                    className="dispatch-shot-rm"
+                    aria-label="移除图片"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setPreviewAttachmentId(null);
+                      setAttachments([]);
+                      requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+                    }}
+                  >
+                    ×
+                  </button>
+                )} />
               </div>
-              {group.entries.map((entry) => (
-                <ResultRow key={rowId(entry)} entry={entry} index={resultIndices.get(rowId(entry))!} selected={entry === selected}
-                  feedback={visibleFeedback?.id === rowId(entry) ? visibleFeedback.text : undefined} />
-              ))}
+
+              {attachmentChips.length > 0 && (
+                <>
+                  <span className="dispatch-shot-sep" aria-hidden="true" />
+                  <div className="dispatch-zero-chips is-inline" role="toolbar" aria-label="快捷直办">
+                    {attachmentChips.map((chip, idx) => (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        className="dispatch-zero-chip"
+                        disabled={busy}
+                        title={`${chip.label} (${mac ? `⌘${idx + 1}` : `Ctrl+${idx + 1}`})`}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => { void triggerAttachmentChip(chip); }}
+                      >
+                        {chip.label}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {isCleanScreenshotMode && (
+                <span className="dispatch-shot-copied" aria-hidden="true">已复制</span>
+              )}
             </div>
-          ))}
-          {!results.length && <div role="status" className="empty-state">{emptyText}</div>}
+          ) : (
+            <>
+              <div className="dispatch-files-strip" role="list" aria-label="已附带文件">
+                {attachments.map((att) => {
+                  const attKind = detectArtifactPreviewKind({ name: att.name, mimeType: att.mime });
+                  const isPreviewing = previewAttachmentId === att.id;
+                  return (
+                    <div
+                      key={att.id}
+                      className="dispatch-file-chip"
+                      data-preview-active={isPreviewing || undefined}
+                      role="listitem"
+                    >
+                      <button
+                        type="button"
+                        className="dispatch-file-chip-main"
+                        title={`点击预览 ${att.name}`}
+                        aria-label={`预览 ${att.name}`}
+                        aria-pressed={isPreviewing}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setPreviewAttachmentId((curr) => (curr === att.id ? null : att.id));
+                        }}
+                      >
+                        {att.previewUrl ? (
+                          <img className="dispatch-file-chip-thumb" src={att.previewUrl} alt="" draggable={false} />
+                        ) : (
+                          <span className="dispatch-file-chip-glyph" aria-hidden="true">
+                            <FileTypeIcon kind={attKind} />
+                          </span>
+                        )}
+                        <span className="dispatch-file-chip-name">{att.name}</span>
+                        <span className="dispatch-file-chip-size">{formatBytesCompact(att.size)}</span>
+                      </button>
+                      <Tooltip content="移除附件" placement="down" renderAnchor={(props) => (
+                        <button
+                          {...props}
+                          type="button"
+                          className="dispatch-file-chip-rm"
+                          aria-label={`移除 ${att.name}`}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setPreviewAttachmentId((curr) => (curr === att.id ? null : curr));
+                            setAttachments((prev) => prev.filter((item) => item.id !== att.id));
+                          }}
+                        >
+                          ×
+                        </button>
+                      )} />
+                    </div>
+                  );
+                })}
+              </div>
+              {attachmentChips.length > 0 && (
+                <div className="dispatch-zero-chips" role="toolbar" aria-label="快捷直办">
+                  {attachmentChips.map((chip, idx) => (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      className="dispatch-zero-chip"
+                      disabled={busy}
+                      title={`${chip.label} (${mac ? `⌘${idx + 1}` : `Ctrl+${idx + 1}`})`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => { void triggerAttachmentChip(chip); }}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
 
-      <span className="launcher-result-announcement" role="status">{visibleFeedback?.text}</span>
-      {(actionError || !shortcutReady) && (
-        <div className="action-error" role="status">
-          {actionError || "全局快捷键不可用，可从菜单栏或托盘打开。"}
+      {/* Inline Attachment Preview Drawer */}
+      {previewAttachment && (
+        <section className="dispatch-attach-preview" aria-label={`预览附件 ${previewAttachment.name}`}>
+          <DraftAttachmentPreview
+            compact
+            target={{
+              id: previewAttachment.id,
+              nativeId: previewAttachment.nativeId,
+              contextId: previewAttachment.contextId,
+              name: previewAttachment.name,
+              type: previewAttachment.mime,
+              size: previewAttachment.size,
+              base64: previewAttachment.base64,
+              previewUrl: previewAttachment.previewUrl,
+              textExcerpt: previewAttachment.textExcerpt,
+              truncated: previewAttachment.truncated,
+            }}
+            onClose={() => {
+              setPreviewAttachmentId(null);
+              requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+            }}
+            onOpenLink={(url) => {
+              void invoke("agent_open_link", { url }).catch(() => {});
+            }}
+          />
+        </section>
+      )}
+
+      {/* Inline Playbook Variable Fill Drawer */}
+      {pendingPlaybookVars && !previewAttachment && (
+        <form className="dispatch-playbook-vars" onSubmit={handlePlaybookVarsSubmit}>
+          <div className="dispatch-playbook-vars-head">
+            <span className="dispatch-playbook-vars-title">
+              {playbookSlashLabel(pendingPlaybookVars.playbook)} · {pendingPlaybookVars.playbook.title}
+            </span>
+            <button
+              type="button"
+              className="dispatch-peek-link"
+              onClick={() => {
+                setPendingPlaybookVars(null);
+                requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+              }}
+            >
+              取消 (Esc)
+            </button>
+          </div>
+          <div className="dispatch-playbook-vars-fields">
+            {pendingPlaybookVars.vars.map((v, idx) => (
+              <label key={v} className="dispatch-playbook-var-row">
+                <span>{v}</span>
+                <input
+                  type="text"
+                  autoFocus={idx === 0}
+                  value={pendingPlaybookVars.values[v] ?? ""}
+                  placeholder={`输入 ${v}…`}
+                  onCompositionStart={launcherIme.onCompositionStart}
+                  onCompositionEnd={launcherIme.onCompositionEnd}
+                  onBlur={launcherIme.onBlur}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setPendingPlaybookVars(null);
+                      requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+                    }
+                  }}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setPendingPlaybookVars((prev) => (prev
+                      ? { ...prev, values: { ...prev.values, [v]: val } }
+                      : null));
+                  }}
+                />
+              </label>
+            ))}
+          </div>
+          <div className="dispatch-playbook-vars-foot">
+            <button type="submit" className="dispatch-peek-primary-btn">
+              立即执行 ↵
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Seamless Immersive Quick Peek Reading Canvas (Zero Box-in-Box) */}
+      {quickPeek && !pendingPlaybookVars && !previewAttachment && (
+        <section ref={peekBodyRef} className="dispatch-peek-canvas" aria-label={quickPeek.title}>
+          <div ref={peekInnerRef} className="dispatch-peek-inner">
+            {(quickPeek.displayPrompt || quickPeek.agentName) && (
+              <div className="dispatch-peek-eyebrow">
+                {quickPeek.agentName ? `${quickPeek.agentName} · ` : ""}{quickPeek.displayPrompt}
+              </div>
+            )}
+            {quickPeek.status === "running" && !quickPeek.output ? (
+              <div className="dispatch-peek-loading" role="status">
+                <span className="dispatch-peek-thinking-dot" aria-hidden="true" />
+                <span>正在思考…</span>
+              </div>
+            ) : quickPeek.status === "error" ? (
+              <div className="dispatch-peek-error">{quickPeek.output}</div>
+            ) : (
+              <>
+                <div className="dispatch-peek-md" data-streaming={quickPeek.status === "streaming" || undefined}>
+                  <QuickPeekMarkdown
+                    output={quickPeek.output}
+                    streaming={quickPeek.status === "streaming"}
+                  />
+                  {quickPeek.status === "streaming" && <span className="dispatch-peek-cursor" aria-hidden="true" />}
+                </div>
+                {quickPeek.status === "done" && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }} role="group" aria-label="快捷微调">
+                    {LAUNCHER_PEEK_TWEAK_CHIPS.map((chip) => (
+                      <button
+                        key={chip}
+                        type="button"
+                        className="dispatch-peek-ghost-btn"
+                        style={{ fontSize: 11.5, padding: "2px 9px" }}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          void runQuickPeek({
+                            title: quickPeek.title,
+                            actionId: quickPeek.actionId,
+                            agentId: quickPeek.agentId,
+                            prompt: chip,
+                            isFollowUp: true,
+                          });
+                        }}
+                      >
+                        {chip}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Animated Popover Drawer: Partners / Playbooks / Unified Local Desktop + Tools */}
+      {renderedDrawer && !quickPeek && !pendingPlaybookVars && !previewAttachment && (
+        <div
+          className="dispatch-popover-list"
+          data-state={renderedDrawer.state}
+          role="listbox"
+          aria-label={
+            renderedDrawer.kind === "partners"
+              ? "选择伙伴"
+              : renderedDrawer.kind === "playbooks"
+                ? "常用流程"
+                : renderedDrawer.hasDesktopHits
+                  ? "本机直达与工具"
+                  : "匹配的小工具"
+          }
+        >
+          <div className="dispatch-list-heading">
+            <span>
+              {renderedDrawer.kind === "partners"
+                ? "选择伙伴"
+                : renderedDrawer.kind === "playbooks"
+                  ? (matchedDesktopProject ? `快捷指令 · 已优先展示 ${matchedDesktopProject.project.name}` : "快捷指令")
+                  : renderedDrawer.hasDesktopHits
+                    ? "本机直达"
+                    : "小工具直达"}
+            </span>
+            <span className="dispatch-list-hint">
+              {renderedDrawer.kind === "partners"
+                ? "↑↓ 选择 · ↵ 确认"
+                : renderedDrawer.kind === "playbooks"
+                  ? "↑↓ 选择 · ↵ 执行"
+                  : activeLocalEntry?.kind === "file"
+                    ? `↵ 打开 · ${mac ? "⌘↵" : "Ctrl+↵"} 定位`
+                    : renderedDrawer.strongPrimaryMatch && localIdx === 0
+                      ? "↵ 立即打开 · Tab 交给伙伴"
+                      : "↓ 选择 · ↵ 打开 · 默认 ↵ 交给伙伴"}
+            </span>
+          </div>
+
+          <div className="dispatch-list-items">
+            <div
+              className="dispatch-list-highlight"
+              data-visible={highlight.visible || undefined}
+              data-animate={highlight.animate || undefined}
+              style={{
+                transform: `translate3d(0, ${highlight.top}px, 0)`,
+                height: `${highlight.height}px`,
+              }}
+              aria-hidden="true"
+            />
+
+            {renderedDrawer.kind === "partners"
+              ? renderedDrawer.mentions.map((opt, idx) => (
+                  <button
+                    key={opt.id}
+                    ref={(el) => { rowRefs.current[idx] = el; }}
+                    type="button"
+                    role="option"
+                    aria-selected={renderedDrawer.state === "open" && idx === mentionIdx}
+                    className="dispatch-list-row"
+                    onMouseMove={(e) => handleRowPointerMove(e, idx, "partners")}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => pickMention(opt)}
+                  >
+                    {opt.kind === "auto" ? (
+                      <span className="dispatch-auto-glyph" aria-hidden="true">
+                        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M8 2.2 9.4 6l3.8 1.4-3.8 1.4L8 12.6 6.6 8.8 2.8 7.4 6.6 6Z" />
+                        </svg>
+                      </span>
+                    ) : (
+                      <PartnerAvatar agent={opt.agent} size="xs" fallbackLabel={opt.title.slice(0, 1)} />
+                    )}
+                    <span className="dispatch-list-copy">
+                      <span className="dispatch-list-title">{opt.title}</span>
+                      {opt.subtitle && <span className="dispatch-list-sub">{opt.subtitle}</span>}
+                    </span>
+                    <span className="dispatch-list-badge">{opt.badge}</span>
+                  </button>
+                ))
+              : renderedDrawer.kind === "playbooks"
+                ? renderedDrawer.playbooks.map((pb, idx) => {
+                    const pbProj = pb.projectId ? projectsById.get(pb.projectId) : undefined;
+                    return (
+                      <button
+                        key={pb.id}
+                        ref={(el) => { rowRefs.current[idx] = el; }}
+                        type="button"
+                        role="option"
+                        aria-selected={renderedDrawer.state === "open" && idx === playbookIdx}
+                        className="dispatch-list-row"
+                        onMouseMove={(e) => handleRowPointerMove(e, idx, "playbooks")}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => executePlaybook(pb, slashMatch?.trailing ?? "", false)}
+                      >
+                        <span className="dispatch-tool-icon" aria-hidden="true">/</span>
+                        <span className="dispatch-list-copy">
+                          <span className="dispatch-list-title">{pb.title}</span>
+                          <span className="dispatch-list-sub" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                            {pbProj && (
+                              <>
+                                <span style={{ width: 6, height: 6, borderRadius: "50%", background: pbProj.color, flexShrink: 0 }} aria-hidden="true" />
+                                <span>{pbProj.name} · </span>
+                              </>
+                            )}
+                            <span>{pb.description || pb.promptTemplate?.slice(0, 64)}</span>
+                          </span>
+                        </span>
+                        <span className="dispatch-list-badge">{playbookSlashLabel(pb)}</span>
+                      </button>
+                    );
+                  })
+                : renderedDrawer.localEntries.map((entry, idx) => {
+                    const selected = renderedDrawer.state === "open" && idx === localIdx;
+                    if (entry.kind === "app") {
+                      const eng = entry.app.englishName || entry.app.alias || "";
+                      const showEng = eng && eng.toLowerCase() !== entry.app.name.toLowerCase();
+                      const subtitle = [showEng ? eng : "", entry.app.location ?? ""].filter(Boolean).join(" · ");
+                      return (
+                        <button
+                          key={entry.id}
+                          ref={(el) => { rowRefs.current[idx] = el; }}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          className="dispatch-list-row"
+                          onMouseMove={(e) => handleRowPointerMove(e, idx, "local")}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => { void executeLocalEntry(entry, false); }}
+                        >
+                          <span className="dispatch-local-icon is-app" aria-hidden="true">
+                            {entry.app.icon ? (
+                              <img src={entry.app.icon} alt="" draggable={false} />
+                            ) : (
+                              <span>{entry.app.name.slice(0, 1).toUpperCase()}</span>
+                            )}
+                          </span>
+                          <span className="dispatch-list-copy">
+                            <span className="dispatch-list-title">{entry.app.name}</span>
+                            {subtitle && <span className="dispatch-list-sub">{subtitle}</span>}
+                          </span>
+                          {selected && entry.strong ? (
+                            <kbd className="dispatch-kbd" aria-hidden="true">↵</kbd>
+                          ) : (
+                            <span className="dispatch-list-badge">应用</span>
+                          )}
+                        </button>
+                      );
+                    }
+                    if (entry.kind === "system") {
+                      return (
+                        <button
+                          key={entry.id}
+                          ref={(el) => { rowRefs.current[idx] = el; }}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          className="dispatch-list-row"
+                          onMouseMove={(e) => handleRowPointerMove(e, idx, "local")}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => { void executeLocalEntry(entry, false); }}
+                        >
+                          <span className="dispatch-local-icon is-system" aria-hidden="true">
+                            {renderSystemActionIcon(entry.action.iconKind)}
+                          </span>
+                          <span className="dispatch-list-copy">
+                            <span className="dispatch-list-title">{entry.action.title}</span>
+                            <span className="dispatch-list-sub">{entry.action.subtitle}</span>
+                          </span>
+                          {selected && entry.strong ? (
+                            <kbd className="dispatch-kbd" aria-hidden="true">↵</kbd>
+                          ) : (
+                            <span className="dispatch-list-badge">{entry.action.badge}</span>
+                          )}
+                        </button>
+                      );
+                    }
+                    if (entry.kind === "file") {
+                      const extLabel = entry.file.isDir
+                        ? "DIR"
+                        : (entry.file.ext ? entry.file.ext.slice(0, 4).toUpperCase() : "");
+                      return (
+                        <div
+                          key={entry.id}
+                          ref={(el) => { rowRefs.current[idx] = el; }}
+                          role="option"
+                          aria-selected={selected}
+                          className="dispatch-list-row"
+                          onMouseMove={(e) => handleRowPointerMove(e, idx, "local")}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => { void executeLocalEntry(entry, false); }}
+                        >
+                          <span className="dispatch-local-icon is-file" data-dir={entry.file.isDir || undefined} aria-hidden="true">
+                            {entry.file.isDir ? (
+                              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M2.2 4.5a1.2 1.2 0 0 1 1.2-1.2h3l1.4 1.4h4.8a1.2 1.2 0 0 1 1.2 1.2v5.8a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2Z" />
+                              </svg>
+                            ) : extLabel ? (
+                              <span className="dispatch-file-ext-tag">{extLabel}</span>
+                            ) : (
+                              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M4 2.4h5.4L12.6 5.6v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z" />
+                                <path d="M9.4 2.4v3.2h3.2" />
+                              </svg>
+                            )}
+                          </span>
+                          <span className="dispatch-list-copy">
+                            <span className="dispatch-list-title">{entry.file.name}</span>
+                            <span className="dispatch-list-sub" title={entry.file.path}>
+                              {entry.file.parentLabel}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            className="dispatch-tool-pin-btn"
+                            title={`${mac ? "在访达中显示" : "在资源管理器中定位"} (${mac ? "⌘↵" : "Ctrl+↵"})`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void executeLocalEntry(entry, true);
+                            }}
+                          >
+                            {mac ? "访达" : "定位"}
+                          </button>
+                          <span className="dispatch-list-badge">
+                            {entry.file.isDir ? "文件夹" : (extLabel || "文件")}
+                          </span>
+                        </div>
+                      );
+                    }
+                    if (entry.kind === "tool") {
+                      const tool = entry.tool;
+                      const toolProj = tool.projectId ? projectsById.get(tool.projectId) : undefined;
+                      return (
+                        <div
+                          key={entry.id}
+                          ref={(el) => { rowRefs.current[idx] = el; }}
+                          role="option"
+                          aria-selected={selected}
+                          className="dispatch-list-row"
+                          onMouseMove={(e) => handleRowPointerMove(e, idx, "local")}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => { void executeLocalEntry(entry, false); }}
+                        >
+                          <span className="dispatch-tool-icon" aria-hidden="true">
+                            {tool.sourceKind === "agent_authored" ? "✦" : tool.sourceKind === "community_package" ? "◈" : "⌘"}
+                          </span>
+                          <span className="dispatch-list-copy">
+                            <span className="dispatch-list-title">{tool.title}</span>
+                            <span className="dispatch-list-sub">
+                              {toolProj ? `${toolProj.name} · ` : ""}{tool.description || tool.slug}
+                            </span>
+                          </span>
+                          {toolSupportsA2UIPanel(tool) && (
+                            <button
+                              type="button"
+                              className="dispatch-tool-pin-btn"
+                              title={`弹出置顶独立窗 (${mac ? "⌘↵" : "Ctrl+↵"})`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void popOutToolWindow(tool);
+                              }}
+                            >
+                              独立窗
+                            </button>
+                          )}
+                          <span className="dispatch-list-badge">
+                            {toolProj
+                              ? toolProj.name
+                              : effectiveToolScopeMode(tool) === "project_bound"
+                                ? (matchedDesktopProject ? matchedDesktopProject.project.name : "多项目复用")
+                                : (tool.sourceKind === "builtin" ? "内置工具" : tool.sourceKind === "agent_authored" ? "自定义工具" : "微工具")}
+                          </span>
+                        </div>
+                      );
+                    }
+                    return (
+                      <button
+                        key={entry.id}
+                        ref={(el) => { rowRefs.current[idx] = el; }}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        className="dispatch-list-row is-ai-fallback"
+                        onMouseMove={(e) => handleRowPointerMove(e, idx, "local")}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => { void executeLocalEntry(entry, false); }}
+                      >
+                        <PartnerAvatar
+                          agent={displayAgent}
+                          size="xs"
+                          fallbackLabel={displayAgent?.name?.slice(0, 1) ?? "K"}
+                        />
+                        <span className="dispatch-list-copy">
+                          <span className="dispatch-list-title">
+                            交给伙伴处理「{entry.query}」
+                          </span>
+                          <span className="dispatch-list-sub">
+                            {displayAgent?.name ?? "自动指派"} · {mode === "task" ? "后台任务" : mode === "peek" ? "原地快答" : "立即对话"}
+                          </span>
+                        </span>
+                        <kbd className="dispatch-kbd" aria-hidden="true">
+                          {selected || localIdx === -1 ? "↵" : "Tab"}
+                        </kbd>
+                      </button>
+                    );
+                  })}
+          </div>
         </div>
       )}
-      {message && !actionError && <div className="action-message" role="status">{message}</div>}
 
-      <footer className="launcher-status-bar" onMouseDown={(event) => {
-        if (event.target instanceof Element && event.target.closest(".keyline-popover")) event.stopPropagation();
-      }}>
-        <ActionCapsule>
-          <ExtensionActionMenu label="Keyline" align="start" icon={<KeylineIcon />} keyboardShortcut={false} menu={{
-            open: brandMenuOpen,
-            onOpenChange: (open) => {
-              if (open) setActionsOpen(false);
-              setBrandMenuOpen(open);
-            },
-            disabled: busy,
-            groups: [{ actions: [
-              { title: "Agent", onSelect: () => openAgent() },
-              { title: "设置", onSelect: () => { void action(() => invoke("show_settings")); } },
-              { title: "扩展管理", onSelect: () => { void action(() => invoke("show_extension_manager")); } },
-            ] }],
-          }} />
-        </ActionCapsule>
-        {!argumentCommand && (
-          <Menu className="launcher-footer-actions" contentClassName="launcher-action-popover"
-            label={selected ? `${selected.name}的操作` : "打开操作"} placement="up" align="end"
-            open={showActions} disabled={!canOpen} onOpenChange={changeActionsVisibility}
-            restoreFocus={restoreSearchFocus}
-            groups={[{ label: selected?.name, actions: [{
-              title: enterLabel,
-              onSelect: () => openSelected(true),
-              shortcut: <ShortcutKeys keys={["↵"]} aria-hidden />,
-            }] }]}
-            renderAnchor={(anchorProps) => (
-              <ActionCapsule className="launcher-action-controls">
-                <Button variant="capsule" disabled={!canOpen} aria-keyshortcuts="Enter" onClick={() => openSelected(true)}>
-                  {enterLabel} <ShortcutKeys keys={["↵"]} aria-hidden />
-                </Button>
-                <Button variant="capsule" {...anchorProps} aria-keyshortcuts={mac ? "Meta+K" : "Control+K"}>
-                  Actions <ShortcutKeys keys={[mac ? "⌘" : "Ctrl", "K"]} aria-hidden />
-                </Button>
-              </ActionCapsule>
-            )} />
+      {!isCleanScreenshotMode && (
+      <footer className="dispatch-footer launcher-status-bar">
+        {quickPeek && !pendingPlaybookVars ? (
+          <>
+            <div className="dispatch-footer-left dispatch-peek-bar-actions">
+              {isPeekStreaming ? (
+                <>
+                  <span className="dispatch-peek-status-label">
+                    <span className="dispatch-peek-thinking-dot" aria-hidden="true" />
+                    正在回答…
+                  </span>
+                  <button
+                    type="button"
+                    className="dispatch-peek-ghost-btn is-danger"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={abortQuickPeekStream}
+                  >
+                    停止
+                  </button>
+                </>
+              ) : (
+                <>
+                  {quickPeek.status === "done" && (
+                    <>
+                      <button
+                        type="button"
+                        className="dispatch-peek-ghost-btn"
+                        data-done={quickPeek.copied || undefined}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          void invoke("copy_text", { text: quickPeek.output })
+                            .then(() => setQuickPeek((prev) => (prev ? { ...prev, copied: true } : prev)))
+                            .catch(() => {});
+                        }}
+                      >
+                        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                          {quickPeek.copied ? (
+                            <path d="M3.5 8.5 6.5 11.5 12.5 5" />
+                          ) : (
+                            <>
+                              <rect x="5.2" y="5.2" width="7.8" height="8.2" rx="1.6" />
+                              <path d="M10.5 5.2V3.8A1.4 1.4 0 0 0 9.1 2.4H4.2A1.4 1.4 0 0 0 2.8 3.8v5.4a1.4 1.4 0 0 0 1.4 1.4h1" />
+                            </>
+                          )}
+                        </svg>
+                        <span>{quickPeek.copied ? "已复制" : "复制"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="dispatch-peek-ghost-btn"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => { void handleDispatchPeekAsTask(); }}
+                      >
+                        <span>转后台任务</span>
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    className="dispatch-peek-ghost-btn"
+                    title="返回 (Esc)"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setQuickPeek(null);
+                      requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+                    }}
+                  >
+                    返回
+                  </button>
+                </>
+              )}
+            </div>
+            <div className="dispatch-footer-right">
+              {quickPeek.status === "done" && (
+                <button
+                  type="button"
+                  className="dispatch-desk-btn is-peek-continue"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => { void handleContinuePeekInDesk(); }}
+                >
+                  <span>继续深聊</span>
+                  <kbd className="dispatch-kbd" aria-hidden="true">{mac ? "⌘↵" : "Ctrl↵"}</kbd>
+                </button>
+              )}
+            </div>
+          </>
+        ) : (
+        <>
+        <div className="dispatch-footer-left">
+          <div
+            className="dispatch-mode-tabs"
+            role="tablist"
+            title="按 Tab 切换模式"
+            aria-label="派发方式（按 Tab 切换）"
+            onMouseDown={(e) => e.preventDefault()}
+          >
+            <span className="dispatch-mode-thumb" data-mode={mode} aria-hidden="true" />
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "task"}
+              className="dispatch-mode-tab"
+              onClick={() => setMode("task")}
+            >
+              后台任务
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "peek"}
+              className="dispatch-mode-tab"
+              onClick={() => setMode("peek")}
+            >
+              原地快答
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === "chat"}
+              className="dispatch-mode-tab"
+              onClick={() => setMode("chat")}
+            >
+              立即对话
+            </button>
+          </div>
+          {feedback && (feedback.permissionKind || detectSystemPermissionFromMessage(feedback.text)) ? (
+            <PermissionPromptBanner
+              variant="compact"
+              kind={(feedback.permissionKind ?? detectSystemPermissionFromMessage(feedback.text))!}
+              onDismiss={() => {
+                setFeedback(null);
+                voice.clearError();
+              }}
+            />
+          ) : feedback ? (
+            <span key={feedback.text} className="dispatch-feedback" data-tone={feedback.tone} role="status">
+              <span className="dispatch-feedback-dot" aria-hidden="true" />
+              {feedback.text}
+            </span>
+          ) : null}
+        </div>
+
+        <div className="dispatch-footer-right">
+          {overview && overview.agents.length === 0 && (
+            <button
+              type="button"
+              className="dispatch-live-pill"
+              data-urgent="true"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => { void openDesk({ section: "chat" }); }}
+            >
+              <span>尚未创建伙伴 · 点击前往引导 →</span>
+            </button>
+          )}
+          {(overview?.organizations?.length ?? 0) > 1 && (() => {
+            const activeOrg = overview?.organizations?.find((o) => o.id === overview?.activeOrgId) ?? overview?.organizations?.[0];
+            return activeOrg ? (
+              <button
+                type="button"
+                className="dispatch-peek-ghost-btn"
+                title={`当前组织：${activeOrg.name}（点击切换下一个组织）`}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => { void handleCycleOrganization(); }}
+              >
+                <span>{activeOrg.name}</span>
+              </button>
+            ) : null;
+          })()}
+          {(activeRuns > 0 || pendingApprovals > 0) && (
+            <button
+              type="button"
+              className="dispatch-live-pill"
+              data-urgent={pendingApprovals > 0 || undefined}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                void openDesk({ section: pendingApprovals > 0 ? "inbox" : "tasks" });
+              }}
+            >
+              <span className="dispatch-live-dot" aria-hidden="true" />
+              <span>
+                {pendingApprovals > 0 ? `${pendingApprovals} 待批` : ""}
+                {pendingApprovals > 0 && activeRuns > 0 ? " · " : ""}
+                {activeRuns > 0 ? `${activeRuns} 运行中` : ""}
+              </span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="dispatch-desk-btn"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => { void openDesk({ section: "chat" }); }}
+          >
+            <span>指挥台</span>
+            <kbd className="dispatch-kbd" aria-hidden="true">{mac ? "⌘↵" : "Ctrl↵"}</kbd>
+          </button>
+        </div>
+        </>
         )}
       </footer>
+      )}
     </main>
   );
 }

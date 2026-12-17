@@ -1,16 +1,25 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent;
-mod ai;
-mod command_preferences;
+mod autostart;
+mod browser;
+mod browser_favicons;
+mod browser_import;
+mod coexistence;
 mod context;
-mod extensions;
+mod credentials;
+mod file_dialogs;
+mod html_preview;
 mod launcher;
-mod node_service;
+mod permissions;
 mod platform;
-mod raycast;
+mod qr_decode;
+mod records;
+mod session_lifecycle;
 mod shortcut;
 mod system_clipboard;
+mod updater;
+mod video_poster;
 
 fn main() {
     launcher::run();

@@ -1,3 +1,7 @@
+pub(crate) mod notifications;
+pub(crate) mod screenshot;
+pub(crate) mod webview_browser;
+
 use std::{
     collections::HashSet,
     os::windows::{ffi::OsStrExt, process::CommandExt},
@@ -9,7 +13,10 @@ use serde::Deserialize;
 use windows_sys::Win32::{
     Foundation::HWND,
     UI::{
-        Input::KeyboardAndMouse::IsWindowEnabled,
+        Input::KeyboardAndMouse::{
+            IsWindowEnabled, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+            KEYEVENTF_KEYUP, VK_CONTROL, VK_V,
+        },
         Shell::ShellExecuteW,
         WindowsAndMessaging::{
             GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow, SetWindowPos,
@@ -19,9 +26,19 @@ use windows_sys::Win32::{
     },
 };
 
+pub(crate) use notifications::{
+    deliver_native_notification, deliver_native_notification_verified,
+    request_notification_permission, setup_notifications,
+};
+pub use screenshot::{
+    capture_screenshot_display, crop_screenshot_png, cursor_screen_rect,
+    dismiss_screenshot_overlay, present_screenshot_overlay, screenshot_backdrop_base64,
+};
+
+#[derive(Clone, Copy)]
 pub struct FocusAnchor {
-    hwnd: isize,
-    process_id: u32,
+    pub(crate) hwnd: isize,
+    pub(crate) process_id: u32,
 }
 
 pub fn configure_window(_: &tauri::WebviewWindow) -> tauri::Result<()> {
@@ -65,6 +82,16 @@ pub fn set_panel_frame(
         return Err(std::io::Error::last_os_error().into());
     }
     Ok(())
+}
+
+pub fn animate_panel_frame(
+    window: &tauri::WebviewWindow,
+    origin: tauri::PhysicalPosition<i32>,
+    size: tauri::LogicalSize<f64>,
+    scale: f64,
+    _duration: std::time::Duration,
+) -> tauri::Result<()> {
+    set_panel_frame(window, origin, size, scale)
 }
 
 pub fn reduce_panel_motion() -> bool {
@@ -204,3 +231,117 @@ pub fn open_app(target: &Path) -> Result<(), String> {
         ))
     }
 }
+
+pub fn search_local_files(query: &str, limit: usize) -> Vec<super::LocalFileHit> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let shallow_roots = [
+        home.join("Desktop"),
+        home.join("Documents"),
+        home.join("Downloads"),
+    ];
+    let mut candidates = Vec::new();
+    let query_lower = trimmed.to_lowercase();
+    super::scan_shallow_dirs(&shallow_roots, &query_lower, 2, 2500, &mut candidates);
+    super::rank_and_dedupe_file_hits(candidates, Some(&home), trimmed, limit)
+}
+
+pub fn reveal_path(target: &Path) -> Result<(), String> {
+    Command::new("explorer.exe")
+        .arg(format!("/select,{}", target.display()))
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("无法在资源管理器中定位该路径：{error}"))
+}
+
+pub fn run_system_action(action_id: &str) -> Result<(), String> {
+    match action_id {
+        "toggle_appearance" => {
+            Err("Windows 暂不支持一键切换深浅色模式，可在「系统设置 → 个性化」中调整。".into())
+        }
+        "lock_screen" => {
+            #[link(name = "user32")]
+            extern "system" {
+                fn LockWorkStation() -> i32;
+            }
+            let ok = unsafe { LockWorkStation() };
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err("无法锁定屏幕。".into())
+            }
+        }
+        "open_system_settings" => open_app(Path::new("ms-settings:")),
+        "open_trash" => open_app(Path::new("shell:RecycleBinFolder")),
+        _ => Err(format!("不支持的系统动作：{action_id}")),
+    }
+}
+
+pub fn configure_screenshot_overlay(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let _ = window.set_decorations(false);
+    let _ = window.set_always_on_top(true);
+    let _ = window.set_skip_taskbar(true);
+    Ok(())
+}
+
+pub fn set_desktop_pet_frame_atomic(
+    window: &tauri::WebviewWindow,
+    dx_logical: f64,
+    dy_top_down_logical: f64,
+    next_w_logical: f64,
+    next_h_logical: f64,
+) -> tauri::Result<()> {
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let prev_pos = window.outer_position().ok();
+    window.set_size(tauri::LogicalSize::new(next_w_logical, next_h_logical))?;
+    if let Some(pos) = prev_pos {
+        let tx = pos.x + (dx_logical * scale).round() as i32;
+        let ty = pos.y + (dy_top_down_logical * scale).round() as i32;
+        let _ = window.set_position(tauri::PhysicalPosition::new(tx, ty));
+    }
+    Ok(())
+}
+
+pub fn sample_screen_color(done: impl FnOnce(Result<Option<String>, String>) + 'static) {
+    done(screenshot::sample_cursor_color_hex());
+}
+
+pub(crate) fn synthesize_paste() -> bool {
+    let make_key = |vk: u16, flags: u32| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [
+        make_key(VK_CONTROL, 0),
+        make_key(VK_V, 0),
+        make_key(VK_V, KEYEVENTF_KEYUP),
+        make_key(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
+    let sent = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        )
+    };
+    sent == inputs.len() as u32
+}
+
+pub(crate) fn start_voice_dictation(_app: &tauri::AppHandle, _locale: Option<&str>) -> Result<(), String> {
+    Err("当前系统暂不支持原生语音识别。".into())
+}
+
+pub(crate) fn stop_voice_dictation() {}

@@ -1,0 +1,809 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  buildRunExecutionTrace,
+  classifyToolExecution,
+  extractToolImages,
+  formatRunElapsedDuration,
+  hasMeaningfulExecutionSteps,
+  parseCliLogsToTrace,
+  parseStructuredCliLine,
+  stripAnsi,
+  summarizeExecutionTrace,
+} from "./execution-trace.ts";
+import { CliProcessAdapter } from "./runtime-adapter.ts";
+import { AgentStore } from "./store.ts";
+
+test("Codex CLI simple turn extracts session and token usage without duplicating final answer", () => {
+  const logs = [
+    { seq: 1, stream: "stdout", line: JSON.stringify({ type: "thread.started", thread_id: "01a253ac-7050-7492-b6c5-affb895e3b73" }) },
+    { seq: 2, stream: "stdout", line: JSON.stringify({ type: "turn.started" }) },
+    { seq: 3, stream: "stdout", line: JSON.stringify({ type: "item.completed", item: { id: "item_0", type: "agent_message", text: "你好，我在。今天想先聊聊什么，或推进哪件事？" } }) },
+    { seq: 4, stream: "stdout", line: JSON.stringify({ type: "turn.completed", usage: { input_tokens: 31786, cached_input_tokens: 8576, cache_write_input_tokens: 0, output_tokens: 21, reasoning_output_tokens: 0 } }) },
+  ];
+
+  const trace = parseCliLogsToTrace(logs, "你好，我在。今天想先聊聊什么，或推进哪件事？");
+  assert.equal(trace.structuredFromLogs, true);
+  assert.equal(trace.sessionId, "01a253ac-7050-7492-b6c5-affb895e3b73");
+  assert.equal(trace.steps.length, 0);
+  assert.equal(hasMeaningfulExecutionSteps(trace, "completed"), false);
+  assert.equal(trace.usage?.inputTokens, 31786);
+  assert.equal(trace.usage?.cachedInputTokens, 8576);
+  assert.equal(trace.usage?.outputTokens, 21);
+
+  // Immediately failed run with only an error should not show redundant trace above AgentRunError
+  const failedOnlyTrace = parseCliLogsToTrace([
+    { seq: 1, stream: "stdout", line: JSON.stringify({ type: "turn.failed", error: { message: "model not found" } }) },
+  ]);
+  assert.equal(hasMeaningfulExecutionSteps(failedOnlyTrace, "failed"), false);
+
+  // Real-world Codex simple turn with Rust tracing stderr, approval warning, and recovered Reconnecting... 2/5
+  const realCodexNoisyLogs = [
+    { seq: 1, stream: "stderr", line: "WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately rejects approval requests it receives." },
+    { seq: 2, stream: "stderr", line: "- To review requests yourself, run this turn from the TUI." },
+    { seq: 3, stream: "stderr", line: "2026-12-08T05:16:17.274916Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown" },
+    { seq: 4, stream: "stderr", line: "2026-12-08T05:16:18.492480Z ERROR codex_api::endpoint::responses_websocket: failed to connect to Responses WebSocket stage=Unknown" },
+    { seq: 5, stream: "stdout", line: JSON.stringify({ type: "thread.started", thread_id: "01a25416-1c2b-74c0-9783-132c2d671606" }) },
+    { seq: 6, stream: "stdout", line: JSON.stringify({ type: "turn.started" }) },
+    { seq: 7, stream: "stdout", line: JSON.stringify({ type: "error", message: "Reconnecting... 2/5 (stream disconnected before completion: Connection reset by peer (os error 54))" }) },
+    { seq: 8, stream: "stdout", line: JSON.stringify({ type: "item.completed", item: { id: "item_0", type: "agent_message", text: "你好，我在。有什么想聊的，或需要我帮你推进的？" } }) },
+    { seq: 9, stream: "stdout", line: JSON.stringify({ type: "turn.completed", usage: { input_tokens: 27492, cached_input_tokens: 14976, output_tokens: 12 } }) },
+  ];
+  const noisyTrace = parseCliLogsToTrace(realCodexNoisyLogs, "你好，我在。有什么想聊的，或需要我帮你推进的？");
+  assert.equal(noisyTrace.steps.length, 0);
+  assert.equal(hasMeaningfulExecutionSteps(noisyTrace, "completed"), false);
+
+  // Truncated >4KB Claude system/hook_response JSONL frame must never leak into plain-text terminal step
+  const claudeTruncatedLogs = [
+    { seq: 1, stream: "stdout", line: '{"type":"system","subtype":"hook_response","output":"very long truncated payload…' },
+    { seq: 2, stream: "stdout", line: JSON.stringify({ type: "result", result: "Hi!", usage: { input_tokens: 100, output_tokens: 5 } }) },
+  ];
+  const claudeTruncTrace = parseCliLogsToTrace(claudeTruncatedLogs, "Hi!");
+  assert.equal(claudeTruncTrace.steps.length, 0);
+  assert.equal(hasMeaningfulExecutionSteps(claudeTruncTrace, "completed"), false);
+
+  // Real Codex pre-tool narration + command_execution + final answer
+  const codexNarrationLogs = [
+    { seq: 1, stream: "stderr", line: "WARNING: This thread is configured to ask a human for approval." },
+    { seq: 2, stream: "stdout", line: JSON.stringify({ type: "item.completed", item: { id: "item_0", type: "agent_message", text: "我用命令查看当前目录。" } }) },
+    { seq: 3, stream: "stdout", line: JSON.stringify({ type: "item.started", item: { id: "item_1", type: "command_execution", command: "/bin/zsh -lc ls", status: "in_progress" } }) },
+    { seq: 4, stream: "stdout", line: JSON.stringify({ type: "item.completed", item: { id: "item_1", type: "command_execution", command: "/bin/zsh -lc ls", aggregated_output: "README.md\npackage.json\n", exit_code: 0, status: "completed" } }) },
+    { seq: 5, stream: "stdout", line: JSON.stringify({ type: "item.completed", item: { id: "item_2", type: "agent_message", text: "当前目录包含 README.md 和 package.json。" } }) },
+  ];
+  const narrationTrace = parseCliLogsToTrace(codexNarrationLogs, "当前目录包含 README.md 和 package.json。");
+  assert.deepEqual(narrationTrace.steps.map((s) => s.kind), ["thinking", "command"]);
+  assert.equal(narrationTrace.steps[0].detail, "我用命令查看当前目录。");
+  assert.equal(narrationTrace.steps[1].title, "ls");
+});
+
+test("Codex CLI multi-step execution visualizes reasoning, commands, file changes, MCP, search, and todo list", () => {
+  const logs = [
+    { seq: 1, stream: "stderr", line: "Reading prompt from stdin..." },
+    { seq: 2, stream: "stderr", line: "2026-12-08T03:22:19.712524Z ERROR codex_core::session::session: failed to load skill /tmp/a/SKILL.md: invalid YAML" },
+    { seq: 3, stream: "stdout", line: JSON.stringify({ type: "thread.started", thread_id: "thr-12345678" }) },
+    { seq: 4, stream: "stdout", line: JSON.stringify({ type: "item.completed", item: { id: "r1", type: "reasoning", text: "先检查 git 状态和目录结构。" } }) },
+    { seq: 5, stream: "stdout", line: JSON.stringify({ type: "item.started", item: { id: "c1", type: "command_execution", command: "/bin/zsh -lc 'git status -sb'", status: "in_progress" } }) },
+    { seq: 6, stream: "stdout", line: JSON.stringify({ type: "item.completed", item: { id: "c1", type: "command_execution", command: "/bin/zsh -lc 'git status -sb'", aggregated_output: "## dev\n M src/app.tsx", exit_code: 0, status: "completed" } }) },
+    { seq: 7, stream: "stdout", line: JSON.stringify({ type: "item.completed", item: { id: "f1", type: "file_change", changes: [{ path: "src/app.tsx", kind: "update" }, { path: "src/new.ts", kind: "add" }], status: "completed" } }) },
+    { seq: 8, stream: "stdout", line: JSON.stringify({ type: "item.completed", item: { id: "m1", type: "mcp_tool_call", server: "keyline", tool: "save_document", arguments: { title: "Plan" }, result: { ok: true }, status: "completed" } }) },
+    { seq: 9, stream: "stdout", line: JSON.stringify({ type: "item.completed", item: { id: "w1", type: "web_search", query: "tauri v2 macos window", status: "completed" } }) },
+    { seq: 10, stream: "stdout", line: JSON.stringify({ type: "item.completed", item: { id: "t1", type: "todo_list", items: [{ text: "检查状态", completed: true }, { text: "运行测试", completed: false }] } }) },
+    { seq: 11, stream: "stdout", line: JSON.stringify({ type: "item.completed", item: { id: "c2", type: "command_execution", command: "npm test", aggregated_output: "FAIL 1 test", exit_code: 1, status: "failed" } }) },
+  ];
+
+  const trace = parseCliLogsToTrace(logs);
+  assert.deepEqual(
+    trace.steps.map((s) => s.kind),
+    ["thinking", "command", "file_change", "mcp", "web_search", "plan", "command"],
+  );
+  assert.equal(trace.steps[0].detail, "先检查 git 状态和目录结构。");
+  assert.equal(trace.steps[1].title, "git status -sb");
+  assert.equal(trace.steps[1].status, "completed");
+  assert.equal(trace.steps[2].files?.length, 2);
+  assert.equal(trace.steps[2].files?.[1].kind, "add");
+  assert.equal(trace.steps[3].title, "keyline · save_document");
+  assert.ok(trace.steps[4].title.includes("tauri v2 macos window"));
+  assert.equal(trace.steps[5].planItems?.length, 2);
+  assert.equal(trace.steps[5].planItems?.[0].status, "completed");
+  assert.equal(trace.steps[6].status, "failed");
+  assert.equal(trace.steps[6].exitCode, 1);
+
+  const summary = summarizeExecutionTrace(
+    { status: "completed", createdAt: 1000, updatedAt: 7000 },
+    trace,
+  );
+  assert.equal(hasMeaningfulExecutionSteps(trace, "completed"), true);
+  assert.ok(summary.includes("运行 2 条命令"));
+  assert.ok(summary.includes("修改 2 个文件"));
+  assert.ok(summary.includes("6 秒"));
+});
+
+test("Claude Code stream-json parses init, thinking, Bash/Edit/Read tool_use + tool_result, and result usage", () => {
+  const logs = [
+    { seq: 1, stream: "stdout", line: JSON.stringify({ type: "system", subtype: "init", session_id: "claude-sess-99", model: "claude-sonnet-4-6" }) },
+    {
+      seq: 2,
+      stream: "stdout",
+      line: JSON.stringify({
+        type: "assistant",
+        message: {
+          model: "claude-sonnet-4-6",
+          content: [
+            { type: "thinking", thinking: "Need to inspect package.json first." },
+            { type: "tool_use", id: "toolu_1", name: "Read", input: { file_path: "/repo/package.json" } },
+            { type: "tool_use", id: "toolu_2", name: "Bash", input: { command: "npm run test" } },
+          ],
+        },
+      }),
+    },
+    {
+      seq: 3,
+      stream: "stdout",
+      line: JSON.stringify({
+        type: "user",
+        message: {
+          content: [
+            { type: "tool_result", tool_use_id: "toolu_1", content: "{\"name\":\"keyline\"}" },
+            { type: "tool_result", tool_use_id: "toolu_2", content: "All tests passed", is_error: false },
+          ],
+        },
+      }),
+    },
+    {
+      seq: 4,
+      stream: "stdout",
+      line: JSON.stringify({
+        type: "result",
+        result: "Done.",
+        total_cost_usd: 0.0123,
+        usage: { input_tokens: 4500, cache_read_input_tokens: 1200, output_tokens: 340 },
+      }),
+    },
+  ];
+
+  const trace = parseCliLogsToTrace(logs, "Done.");
+  assert.equal(trace.sessionId, "claude-sess-99");
+  assert.equal(trace.model, "claude-sonnet-4-6");
+  assert.deepEqual(trace.steps.map((s) => s.kind), ["thinking", "file_read", "command"]);
+  assert.equal(trace.steps[1].status, "completed");
+  assert.equal(trace.steps[2].status, "completed");
+  assert.equal(trace.steps[2].output, "All tests passed");
+  assert.equal(trace.usage?.inputTokens, 4500);
+  assert.equal(trace.usage?.cachedInputTokens, 1200);
+  assert.equal(trace.usage?.outputTokens, 340);
+  assert.equal(trace.usage?.costUsd, 0.0123);
+});
+
+test("Gemini CLI stream-json and plain-text ANSI CLIs normalize cleanly", () => {
+  const geminiLogs = [
+    { seq: 1, stream: "stdout", line: JSON.stringify({ type: "init", session_id: "gem-42", model: "gemini-2.5-pro" }) },
+    { seq: 2, stream: "stdout", line: JSON.stringify({ type: "tool_use", tool_id: "g1", tool_name: "run_shell_command", parameters: { command: "ls -la" } }) },
+    { seq: 3, stream: "stdout", line: JSON.stringify({ type: "tool_result", tool_id: "g1", status: "success", output: "README.md" }) },
+    { seq: 4, stream: "stdout", line: JSON.stringify({ type: "tool_use", tool_id: "g2", tool_name: "write_file", parameters: { file_path: "notes.md", content: "hi" } }) },
+    { seq: 5, stream: "stdout", line: JSON.stringify({ type: "tool_result", tool_id: "g2", status: "success", output: "ok" }) },
+    { seq: 6, stream: "stdout", line: JSON.stringify({ type: "message", role: "assistant", content: "All set." }) },
+    { seq: 7, stream: "stdout", line: JSON.stringify({ type: "result", status: "success", stats: { input_tokens: 1800, cached: 400, output_tokens: 90 } }) },
+  ];
+
+  const geminiTrace = parseCliLogsToTrace(geminiLogs, "All set.");
+  assert.equal(geminiTrace.sessionId, "gem-42");
+  assert.equal(geminiTrace.model, "gemini-2.5-pro");
+  assert.deepEqual(geminiTrace.steps.map((s) => s.kind), ["command", "file_change"]);
+  assert.equal(geminiTrace.usage?.inputTokens, 1800);
+  assert.equal(geminiTrace.usage?.cachedInputTokens, 400);
+  assert.equal(geminiTrace.usage?.outputTokens, 90);
+
+  // Plain-text CLI with ANSI codes
+  const ansiLogs = [
+    { seq: 1, stream: "stdout", line: "\u001b[32m✓ Step 1:\u001b[0m compiled cleanly" },
+    { seq: 2, stream: "stdout", line: "\u001b[36m→\u001b[0m wrote dist/app.js" },
+  ];
+  assert.equal(stripAnsi(ansiLogs[0].line), "✓ Step 1: compiled cleanly");
+  const plainTrace = parseCliLogsToTrace(ansiLogs, "Compiled successfully.");
+  assert.equal(plainTrace.structuredFromLogs, false);
+  assert.equal(plainTrace.steps.length, 1);
+  assert.equal(plainTrace.steps[0].kind, "terminal");
+  assert.ok(plainTrace.steps[0].output?.includes("✓ Step 1: compiled cleanly"));
+  assert.ok(!plainTrace.steps[0].output?.includes("\u001b["));
+});
+
+test("ACP session/update frames parse thought chunks, tool calls, and plans", () => {
+  const thoughtActions = parseStructuredCliLine(JSON.stringify({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { update: { sessionUpdate: "agent_thought_chunk", content: { text: "Checking workspace..." } } },
+  }));
+  assert.equal(thoughtActions?.[0].type, "thinking");
+
+  const toolStart = parseStructuredCliLine(JSON.stringify({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { update: { sessionUpdate: "tool_call", toolCallId: "tc-1", kind: "execute", title: "pytest -q", rawInput: { command: "pytest -q" } } },
+  }));
+  assert.equal(toolStart?.[0].type, "tool_start");
+  assert.equal(toolStart?.[0].name, "command_execution");
+
+  const planActions = parseStructuredCliLine(JSON.stringify({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { update: { sessionUpdate: "plan", entries: [{ content: "Inspect tests", status: "completed" }, { content: "Patch bug", status: "in_progress" }] } },
+  }));
+  assert.equal(planActions?.[0].type, "tool_end");
+  assert.equal(planActions?.[0].name, "plan");
+});
+
+test("Built-in API run builds structured timeline and filters internal capability_overview", () => {
+  const trace = buildRunExecutionTrace({
+    id: "run-builtin-1",
+    status: "completed",
+    createdAt: 1000,
+    updatedAt: 5000,
+    runtimeKind: "builtin_api",
+    runtimeProviderId: "builtin-api",
+    runtimeModel: "gpt-5.4",
+    usage: { inputTokens: 2100, outputTokens: 450, model: "gpt-5.4" },
+    thinking: [
+      { id: 1, startedAt: 1000, finishedAt: 1800, order: 1, detail: "准备调用「核对可用能力」。" },
+      { id: 2, startedAt: 1900, finishedAt: 2600, order: 3, detail: "需要联网确认最新版本。" },
+    ],
+    tools: [
+      { id: "ov-1", name: "capability_overview", label: "核对可用能力", status: "completed", order: 2 },
+      { id: "ws-1", name: "web_search", status: "completed", input: JSON.stringify({ query: "Keyline release" }), output: JSON.stringify({ results: [] }), order: 4 },
+    ],
+    artifacts: [],
+  });
+
+  assert.deepEqual(trace.steps.map((s) => s.kind), ["thinking", "web_search"]);
+  assert.equal(trace.steps[0].detail, "需要联网确认最新版本。");
+  assert.ok(trace.steps[1].title.includes("Keyline release"));
+  assert.equal(trace.model, "gpt-5.4");
+  assert.equal(trace.usage?.inputTokens, 2100);
+});
+
+test("Running turns never fabricate placeholder thinking text and settle cleanly once answer phase begins", () => {
+  // 1. Just started running: empty model_request thinking step with no detail yet -> zero expandable steps
+  const waitingRun = {
+    id: "run-live-wait",
+    status: "running",
+    phase: "thinking",
+    createdAt: 1_000,
+    updatedAt: 1_500,
+    runtimeKind: "cli_process",
+    thinking: [{ id: 1, startedAt: 1_000, order: 1 }],
+    tools: [],
+    artifacts: [],
+  };
+  const waitingTrace = buildRunExecutionTrace(waitingRun);
+  assert.equal(waitingTrace.steps.length, 0);
+  assert.equal(summarizeExecutionTrace(waitingRun, waitingTrace, 2_000), "思考中…");
+  assert.equal(summarizeExecutionTrace(waitingRun, waitingTrace, 5_000), "思考中 · 4 秒");
+
+  // 2. Real streaming thought arrives -> becomes an expandable thinking step
+  const streamingRun = { ...waitingRun, draftText: "先检查配置文件结构。" };
+  const streamingTrace = buildRunExecutionTrace(streamingRun);
+  assert.equal(streamingTrace.steps.length, 1);
+  assert.equal(streamingTrace.steps[0].detail, "先检查配置文件结构。");
+
+  // 3. Answer phase after running a command -> summarizes completed step cleanly without saying 正在回复
+  const answeringRun = {
+    id: "run-live-answer",
+    status: "running",
+    phase: "answer",
+    createdAt: 1_000,
+    updatedAt: 5_000,
+    runtimeKind: "cli_process",
+    tools: [{ id: "c1", name: "command_execution", label: "ls", status: "completed", order: 2 }],
+    artifacts: [],
+  };
+  const answeringTrace = buildRunExecutionTrace(answeringRun);
+  assert.equal(answeringTrace.steps.length, 1);
+  assert.equal(summarizeExecutionTrace(answeringRun, answeringTrace, 15_000), "运行 1 条命令 · 4 秒");
+  assert.equal(summarizeExecutionTrace(answeringRun, answeringTrace, 15_000, { includeDuration: false }), "运行 1 条命令");
+
+  // 4. Reply duration formatting covers sub-second, seconds, minutes, and hides running/interrupted
+  assert.equal(formatRunElapsedDuration({ status: "completed", createdAt: 1_000, updatedAt: 1_420 }), "0.4 秒");
+  assert.equal(formatRunElapsedDuration({ status: "completed", createdAt: 1_000, updatedAt: 5_200 }), "4 秒");
+  assert.equal(formatRunElapsedDuration({ status: "completed", createdAt: 1_000, updatedAt: 76_000 }), "1 分 15 秒");
+  assert.equal(formatRunElapsedDuration({ status: "running", createdAt: 1_000, updatedAt: 5_000 }), undefined);
+  assert.equal(formatRunElapsedDuration({ status: "interrupted", createdAt: 1_000, updatedAt: 5_000 }), undefined);
+});
+
+test("CliProcessAdapter emits structured thinking, failed tool status, and usage, and AgentStore persists them cleanly", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "keyline-exec-trace-"));
+  const mockCli = join(dir, "mock-codex.mjs");
+  const dbDir = join(dir, "store");
+  writeFileSync(mockCli, `#!/usr/bin/env node
+console.log(JSON.stringify({ type: "thread.started", thread_id: "thr-live-1" }));
+console.log(JSON.stringify({ type: "item.completed", item: { id: "r1", type: "reasoning", text: "Checking build script." } }));
+console.log(JSON.stringify({ type: "item.started", item: { id: "cmd1", type: "command_execution", command: "false", status: "in_progress" } }));
+console.log(JSON.stringify({ type: "item.completed", item: { id: "cmd1", type: "command_execution", command: "false", aggregated_output: "non-zero exit", exit_code: 1, status: "failed" } }));
+console.log(JSON.stringify({ type: "item.completed", item: { id: "m1", type: "agent_message", text: "Command exited with 1." } }));
+console.log(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 900, cached_input_tokens: 300, output_tokens: 45 } }));
+`, { mode: 0o755 });
+
+  try {
+    const adapter = new CliProcessAdapter();
+    const events = [];
+    const controller = new AbortController();
+    await adapter.run({
+      runId: "r-test",
+      channelId: "ch-test",
+      agent: {
+        id: "agent:test",
+        slug: "test",
+        name: "Test",
+        description: "",
+        avatar: { icon: "bot" },
+        runtimeProviderId: "rt:codex",
+        systemPrompt: "",
+        workspacePolicy: "shared",
+        skillIds: [],
+        extensionIds: [],
+        mcpPolicy: { team: false, artifacts: false, memoryRead: false, memoryWrite: false, extensions: false },
+        memoryMode: "shared_global",
+        maxConcurrency: 1,
+        isBuiltin: false,
+        archived: false,
+        createdAt: 0,
+        updatedAt: 0,
+      },
+      provider: {
+        id: "rt:codex",
+        name: "Codex CLI",
+        kind: "cli_process",
+        preset: "codex",
+        command: mockCli,
+        config: { argsTemplate: [], promptMode: "stdin", outputMode: "jsonl" },
+        available: true,
+        createdAt: 0,
+        updatedAt: 0,
+      },
+      cwd: dir,
+      prompt: "run check",
+      systemContext: "",
+      attachments: [],
+      taskDir: dir,
+      timeoutMs: 10_000,
+      signal: controller.signal,
+    }, (ev) => events.push(ev));
+
+    assert.ok(events.some((e) => e.type === "session_bound" && e.externalSessionId === "thr-live-1"));
+    assert.ok(events.some((e) => e.type === "thinking" && e.detail.includes("Checking build script.")));
+    const toolEnd = events.find((e) => e.type === "tool_end" && e.id === "cmd1");
+    assert.ok(toolEnd);
+    assert.equal(toolEnd.status, "failed");
+    assert.ok(toolEnd.error);
+    const usageEv = events.find((e) => e.type === "usage");
+    assert.equal(usageEv?.usage.inputTokens, 900);
+    assert.equal(usageEv?.usage.outputTokens, 45);
+
+    // Verify AgentStore SQLite round-trip preserves external CLI thinking, failed toolEnd, usage, providerId, cliLogCount
+    const store = new AgentStore(dbDir);
+    try {
+      const org = store.workspace.upsertOrganization({ name: "Test Org", activate: true });
+      store.workspace.upsertProvider({
+        id: "rt:codex",
+        name: "Codex CLI",
+        kind: "cli_process",
+        preset: "codex",
+        command: mockCli,
+        available: true,
+      });
+      const codexAgent = store.workspace.upsertAgent({
+        orgId: org.id,
+        name: "幕僚长",
+        runtimeProviderId: "rt:codex",
+      });
+      const directChannel = store.workspace.ensureAgentDirectChannel(codexAgent);
+
+      const sub = store.begin({
+        requestId: "req-1",
+        text: "hello",
+        channelId: directChannel.id,
+        agentId: codexAgent.id,
+        connection: { provider: "openai", model: "gpt-5.4", apiKey: null },
+      }, "hello");
+      store.event(sub.id, "started", { provider: "rt:codex", runtimeKind: "cli_process", model: "gpt-5.4" });
+      store.thinkingEnd(sub.id, 1, "External CLI reasoning step");
+      store.toolStart(sub.id, "cmd1", "command_execution", "false", JSON.stringify({ command: "false" }));
+      store.toolEnd(sub.id, "cmd1", "command_execution", "命令退出码 1", "non-zero exit", { status: "failed" });
+      store.event(sub.id, "cli_log", { stream: "stdout", line: "{}" });
+      store.event(sub.id, "run_usage", { inputTokens: 900, cachedInputTokens: 300, outputTokens: 45 });
+      store.saveAssistant(sub.id, sub.assistantId, "Command exited with 1.");
+      store.finish(sub.id, "completed");
+
+      const snap = store.snapshot(undefined, sub.channelId);
+      const savedRun = snap.runs.find((r) => r.id === sub.id);
+      assert.ok(savedRun);
+      assert.equal(savedRun.runtimeKind, "cli_process");
+      assert.equal(savedRun.runtimeProviderId, "rt:codex");
+      assert.equal(savedRun.runtimeModel, "gpt-5.4");
+      assert.equal(savedRun.cliLogCount, 1);
+      assert.equal(savedRun.usage?.inputTokens, 900);
+      assert.equal(savedRun.usage?.outputTokens, 45);
+      assert.equal(savedRun.thinking?.length, 1);
+      assert.equal(savedRun.thinking?.[0].detail, "External CLI reasoning step");
+      assert.equal(savedRun.tools.length, 1);
+      assert.equal(savedRun.tools[0].status, "failed");
+      assert.equal(savedRun.tools[0].label, "false");
+
+      // Verify unified restart marks conversation boundary AND resets bound CLI sessions on this channel
+      store.workspace.upsertSession({
+        channelId: directChannel.id,
+        agentId: codexAgent.id,
+        runtimeProviderId: "rt:codex",
+        externalSessionId: "thr-live-1",
+        cwd: dir,
+      });
+      assert.equal(store.workspace.getActiveSession(directChannel.id, codexAgent.id)?.externalSessionId, "thr-live-1");
+      store.restart(directChannel.id);
+      assert.equal(store.workspace.getActiveSession(directChannel.id, codexAgent.id), undefined);
+      const afterRestart = store.snapshot(undefined, directChannel.id);
+      assert.ok(afterRestart.runs.find((r) => r.id === sub.id)?.restartAfter !== undefined);
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("DeepSeek Harness (dsh --profile headless --json) NDJSON frames parse session, thinking, tools, cacheReadTokens, and final answer", () => {
+  const logs = [
+    { seq: 1, stream: "stdout", line: JSON.stringify({ type: "session", sessionId: "session-dsh-42", cwd: "/tmp/ws" }), createdAt: 1000 },
+    { seq: 2, stream: "stdout", line: JSON.stringify({ type: "status", phase: "turn_start", turn: 1 }), createdAt: 1010 },
+    { seq: 3, stream: "stdout", line: "[llm-deepseek-api-key] model listing from https://api.deepseek.com/models loaded 2 model(s), skipped 0 row(s)", createdAt: 1020 },
+    { seq: 4, stream: "stdout", line: JSON.stringify({ type: "thinking", text: "Need to inspect package.json first." }), createdAt: 1050 },
+    { seq: 5, stream: "stdout", line: JSON.stringify({ type: "tool_call", callId: "call-1", tool: "bash", input: { command: "ls -la" } }), createdAt: 1100 },
+    { seq: 6, stream: "stdout", line: JSON.stringify({ type: "tool_result", callId: "call-1", status: "completed", result: "package.json" }), createdAt: 1200 },
+    { seq: 7, stream: "stdout", line: JSON.stringify({ type: "thinking", text: "" }), createdAt: 1250 },
+    { seq: 8, stream: "stdout", line: JSON.stringify({ type: "text", text: "All checked." }), createdAt: 1300 },
+    {
+      seq: 9,
+      stream: "stdout",
+      line: JSON.stringify({
+        type: "status",
+        phase: "step_end",
+        turn: 1,
+        step: 2,
+        usage: { inputTokens: 1200, outputTokens: 34, cacheReadTokens: 800, cacheWriteTokens: 100, totalTokens: 1234 },
+      }),
+      createdAt: 1350,
+    },
+    { seq: 10, stream: "stdout", line: JSON.stringify({ type: "final", sessionId: "session-dsh-42", reason: { kind: "completed" }, text: "All checked." }), createdAt: 1400 },
+  ];
+
+  const trace = parseCliLogsToTrace(logs, "All checked.");
+  assert.equal(trace.structuredFromLogs, true);
+  assert.equal(trace.sessionId, "session-dsh-42");
+  assert.equal(trace.usage?.inputTokens, 1200);
+  assert.equal(trace.usage?.outputTokens, 34);
+  assert.equal(trace.usage?.cachedInputTokens, 800);
+  assert.equal(trace.usage?.cacheWriteTokens, 100);
+  assert.equal(trace.steps.length, 2);
+  assert.equal(trace.steps[0].kind, "thinking");
+  assert.equal(trace.steps[0].detail, "Need to inspect package.json first.");
+  assert.equal(trace.steps[1].kind, "command");
+  assert.equal(trace.steps[1].command, "ls -la");
+  assert.equal(trace.steps[1].status, "completed");
+  assert.equal(trace.steps[1].output, "package.json");
+
+  const errorActions = parseStructuredCliLine(JSON.stringify({
+    type: "final",
+    sessionId: "session-dsh-err",
+    reason: { kind: "error", error: { message: "MISSING_CREDENTIAL", code: "MISSING_CREDENTIAL" } },
+    text: "",
+  }));
+  assert.ok(errorActions?.some((a) => a.type === "error" && a.message.includes("MISSING_CREDENTIAL")));
+});
+
+test("classifies image_view, image Read, browser_screenshot, and reference_read tools with extracted images", () => {
+  const inputPath = "/Users/demo/Library/Application Support/dev.keyline.launcher.dev/agent/runtime-state/orgs/personal/runs/b706a4de-b2b8-4875-90f0-82afad264d6a/inputs/722616d4-image.png";
+  const imageViewStep = classifyToolExecution({
+    id: "img-1",
+    name: "image_view",
+    label: `查看图片 ${inputPath}`,
+    status: "completed",
+    input: inputPath,
+  }, 1);
+  assert.equal(imageViewStep.kind, "image_view");
+  assert.equal(imageViewStep.title, "查看图片 image.png");
+  assert.deepEqual(imageViewStep.images, [
+    { kind: "path", path: inputPath, name: "image.png" },
+  ]);
+
+  const readImageStep = classifyToolExecution({
+    id: "img-2",
+    name: "Read",
+    status: "completed",
+    input: JSON.stringify({ file_path: "/repo/assets/hero.webp" }),
+  }, 2);
+  assert.equal(readImageStep.kind, "image_view");
+  assert.equal(readImageStep.title, "查看图片 assets/hero.webp");
+  assert.deepEqual(readImageStep.images, [
+    { kind: "path", path: "/repo/assets/hero.webp", name: "hero.webp" },
+  ]);
+
+  const readCodeStep = classifyToolExecution({
+    id: "code-1",
+    name: "Read",
+    status: "completed",
+    input: JSON.stringify({ file_path: "/repo/src/index.ts" }),
+  }, 3);
+  assert.equal(readCodeStep.kind, "file_read");
+  assert.equal(readCodeStep.images, undefined);
+
+  const shotStep = classifyToolExecution({
+    id: "shot-1",
+    name: "mcp__keyline__browser_screenshot",
+    label: "keyline.browser_screenshot",
+    status: "completed",
+    output: JSON.stringify({
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          tabId: "tab-1",
+          mimeType: "image/png",
+          artifact: { id: "art-shot-1", name: "page.png", mimeType: "image/png", size: 1234 },
+          previewLink: "keyline://artifact/art-shot-1",
+        }),
+      }],
+    }),
+  }, 4);
+  assert.equal(shotStep.kind, "image_view");
+  assert.equal(shotStep.title, "页面截图 page.png");
+  assert.deepEqual(shotStep.images, [
+    { kind: "artifact", artifactId: "art-shot-1", name: "page.png", mimeType: "image/png" },
+  ]);
+
+  const refImgs = extractToolImages({
+    name: "reference_read",
+    input: JSON.stringify({ id: "art-ref-9" }),
+    output: "已读取图片附件。",
+  });
+  assert.deepEqual(refImgs, [
+    { kind: "artifact", artifactId: "art-ref-9", name: "图片附件" },
+  ]);
+
+  const summary = summarizeExecutionTrace(
+    { status: "completed", createdAt: 1000, updatedAt: 4000 },
+    { steps: [imageViewStep, shotStep], hasRawLogs: false, rawLogCount: 0, structuredFromLogs: false },
+  );
+  assert.match(summary, /查看 2 张图片/);
+
+  const logTrace = parseCliLogsToTrace([
+    {
+      seq: 1,
+      stream: "stdout",
+      line: JSON.stringify({
+        type: "item.completed",
+        item: { id: "iv-1", type: "image_view", path: inputPath, status: "completed" },
+      }),
+      createdAt: 1000,
+    },
+  ]);
+  assert.equal(logTrace.steps.length, 1);
+  assert.equal(logTrace.steps[0].kind, "image_view");
+  assert.equal(logTrace.steps[0].title, "查看图片 image.png");
+  assert.deepEqual(logTrace.steps[0].images, [{ kind: "path", path: inputPath, name: "image.png" }]);
+});
+
+test("AgentStore exposes runtimeProviderId on MatterRunSummary and tracks mid-run failover provider/model", () => {
+  const dir = mkdtempSync(join(tmpdir(), "keyline-matter-run-meta-"));
+  try {
+    const store = new AgentStore(dir);
+    try {
+      const codexAgent = store.workspace.listAgents().find((a) => a.runtimeProviderId === "rt:codex")
+        ?? store.workspace.listAgents()[0];
+      assert.ok(codexAgent);
+      const directChannel = store.workspace.ensureAgentDirectChannel(codexAgent);
+
+      const now = Date.now();
+      const task = store.background.createTask({
+        requestId: "req-matter-meta",
+        channelId: directChannel.id,
+        title: "核对账单",
+        text: "核对账单",
+        taskKind: "matter",
+        ownerAgentId: codexAgent.id,
+        assigneeAgentId: codexAgent.id,
+      }, now);
+      const sub = store.begin({
+        requestId: "req-matter-meta-run",
+        text: "核对账单",
+        channelId: directChannel.id,
+        agentId: codexAgent.id,
+        backgroundTaskId: task.id,
+        connection: { provider: "openai", model: "gpt-5.4", apiKey: null },
+      }, "核对账单");
+      store.background.start(task.id, sub.id, now + 1);
+      store.event(sub.id, "started", { provider: "rt:codex", runtimeKind: "cli_process", model: "gpt-5.4" });
+      store.event(sub.id, "runtime_failover", {
+        stage: "mid_run",
+        fromProviderId: "rt:codex",
+        toProviderId: "rt:claude",
+        reason: "限流",
+      });
+      store.event(sub.id, "run_usage", {
+        model: "claude-sonnet-4-6",
+        inputTokens: 1200,
+        cachedInputTokens: 400,
+        outputTokens: 320,
+        costUsd: 0.012,
+      });
+      store.saveAssistant(sub.id, sub.assistantId, "已核对完成。");
+      store.finish(sub.id, "completed");
+      store.background.updateMatterMeta(task.id, { status: "completed", finishedAt: now + 2 }, now + 2);
+
+      const xray = store.getMatterXray(task.id);
+      assert.ok(xray?.runsByTask?.[task.id]);
+      const summary = xray.runsByTask[task.id];
+      assert.equal(summary.runtimeProviderId, "rt:claude");
+      assert.equal(summary.runtimeModel, "claude-sonnet-4-6");
+      assert.equal(summary.usage?.inputTokens, 1200);
+      assert.equal(summary.usage?.cachedInputTokens, 400);
+      assert.equal(summary.usage?.outputTokens, 320);
+      assert.equal(summary.usage?.costUsd, 0.012);
+
+      // Verify failover to a provider without explicit model clears stale prior model
+      const task2 = store.background.createTask({
+        requestId: "req-matter-meta-2",
+        channelId: directChannel.id,
+        title: "核对账单 2",
+        text: "核对账单 2",
+        taskKind: "matter",
+        ownerAgentId: codexAgent.id,
+        assigneeAgentId: codexAgent.id,
+      }, now + 10);
+      const sub2 = store.begin({
+        requestId: "req-matter-meta-run-2",
+        text: "核对账单 2",
+        channelId: directChannel.id,
+        agentId: codexAgent.id,
+        backgroundTaskId: task2.id,
+        connection: { provider: "openai", model: "gpt-5.4", apiKey: null },
+      }, "核对账单 2");
+      store.background.start(task2.id, sub2.id, now + 11);
+      store.event(sub2.id, "started", { provider: "rt:codex", runtimeKind: "cli_process", model: "gpt-5.4" });
+      store.event(sub2.id, "run_usage", { model: "gpt-5.4", inputTokens: 100 });
+      store.event(sub2.id, "runtime_failover", {
+        stage: "mid_run",
+        fromProviderId: "rt:codex",
+        toProviderId: "rt:gemini",
+        reason: "限流",
+      });
+      store.finish(sub2.id, "completed");
+      store.background.updateMatterMeta(task2.id, { status: "completed", finishedAt: now + 12 }, now + 12);
+
+      const xray2 = store.getMatterXray(task2.id);
+      const summary2 = xray2?.runsByTask?.[task2.id];
+      assert.ok(summary2);
+      assert.equal(summary2.runtimeProviderId, "rt:gemini");
+      assert.equal(summary2.runtimeModel, undefined);
+    } finally {
+      store.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseStructuredCliLine handles ACP cancelled/rejected tool_call_update and summarizeExecutionTrace distinguishes rejected approvals from grants", () => {
+  const cancelledActions = parseStructuredCliLine(JSON.stringify({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-cancel-1",
+        status: "cancelled",
+      },
+    },
+  }));
+  assert.deepEqual(cancelledActions, [
+    {
+      type: "tool_end",
+      id: "tc-cancel-1",
+      status: "failed",
+      error: "操作已拒绝或取消",
+    },
+  ]);
+
+  const rejectedActions = parseStructuredCliLine(JSON.stringify({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc-reject-1",
+        status: "rejected",
+        content: "User denied permission",
+      },
+    },
+  }));
+  assert.deepEqual(rejectedActions, [
+    {
+      type: "tool_end",
+      id: "tc-reject-1",
+      status: "failed",
+      output: "User denied permission",
+      error: "User denied permission",
+    },
+  ]);
+
+  const baseRun = { id: "run-rej", status: "completed", createdAt: 1_000, updatedAt: 5_000, tools: [], artifacts: [] };
+  const cmdTool = { id: "t1", name: "command_execution", label: "deploy.sh", status: "failed", error: "操作已被拒绝", startedAt: 1_500, finishedAt: 2_000, order: 1 };
+  const rejectedApproval = {
+    id: "ap-rej",
+    channelId: "ch-1",
+    actionKind: "destructive_command",
+    title: "运行 deploy.sh",
+    status: "rejected",
+    createdAt: 1_600,
+    resolvedAt: 1_900,
+  };
+  const approvedApproval = {
+    id: "ap-ok",
+    channelId: "ch-1",
+    actionKind: "destructive_command",
+    title: "运行 build.sh",
+    status: "approved",
+    createdAt: 1_200,
+    resolvedAt: 1_300,
+  };
+  const expiredApproval = {
+    id: "ap-exp",
+    channelId: "ch-1",
+    actionKind: "destructive_command",
+    title: "运行 cleanup.sh",
+    status: "expired",
+    createdAt: 1_200,
+    resolvedAt: 1_300,
+  };
+
+  // Rejected approval with a command must NEVER say "含 1 次授权"
+  const rejTrace = buildRunExecutionTrace({ ...baseRun, tools: [cmdTool] }, undefined, "", { approvals: [rejectedApproval] });
+  assert.equal(
+    summarizeExecutionTrace(baseRun, rejTrace, 5_000, { includeDuration: false }),
+    "运行 1 条命令 · 含 1 次拒绝",
+  );
+
+  // Standalone rejected approval without tools
+  const standaloneRejTrace = buildRunExecutionTrace(baseRun, undefined, "", { approvals: [rejectedApproval] });
+  assert.equal(
+    summarizeExecutionTrace(baseRun, standaloneRejTrace, 5_000, { includeDuration: false }),
+    "已拒绝 1 次请求",
+  );
+
+  // Mixed approved + rejected approvals
+  const mixedTrace = buildRunExecutionTrace({ ...baseRun, tools: [cmdTool] }, undefined, "", {
+    approvals: [approvedApproval, rejectedApproval],
+  });
+  assert.equal(
+    summarizeExecutionTrace(baseRun, mixedTrace, 5_000, { includeDuration: false }),
+    "运行 1 条命令 · 含 1 次授权、1 次拒绝",
+  );
+
+  // Expired approval only
+  const expTrace = buildRunExecutionTrace(baseRun, undefined, "", { approvals: [expiredApproval] });
+  assert.equal(
+    summarizeExecutionTrace(baseRun, expTrace, 5_000, { includeDuration: false }),
+    "1 次审批已失效",
+  );
+});
+
+test("parseCliLogsToTrace does not demote streamed answer to thinking when a previously started background tool finishes late", () => {
+  const logs = [
+    { seq: 1, stream: "stdout", line: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "先启动后台扫描。" } } } }) },
+    { seq: 2, stream: "stdout", line: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "tool_call", toolCallId: "tc-bg", title: "find /tmp", kind: "execute" } } }) },
+    { seq: 3, stream: "stdout", line: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "实查完成，本地 GA4 凭据可用。" } } } }) },
+    { seq: 4, stream: "stdout", line: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "tool_call_update", toolCallId: "tc-bg", status: "completed", content: "done" } } }) },
+  ];
+  const trace = parseCliLogsToTrace(logs, "实查完成，本地 GA4 凭据可用。");
+  const thinkingDetails = trace.steps.filter((s) => s.kind === "thinking").map((s) => s.detail ?? "");
+  assert.ok(thinkingDetails.some((d) => d.includes("先启动后台扫描")), "pre-tool narration before tool_start should remain in thinking");
+  assert.equal(thinkingDetails.some((d) => d.includes("本地 GA4 凭据可用")), false, "late tool_end must not demote final answer into thinking");
+});

@@ -1,70 +1,397 @@
-import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import type { Artifact } from "../../packages/agent/protocol.ts";
-import { Button, Tooltip } from "../../packages/ui/index.js";
+import { Button, Card, Modal, Tooltip } from "../../packages/ui/index.js";
 import { AgentMarkdown } from "./AgentMarkdown";
-import { readAgentImage } from "./agent-image";
+import { AgentFileGlyph } from "./AgentGlyph";
+import { AgentVisual } from "./AgentVisual";
+import { visualSourceLimit } from "./agent-visual-source";
+import {
+  MAX_IN_MEMORY_PREVIEW_BYTES,
+  artifactPosterUrl,
+  artifactStreamUrl,
+  base64ToBytes,
+  bytesToBase64,
+  draftAttachmentStreamUrl,
+  readAgentArtifactBlob,
+  readAgentArtifactBytes,
+  readDraftAttachmentBlob,
+  readDraftAttachmentBytes,
+  readDraftAttachmentSliceRpc,
+  readToolImageBlob,
+  readToolImageBytes,
+  readToolImageSliceRpc,
+  readWorkspaceFileBlob,
+  readWorkspaceFileBytes,
+  readWorkspaceFileSliceRpc,
+  toolImageStreamUrl,
+  workspaceFilePosterUrl,
+  workspaceFileStreamUrl,
+  type DraftAttachmentTarget,
+  type ToolImageTarget,
+  type WorkspaceFileTarget,
+} from "./agent-image";
+import {
+  canOpenArtifactExternally,
+  canSniffAsPlainText,
+  computeInlineMediaLayout,
+  detectArtifactPreviewKind,
+  extractZipEntryBytes,
+  fileExtension,
+  formatArtifactDetails,
+  formatArtifactSize,
+  formatMediaTime,
+  gunzipBytes,
+  inferPreviewMimeType,
+  isLikelyUtf8Text,
+  parseDelimitedTable,
+  parseTarArchive,
+  parseZipDirectory,
+  pickSmartVideoPreviewTime,
+  resolvePreviewTextForCopy,
+  type ArtifactPreviewKind,
+  type TarEntryInfo,
+  type ZipEntryInfo,
+} from "./artifact-preview-model";
+import { copyTextToClipboard } from "../shared/clipboard-text";
+import {
+  parseDocxBytes,
+  parseEmlBytes,
+  parseEpubBytes,
+  parseIworkBytes,
+  parseOdpBytes,
+  parseOdsBytes,
+  parseOdtBytes,
+  parsePptxBytes,
+  parseRtfBytes,
+  parseXlsxBytes,
+  sniffLegacyDocFormat,
+  type ParsedEmail,
+  type ParsedEpub,
+  type ParsedPresentation,
+  type ParsedRichDocument,
+  type ParsedSpreadsheet,
+} from "./rich-document-parsers";
+import {
+  ArchiveExplorerView,
+  EmailView,
+  EpubView,
+  FontSpecimenView,
+  PresentationView,
+  RichDocumentView,
+  SpreadsheetView,
+} from "./RichFileViewers";
+import { HTML_PREVIEW_MAX_BYTES } from "./html-preview-frame";
+import { SandboxedHtmlFrame } from "./SandboxedHtmlFrame";
+import {
+  findArtifactToolHandoff,
+  openArtifactInTool,
+} from "../shared/tool-launcher";
+import {
+  StreamCard,
+  StreamCardAction,
+  StreamCardHeader,
+  StreamCardIcon,
+} from "../shared/StreamCard";
+import type { StreamCardIconTone } from "../shared/stream-card-model";
 import "../../packages/ui/tooltip.css";
+import "../../packages/ui/card.css";
 import "./agent-artifact.css";
 
 export type AgentArtifactFile = Pick<Artifact, "id" | "name" | "mimeType" | "size">;
 
-const TEXT_PREVIEW_BYTES = 64 * 1024;
-const imageTypes = /^image\/(png|jpeg|gif|webp|avif|bmp|tiff|heic|heif|x-icon|vnd\.microsoft\.icon)$/;
+const TEXT_PREVIEW_BYTES = 256 * 1024;
+const PLAYBACK_RATES = [1, 1.25, 1.5, 2, 0.5] as const;
 
-function previewKind({ mimeType }: AgentArtifactFile) {
-  if (imageTypes.test(mimeType)) return "image";
-  if (mimeType === "text/markdown" || mimeType === "text/x-markdown") return "markdown";
-  if (mimeType.startsWith("text/") || mimeType === "application/json" || mimeType.endsWith("+json")) return "text";
-  return "unsupported";
+function supportsNativeVideoPoster(name: string): boolean {
+  return isTauri() && !/\.(?:webm|ogv)$/i.test(name);
 }
 
-function fileDetails(file: AgentArtifactFile) {
-  const suffix = file.name.match(/\.([a-z0-9]{1,8})$/i)?.[1].toUpperCase();
-  const type = previewKind(file) === "markdown" ? "Markdown 文档"
-    : file.mimeType === "text/plain" ? "文本文档"
-    : imageTypes.test(file.mimeType) ? (suffix ?? file.mimeType.slice(6).toUpperCase()) + " 图片"
-    : suffix ? suffix + " 文件" : file.mimeType;
-  const size = file.size < 1024 ? `${file.size} B`
-    : file.size < 1024 * 1024 ? `${Number((file.size / 1024).toFixed(1))} KiB`
-    : `${Number((file.size / (1024 * 1024)).toFixed(1))} MiB`;
-  return `${type} · ${size}`;
+interface MediaDimensions {
+  width: number;
+  height: number;
+}
+
+const mediaDimensionsCache = new Map<string, MediaDimensions>();
+
+function rememberMediaDimensions(id: string, width: number, height: number): MediaDimensions | null {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+  const dims = { width: Math.round(width), height: Math.round(height) };
+  mediaDimensionsCache.set(id, dims);
+  if (mediaDimensionsCache.size > 120) {
+    const oldest = mediaDimensionsCache.keys().next().value;
+    if (oldest !== undefined) mediaDimensionsCache.delete(oldest);
+  }
+  return dims;
+}
+
+function PlayGlyph({ size = 13 }: { size?: number }) {
+  return (
+    <svg aria-hidden="true" width={size} height={size} viewBox="0 0 16 16" fill="currentColor">
+      <path d="M4.3 2.9c0-.8.86-1.3 1.56-.9l7.7 4.45c.7.4.7 1.4 0 1.8l-7.7 4.45c-.7.4-1.56-.1-1.56-.9V2.9Z" />
+    </svg>
+  );
+}
+
+function PauseGlyph({ size = 13 }: { size?: number }) {
+  return (
+    <svg aria-hidden="true" width={size} height={size} viewBox="0 0 16 16" fill="currentColor">
+      <rect x="3.5" y="2.6" width="3.2" height="10.8" rx="1" />
+      <rect x="9.3" y="2.6" width="3.2" height="10.8" rx="1" />
+    </svg>
+  );
+}
+
+function VolumeGlyph({ muted, size = 13 }: { muted: boolean; size?: number }) {
+  return muted ? (
+    <svg aria-hidden="true" width={size} height={size} viewBox="0 0 16 16" fill="none"
+      stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2.6 6.2H5L8.4 3.4v9.2L5 9.8H2.6a.8.8 0 0 1-.8-.8V7a.8.8 0 0 1 .8-.8Z" fill="currentColor" stroke="none" />
+      <path d="M10.8 5.8 14.2 10.2M14.2 5.8l-3.4 4.4" />
+    </svg>
+  ) : (
+    <svg aria-hidden="true" width={size} height={size} viewBox="0 0 16 16" fill="none"
+      stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2.6 6.2H5L8.4 3.4v9.2L5 9.8H2.6a.8.8 0 0 1-.8-.8V7a.8.8 0 0 1 .8-.8Z" fill="currentColor" stroke="none" />
+      <path d="M10.8 5.6a3.3 3.3 0 0 1 0 4.8M12.7 3.8a5.8 5.8 0 0 1 0 8.4" />
+    </svg>
+  );
+}
+
+function FullscreenGlyph({ size = 13 }: { size?: number }) {
+  return (
+    <svg aria-hidden="true" width={size} height={size} viewBox="0 0 16 16" fill="none"
+      stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2.8 6V3.6a.8.8 0 0 1 .8-.8H6M10 2.8h2.4a.8.8 0 0 1 .8.8V6M13.2 10v2.4a.8.8 0 0 1-.8.8H10M6 13.2H3.6a.8.8 0 0 1-.8-.8V10" />
+    </svg>
+  );
+}
+
+function FullscreenExitGlyph({ size = 13 }: { size?: number }) {
+  return (
+    <svg aria-hidden="true" width={size} height={size} viewBox="0 0 16 16" fill="none"
+      stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M6 2.8v2.4a.8.8 0 0 1-.8.8H2.8M13.2 6h-2.4a.8.8 0 0 1-.8-.8V2.8M10 13.2v-2.4a.8.8 0 0 1 .8-.8h2.4M2.8 10h2.4a.8.8 0 0 1 .8.8v2.4" />
+    </svg>
+  );
+}
+
+export function FileTypeIcon({ kind }: { kind: ArtifactPreviewKind }) {
+  switch (kind) {
+    case "video":
+      return (
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="2.5" y="4" width="15" height="12" rx="2.6" />
+          <path d="M8.5 7.4 13 10l-4.5 2.6V7.4Z" fill="currentColor" stroke="none" />
+        </svg>
+      );
+    case "audio":
+      return (
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round">
+          <path d="M4 10v0M7 7v6M10 4.5v11M13 7.5v5M16 9.5v1" />
+        </svg>
+      );
+    case "image":
+      return <AgentFileGlyph size={20} image />;
+    case "pdf":
+      return (
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M5 2.8h6.4L15.8 7v10.2a1.4 1.4 0 0 1-1.4 1.4H5.6a1.4 1.4 0 0 1-1.4-1.4V4.2A1.4 1.4 0 0 1 5.6 2.8Z" />
+          <path d="M11.2 2.8V7h4.4" />
+          <path d="M7.2 12.6h5.6M7.2 15h3.8" />
+        </svg>
+      );
+    case "docx":
+    case "rtf":
+    case "legacy-doc":
+    case "iwork":
+      return (
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M5.4 2.8h6L15.8 7v10.2a1.4 1.4 0 0 1-1.4 1.4H5.6a1.4 1.4 0 0 1-1.4-1.4V4.2A1.4 1.4 0 0 1 5.4 2.8Z" />
+          <path d="M11.2 2.8V7h4.4" />
+          <path d="M7.1 10.4h5.8M7.1 13h5.8M7.1 15.4h3.6" />
+        </svg>
+      );
+    case "spreadsheet":
+    case "csv":
+      return (
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="3.8" width="14" height="12.4" rx="2" />
+          <path d="M3 8h14M3 12h14M8.5 8v8.2" />
+        </svg>
+      );
+    case "presentation":
+      return (
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="2.8" y="3.6" width="14.4" height="10" rx="2" />
+          <path d="M10 13.6v3.2M7.2 16.8h5.6M6.2 7.5h4.2M6.2 10.1h7.2" />
+        </svg>
+      );
+    case "epub":
+      return (
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3.2 4.6A2.2 2.2 0 0 1 5.4 3.4H10v13.2H5.4a2.2 2.2 0 0 0-2.2 1.2V4.6Z" />
+          <path d="M16.8 4.6a2.2 2.2 0 0 0-2.2-1.2H10v13.2h4.6a2.2 2.2 0 0 1 2.2 1.2V4.6Z" />
+        </svg>
+      );
+    case "email":
+      return (
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="2.8" y="4.4" width="14.4" height="11.2" rx="2" />
+          <path d="m3.6 5.6 6.4 5 6.4-5" />
+        </svg>
+      );
+    case "font":
+      return (
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M4.2 15.2 8.2 4.8l4 10.4M5.6 12h5.2M14.2 9.4c1.3 0 2.1.7 2.1 2v3.8M16.3 12.6c-.4-.3-1-.5-1.6-.5-1 0-1.7.6-1.7 1.5s.7 1.6 1.7 1.6c.7 0 1.2-.3 1.6-.8" />
+        </svg>
+      );
+    case "zip":
+    case "archive":
+      return (
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="3" y="3.5" width="14" height="13" rx="2.4" />
+          <path d="M10 3.5v13M8.5 6.5h1.5M10 9h1.5M8.5 11.5h1.5" />
+        </svg>
+      );
+    case "code":
+    case "html":
+      return (
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M7.2 6.5 3.6 10l3.6 3.5M12.8 6.5 16.4 10l-3.6 3.5M10.9 5.5 9.1 14.5" />
+        </svg>
+      );
+    default:
+      return <AgentFileGlyph size={20} image={false} />;
+  }
 }
 
 function FileMark({ file }: { file: AgentArtifactFile }) {
-  return <span className="agent-file-mark" aria-hidden="true">
-    <svg width="21" height="21" viewBox="0 0 20 20" fill="none"
-      stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round">
-      <path d="M5.5 2.5H11l4.5 4.5v9a1.5 1.5 0 0 1-1.5 1.5H5.5A1.5 1.5 0 0 1 4 16V4a1.5 1.5 0 0 1 1.5-1.5Z" />
-      <path d="M10.75 2.75v3A1.5 1.5 0 0 0 12.25 7.25h3" />
-      <path d={imageTypes.test(file.mimeType) ? "m6.5 13.5 2.75-3 1.75 2 1-1 1.5 2"
-        : "M6.75 10.5h5.75m-5.75 2.75h3.75"} />
-    </svg>
-  </span>;
+  const kind = detectArtifactPreviewKind(file);
+  return (
+    <span className="agent-file-mark" data-kind={kind} aria-hidden="true">
+      <FileTypeIcon kind={kind} />
+    </span>
+  );
 }
 
 function SaveGlyph() {
-  return <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"
-    stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round">
-    <path d="M8 2v7.5m-3-3 3 3 3-3M2.5 10.5v2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2" />
-  </svg>;
+  return (
+    <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none"
+      stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M8 2v7.5m-3-3 3 3 3-3M2.5 10.5v2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2" />
+    </svg>
+  );
 }
 
-export function AgentArtifactCard({ artifact, onOpenPreview }: {
-  artifact: AgentArtifactFile;
-  onOpenPreview(artifact: AgentArtifactFile): void;
+function ExpandGlyph() {
+  return (
+    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
+      stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M9.8 2.8h3.4v3.4M6.2 13.2H2.8V9.8M13.2 2.8l-4 4M2.8 13.2l4-4" />
+    </svg>
+  );
+}
+
+function OpenExternalGlyph() {
+  return (
+    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
+      stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M6.8 3.2H4a1.2 1.2 0 0 0-1.2 1.2V12A1.2 1.2 0 0 0 4 13.2h7.6a1.2 1.2 0 0 0 1.2-1.2V9.2" />
+      <path d="M9.5 2.8h3.7v3.7M13.2 2.8 7.6 8.4" />
+    </svg>
+  );
+}
+
+function CopyGlyph({ copied }: { copied: boolean }) {
+  if (copied) {
+    return (
+      <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
+        stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M3.2 8.4 6.5 11.7 13 4.8" />
+      </svg>
+    );
+  }
+  return (
+    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
+      stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="5.5" y="5.5" width="7.5" height="8" rx="1.6" />
+      <path d="M10.5 5.5V4.1A1.6 1.6 0 0 0 8.9 2.5H4.1A1.6 1.6 0 0 0 2.5 4.1v4.8a1.6 1.6 0 0 0 1.6 1.6h1.4" />
+    </svg>
+  );
+}
+
+type CopyTextStatus = "idle" | "copying" | "copied" | "error";
+
+function CopyTextAction({
+  fileName,
+  compact = false,
+  status,
+  copiedPartial = false,
+  onCopy,
+}: {
+  fileName: string;
+  compact?: boolean;
+  status: CopyTextStatus;
+  copiedPartial?: boolean;
+  onCopy: () => void;
 }) {
-  return <div className="agent-file-card">
-    <button type="button" className="agent-file-open" aria-label={`预览 ${artifact.name}`}
-      onClick={() => onOpenPreview(artifact)}>
-      <FileMark file={artifact} />
-      <span className="agent-file-meta"><strong title={artifact.name}>{artifact.name}</strong><small>{fileDetails(artifact)}</small></span>
-    </button>
-    <SaveArtifact file={artifact} compact />
-  </div>;
-}
+  const copied = status === "copied";
+  const copying = status === "copying";
+  const errored = status === "error";
+  const tooltip = copying
+    ? "正在复制…"
+    : copied
+      ? (copiedPartial ? "已复制前 256 KiB" : "已复制")
+      : errored
+        ? "复制失败，请重试"
+        : "复制内容";
+  const ariaLabel = copying
+    ? "正在复制内容"
+    : copied
+      ? (copiedPartial ? "已复制前 256 KiB" : "已复制")
+      : errored
+        ? "复制失败，请重试"
+        : `复制 ${fileName} 内容`;
 
-type Preview = { kind: "image"; url: string } | { kind: "text"; text: string; truncated: boolean } | { kind: "error"; message: string };
+  if (compact) {
+    return (
+      <Tooltip content={tooltip} placement="down" renderAnchor={(props) => (
+        <Button
+          {...props}
+          iconOnly
+          variant="text"
+          className="agent-file-copy-btn"
+          data-copied={copied || undefined}
+          data-copy-error={errored || undefined}
+          aria-label={ariaLabel}
+          disabled={copying}
+          onClick={onCopy}
+        >
+          <CopyGlyph copied={copied} />
+        </Button>
+      )} />
+    );
+  }
+
+  return (
+    <Button
+      variant="glass"
+      size="small"
+      className="agent-file-copy-btn"
+      data-copied={copied || undefined}
+      data-copy-error={errored || undefined}
+      aria-label={ariaLabel}
+      disabled={copying}
+      onClick={onCopy}
+    >
+      <CopyGlyph copied={copied} />
+      {copying ? "复制中…" : copied ? (copiedPartial ? "已复制预览" : "已复制") : errored ? "复制失败" : "复制"}
+    </Button>
+  );
+}
 
 function errorText(error: unknown, fallback: string) {
   const message = typeof error === "string" ? error : error instanceof Error ? error.message : "";
@@ -72,101 +399,2578 @@ function errorText(error: unknown, fallback: string) {
   return message || fallback;
 }
 
-function SaveArtifact({ file, compact = false }: { file: AgentArtifactFile; compact?: boolean }) {
+function SaveArtifact({ file, compact = false, tooltipPlacement = "up", onError }: {
+  file: AgentArtifactFile;
+  compact?: boolean;
+  tooltipPlacement?: "up" | "down";
+  onError?(message: string): void;
+}) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   async function save() {
     setError("");
+    onError?.("");
     setSaving(true);
     try {
       await invoke("agent_artifact_save", { id: file.id });
     } catch (failure) {
-      setError(errorText(failure, "保存失败，请再试一次。"));
+      const msg = errorText(failure, "保存失败，请再试一次。");
+      setError(msg);
+      onError?.(msg);
     } finally {
       setSaving(false);
     }
   }
   return <>
-    {compact ? <Tooltip content="保存文件" placement="up" renderAnchor={(props) =>
+    {compact ? <Tooltip content="保存文件" placement={tooltipPlacement} renderAnchor={(props) =>
       <Button {...props} iconOnly variant="text" aria-label={`保存 ${file.name}`}
-        onClick={() => void save()} disabled={saving}>
+        onClick={(event) => {
+          event.stopPropagation();
+          void save();
+        }} disabled={saving}>
         <SaveGlyph />
-      </Button>} /> : <Button variant="filled" aria-label="保存文件" onClick={() => void save()} disabled={saving}>
+      </Button>} /> : <Button variant="filled" size="small" aria-label="保存文件" onClick={() => void save()} disabled={saving}>
       <SaveGlyph />保存
     </Button>}
-    {error && <p className="agent-file-save-error" role="alert">{error}</p>}
+    {!onError && error && <p className="agent-file-save-error keyline-error-text" role="alert">{error}</p>}
   </>;
 }
 
+function OpenExternalArtifact({ file, compact = false }: { file: AgentArtifactFile; compact?: boolean }) {
+  const [opening, setOpening] = useState(false);
+  const [error, setError] = useState("");
+  if (!canOpenArtifactExternally(file.name)) return null;
+  async function openExternal() {
+    setError("");
+    setOpening(true);
+    try {
+      await invoke("agent_artifact_open", { id: file.id });
+    } catch (failure) {
+      setError(errorText(failure, "无法用系统应用打开该文件。"));
+    } finally {
+      setOpening(false);
+    }
+  }
+  return <>
+    {compact ? (
+      <Tooltip content="用系统应用打开" placement="down" renderAnchor={(props) => (
+        <Button {...props} iconOnly variant="text" aria-label="用系统应用打开" onClick={() => void openExternal()} disabled={opening}>
+          <OpenExternalGlyph />
+        </Button>
+      )} />
+    ) : (
+      <Button variant="glass" size="small" aria-label="用系统应用打开" onClick={() => void openExternal()} disabled={opening}>
+        <OpenExternalGlyph />{opening ? "打开中…" : "系统打开"}
+      </Button>
+    )}
+    {error && <p className="agent-file-save-error keyline-error-text" role="alert">{error}</p>}
+  </>;
+}
+
+function FolderGlyph() {
+  return (
+    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
+      stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M2.2 4.8A1.3 1.3 0 0 1 3.5 3.5h2.7l1.3 1.3h5a1.3 1.3 0 0 1 1.3 1.3v5.1a1.3 1.3 0 0 1-1.3 1.3h-9a1.3 1.3 0 0 1-1.3-1.3V4.8Z" />
+    </svg>
+  );
+}
+
+function CloseGlyph() {
+  return (
+    <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none"
+      stroke="currentColor" strokeWidth="1.55" strokeLinecap="round">
+      <path d="M4.2 4.2 11.8 11.8M11.8 4.2 4.2 11.8" />
+    </svg>
+  );
+}
+
+function workspaceCommandPayload(target: WorkspaceFileTarget) {
+  return {
+    scope: target.scope,
+    agentId: target.agentId ?? null,
+    taskId: target.taskId ?? null,
+    orgId: target.orgId ?? null,
+    projectId: target.projectId ?? null,
+    rootKey: target.rootKey ?? null,
+    relativePath: target.relativePath,
+  };
+}
+
+function WorkspaceFileActions({ target, compact = false }: { target: WorkspaceFileTarget; compact?: boolean }) {
+  const [busy, setBusy] = useState<"reveal" | "open" | "save" | null>(null);
+  const [error, setError] = useState("");
+  const canOpen = canOpenArtifactExternally(target.name);
+
+  async function revealInFinder() {
+    setError("");
+    setBusy("reveal");
+    try {
+      await invoke("agent_workspace_reveal", workspaceCommandPayload(target));
+    } catch (failure) {
+      setError(errorText(failure, "无法在访达中显示该文件。"));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function openExternal() {
+    setError("");
+    setBusy("open");
+    try {
+      await invoke("agent_workspace_open_file", workspaceCommandPayload(target));
+    } catch (failure) {
+      setError(errorText(failure, "无法用系统应用打开该文件。"));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function saveAs() {
+    setError("");
+    setBusy("save");
+    try {
+      await invoke("agent_workspace_save_file", workspaceCommandPayload(target));
+    } catch (failure) {
+      setError(errorText(failure, "另存文件失败。"));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  if (compact) {
+    return <>
+      <Tooltip content="在访达中显示" placement="down" renderAnchor={(props) => (
+        <Button {...props} iconOnly variant="text" aria-label="在访达中显示" onClick={() => void revealInFinder()} disabled={busy !== null}>
+          <FolderGlyph />
+        </Button>
+      )} />
+      {canOpen && (
+        <Tooltip content="用系统应用打开" placement="down" renderAnchor={(props) => (
+          <Button {...props} iconOnly variant="text" aria-label="用系统应用打开" onClick={() => void openExternal()} disabled={busy !== null}>
+            <OpenExternalGlyph />
+          </Button>
+        )} />
+      )}
+      <Tooltip content="另存为" placement="down" renderAnchor={(props) => (
+        <Button {...props} iconOnly variant="text" aria-label="另存为" onClick={() => void saveAs()} disabled={busy !== null}>
+          <SaveGlyph />
+        </Button>
+      )} />
+      {error && <p className="agent-file-save-error keyline-error-text" role="alert">{error}</p>}
+    </>;
+  }
+
+  return <>
+    <Button variant="glass" size="small" aria-label="在访达中显示" onClick={() => void revealInFinder()} disabled={busy !== null}>
+      <FolderGlyph />{busy === "reveal" ? "打开中…" : "访达显示"}
+    </Button>
+    {canOpen && (
+      <Button variant="glass" size="small" aria-label="用系统应用打开" onClick={() => void openExternal()} disabled={busy !== null}>
+        <OpenExternalGlyph />{busy === "open" ? "打开中…" : "系统打开"}
+      </Button>
+    )}
+    <Button variant="filled" size="small" aria-label="另存为" onClick={() => void saveAs()} disabled={busy !== null}>
+      <SaveGlyph />{busy === "save" ? "保存中…" : "另存为"}
+    </Button>
+    {error && <p className="agent-file-save-error keyline-error-text" role="alert">{error}</p>}
+  </>;
+}
+
+export function useMediaStreamSource(options: {
+  sourceKey: string;
+  streamUrl: string;
+  loadBlob: (signal: AbortSignal) => Promise<Blob>;
+  enabled: boolean;
+  allowBlobFallback?: boolean;
+}) {
+  const { sourceKey, streamUrl, loadBlob, enabled, allowBlobFallback = true } = options;
+  const loadBlobRef = useRef(loadBlob);
+  loadBlobRef.current = loadBlob;
+  const [stage, setStage] = useState<"stream" | "blob" | "failed">("stream");
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setStage("stream");
+    setBlobUrl(null);
+    setError(null);
+  }, [sourceKey, streamUrl]);
+
+  useEffect(() => {
+    if (!enabled || stage !== "blob") return;
+    const controller = new AbortController();
+    let created: string | undefined;
+    setBlobUrl(null);
+    setError(null);
+    void loadBlobRef.current(controller.signal)
+      .then((blob) => {
+        if (controller.signal.aborted) return;
+        created = URL.createObjectURL(blob);
+        setBlobUrl(created);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setError(errorText(err, "无法加载预览。"));
+          setStage("failed");
+        }
+      });
+    return () => {
+      controller.abort();
+      if (created) URL.revokeObjectURL(created);
+    };
+  }, [enabled, stage, sourceKey]);
+
+  const handleMediaError = () => {
+    setStage((current) => (current === "stream" && allowBlobFallback ? "blob" : "failed"));
+  };
+
+  const url = stage === "stream" ? streamUrl : stage === "blob" ? blobUrl : null;
+  return { url, stage, error, handleMediaError };
+}
+
+export function useArtifactMediaSource(artifact: AgentArtifactFile, enabled: boolean) {
+  const { id, name, mimeType, size } = artifact;
+  const streamUrl = useMemo(() => artifactStreamUrl({ id, name }), [id, name]);
+  return useMediaStreamSource({
+    sourceKey: `artifact:${id}:${name}`,
+    streamUrl,
+    enabled,
+    allowBlobFallback: size > 0 && size <= MAX_IN_MEMORY_PREVIEW_BYTES,
+    loadBlob: (signal) => readAgentArtifactBlob({ id, name, mimeType, size }, signal),
+  });
+}
+
+function MediaScrubber({
+  currentTime,
+  duration,
+  bufferedEnd,
+  onSeek,
+  onScrubStateChange,
+  tone,
+}: {
+  currentTime: number;
+  duration: number;
+  bufferedEnd: number;
+  onSeek(time: number): void;
+  onScrubStateChange?(scrubbing: boolean): void;
+  tone: "overlay" | "surface";
+}) {
+  const trackRef = useRef<HTMLDivElement>(null);
+  const [dragRatio, setDragRatio] = useState<number | null>(null);
+
+  const ratioFromPointer = useCallback((clientX: number) => {
+    const rect = trackRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return 0;
+    return Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+  }, []);
+
+  const commitRatio = useCallback((ratio: number) => {
+    if (Number.isFinite(duration) && duration > 0) {
+      onSeek(ratio * duration);
+    }
+  }, [duration, onSeek]);
+
+  const handlePointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const ratio = ratioFromPointer(e.clientX);
+    setDragRatio(ratio);
+    onScrubStateChange?.(true);
+    commitRatio(ratio);
+  };
+
+  const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (dragRatio === null) return;
+    e.stopPropagation();
+    const ratio = ratioFromPointer(e.clientX);
+    setDragRatio(ratio);
+    commitRatio(ratio);
+  };
+
+  const finishDrag = (e: PointerEvent<HTMLDivElement>) => {
+    if (dragRatio === null) return;
+    e.stopPropagation();
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setDragRatio(null);
+    onScrubStateChange?.(false);
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    const step = duration <= 30 ? 1 : 5;
+    if (e.key === "ArrowRight") {
+      e.preventDefault();
+      onSeek(Math.min(duration, currentTime + step));
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      onSeek(Math.max(0, currentTime - step));
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      onSeek(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      onSeek(duration);
+    }
+  };
+
+  const playedRatio = dragRatio !== null
+    ? dragRatio
+    : (Number.isFinite(duration) && duration > 0 ? Math.min(1, Math.max(0, currentTime / duration)) : 0);
+  const bufferedRatio = Number.isFinite(duration) && duration > 0
+    ? Math.min(1, Math.max(0, bufferedEnd / duration))
+    : 0;
+
+  return (
+    <div
+      ref={trackRef}
+      className="agent-media-scrubber"
+      data-tone={tone}
+      data-dragging={dragRatio !== null || undefined}
+      role="slider"
+      tabIndex={0}
+      aria-label="播放进度"
+      aria-valuemin={0}
+      aria-valuemax={Math.round(duration || 0)}
+      aria-valuenow={Math.round(currentTime || 0)}
+      aria-valuetext={`${formatMediaTime(currentTime)} / ${formatMediaTime(duration)}`}
+      onClick={(e) => e.stopPropagation()}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={finishDrag}
+      onPointerCancel={finishDrag}
+      onKeyDown={handleKeyDown}
+    >
+      <div className="agent-media-scrubber-rail">
+        <div className="agent-media-scrubber-buffered" style={{ width: `${bufferedRatio * 100}%` }} />
+        <div className="agent-media-scrubber-fill" style={{ width: `${playedRatio * 100}%` }} />
+        <div className="agent-media-scrubber-thumb" style={{ left: `${playedRatio * 100}%` }} />
+      </div>
+    </div>
+  );
+}
+
+type FullscreenDocument = Document & {
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+};
+
+type FullscreenElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+};
+
+type WebkitVideoElement = HTMLVideoElement & {
+  webkitDisplayingFullscreen?: boolean;
+  webkitEnterFullscreen?: () => void;
+  webkitExitFullscreen?: () => void;
+};
+
+function currentFullscreenElement(): Element | null {
+  const doc = document as FullscreenDocument;
+  return doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+}
+
+function ArtifactVideoPlayer({
+  url,
+  poster,
+  autoPlay = false,
+  variant,
+  onDimensions,
+  onError,
+}: {
+  url: string;
+  poster?: string;
+  autoPlay?: boolean;
+  variant: "inline" | "modal";
+  onDimensions?(dims: MediaDimensions): void;
+  onError(): void;
+}) {
+  const shellRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const hideTimerRef = useRef<number | null>(null);
+  const showingPreviewFrameRef = useRef(false);
+  const userInteractedRef = useRef(false);
+  const autoPlayedRef = useRef(false);
+
+  const [playing, setPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [bufferedEnd, setBufferedEnd] = useState(0);
+  const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(1);
+  const [rateIndex, setRateIndex] = useState(0);
+  const [pointerActive, setPointerActive] = useState(false);
+  const [scrubbing, setScrubbing] = useState(false);
+  const [focusedInside, setFocusedInside] = useState(false);
+  const [domFullscreen, setDomFullscreen] = useState(false);
+  const [nativeFullscreen, setNativeFullscreen] = useState(false);
+  const isFullscreen = domFullscreen || nativeFullscreen;
+
+  const clearHideTimer = useCallback(() => {
+    if (hideTimerRef.current !== null) {
+      window.clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+  }, []);
+
+  const revealControlsBriefly = useCallback(() => {
+    setPointerActive(true);
+    clearHideTimer();
+    hideTimerRef.current = window.setTimeout(() => {
+      setPointerActive(false);
+      hideTimerRef.current = null;
+    }, 1800);
+  }, [clearHideTimer]);
+
+  useEffect(() => {
+    showingPreviewFrameRef.current = false;
+    userInteractedRef.current = false;
+    autoPlayedRef.current = false;
+    setPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setBufferedEnd(0);
+    setRateIndex(0);
+    clearHideTimer();
+  }, [url, clearHideTimer]);
+
+  useEffect(() => {
+    if (!autoPlay || autoPlayedRef.current) return;
+    const el = videoRef.current;
+    if (!el) return;
+    autoPlayedRef.current = true;
+    userInteractedRef.current = true;
+    void el.play().catch(() => {});
+  }, [autoPlay, url]);
+
+  useEffect(() => () => clearHideTimer(), [clearHideTimer]);
+
+  useEffect(() => {
+    const syncFullscreen = () => {
+      const shell = shellRef.current;
+      const video = videoRef.current as WebkitVideoElement | null;
+      const fsEl = currentFullscreenElement();
+      const inDomFs = Boolean(shell && fsEl && (fsEl === shell || shell.contains(fsEl)));
+      const inNativeFs = Boolean(video?.webkitDisplayingFullscreen);
+      setDomFullscreen(inDomFs);
+      setNativeFullscreen(inNativeFs);
+      if (inDomFs) {
+        shell?.focus({ preventScroll: true });
+        revealControlsBriefly();
+      }
+    };
+
+    const video = videoRef.current;
+    document.addEventListener("fullscreenchange", syncFullscreen);
+    document.addEventListener("webkitfullscreenchange", syncFullscreen);
+    video?.addEventListener("webkitbeginfullscreen", syncFullscreen);
+    video?.addEventListener("webkitendfullscreen", syncFullscreen);
+    syncFullscreen();
+    return () => {
+      document.removeEventListener("fullscreenchange", syncFullscreen);
+      document.removeEventListener("webkitfullscreenchange", syncFullscreen);
+      video?.removeEventListener("webkitbeginfullscreen", syncFullscreen);
+      video?.removeEventListener("webkitendfullscreen", syncFullscreen);
+    };
+  }, [url, revealControlsBriefly]);
+
+  const syncDimensions = useCallback((el: HTMLVideoElement) => {
+    if (el.videoWidth > 0 && el.videoHeight > 0) {
+      onDimensions?.({ width: el.videoWidth, height: el.videoHeight });
+    }
+  }, [onDimensions]);
+
+  const syncBuffered = useCallback((el: HTMLVideoElement) => {
+    if (el.buffered.length > 0) {
+      setBufferedEnd(el.buffered.end(el.buffered.length - 1));
+    }
+  }, []);
+
+  const togglePlay = useCallback(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    userInteractedRef.current = true;
+    if (el.paused || el.ended) {
+      if (el.ended || showingPreviewFrameRef.current) {
+        showingPreviewFrameRef.current = false;
+        el.currentTime = 0;
+        setCurrentTime(0);
+      }
+      void el.play().catch(() => {});
+      revealControlsBriefly();
+    } else {
+      el.pause();
+    }
+  }, [revealControlsBriefly]);
+
+  const seekTo = useCallback((time: number) => {
+    const el = videoRef.current;
+    if (!el || !Number.isFinite(time)) return;
+    userInteractedRef.current = true;
+    showingPreviewFrameRef.current = false;
+    const clamped = Math.min(Math.max(0, time), Number.isFinite(el.duration) ? el.duration : time);
+    el.currentTime = clamped;
+    setCurrentTime(clamped);
+  }, []);
+
+  const toggleMute = useCallback(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    if (el.muted || el.volume === 0) {
+      el.muted = false;
+      if (el.volume === 0) el.volume = 0.8;
+    } else {
+      el.muted = true;
+    }
+  }, []);
+
+  const setAudioVolume = useCallback((next: number) => {
+    const el = videoRef.current;
+    if (!el) return;
+    const clamped = Math.min(1, Math.max(0, next));
+    el.volume = clamped;
+    el.muted = clamped === 0;
+  }, []);
+
+  const cycleRate = useCallback(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    const nextIndex = (rateIndex + 1) % PLAYBACK_RATES.length;
+    el.playbackRate = PLAYBACK_RATES[nextIndex]!;
+    setRateIndex(nextIndex);
+  }, [rateIndex]);
+
+  const toggleFullscreen = useCallback(() => {
+    const shell = shellRef.current as FullscreenElement | null;
+    const video = videoRef.current as WebkitVideoElement | null;
+    if (!shell) return;
+
+    const doc = document as FullscreenDocument;
+    const fsEl = currentFullscreenElement();
+
+    if (fsEl && (fsEl === shell || shell.contains(fsEl))) {
+      if (typeof doc.exitFullscreen === "function") {
+        void doc.exitFullscreen().catch(() => {
+          doc.webkitExitFullscreen?.();
+        });
+      } else {
+        doc.webkitExitFullscreen?.();
+      }
+      return;
+    }
+
+    if (video?.webkitDisplayingFullscreen) {
+      video.webkitExitFullscreen?.();
+      return;
+    }
+
+    const enterNativeVideo = () => {
+      try {
+        video?.webkitEnterFullscreen?.();
+      } catch {
+        // Ignore if WebKit native video fullscreen is unavailable
+      }
+    };
+
+    if (typeof shell.requestFullscreen === "function") {
+      try {
+        const result = shell.requestFullscreen();
+        if (result && typeof result.catch === "function") {
+          void result.catch(() => {
+            if (typeof shell.webkitRequestFullscreen === "function") {
+              try {
+                shell.webkitRequestFullscreen();
+                return;
+              } catch {
+                // Fall through to native video fullscreen
+              }
+            }
+            enterNativeVideo();
+          });
+        }
+        return;
+      } catch {
+        // Fall through to prefixed/native fullscreen
+      }
+    }
+
+    if (typeof shell.webkitRequestFullscreen === "function") {
+      try {
+        shell.webkitRequestFullscreen();
+        return;
+      } catch {
+        // Fall through to native video fullscreen
+      }
+    }
+
+    enterNativeVideo();
+  }, []);
+
+  const expandedControls = variant === "modal" || isFullscreen;
+
+  const handleShellKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (!expandedControls) return;
+    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLButtonElement) return;
+    if (e.key === " " || e.key === "k" || e.key === "K") {
+      e.preventDefault();
+      togglePlay();
+    } else if (e.key === "m" || e.key === "M") {
+      e.preventDefault();
+      toggleMute();
+    } else if (e.key === "f" || e.key === "F") {
+      e.preventDefault();
+      toggleFullscreen();
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      seekTo(currentTime + (duration <= 30 ? 2 : 5));
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      seekTo(currentTime - (duration <= 30 ? 2 : 5));
+    }
+  };
+
+  const controlsVisible = !playing || pointerActive || scrubbing || focusedInside;
+  const effectiveMuted = muted || volume === 0;
+  const playbackRate = PLAYBACK_RATES[rateIndex]!;
+
+  return (
+    <div
+      ref={shellRef}
+      className="agent-video-shell"
+      data-variant={variant}
+      data-fullscreen={domFullscreen || undefined}
+      data-controls-visible={controlsVisible || undefined}
+      tabIndex={expandedControls ? 0 : -1}
+      onKeyDown={handleShellKeyDown}
+      onPointerMove={() => {
+        if (playing) revealControlsBriefly();
+      }}
+      onPointerLeave={() => {
+        if (playing) {
+          clearHideTimer();
+          setPointerActive(false);
+        }
+      }}
+      onFocusCapture={() => setFocusedInside(true)}
+      onBlurCapture={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setFocusedInside(false);
+        }
+      }}
+    >
+      <video
+        key={url}
+        ref={videoRef}
+        className="agent-video-element"
+        src={url}
+        poster={poster}
+        autoPlay={autoPlay}
+        playsInline
+        preload={autoPlay ? "auto" : "metadata"}
+        onClick={(e) => {
+          e.stopPropagation();
+          togglePlay();
+        }}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          toggleFullscreen();
+        }}
+        onLoadedMetadata={(e) => {
+          const el = e.currentTarget;
+          syncDimensions(el);
+          const d = Number.isFinite(el.duration) ? el.duration : 0;
+          setDuration(d);
+          syncBuffered(el);
+          if (!poster && !autoPlay && !userInteractedRef.current && d > 0.4) {
+            const previewTime = pickSmartVideoPreviewTime(d);
+            if (previewTime > 0) {
+              showingPreviewFrameRef.current = true;
+              try {
+                el.currentTime = previewTime;
+              } catch {
+                showingPreviewFrameRef.current = false;
+              }
+            }
+          }
+        }}
+        onLoadedData={(e) => syncDimensions(e.currentTarget)}
+        onDurationChange={(e) => {
+          const d = e.currentTarget.duration;
+          if (Number.isFinite(d)) setDuration(d);
+        }}
+        onTimeUpdate={(e) => {
+          if (showingPreviewFrameRef.current && e.currentTarget.paused) return;
+          setCurrentTime(e.currentTarget.currentTime);
+        }}
+        onProgress={(e) => syncBuffered(e.currentTarget)}
+        onPlay={() => {
+          userInteractedRef.current = true;
+          showingPreviewFrameRef.current = false;
+          setPlaying(true);
+        }}
+        onPause={() => {
+          setPlaying(false);
+          clearHideTimer();
+          setPointerActive(false);
+        }}
+        onEnded={() => {
+          setPlaying(false);
+          clearHideTimer();
+          setPointerActive(false);
+        }}
+        onVolumeChange={(e) => {
+          setMuted(e.currentTarget.muted);
+          setVolume(e.currentTarget.volume);
+        }}
+        onError={onError}
+      />
+
+      {!playing && (
+        <button
+          type="button"
+          className="agent-video-center-play"
+          aria-label="播放视频"
+          onClick={(e) => {
+            e.stopPropagation();
+            togglePlay();
+          }}
+        >
+          <PlayGlyph size={expandedControls ? 20 : 16} />
+        </button>
+      )}
+
+      <div
+        className="agent-video-controls"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <MediaScrubber
+          currentTime={currentTime}
+          duration={duration}
+          bufferedEnd={bufferedEnd}
+          onSeek={seekTo}
+          onScrubStateChange={setScrubbing}
+          tone="overlay"
+        />
+        <div className="agent-video-controls-row">
+          <Tooltip content={playing ? "暂停" : "播放"} placement="up" renderAnchor={(props) => (
+            <button
+              {...props}
+              type="button"
+              className="agent-video-ctl-btn"
+              aria-label={playing ? "暂停" : "播放"}
+              onClick={togglePlay}
+            >
+              {playing ? <PauseGlyph size={12} /> : <PlayGlyph size={12} />}
+            </button>
+          )} />
+
+          <span className="agent-video-time">
+            {formatMediaTime(currentTime)} / {formatMediaTime(duration)}
+          </span>
+
+          <span className="agent-video-spacer" />
+
+          {expandedControls && (
+            <Tooltip content="切换倍速" placement="up" renderAnchor={(props) => (
+              <button
+                {...props}
+                type="button"
+                className="agent-video-rate-btn"
+                aria-label={`倍速 ${playbackRate}x`}
+                onClick={cycleRate}
+              >
+                {playbackRate}×
+              </button>
+            )} />
+          )}
+
+          <Tooltip content={effectiveMuted ? "取消静音" : "静音"} placement="up" renderAnchor={(props) => (
+            <button
+              {...props}
+              type="button"
+              className="agent-video-ctl-btn"
+              aria-label={effectiveMuted ? "取消静音" : "静音"}
+              onClick={toggleMute}
+            >
+              <VolumeGlyph muted={effectiveMuted} size={13} />
+            </button>
+          )} />
+
+          {expandedControls && (
+            <input
+              type="range"
+              className="agent-video-volume-slider"
+              min={0}
+              max={1}
+              step={0.05}
+              value={effectiveMuted ? 0 : volume}
+              aria-label="音量"
+              onChange={(e) => setAudioVolume(Number(e.target.value))}
+            />
+          )}
+
+          <Tooltip content={isFullscreen ? "退出全屏 (Esc)" : "全屏播放"} placement="up" renderAnchor={(props) => (
+            <button
+              {...props}
+              type="button"
+              className="agent-video-ctl-btn"
+              aria-label={isFullscreen ? "退出全屏" : "全屏播放"}
+              onClick={toggleFullscreen}
+            >
+              {isFullscreen ? <FullscreenExitGlyph size={13} /> : <FullscreenGlyph size={13} />}
+            </button>
+          )} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ArtifactAudioPlayer({
+  url,
+  onError,
+}: {
+  url: string;
+  onError(): void;
+}) {
+  const audioRef = useRef<HTMLAudioElement>(null);
+  const [playing, setPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [bufferedEnd, setBufferedEnd] = useState(0);
+  const [muted, setMuted] = useState(false);
+
+  useEffect(() => {
+    setPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setBufferedEnd(0);
+  }, [url]);
+
+  const togglePlay = () => {
+    const el = audioRef.current;
+    if (!el) return;
+    if (el.paused || el.ended) {
+      if (el.ended) el.currentTime = 0;
+      void el.play().catch(() => {});
+    } else {
+      el.pause();
+    }
+  };
+
+  const seekTo = useCallback((time: number) => {
+    const el = audioRef.current;
+    if (!el || !Number.isFinite(time)) return;
+    const clamped = Math.min(Math.max(0, time), Number.isFinite(el.duration) ? el.duration : time);
+    el.currentTime = clamped;
+    setCurrentTime(clamped);
+  }, []);
+
+  const toggleMute = () => {
+    const el = audioRef.current;
+    if (!el) return;
+    el.muted = !el.muted;
+  };
+
+  return (
+    <div className="agent-audio-player-bar">
+      <audio
+        key={url}
+        ref={audioRef}
+        src={url}
+        preload="metadata"
+        onLoadedMetadata={(e) => {
+          const el = e.currentTarget;
+          if (Number.isFinite(el.duration)) setDuration(el.duration);
+          if (el.buffered.length > 0) setBufferedEnd(el.buffered.end(el.buffered.length - 1));
+        }}
+        onDurationChange={(e) => {
+          if (Number.isFinite(e.currentTarget.duration)) setDuration(e.currentTarget.duration);
+        }}
+        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+        onProgress={(e) => {
+          if (e.currentTarget.buffered.length > 0) {
+            setBufferedEnd(e.currentTarget.buffered.end(e.currentTarget.buffered.length - 1));
+          }
+        }}
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={() => setPlaying(false)}
+        onVolumeChange={(e) => setMuted(e.currentTarget.muted)}
+        onError={onError}
+      />
+      <Tooltip content={playing ? "暂停" : "播放"} placement="up" renderAnchor={(props) => (
+        <button
+          {...props}
+          type="button"
+          className="agent-audio-play-btn"
+          aria-label={playing ? "暂停音频" : "播放音频"}
+          onClick={togglePlay}
+        >
+          {playing ? <PauseGlyph size={11} /> : <PlayGlyph size={11} />}
+        </button>
+      )} />
+      <MediaScrubber
+        currentTime={currentTime}
+        duration={duration}
+        bufferedEnd={bufferedEnd}
+        onSeek={seekTo}
+        tone="surface"
+      />
+      <span className="agent-audio-time">
+        {formatMediaTime(currentTime)} / {formatMediaTime(duration)}
+      </span>
+      <Tooltip content={muted ? "取消静音" : "静音"} placement="up" renderAnchor={(props) => (
+        <button
+          {...props}
+          type="button"
+          className="agent-audio-mute-btn"
+          aria-label={muted ? "取消静音" : "静音"}
+          onClick={toggleMute}
+        >
+          <VolumeGlyph muted={muted} size={13} />
+        </button>
+      )} />
+    </div>
+  );
+}
+
+function InlineMediaArtifactCard({
+  artifact,
+  kind,
+  active = false,
+  onOpenPreview,
+}: {
+  artifact: AgentArtifactFile;
+  kind: "video" | "audio" | "image";
+  active?: boolean;
+  onOpenPreview(artifact: AgentArtifactFile): void;
+}) {
+  const posterUrl = useMemo(
+    () => (kind === "video" && supportsNativeVideoPoster(artifact.name) ? artifactPosterUrl(artifact) : undefined),
+    [artifact.id, artifact.name, kind],
+  );
+  const [playingInline, setPlayingInline] = useState(false);
+  const [posterFailed, setPosterFailed] = useState(false);
+  const [posterLoaded, setPosterLoaded] = useState(false);
+  const showPosterCover = kind === "video" && Boolean(posterUrl) && !playingInline && !posterFailed;
+
+  const { url, stage, error, handleMediaError } = useArtifactMediaSource(artifact, !showPosterCover);
+  const [dimensions, setDimensions] = useState<MediaDimensions | null>(
+    () => mediaDimensionsCache.get(artifact.id) ?? null,
+  );
+
+  useEffect(() => {
+    setDimensions(mediaDimensionsCache.get(artifact.id) ?? null);
+    setPlayingInline(false);
+    setPosterFailed(false);
+    setPosterLoaded(false);
+  }, [artifact.id]);
+
+  const handleDimensions = useCallback((dims: MediaDimensions) => {
+    const saved = rememberMediaDimensions(artifact.id, dims.width, dims.height);
+    if (saved) setDimensions(saved);
+  }, [artifact.id]);
+
+  const mediaLayout = useMemo(
+    () => (dimensions && (kind === "video" || kind === "image")
+      ? computeInlineMediaLayout(dimensions.width, dimensions.height, kind)
+      : null),
+    [dimensions, kind],
+  );
+
+  if (kind === "video") {
+    const cardStyle: CSSProperties | undefined = mediaLayout
+      ? { width: `min(100%, ${mediaLayout.cardWidth}px)` }
+      : undefined;
+    const stageStyle: CSSProperties | undefined = mediaLayout
+      ? mediaLayout.exactFit
+        ? { aspectRatio: mediaLayout.aspectRatio, maxHeight: `${mediaLayout.stageHeight}px` }
+        : { height: `${mediaLayout.stageHeight}px` }
+      : undefined;
+
+    return (
+      <Card className="agent-media-card" data-media="video" data-active={active ? "true" : undefined} data-sized={Boolean(mediaLayout) || undefined} style={cardStyle}>
+        <div className="agent-media-stage" data-sized={Boolean(mediaLayout) || undefined} style={stageStyle}>
+          {showPosterCover && posterUrl ? (
+            <button
+              type="button"
+              className="agent-media-poster-stage"
+              aria-label={`播放视频 ${artifact.name}`}
+              onClick={() => setPlayingInline(true)}
+            >
+              {posterLoaded && mediaLayout && !mediaLayout.exactFit && (
+                <img
+                  className="agent-media-poster-backdrop"
+                  src={posterUrl}
+                  alt=""
+                  aria-hidden="true"
+                />
+              )}
+              <img
+                key={posterUrl}
+                className="agent-media-poster-img"
+                data-loaded={posterLoaded || undefined}
+                src={posterUrl}
+                alt={artifact.name}
+                onLoad={(e) => {
+                  const el = e.currentTarget;
+                  setPosterLoaded(true);
+                  if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+                    handleDimensions({ width: el.naturalWidth, height: el.naturalHeight });
+                  }
+                }}
+                onError={() => setPosterFailed(true)}
+              />
+              <span className="agent-video-center-play" aria-hidden="true">
+                <PlayGlyph size={15} />
+              </span>
+            </button>
+          ) : url && stage !== "failed" ? (
+            <ArtifactVideoPlayer
+              url={url}
+              poster={!posterFailed ? posterUrl : undefined}
+              autoPlay={playingInline}
+              variant="inline"
+              onDimensions={handleDimensions}
+              onError={handleMediaError}
+            />
+          ) : stage === "failed" ? (
+            <button type="button" className="agent-media-fallback" onClick={() => onOpenPreview(artifact)}>
+              <FileMark file={artifact} />
+              <span>{error || "内嵌播放器暂不支持该编码，点击打开预览或用系统应用播放"}</span>
+            </button>
+          ) : (
+            <div className="agent-media-loading" role="status">正在加载视频预览…</div>
+          )}
+        </div>
+        <div className="agent-media-bar">
+          <button type="button" className="agent-media-bar-open" onClick={() => onOpenPreview(artifact)}>
+            <FileMark file={artifact} />
+            <span className="agent-file-meta">
+              <strong title={artifact.name}>{artifact.name}</strong>
+              <small>{formatArtifactDetails(artifact)}</small>
+            </span>
+          </button>
+          <div className="agent-media-bar-actions">
+            <SaveArtifact file={artifact} compact />
+          </div>
+        </div>
+      </Card>
+    );
+  }
+
+  if (kind === "audio") {
+    return (
+      <Card className="agent-media-card" data-media="audio" data-active={active ? "true" : undefined}>
+        <div className="agent-media-bar">
+          <button type="button" className="agent-media-bar-open" onClick={() => onOpenPreview(artifact)}>
+            <FileMark file={artifact} />
+            <span className="agent-file-meta">
+              <strong title={artifact.name}>{artifact.name}</strong>
+              <small>{formatArtifactDetails(artifact)}</small>
+            </span>
+          </button>
+          <div className="agent-media-bar-actions">
+            <Tooltip content="展开预览" placement="up" renderAnchor={(props) => (
+              <Button {...props} iconOnly variant="text" aria-label={`预览 ${artifact.name}`}
+                onClick={() => onOpenPreview(artifact)}>
+                <ExpandGlyph />
+              </Button>
+            )} />
+            <SaveArtifact file={artifact} compact />
+          </div>
+        </div>
+        <div className="agent-audio-inline-wrap">
+          {url && stage !== "failed" ? (
+            <ArtifactAudioPlayer url={url} onError={handleMediaError} />
+          ) : stage === "failed" ? (
+            <p className="agent-file-notice">{error || "暂无法播放该音频，可点击右侧按钮保存或系统打开。"}</p>
+          ) : (
+            <div className="agent-media-loading-compact" role="status">正在加载音频…</div>
+          )}
+        </div>
+      </Card>
+    );
+  }
+
+  // Image inline thumbnail card
+  const imageCardStyle: CSSProperties | undefined = mediaLayout
+    ? { width: `min(100%, ${mediaLayout.cardWidth}px)` }
+    : undefined;
+  const imageStageStyle: CSSProperties | undefined = mediaLayout
+    ? mediaLayout.exactFit
+      ? { aspectRatio: mediaLayout.aspectRatio, maxHeight: `${mediaLayout.stageHeight}px` }
+      : { height: `${mediaLayout.stageHeight}px` }
+    : undefined;
+
+  return (
+    <Card className="agent-media-card" data-media="image" data-active={active ? "true" : undefined} data-sized={Boolean(mediaLayout) || undefined} style={imageCardStyle}>
+      <button
+        type="button"
+        className="agent-image-inline-stage"
+        data-sized={Boolean(mediaLayout) || undefined}
+        style={imageStageStyle}
+        aria-label={`预览图片 ${artifact.name}`}
+        onClick={() => onOpenPreview(artifact)}
+      >
+        {url && stage !== "failed" ? (
+          <img
+            key={url}
+            className="agent-media-image"
+            src={url}
+            alt={artifact.name}
+            onLoad={(e) => {
+              const el = e.currentTarget;
+              if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+                handleDimensions({ width: el.naturalWidth, height: el.naturalHeight });
+              }
+            }}
+            onError={handleMediaError}
+          />
+        ) : stage === "failed" ? (
+          <span className="agent-media-fallback-inline">{error || "点击查看图片"}</span>
+        ) : (
+          <span className="agent-media-loading-compact" role="status">正在加载图片…</span>
+        )}
+      </button>
+      <div className="agent-media-bar">
+        <button type="button" className="agent-media-bar-open" onClick={() => onOpenPreview(artifact)}>
+          <span className="agent-file-meta">
+            <strong title={artifact.name}>{artifact.name}</strong>
+            <small>{formatArtifactDetails(artifact)}</small>
+          </span>
+        </button>
+        <div className="agent-media-bar-actions">
+          <ArtifactExtensionButton artifact={artifact} />
+          <SaveArtifact file={artifact} compact />
+        </div>
+      </div>
+    </Card>
+  );
+}
+
+function fileKindIconTone(kind: ArtifactPreviewKind): StreamCardIconTone {
+  switch (kind) {
+    case "docx":
+    case "rtf":
+    case "legacy-doc":
+    case "iwork":
+    case "code":
+    case "html":
+    case "csv":
+    case "spreadsheet":
+    case "epub":
+    case "email":
+      return "accent";
+    case "pdf":
+    case "presentation":
+    case "zip":
+    case "archive":
+      return "warn";
+    default:
+      return "neutral";
+  }
+}
+
+function ArtifactExtensionButton({ artifact }: { artifact: AgentArtifactFile }) {
+  const handoff = useMemo(() => findArtifactToolHandoff(artifact), [artifact.name, artifact.mimeType]);
+  const [opening, setOpening] = useState(false);
+
+  if (!handoff) return null;
+
+  return (
+    <Tooltip
+      content={`在「${handoff.label}」中打开`}
+      delay="slow"
+      renderAnchor={(anchorProps) => (
+        <StreamCardAction
+          {...anchorProps}
+          tone="ghost"
+          size="sm"
+          className="agent-file-tool-btn"
+          disabled={opening}
+          onClick={(event) => {
+            event.stopPropagation();
+            if (opening) return;
+            setOpening(true);
+            void openArtifactInTool(artifact, handoff)
+              .catch(() => {})
+              .finally(() => setOpening(false));
+          }}
+        >
+          {opening ? "打开中…" : handoff.label}
+        </StreamCardAction>
+      )}
+    />
+  );
+}
+
+export function AgentArtifactCard({
+  artifact,
+  onOpenPreview,
+  inlineMedia = true,
+  active = false,
+}: {
+  artifact: AgentArtifactFile;
+  onOpenPreview(artifact: AgentArtifactFile): void;
+  inlineMedia?: boolean;
+  active?: boolean;
+}) {
+  const [saveError, setSaveError] = useState("");
+  const kind = detectArtifactPreviewKind(artifact);
+  if (inlineMedia && (kind === "video" || kind === "audio" || kind === "image")) {
+    return <InlineMediaArtifactCard artifact={artifact} kind={kind} active={active} onOpenPreview={onOpenPreview} />;
+  }
+  return (
+    <div className="agent-file-card-row">
+      <StreamCard category="resource" tone="neutral" size="compact" active={active} className="agent-file-card">
+        <StreamCardHeader
+          onPrimaryClick={() => onOpenPreview(artifact)}
+          primaryAriaLabel={`预览 ${artifact.name}`}
+          leading={(
+            <StreamCardIcon tone={fileKindIconTone(kind)}>
+              <FileTypeIcon kind={kind} />
+            </StreamCardIcon>
+          )}
+          title={artifact.name}
+          titleAttr={artifact.name}
+          subtitle={formatArtifactDetails(artifact)}
+          trailing={(
+            <>
+              <ArtifactExtensionButton artifact={artifact} />
+              <SaveArtifact file={artifact} compact onError={setSaveError} />
+            </>
+          )}
+        />
+        {saveError && <p className="agent-file-save-error keyline-error-text" role="alert">{saveError}</p>}
+      </StreamCard>
+    </div>
+  );
+}
+
+type PreviewState =
+  | { kind: "image"; url: string }
+  | { kind: "video"; url: string }
+  | { kind: "audio"; url: string }
+  | { kind: "pdf"; url: string }
+  | { kind: "rich-doc"; doc: ParsedRichDocument; rawText?: string }
+  | { kind: "legacy-html"; html: string }
+  | { kind: "spreadsheet"; data: ParsedSpreadsheet }
+  | { kind: "presentation"; data: ParsedPresentation }
+  | { kind: "epub"; data: ParsedEpub }
+  | { kind: "email"; data: ParsedEmail }
+  | { kind: "font"; bytes: Uint8Array }
+  | { kind: "zip"; bytes: Uint8Array; entries: ZipEntryInfo[] }
+  | { kind: "tar"; bytes: Uint8Array; entries: TarEntryInfo[] }
+  | { kind: "text"; text: string; truncated: boolean; detectedKind?: ArtifactPreviewKind; renderHtml?: string }
+  | { kind: "unsupported"; message?: string }
+  | { kind: "error"; message: string };
+
 interface PreviewProps {
   artifact: AgentArtifactFile;
+  compact?: boolean;
+  leadingAction?: ReactNode;
+  onClose?: () => void;
   onOpenLink(href: string): void;
 }
 
-export function AgentArtifactPreview({ artifact, onOpenLink }: PreviewProps) {
-  // A different file starts with its own read, save state, and scroll position.
-  return <FilePreview key={artifact.id} artifact={artifact} onOpenLink={onOpenLink} />;
+export function AgentArtifactPreview({
+  artifact,
+  compact = false,
+  leadingAction,
+  onClose,
+  onOpenLink,
+}: PreviewProps) {
+  return (
+    <FilePreviewCore
+      key={`artifact:${artifact.id}`}
+      cacheKey={`artifact:${artifact.id}`}
+      file={artifact}
+      compact={compact}
+      leadingAction={leadingAction}
+      onClose={onClose}
+      streamUrl={artifactStreamUrl(artifact)}
+      posterUrl={supportsNativeVideoPoster(artifact.name) ? artifactPosterUrl(artifact) : undefined}
+      loadBlob={(signal) => readAgentArtifactBlob(artifact, signal)}
+      loadBytes={(signal) => readAgentArtifactBytes(artifact, signal)}
+      readTextSlice={async (length) => invoke<{ base64: string; nextOffset: number | null }>(
+        "agent_artifact_read", { id: artifact.id, offset: 0, length },
+      )}
+      convertLegacyDocHtml={isTauri()
+        ? () => invoke<string>("agent_artifact_preview_html", { id: artifact.id })
+        : undefined}
+      headerActions={<>
+        <OpenExternalArtifact file={artifact} compact={compact} />
+        <SaveArtifact file={artifact} compact={compact} tooltipPlacement="down" />
+      </>}
+      onOpenLink={onOpenLink}
+    />
+  );
 }
 
-function FilePreview({ artifact, onOpenLink }: PreviewProps) {
-  const [preview, setPreview] = useState<Preview>();
-  const [retry, setRetry] = useState(0);
-  const { id, name, mimeType, size } = artifact;
-  const kind = previewKind(artifact);
+export function WorkspaceFilePreview({
+  target,
+  compact = false,
+  leadingAction,
+  onClose,
+  onOpenLink,
+}: {
+  target: WorkspaceFileTarget;
+  compact?: boolean;
+  leadingAction?: ReactNode;
+  onClose?: () => void;
+  onOpenLink(href: string): void;
+}) {
+  const key = `ws:${target.scope}:${target.agentId ?? ""}:${target.taskId ?? ""}:${target.orgId ?? ""}:${target.projectId ?? ""}:${target.rootKey ?? ""}:${target.relativePath}:${target.updatedAt ?? 0}`;
+  const file = useMemo<AgentArtifactFile>(() => ({
+    id: key,
+    name: target.name,
+    mimeType: target.mimeType,
+    size: target.size,
+  }), [key, target.mimeType, target.name, target.size]);
+  const streamUrl = useMemo(() => workspaceFileStreamUrl(target), [target]);
+
+  return (
+    <FilePreviewCore
+      key={key}
+      cacheKey={key}
+      file={file}
+      compact={compact}
+      leadingAction={leadingAction}
+      onClose={onClose}
+      subtitlePrefix={!compact && target.relativePath !== target.name ? target.relativePath : undefined}
+      streamUrl={streamUrl}
+      posterUrl={supportsNativeVideoPoster(target.name) ? workspaceFilePosterUrl(target) : undefined}
+      loadBlob={(signal) => readWorkspaceFileBlob(target, signal)}
+      loadBytes={(signal) => readWorkspaceFileBytes(target, signal)}
+      readTextSlice={(length) => readWorkspaceFileSliceRpc(target, 0, length)}
+      convertLegacyDocHtml={isTauri()
+        ? () => invoke<string>("agent_workspace_preview_html", workspaceCommandPayload(target))
+        : undefined}
+      headerActions={<WorkspaceFileActions target={target} compact={compact} />}
+      onOpenLink={onOpenLink}
+    />
+  );
+}
+
+export function ToolImagePreview({
+  target,
+  onClose,
+  onOpenLink,
+}: {
+  target: ToolImageTarget;
+  onClose?: () => void;
+  onOpenLink(href: string): void;
+}) {
+  const [resolved, setResolved] = useState<
+    | { kind: "file"; name: string; mimeType: string; size: number }
+    | { kind: "artifact"; artifact: AgentArtifactFile }
+    | null
+  >(null);
 
   useEffect(() => {
-    if (kind === "unsupported") return;
+    let active = true;
+    setResolved(null);
+    void invoke<
+      | { kind: "file"; name: string; mimeType: string; size: number }
+      | { kind: "artifact"; artifact: AgentArtifactFile }
+    >("agent_workspace_rpc", {
+      method: "run_tool_image_resolve",
+      args: {
+        runId: target.runId,
+        ...(target.toolCallId ? { toolCallId: target.toolCallId } : {}),
+        path: target.path,
+      },
+    })
+      .then((info) => {
+        if (active && info) setResolved(info);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [target.runId, target.toolCallId, target.path]);
+
+  const key = `tool-img:${target.runId}:${target.toolCallId ?? ""}:${target.path}`;
+  const inferredMime = inferPreviewMimeType({ name: target.name, mimeType: target.mimeType || "" });
+  const fallbackMime = inferredMime.startsWith("image/") ? inferredMime : "image/png";
+  const file = useMemo<AgentArtifactFile>(() => ({
+    id: key,
+    name: resolved?.kind === "file" ? resolved.name : target.name,
+    mimeType: resolved?.kind === "file" ? resolved.mimeType : fallbackMime,
+    size: resolved?.kind === "file" ? resolved.size : 0,
+  }), [fallbackMime, key, resolved, target.name]);
+  const streamUrl = useMemo(() => toolImageStreamUrl(target), [target]);
+
+  if (resolved?.kind === "artifact") {
+    return (
+      <AgentArtifactPreview
+        artifact={resolved.artifact}
+        onClose={onClose}
+        onOpenLink={onOpenLink}
+      />
+    );
+  }
+
+  return (
+    <FilePreviewCore
+      key={key}
+      cacheKey={key}
+      file={file}
+      onClose={onClose}
+      subtitlePrefix={target.path !== file.name ? target.path : undefined}
+      streamUrl={streamUrl}
+      loadBlob={(signal) => readToolImageBlob(target, signal)}
+      loadBytes={async (signal) => (await readToolImageBytes(target, signal)).bytes}
+      readTextSlice={(length) => readToolImageSliceRpc(target, 0, length)}
+      headerActions={null}
+      onOpenLink={onOpenLink}
+    />
+  );
+}
+
+function OpenExternalDraftAttachment({
+  contextId,
+  id,
+  name,
+  compact = false,
+}: {
+  contextId: string;
+  id: string;
+  name: string;
+  compact?: boolean;
+}) {
+  const [opening, setOpening] = useState(false);
+  const [error, setError] = useState("");
+  if (!canOpenArtifactExternally(name)) return null;
+  async function openExternal() {
+    setError("");
+    setOpening(true);
+    try {
+      await invoke("agent_draft_attachment_open", { contextId, id });
+    } catch (failure) {
+      setError(errorText(failure, "无法用系统应用打开该文件。"));
+    } finally {
+      setOpening(false);
+    }
+  }
+  return <>
+    {compact ? (
+      <Tooltip content="用系统应用打开" placement="down" renderAnchor={(props) => (
+        <Button {...props} iconOnly variant="text" aria-label="用系统应用打开" onClick={() => void openExternal()} disabled={opening}>
+          <OpenExternalGlyph />
+        </Button>
+      )} />
+    ) : (
+      <Button variant="glass" size="small" aria-label="用系统应用打开" onClick={() => void openExternal()} disabled={opening}>
+        <OpenExternalGlyph />{opening ? "打开中…" : "系统打开"}
+      </Button>
+    )}
+    {error && <p className="agent-file-save-error keyline-error-text" role="alert">{error}</p>}
+  </>;
+}
+
+export function DraftAttachmentPreview({
+  target,
+  compact = false,
+  leadingAction,
+  headerActions,
+  onClose,
+  onOpenLink,
+}: {
+  target: DraftAttachmentTarget;
+  compact?: boolean;
+  leadingAction?: ReactNode;
+  headerActions?: ReactNode;
+  onClose?: () => void;
+  onOpenLink?: (href: string) => void;
+}) {
+  const nativeId = target.nativeId || target.id;
+  const hasContextGrant = Boolean(target.contextId && nativeId && isTauri());
+  const hasArtifactRef = Boolean(target.artifactId && isTauri());
+  const effectiveMime = useMemo(
+    () => inferPreviewMimeType({ name: target.name, mimeType: target.type || target.file?.type || "" }),
+    [target.name, target.type, target.file],
+  );
+  const effectiveSize = target.size
+    ?? target.file?.size
+    ?? (target.base64 ? Math.floor((target.base64.length * 3) / 4) : 0);
+  const key = `draft:${target.id}:${target.contextId ?? ""}:${target.artifactId ?? ""}:${nativeId}:${target.name}:${effectiveSize}`;
+  const file = useMemo<AgentArtifactFile>(() => ({
+    id: key,
+    name: target.name,
+    mimeType: effectiveMime,
+    size: effectiveSize,
+  }), [effectiveMime, effectiveSize, key, target.name]);
+  const kind = detectArtifactPreviewKind(file);
+  const isStreamMediaKind = kind === "image" || kind === "video" || kind === "audio" || kind === "pdf";
+
+  const [localObjectUrl, setLocalObjectUrl] = useState("");
+  useEffect(() => {
+    if (!isStreamMediaKind) {
+      setLocalObjectUrl("");
+      return;
+    }
+    if (target.file) {
+      const typedBlob = target.file.type === effectiveMime
+        ? target.file
+        : new Blob([target.file], { type: effectiveMime });
+      const created = URL.createObjectURL(typedBlob);
+      setLocalObjectUrl(created);
+      return () => {
+        URL.revokeObjectURL(created);
+      };
+    }
+    if (!target.previewUrl && target.base64) {
+      try {
+        const bytes = base64ToBytes(target.base64);
+        const created = URL.createObjectURL(new Blob([bytes.slice().buffer], { type: effectiveMime }));
+        setLocalObjectUrl(created);
+        return () => {
+          URL.revokeObjectURL(created);
+        };
+      } catch {
+        setLocalObjectUrl("");
+        return;
+      }
+    }
+    setLocalObjectUrl("");
+  }, [effectiveMime, isStreamMediaKind, target.base64, target.file, target.previewUrl]);
+
+  const streamUrl = useMemo(() => {
+    if (target.file) return localObjectUrl;
+    if (target.previewUrl && kind === "image") return target.previewUrl;
+    if (localObjectUrl) return localObjectUrl;
+    if (hasArtifactRef) {
+      return artifactStreamUrl({
+        id: target.artifactId!,
+        name: target.name,
+      });
+    }
+    if (hasContextGrant) {
+      return draftAttachmentStreamUrl({
+        contextId: target.contextId!,
+        id: nativeId,
+        name: target.name,
+      });
+    }
+    return "";
+  }, [hasArtifactRef, hasContextGrant, kind, localObjectUrl, nativeId, target.artifactId, target.contextId, target.file, target.name, target.previewUrl]);
+
+  const loadBlob = useCallback(async (signal: AbortSignal): Promise<Blob> => {
+    if (target.file) {
+      return target.file.type === effectiveMime
+        ? target.file
+        : new Blob([target.file], { type: effectiveMime });
+    }
+    if (target.base64) {
+      const bytes = base64ToBytes(target.base64);
+      return new Blob([bytes.slice().buffer], { type: effectiveMime });
+    }
+    if (hasArtifactRef) {
+      return readAgentArtifactBlob({
+        id: target.artifactId!,
+        name: target.name,
+        mimeType: effectiveMime,
+        size: effectiveSize,
+      }, signal);
+    }
+    if (hasContextGrant) {
+      return readDraftAttachmentBlob({
+        contextId: target.contextId!,
+        id: nativeId,
+        name: target.name,
+        mimeType: effectiveMime,
+        size: effectiveSize,
+      }, signal);
+    }
+    throw new Error("找不到该待发送附件内容。");
+  }, [effectiveMime, effectiveSize, hasArtifactRef, hasContextGrant, nativeId, target.artifactId, target.base64, target.contextId, target.file, target.name]);
+
+  const loadBytes = useCallback(async (signal: AbortSignal): Promise<Uint8Array> => {
+    if (target.file) {
+      if (target.file.size > MAX_IN_MEMORY_PREVIEW_BYTES) {
+        throw new Error("文件超出 64 MiB 浏览器内存展开上限。");
+      }
+      signal.throwIfAborted();
+      const buf = await target.file.arrayBuffer();
+      signal.throwIfAborted();
+      return new Uint8Array(buf);
+    }
+    if (target.base64) {
+      return base64ToBytes(target.base64);
+    }
+    if (hasArtifactRef) {
+      return readAgentArtifactBytes({
+        id: target.artifactId!,
+        name: target.name,
+        mimeType: effectiveMime,
+        size: effectiveSize,
+      }, signal);
+    }
+    if (hasContextGrant) {
+      return readDraftAttachmentBytes({
+        contextId: target.contextId!,
+        id: nativeId,
+        name: target.name,
+        mimeType: effectiveMime,
+        size: effectiveSize,
+      }, signal);
+    }
+    if (target.textExcerpt !== undefined) {
+      return new TextEncoder().encode(target.textExcerpt);
+    }
+    throw new Error("找不到该待发送附件内容。");
+  }, [effectiveMime, effectiveSize, hasArtifactRef, hasContextGrant, nativeId, target.artifactId, target.base64, target.contextId, target.file, target.name, target.textExcerpt]);
+
+  const readTextSlice = useCallback(async (length: number): Promise<{ base64: string; nextOffset: number | null }> => {
+    if (target.file) {
+      const slice = target.file.slice(0, length);
+      const buf = await slice.arrayBuffer();
+      return {
+        base64: bytesToBase64(new Uint8Array(buf)),
+        nextOffset: length < target.file.size ? length : null,
+      };
+    }
+    if (target.base64) {
+      const all = base64ToBytes(target.base64);
+      const slice = all.length > length ? all.subarray(0, length) : all;
+      return {
+        base64: bytesToBase64(slice),
+        nextOffset: all.length > length ? length : null,
+      };
+    }
+    if (hasArtifactRef) {
+      const res = await invoke<{ base64: string; nextOffset: number | null }>("agent_artifact_read", {
+        id: target.artifactId!,
+        offset: 0,
+        length,
+      });
+      return { base64: res.base64, nextOffset: res.nextOffset };
+    }
+    if (hasContextGrant) {
+      const res = await readDraftAttachmentSliceRpc(
+        { contextId: target.contextId!, id: nativeId },
+        0,
+        length,
+      );
+      return { base64: res.base64, nextOffset: res.nextOffset };
+    }
+    if (target.textExcerpt !== undefined) {
+      const bytes = new TextEncoder().encode(target.textExcerpt);
+      return {
+        base64: bytesToBase64(bytes),
+        nextOffset: target.truncated ? bytes.byteLength : null,
+      };
+    }
+    throw new Error("找不到该待发送附件内容。");
+  }, [hasArtifactRef, hasContextGrant, nativeId, target.artifactId, target.base64, target.contextId, target.file, target.textExcerpt, target.truncated]);
+
+  const combinedHeaderActions = (
+    <>
+      {headerActions}
+      {hasContextGrant && (
+        <OpenExternalDraftAttachment
+          contextId={target.contextId!}
+          id={nativeId}
+          name={target.name}
+          compact={compact}
+        />
+      )}
+    </>
+  );
+
+  return (
+    <FilePreviewCore
+      key={key}
+      cacheKey={key}
+      file={file}
+      compact={compact}
+      leadingAction={leadingAction}
+      onClose={onClose}
+      streamUrl={streamUrl}
+      loadBlob={loadBlob}
+      loadBytes={loadBytes}
+      readTextSlice={readTextSlice}
+      headerActions={combinedHeaderActions}
+      onOpenLink={onOpenLink ?? (() => {})}
+    />
+  );
+}
+
+export function DraftAttachmentPreviewModal({
+  attachments,
+  activeId,
+  onSelectId,
+  onClose,
+  onOpenLink,
+}: {
+  attachments: readonly DraftAttachmentTarget[];
+  activeId: string | null;
+  onSelectId?: (id: string) => void;
+  onClose: () => void;
+  onOpenLink?: (href: string) => void;
+}) {
+  const backdropDownRef = useRef(false);
+  const activeIdx = activeId ? attachments.findIndex((item) => item.id === activeId) : -1;
+  const active = activeIdx >= 0 ? attachments[activeIdx] : null;
+  const count = attachments.length;
+
+  useEffect(() => {
+    if (activeId && !active) {
+      onClose();
+    }
+  }, [active, activeId, onClose]);
+
+  if (!active || typeof document === "undefined") return null;
+
+  const canStep = count > 1 && Boolean(onSelectId);
+  const step = (delta: -1 | 1) => {
+    if (!canStep || !onSelectId) return;
+    const nextIdx = (activeIdx + delta + count) % count;
+    const nextItem = attachments[nextIdx];
+    if (nextItem) onSelectId(nextItem.id);
+  };
+
+  return createPortal(
+    <Modal
+      open
+      className="agent-form-modal agent-preview-modal"
+      title={active.name}
+      onCancel={onClose}
+      onPointerDown={(event) => {
+        event.stopPropagation();
+        backdropDownRef.current = event.target === event.currentTarget;
+      }}
+      onClick={(event) => {
+        event.stopPropagation();
+        const clickedBackdrop = backdropDownRef.current && event.target === event.currentTarget;
+        backdropDownRef.current = false;
+        if (clickedBackdrop) {
+          onClose();
+        }
+      }}
+      onKeyDown={(event) => {
+        event.stopPropagation();
+        if (!canStep) return;
+        const target = event.target as HTMLElement | null;
+        if (
+          target
+          && (target.tagName === "INPUT"
+            || target.tagName === "TEXTAREA"
+            || target.getAttribute("role") === "slider")
+        ) {
+          return;
+        }
+        if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          step(-1);
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          step(1);
+        }
+      }}
+    >
+      <DraftAttachmentPreview
+        target={active}
+        onClose={onClose}
+        onOpenLink={onOpenLink}
+        headerActions={canStep ? (
+          <div className="agent-file-pager" role="group" aria-label="切换预览附件">
+            <Tooltip content="上一个附件 (←)" placement="down" renderAnchor={(props) => (
+              <Button
+                {...props}
+                iconOnly
+                variant="text"
+                size="small"
+                aria-label="上一个附件"
+                onClick={() => step(-1)}
+              >
+                <svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M9.8 3.5 5.3 8l4.5 4.5" />
+                </svg>
+              </Button>
+            )} />
+            <span className="agent-file-pager-count" aria-live="polite">
+              {activeIdx + 1} / {count}
+            </span>
+            <Tooltip content="下一个附件 (→)" placement="down" renderAnchor={(props) => (
+              <Button
+                {...props}
+                iconOnly
+                variant="text"
+                size="small"
+                aria-label="下一个附件"
+                onClick={() => step(1)}
+              >
+                <svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M6.2 3.5 10.7 8l-4.5 4.5" />
+                </svg>
+              </Button>
+            )} />
+          </div>
+        ) : undefined}
+      />
+    </Modal>,
+    document.body,
+  );
+}
+
+function FilePreviewCore({
+  cacheKey,
+  file,
+  compact = false,
+  leadingAction,
+  onClose,
+  subtitlePrefix,
+  streamUrl,
+  posterUrl,
+  loadBlob,
+  loadBytes,
+  readTextSlice,
+  convertLegacyDocHtml,
+  headerActions,
+  onOpenLink,
+}: {
+  cacheKey: string;
+  file: AgentArtifactFile;
+  compact?: boolean;
+  leadingAction?: ReactNode;
+  onClose?: () => void;
+  subtitlePrefix?: string;
+  streamUrl: string;
+  posterUrl?: string;
+  loadBlob: (signal: AbortSignal) => Promise<Blob>;
+  loadBytes: (signal: AbortSignal) => Promise<Uint8Array>;
+  readTextSlice: (length: number) => Promise<{ base64: string; nextOffset: number | null }>;
+  convertLegacyDocHtml?: () => Promise<string>;
+  headerActions: ReactNode;
+  onOpenLink(href: string): void;
+}) {
+  const [preview, setPreview] = useState<PreviewState>();
+  const [retry, setRetry] = useState(0);
+  const [htmlViewMode, setHtmlViewMode] = useState<"render" | "source">("render");
+  const [csvViewMode, setCsvViewMode] = useState<"table" | "raw">("table");
+  const [jsonViewMode, setJsonViewMode] = useState<"formatted" | "raw">("formatted");
+  const [rtfViewMode, setRtfViewMode] = useState<"render" | "raw">("render");
+  const [showDocRevisions, setShowDocRevisions] = useState(false);
+  const [copyStatus, setCopyStatus] = useState<CopyTextStatus>("idle");
+  const [copiedPartial, setCopiedPartial] = useState(false);
+  const { name, mimeType, size } = file;
+  const kind = detectArtifactPreviewKind(file);
+  const ext = fileExtension(name);
+  const isStreamMediaKind = kind === "image" || kind === "video" || kind === "audio" || kind === "pdf";
+  const [mediaDimensions, setMediaDimensions] = useState<MediaDimensions | null>(
+    () => mediaDimensionsCache.get(cacheKey) ?? null,
+  );
+  const loadBytesRef = useRef(loadBytes);
+  loadBytesRef.current = loadBytes;
+  const readTextSliceRef = useRef(readTextSlice);
+  readTextSliceRef.current = readTextSlice;
+  const convertLegacyDocHtmlRef = useRef(convertLegacyDocHtml);
+  convertLegacyDocHtmlRef.current = convertLegacyDocHtml;
+  const copyAbortRef = useRef<AbortController | null>(null);
+  const copyResetTimerRef = useRef<number | null>(null);
+
+  const resetCopyFeedback = useCallback(() => {
+    copyAbortRef.current?.abort();
+    copyAbortRef.current = null;
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
+    setCopyStatus("idle");
+    setCopiedPartial(false);
+  }, []);
+
+  useEffect(() => {
+    setMediaDimensions(mediaDimensionsCache.get(cacheKey) ?? null);
+    setShowDocRevisions(false);
+    setRtfViewMode("render");
+    setJsonViewMode("formatted");
+    resetCopyFeedback();
+  }, [cacheKey, resetCopyFeedback]);
+
+  useEffect(() => () => {
+    copyAbortRef.current?.abort();
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+    }
+  }, []);
+
+  const handleModalMediaDimensions = useCallback((dims: MediaDimensions) => {
+    const saved = rememberMediaDimensions(cacheKey, dims.width, dims.height);
+    if (saved) setMediaDimensions(saved);
+  }, [cacheKey]);
+
+  const mediaSource = useMediaStreamSource({
+    sourceKey: cacheKey,
+    streamUrl,
+    loadBlob,
+    enabled: isStreamMediaKind,
+    allowBlobFallback: size === 0 || size <= MAX_IN_MEMORY_PREVIEW_BYTES,
+  });
+  const previewBytes = kind === "vega-lite" || kind === "mermaid"
+    ? visualSourceLimit[kind] * 4
+    : TEXT_PREVIEW_BYTES;
+
+  useEffect(() => {
+    if (isStreamMediaKind) return;
     const controller = new AbortController();
-    let imageUrl: string | undefined;
+    let createdBlobUrl: string | undefined;
+
     async function read() {
       setPreview(undefined);
       try {
-        if (kind === "image") {
-          const image = await readAgentImage({ id, name, mimeType, size }, controller.signal);
-          if (controller.signal.aborted) return;
-          imageUrl = URL.createObjectURL(image);
-          setPreview({ kind: "image", url: imageUrl });
-        } else {
-          const { base64, nextOffset } = await invoke<{ base64: string; nextOffset: number | null }>(
-            "agent_artifact_read", { id, offset: 0, length: TEXT_PREVIEW_BYTES });
+        if (kind === "unsupported") {
+          if (!canSniffAsPlainText(name) || (size > 0 && size > TEXT_PREVIEW_BYTES)) {
+            setPreview({ kind: "unsupported" });
+            return;
+          }
+          const { base64, nextOffset } = await readTextSliceRef.current(previewBytes);
           if (controller.signal.aborted) return;
           const bytes = Uint8Array.from(atob(base64), (ch) => ch.charCodeAt(0));
+          if (!isLikelyUtf8Text(bytes)) {
+            setPreview({ kind: "unsupported" });
+            return;
+          }
           const truncated = nextOffset != null;
-          const text = new TextDecoder().decode(bytes, { stream: truncated });
-          setPreview({ kind: "text", text, truncated });
+          const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes, { stream: truncated });
+          setPreview({ kind: "text", text, truncated, detectedKind: "text" });
+          return;
         }
+
+        if (kind === "docx") {
+          const bytes = await loadBytesRef.current(controller.signal);
+          if (controller.signal.aborted) return;
+          const doc = ext === "odt" ? await parseOdtBytes(bytes) : await parseDocxBytes(bytes);
+          if (!controller.signal.aborted) setPreview({ kind: "rich-doc", doc });
+          return;
+        }
+
+        if (kind === "rtf") {
+          const bytes = await loadBytesRef.current(controller.signal);
+          if (controller.signal.aborted) return;
+          const doc = parseRtfBytes(bytes);
+          const rawSlice = bytes.byteLength > TEXT_PREVIEW_BYTES ? bytes.subarray(0, TEXT_PREVIEW_BYTES) : bytes;
+          const rawText = new TextDecoder("utf-8", { fatal: false }).decode(rawSlice);
+          setPreview({ kind: "rich-doc", doc, rawText });
+          return;
+        }
+
+        if (kind === "legacy-doc") {
+          if (ext === "webarchive") {
+            if (convertLegacyDocHtmlRef.current) {
+              const html = await convertLegacyDocHtmlRef.current();
+              if (!controller.signal.aborted) setPreview({ kind: "legacy-html", html });
+              return;
+            }
+            setPreview({ kind: "unsupported" });
+            return;
+          }
+          const bytes = await loadBytesRef.current(controller.signal);
+          if (controller.signal.aborted) return;
+          const sniffed = sniffLegacyDocFormat(bytes);
+          if (sniffed === "docx") {
+            const doc = await parseDocxBytes(bytes);
+            if (!controller.signal.aborted) setPreview({ kind: "rich-doc", doc });
+            return;
+          }
+          if (sniffed === "rtf") {
+            const doc = parseRtfBytes(bytes);
+            const rawSlice = bytes.byteLength > TEXT_PREVIEW_BYTES ? bytes.subarray(0, TEXT_PREVIEW_BYTES) : bytes;
+            setPreview({ kind: "rich-doc", doc, rawText: new TextDecoder("utf-8", { fatal: false }).decode(rawSlice) });
+            return;
+          }
+          if (sniffed === "html") {
+            const html = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+            setPreview({ kind: "legacy-html", html });
+            return;
+          }
+          if (sniffed === "text") {
+            const truncated = bytes.byteLength > TEXT_PREVIEW_BYTES;
+            const slice = truncated ? bytes.subarray(0, TEXT_PREVIEW_BYTES) : bytes;
+            setPreview({ kind: "text", text: new TextDecoder("utf-8", { fatal: false }).decode(slice), truncated, detectedKind: "text" });
+            return;
+          }
+          if (convertLegacyDocHtmlRef.current) {
+            try {
+              const html = await convertLegacyDocHtmlRef.current();
+              if (!controller.signal.aborted && html.trim()) {
+                setPreview({ kind: "legacy-html", html });
+                return;
+              }
+            } catch {
+              // Fall through to graceful unsupported state below
+            }
+          }
+          if (!controller.signal.aborted) {
+            setPreview({
+              kind: "unsupported",
+              message: "此旧版二进制 .doc 文档无法内置解析，请点击右上角「系统打开」或「保存」查看。",
+            });
+          }
+          return;
+        }
+
+        if (kind === "spreadsheet") {
+          const bytes = await loadBytesRef.current(controller.signal);
+          if (controller.signal.aborted) return;
+          const data = ext === "ods" ? await parseOdsBytes(bytes) : await parseXlsxBytes(bytes);
+          if (!controller.signal.aborted) setPreview({ kind: "spreadsheet", data });
+          return;
+        }
+
+        if (kind === "presentation") {
+          const bytes = await loadBytesRef.current(controller.signal);
+          if (controller.signal.aborted) return;
+          const data = ext === "odp" ? await parseOdpBytes(bytes) : await parsePptxBytes(bytes);
+          if (!controller.signal.aborted) setPreview({ kind: "presentation", data });
+          return;
+        }
+
+        if (kind === "iwork") {
+          const bytes = await loadBytesRef.current(controller.signal);
+          if (controller.signal.aborted) return;
+          const parsed = await parseIworkBytes(bytes);
+          if (controller.signal.aborted) return;
+          if (parsed.kind === "pdf") {
+            createdBlobUrl = URL.createObjectURL(new Blob([parsed.bytes.slice().buffer], { type: "application/pdf" }));
+            setPreview({ kind: "pdf", url: createdBlobUrl });
+          } else if (parsed.kind === "image") {
+            createdBlobUrl = URL.createObjectURL(new Blob([parsed.bytes.slice().buffer], { type: parsed.mimeType }));
+            setPreview({ kind: "image", url: createdBlobUrl });
+          } else {
+            setPreview({
+              kind: "unsupported",
+              message: "该 Apple iWork 文件未包含内嵌预览，可直接用系统应用打开查看。",
+            });
+          }
+          return;
+        }
+
+        if (kind === "epub") {
+          const bytes = await loadBytesRef.current(controller.signal);
+          if (controller.signal.aborted) return;
+          const data = await parseEpubBytes(bytes);
+          if (!controller.signal.aborted) setPreview({ kind: "epub", data });
+          return;
+        }
+
+        if (kind === "email") {
+          const bytes = await loadBytesRef.current(controller.signal);
+          if (controller.signal.aborted) return;
+          setPreview({ kind: "email", data: parseEmlBytes(bytes) });
+          return;
+        }
+
+        if (kind === "font") {
+          const bytes = await loadBytesRef.current(controller.signal);
+          if (controller.signal.aborted) return;
+          setPreview({ kind: "font", bytes });
+          return;
+        }
+
+        if (kind === "zip") {
+          const bytes = await loadBytesRef.current(controller.signal);
+          if (controller.signal.aborted) return;
+          setPreview({ kind: "zip", bytes, entries: parseZipDirectory(bytes) });
+          return;
+        }
+
+        if (kind === "archive") {
+          const bytes = await loadBytesRef.current(controller.signal);
+          if (controller.signal.aborted) return;
+          const lowerName = name.toLowerCase();
+          if (lowerName.endsWith(".tar")) {
+            setPreview({ kind: "tar", bytes, entries: parseTarArchive(bytes) });
+            return;
+          }
+          const decompressed = await gunzipBytes(bytes);
+          if (controller.signal.aborted) return;
+          if (lowerName.endsWith(".tar.gz") || lowerName.endsWith(".tgz")) {
+            setPreview({ kind: "tar", bytes: decompressed, entries: parseTarArchive(decompressed) });
+            return;
+          }
+          // Standalone .gz file (e.g. server.log.gz, dump.json.gz)
+          const innerName = name.replace(/\.gz$/i, "");
+          const innerKind = detectArtifactPreviewKind({ name: innerName, mimeType: "" });
+          if (innerKind === "csv" || innerKind === "html" || innerKind === "markdown" || innerKind === "code" || innerKind === "text" || isLikelyUtf8Text(decompressed)) {
+            const truncated = decompressed.byteLength > TEXT_PREVIEW_BYTES;
+            const slice = truncated ? decompressed.subarray(0, TEXT_PREVIEW_BYTES) : decompressed;
+            const text = new TextDecoder("utf-8", { fatal: false }).decode(slice);
+            const renderHtml = innerKind === "html" && truncated && decompressed.byteLength <= HTML_PREVIEW_MAX_BYTES
+              ? new TextDecoder("utf-8", { fatal: false }).decode(decompressed)
+              : undefined;
+            setPreview({ kind: "text", text, truncated, detectedKind: innerKind === "unsupported" ? "text" : innerKind, renderHtml });
+            return;
+          }
+          setPreview({ kind: "unsupported", message: "此 GZIP 文件解压后为二进制内容，请保存后解压查看。" });
+          return;
+        }
+
+        if (kind === "html" && (size === 0 || size <= HTML_PREVIEW_MAX_BYTES)) {
+          const bytes = await loadBytesRef.current(controller.signal);
+          if (controller.signal.aborted) return;
+          const truncated = bytes.byteLength > TEXT_PREVIEW_BYTES;
+          const slice = truncated ? bytes.subarray(0, TEXT_PREVIEW_BYTES) : bytes;
+          const text = new TextDecoder("utf-8", { fatal: false }).decode(slice, { stream: truncated });
+          const renderHtml = truncated && bytes.byteLength <= HTML_PREVIEW_MAX_BYTES
+            ? new TextDecoder("utf-8", { fatal: false }).decode(bytes)
+            : undefined;
+          setPreview({ kind: "text", text, truncated, renderHtml });
+          return;
+        }
+
+        const { base64, nextOffset } = await readTextSliceRef.current(previewBytes);
+        if (controller.signal.aborted) return;
+        const bytes = Uint8Array.from(atob(base64), (ch) => ch.charCodeAt(0));
+        const truncated = nextOffset != null;
+        const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes, { stream: truncated });
+        setPreview({ kind: "text", text, truncated });
       } catch (error) {
-        if (!controller.signal.aborted) setPreview({ kind: "error", message: errorText(error, "读取文件失败。") });
+        if (!controller.signal.aborted) {
+          setPreview({ kind: "error", message: errorText(error, "读取文件失败。") });
+        }
       }
     }
+
     void read();
     return () => {
       controller.abort();
-      if (imageUrl) URL.revokeObjectURL(imageUrl);
+      if (createdBlobUrl) URL.revokeObjectURL(createdBlobUrl);
     };
-  }, [id, name, mimeType, size, kind, retry]);
+  }, [cacheKey, name, ext, mimeType, size, kind, isStreamMediaKind, previewBytes, retry]);
 
-  return <section className="agent-file-preview" aria-label={`预览 ${name}`}>
-    <header className="agent-file-header">
-      <FileMark file={artifact} />
-      <div className="agent-file-meta"><strong>{name}</strong><small>{fileDetails(artifact)}</small></div>
-      <SaveArtifact file={artifact} />
-    </header>
-    <div className="agent-file-content" data-image={preview?.kind === "image" || undefined} tabIndex={0} role="region" aria-label="文件内容">
-      {kind === "unsupported" ? <p role="status">这个格式可以保存到电脑后打开。</p>
-        : !preview ? <p role="status">正在读取文件…</p>
-        : preview.kind === "error" ? <div className="agent-file-notice" role="alert">
-          <span>{preview.message}</span>
-          <Button variant="text" onClick={() => setRetry((n) => n + 1)}>重试</Button>
+  const effectivePreview: PreviewState | undefined = useMemo(() => {
+    if (!isStreamMediaKind) return preview;
+    if (mediaSource.stage === "failed") {
+      const msg = mediaSource.error || (
+        kind === "video"
+          ? "内置播放器暂不支持此视频编码，请点击右上角「系统打开」或「保存」播放。"
+          : kind === "audio"
+            ? "内置播放器暂不支持此音频编码，请点击右上角「系统打开」或「保存」播放。"
+            : kind === "image"
+              ? "图片无法显示，可用系统应用打开或保存后查看。"
+              : "PDF 预览加载失败，请点击右上角「系统打开」或「保存」查看。"
+      );
+      return { kind: "error", message: msg };
+    }
+    if (!mediaSource.url) return undefined;
+    if (kind === "image") return { kind: "image", url: mediaSource.url };
+    if (kind === "video") return { kind: "video", url: mediaSource.url };
+    if (kind === "audio") return { kind: "audio", url: mediaSource.url };
+    return { kind: "pdf", url: mediaSource.url };
+  }, [isStreamMediaKind, kind, mediaSource.error, mediaSource.stage, mediaSource.url, preview]);
+
+  const effectiveTextKind: ArtifactPreviewKind =
+    effectivePreview?.kind === "text" && effectivePreview.detectedKind
+      ? effectivePreview.detectedKind
+      : kind;
+
+  const parsedCsv = useMemo(() => {
+    if (effectiveTextKind !== "csv" || effectivePreview?.kind !== "text") return null;
+    const innerName = kind === "archive" ? name.replace(/\.gz$/i, "") : name;
+    const delimiter = fileExtension(innerName) === "tsv" || mimeType.includes("tab-separated") ? "\t" : ",";
+    return parseDelimitedTable(effectivePreview.text, delimiter, 200);
+  }, [effectiveTextKind, kind, mimeType, name, effectivePreview]);
+
+  const isJsonLike = useMemo(() => {
+    if (effectivePreview?.kind !== "text" || effectivePreview.truncated) return false;
+    const innerExt = kind === "archive" ? fileExtension(name.replace(/\.gz$/i, "")) : ext;
+    return innerExt === "json" || innerExt === "geojson" || innerExt === "webmanifest" || mimeType.includes("json");
+  }, [effectivePreview, ext, kind, mimeType, name]);
+
+  const formattedJson = useMemo(() => {
+    if (!isJsonLike || effectivePreview?.kind !== "text") return null;
+    try {
+      const pretty = JSON.stringify(JSON.parse(effectivePreview.text), null, 2);
+      return pretty !== effectivePreview.text ? pretty : null;
+    } catch {
+      return null;
+    }
+  }, [isJsonLike, effectivePreview]);
+
+  const canCopyText = effectivePreview?.kind === "text" && effectivePreview.text.length > 0;
+
+  const handleCopyText = useCallback(async () => {
+    if (effectivePreview?.kind !== "text" || effectivePreview.text.length === 0) return;
+    if (copyStatus === "copying") return;
+    copyAbortRef.current?.abort();
+    const controller = new AbortController();
+    copyAbortRef.current = controller;
+    if (copyResetTimerRef.current !== null) {
+      window.clearTimeout(copyResetTimerRef.current);
+      copyResetTimerRef.current = null;
+    }
+    if (effectivePreview.truncated) {
+      setCopyStatus("copying");
+    }
+    try {
+      const resolved = await resolvePreviewTextForCopy({
+        text: effectivePreview.text,
+        truncated: effectivePreview.truncated,
+        formattedJson,
+        jsonViewMode,
+        fileSize: size,
+        isGzipTextArchive: kind === "archive",
+        loadFullBytes: () => loadBytesRef.current(controller.signal),
+        gunzip: gunzipBytes,
+      });
+      if (controller.signal.aborted) return;
+      await copyTextToClipboard(resolved.text);
+      if (controller.signal.aborted) return;
+      setCopiedPartial(!resolved.copiedFullFile);
+      setCopyStatus("copied");
+      copyResetTimerRef.current = window.setTimeout(() => {
+        setCopyStatus("idle");
+        setCopiedPartial(false);
+        copyResetTimerRef.current = null;
+      }, 1500);
+    } catch {
+      if (controller.signal.aborted) return;
+      setCopiedPartial(false);
+      setCopyStatus("error");
+      copyResetTimerRef.current = window.setTimeout(() => {
+        setCopyStatus("idle");
+        copyResetTimerRef.current = null;
+      }, 2000);
+    } finally {
+      if (copyAbortRef.current === controller) {
+        copyAbortRef.current = null;
+      }
+    }
+  }, [copyStatus, effectivePreview, formattedJson, jsonViewMode, kind, size]);
+
+  const zipEntries = useMemo(() => {
+    if (effectivePreview?.kind !== "zip") return [];
+    return effectivePreview.entries.map((entry) => ({
+      ...entry,
+      size: entry.uncompressedSize,
+    }));
+  }, [effectivePreview]);
+
+  const extractZipEntry = useCallback(
+    (entry: ZipEntryInfo & { size: number }) => {
+      if (effectivePreview?.kind !== "zip") return Promise.reject(new Error("压缩包不可用。"));
+      return extractZipEntryBytes(effectivePreview.bytes, entry);
+    },
+    [effectivePreview],
+  );
+
+  const extractTarEntry = useCallback(
+    (entry: TarEntryInfo) => {
+      if (effectivePreview?.kind !== "tar") return Promise.reject(new Error("归档不可用。"));
+      return Promise.resolve(effectivePreview.bytes.subarray(entry.dataOffset, entry.dataOffset + entry.size).slice());
+    },
+    [effectivePreview],
+  );
+
+  const isMediaStage = effectivePreview?.kind === "image" || effectivePreview?.kind === "video" || effectivePreview?.kind === "audio";
+  const isFullBleed = effectivePreview?.kind === "pdf"
+    || effectivePreview?.kind === "zip"
+    || effectivePreview?.kind === "tar"
+    || effectivePreview?.kind === "spreadsheet"
+    || effectivePreview?.kind === "epub"
+    || effectivePreview?.kind === "email"
+    || effectivePreview?.kind === "legacy-html"
+    || (effectiveTextKind === "html" && effectivePreview?.kind === "text" && htmlViewMode === "render");
+
+  return (
+    <section
+      className="agent-file-preview"
+      data-compact={compact || undefined}
+      aria-label={`预览 ${name}`}
+    >
+      <header className="agent-file-header">
+        {leadingAction}
+        {!compact && <FileMark file={file} />}
+        <div className="agent-file-meta">
+          <strong title={name}>{name}</strong>
+          <small title={subtitlePrefix}>
+            {subtitlePrefix ? `${subtitlePrefix} · ` : ""}
+            {formatArtifactDetails(file)}
+            {mediaDimensions ? ` · ${mediaDimensions.width} × ${mediaDimensions.height}` : ""}
+          </small>
         </div>
-        : preview.kind === "image" ? <img src={preview.url} alt={name}
-          onError={() => setPreview({ kind: "error", message: "图片无法显示，可以保存后打开。" })} />
-        : !preview.text ? <p>文件为空。</p>
-        : <article className="agent-file-document">
-          {kind === "markdown" ? <AgentMarkdown text={preview.text} incomplete={false} onOpenLink={onOpenLink} />
-            : <pre data-plain-text={mimeType === "text/plain" || undefined}>{preview.text}</pre>}
-          {preview.truncated && <p className="agent-file-notice">已显示前 64 KiB，保存文件可查看全部内容。</p>}
-        </article>}
-    </div>
-  </section>;
+        <div className="agent-file-header-actions">
+          {effectivePreview?.kind === "rich-doc" && effectivePreview.doc.hasRevisions && (
+            <div className="agent-file-mode-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!showDocRevisions}
+                className="agent-file-mode-tab"
+                onClick={() => setShowDocRevisions(false)}
+              >
+                最终稿
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={showDocRevisions}
+                className="agent-file-mode-tab"
+                onClick={() => setShowDocRevisions(true)}
+              >
+                修订
+              </button>
+            </div>
+          )}
+          {effectivePreview?.kind === "rich-doc" && effectivePreview.rawText !== undefined && (
+            <div className="agent-file-mode-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rtfViewMode === "render"}
+                className="agent-file-mode-tab"
+                onClick={() => setRtfViewMode("render")}
+              >
+                排版
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rtfViewMode === "raw"}
+                className="agent-file-mode-tab"
+                onClick={() => setRtfViewMode("raw")}
+              >
+                源码
+              </button>
+            </div>
+          )}
+          {effectiveTextKind === "html" && effectivePreview?.kind === "text" && (
+            <div className="agent-file-mode-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={htmlViewMode === "render"}
+                className="agent-file-mode-tab"
+                onClick={() => setHtmlViewMode("render")}
+              >
+                {compact ? "预览" : "页面预览"}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={htmlViewMode === "source"}
+                className="agent-file-mode-tab"
+                onClick={() => setHtmlViewMode("source")}
+              >
+                源码
+              </button>
+            </div>
+          )}
+          {effectiveTextKind === "csv" && effectivePreview?.kind === "text" && (
+            <div className="agent-file-mode-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={csvViewMode === "table"}
+                className="agent-file-mode-tab"
+                onClick={() => setCsvViewMode("table")}
+              >
+                表格
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={csvViewMode === "raw"}
+                className="agent-file-mode-tab"
+                onClick={() => setCsvViewMode("raw")}
+              >
+                原文
+              </button>
+            </div>
+          )}
+          {formattedJson && effectivePreview?.kind === "text" && (
+            <div className="agent-file-mode-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={jsonViewMode === "formatted"}
+                className="agent-file-mode-tab"
+                onClick={() => setJsonViewMode("formatted")}
+              >
+                格式化
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={jsonViewMode === "raw"}
+                className="agent-file-mode-tab"
+                onClick={() => setJsonViewMode("raw")}
+              >
+                原文
+              </button>
+            </div>
+          )}
+          {canCopyText && (
+            <CopyTextAction
+              fileName={name}
+              compact={compact}
+              status={copyStatus}
+              copiedPartial={copiedPartial}
+              onCopy={() => { void handleCopyText(); }}
+            />
+          )}
+          {headerActions}
+          {onClose && (
+            <Tooltip content="关闭 (Esc)" placement="down" renderAnchor={(props) => (
+              <Button
+                {...props}
+                iconOnly
+                variant="text"
+                className="agent-file-close-btn"
+                aria-label="关闭预览"
+                onClick={onClose}
+              >
+                <CloseGlyph />
+              </Button>
+            )} />
+          )}
+        </div>
+      </header>
+      <div
+        className="agent-file-content"
+        data-image={isMediaStage || undefined}
+        data-full-bleed={isFullBleed || undefined}
+        tabIndex={0}
+        role="region"
+        aria-label="文件内容"
+      >
+        {!effectivePreview ? (
+          <p role="status">正在读取文件…</p>
+        ) : effectivePreview.kind === "unsupported" ? (
+          <div className="agent-file-empty-stage">
+            <FileMark file={file} />
+            <p role="status">{effectivePreview.message || "当前格式暂不支持直接预览，可直接用系统应用打开或保存到电脑查看。"}</p>
+          </div>
+        ) : effectivePreview.kind === "error" ? (
+          <div className="agent-file-notice" role="alert">
+            <span>{effectivePreview.message}</span>
+            {!isStreamMediaKind && (
+              <Button variant="text" onClick={() => setRetry((n) => n + 1)}>重试</Button>
+            )}
+          </div>
+        ) : effectivePreview.kind === "image" ? (
+          <img
+            key={effectivePreview.url}
+            src={effectivePreview.url}
+            alt={name}
+            onLoad={(e) => {
+              const el = e.currentTarget;
+              if (el.naturalWidth > 0 && el.naturalHeight > 0) {
+                handleModalMediaDimensions({ width: el.naturalWidth, height: el.naturalHeight });
+              }
+            }}
+            onError={isStreamMediaKind ? mediaSource.handleMediaError : undefined}
+          />
+        ) : effectivePreview.kind === "video" ? (
+          <ArtifactVideoPlayer
+            url={effectivePreview.url}
+            poster={posterUrl}
+            variant="modal"
+            onDimensions={handleModalMediaDimensions}
+            onError={mediaSource.handleMediaError}
+          />
+        ) : effectivePreview.kind === "audio" ? (
+          <div className="agent-file-audio-stage">
+            <div className="agent-file-audio-emblem" aria-hidden="true">
+              <FileTypeIcon kind="audio" />
+            </div>
+            <strong>{name}</strong>
+            <small>{formatArtifactDetails(file)}</small>
+            <div className="agent-file-audio-player">
+              <ArtifactAudioPlayer url={effectivePreview.url} onError={mediaSource.handleMediaError} />
+            </div>
+          </div>
+        ) : effectivePreview.kind === "pdf" ? (
+          <iframe className="agent-file-pdf" src={effectivePreview.url} title={name} />
+        ) : effectivePreview.kind === "rich-doc" ? (
+          rtfViewMode === "raw" && effectivePreview.rawText !== undefined ? (
+            <article className="agent-file-document">
+              <pre>{effectivePreview.rawText}</pre>
+            </article>
+          ) : (
+            <RichDocumentView
+              doc={effectivePreview.doc}
+              showRevisions={showDocRevisions}
+              onOpenLink={onOpenLink}
+            />
+          )
+        ) : effectivePreview.kind === "legacy-html" ? (
+          <SandboxedHtmlFrame className="agent-file-html-frame" mode="static" html={effectivePreview.html} title={name} />
+        ) : effectivePreview.kind === "spreadsheet" ? (
+          <SpreadsheetView data={effectivePreview.data} />
+        ) : effectivePreview.kind === "presentation" ? (
+          <PresentationView data={effectivePreview.data} onOpenLink={onOpenLink} />
+        ) : effectivePreview.kind === "epub" ? (
+          <EpubView data={effectivePreview.data} onOpenLink={onOpenLink} />
+        ) : effectivePreview.kind === "email" ? (
+          <EmailView data={effectivePreview.data} />
+        ) : effectivePreview.kind === "font" ? (
+          <FontSpecimenView bytes={effectivePreview.bytes} name={name} />
+        ) : effectivePreview.kind === "zip" ? (
+          <ArchiveExplorerView compact={compact} entries={zipEntries} extractEntry={extractZipEntry} onOpenLink={onOpenLink} />
+        ) : effectivePreview.kind === "tar" ? (
+          <ArchiveExplorerView compact={compact} entries={effectivePreview.entries} extractEntry={extractTarEntry} onOpenLink={onOpenLink} />
+        ) : !effectivePreview.text ? (
+          <p>文件为空。</p>
+        ) : effectiveTextKind === "html" && htmlViewMode === "render" ? (
+          effectivePreview.truncated && !effectivePreview.renderHtml ? (
+            <div className="agent-file-notice" role="alert">
+              <span>该 HTML 文件超过 16 MiB 内置预览上限，请切换「源码」或保存后使用浏览器查看。</span>
+            </div>
+          ) : (
+            <SandboxedHtmlFrame
+              className="agent-file-html-frame"
+              mode="interactive"
+              html={effectivePreview.renderHtml ?? effectivePreview.text}
+              title={name}
+            />
+          )
+        ) : effectiveTextKind === "csv" && csvViewMode === "table" && parsedCsv && parsedCsv.headers.length > 0 ? (
+          <div className="agent-csv-wrap">
+            <table className="agent-csv-table">
+              <thead>
+                <tr>
+                  {parsedCsv.headers.map((header, idx) => (
+                    <th key={idx}>{header}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {parsedCsv.rows.map((cells, rIdx) => (
+                  <tr key={rIdx}>
+                    {parsedCsv.headers.map((_, cIdx) => (
+                      <td key={cIdx}>{cells[cIdx] ?? ""}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {(parsedCsv.truncatedRows || effectivePreview.truncated) && (
+              <p className="agent-file-notice">表格已截断显示前 200 行，保存文件可查看全部数据。</p>
+            )}
+          </div>
+        ) : (effectiveTextKind === "mermaid" || effectiveTextKind === "vega-lite") && !effectivePreview.truncated ? (
+          <AgentVisual visual={{ kind: effectiveTextKind, source: effectivePreview.text }} />
+        ) : (
+          <article className="agent-file-document">
+            {effectiveTextKind === "markdown" ? (
+              <AgentMarkdown text={effectivePreview.text} incomplete={false} onOpenLink={onOpenLink} />
+            ) : (
+              <pre data-plain-text={(effectiveTextKind === "text" && (mimeType === "text/plain" || effectivePreview.detectedKind === "text")) || undefined}>
+                {formattedJson && jsonViewMode === "formatted" ? formattedJson : effectivePreview.text}
+              </pre>
+            )}
+            {effectivePreview.truncated && (
+              <p className="agent-file-notice">已显示前 {previewBytes / 1024} KiB，保存文件可查看全部内容。</p>
+            )}
+          </article>
+        )}
+      </div>
+    </section>
+  );
 }

@@ -1,0 +1,874 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import vm from "node:vm";
+
+import {
+  buildClickScript,
+  buildPageMetaScript,
+  buildScrollScript,
+  buildSnapshotScript,
+  buildTypeScript,
+} from "./browser/page-scripts.ts";
+import { EmbeddedWebViewDriver } from "./browser/webview-driver.ts";
+import { ControlledBrowserManager } from "./browser/browser-manager.ts";
+import { assertSafeHttpUrl, normalizeUserAddressInput } from "./browser/types.ts";
+import { formatRemoteApprovalPrompt, parseOwnerApprovalReply } from "./connectors/remote-approval.ts";
+import { LocalMcpBridge } from "./mcp-bridge.ts";
+import { TeamOrchestrator } from "./orchestrator.ts";
+import { DEFAULT_CHANNEL_ID } from "./protocol.ts";
+import { AgentStore } from "./store.ts";
+
+function tempDir(t) {
+  const dir = mkdtempSync(join(tmpdir(), "keyline-browser-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function createFakeEmbeddedDriver() {
+  const pages = new Map();
+  const calls = [];
+  const revealed = [];
+
+  return {
+    pages,
+    calls,
+    revealed,
+    async createTab(tabId, url) {
+      calls.push(["createTab", tabId, url]);
+      const title = url === "about:blank" ? "" : `Page ${new URL(url).hostname}`;
+      pages.set(tabId, { url, title, elements: [{ ref: "e1", tag: "button", label: "继续" }] });
+      return { url, title };
+    },
+    async navigate(tabId, action, url) {
+      calls.push(["navigate", tabId, action, url]);
+      const page = pages.get(tabId) ?? { url: "about:blank", title: "" };
+      if (action === "url" && url) {
+        page.url = url;
+        page.title = url === "about:blank" ? "" : `Page ${new URL(url).hostname}`;
+      }
+      pages.set(tabId, page);
+      return { url: page.url, title: page.title };
+    },
+    async snapshot(tabId) {
+      calls.push(["snapshot", tabId]);
+      const page = pages.get(tabId) ?? { url: "", title: "", elements: [] };
+      return {
+        url: page.url,
+        title: page.title,
+        textExcerpt: `Body of ${page.url}`,
+        elements: page.elements ?? [],
+      };
+    },
+    async click(tabId, target) {
+      calls.push(["click", tabId, target]);
+      const page = pages.get(tabId) ?? { url: "", title: "" };
+      return { ok: true, url: page.url, title: page.title, clickedLabel: target.ref || target.selector };
+    },
+    async type(tabId, target) {
+      calls.push(["type", tabId, target]);
+      const page = pages.get(tabId) ?? { url: "", title: "" };
+      return { ok: true, url: page.url, title: page.title };
+    },
+    async scroll(tabId, direction, amountPx) {
+      calls.push(["scroll", tabId, direction, amountPx]);
+      return { scrollY: amountPx ?? 640, scrollHeight: 2400 };
+    },
+    async screenshot(tabId) {
+      calls.push(["screenshot", tabId]);
+      return { base64: Buffer.from(`png:${tabId}`).toString("base64"), mimeType: "image/png" };
+    },
+    async closeTab(tabId) {
+      calls.push(["closeTab", tabId]);
+      pages.delete(tabId);
+    },
+    async closeAllTabs() {
+      calls.push(["closeAllTabs"]);
+      pages.clear();
+    },
+    async revealTab(payload) {
+      calls.push(["revealTab", payload]);
+      revealed.push(payload);
+    },
+  };
+}
+
+test("URL validation enforces http/https and normalizes user omnibox queries", () => {
+  assert.equal(assertSafeHttpUrl("example.com/path"), "https://example.com/path");
+  assert.equal(assertSafeHttpUrl("http://127.0.0.1:8080/app"), "http://127.0.0.1:8080/app");
+  assert.equal(assertSafeHttpUrl("about:blank", true), "about:blank");
+  assert.equal(assertSafeHttpUrl("", true), "about:blank");
+  assert.throws(() => assertSafeHttpUrl("file:///etc/passwd"));
+  assert.throws(() => assertSafeHttpUrl("javascript:alert(1)"));
+  assert.throws(() => assertSafeHttpUrl("data:text/html,<h1>hi</h1>"));
+
+  assert.equal(normalizeUserAddressInput("github.com/openai"), "https://github.com/openai");
+  assert.equal(normalizeUserAddressInput("localhost:3000"), "http://localhost:3000/");
+  assert.equal(normalizeUserAddressInput("127.0.0.1:8080/api"), "http://127.0.0.1:8080/api");
+  assert.equal(
+    normalizeUserAddressInput("Keyline browser design"),
+    "https://www.bing.com/search?q=Keyline%20browser%20design",
+  );
+  assert.equal(normalizeUserAddressInput(""), "about:blank");
+});
+
+test("page-scripts snapshot, click, type, scroll, and meta execute cleanly in a DOM sandbox", () => {
+  let clicked = false;
+  let scrolledY = 0;
+
+  const inputEl = {
+    nodeType: 1,
+    tagName: "INPUT",
+    type: "text",
+    value: "",
+    id: "search-box",
+    attrs: new Map([["placeholder", "搜索关键词"]]),
+    getAttribute(k) { return this.attrs.get(k) ?? null; },
+    setAttribute(k, v) { this.attrs.set(k, String(v)); },
+    removeAttribute(k) { this.attrs.delete(k); },
+    hasAttribute(k) { return this.attrs.has(k); },
+    getBoundingClientRect() { return { width: 200, height: 32 }; },
+    focus() {},
+    scrollIntoView() {},
+    dispatchEvent() {},
+    closest() { return null; },
+  };
+
+  const btnEl = {
+    nodeType: 1,
+    tagName: "BUTTON",
+    innerText: "提交搜索",
+    attrs: new Map(),
+    getAttribute(k) { return this.attrs.get(k) ?? null; },
+    setAttribute(k, v) { this.attrs.set(k, String(v)); },
+    removeAttribute(k) { this.attrs.delete(k); },
+    hasAttribute(k) { return this.attrs.has(k); },
+    getBoundingClientRect() { return { width: 90, height: 32 }; },
+    focus() {},
+    scrollIntoView() {},
+    dispatchEvent() {},
+    click() { clicked = true; },
+    closest() { return null; },
+  };
+
+  const allNodes = [inputEl, btnEl];
+  const sandbox = {
+    location: { href: "https://demo.example.com/search" },
+    window: {
+      location: { href: "https://demo.example.com/search" },
+      scrollY: 0,
+      pageYOffset: 0,
+      innerHeight: 800,
+      getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+      scrollTo: ({ top }) => { scrolledY = top; sandbox.window.scrollY = top; },
+      scrollBy: ({ top }) => { scrolledY += top; sandbox.window.scrollY = scrolledY; },
+    },
+    document: {
+      title: "Demo Search",
+      body: { innerText: "欢迎使用搜索页面", scrollHeight: 2000 },
+      documentElement: { scrollHeight: 2000 },
+      getElementById: () => null,
+      querySelectorAll: (sel) => (sel === "[data-kl-ref]"
+        ? allNodes.filter((n) => n.hasAttribute("data-kl-ref"))
+        : allNodes),
+      querySelector: (sel) => {
+        const match = sel.match(/data-kl-ref="([^"]+)"/);
+        if (match) return allNodes.find((n) => n.getAttribute("data-kl-ref") === match[1]) ?? null;
+        return null;
+      },
+    },
+    Event: class FakeEvent { constructor(type) { this.type = type; } },
+    MouseEvent: class FakeMouseEvent { constructor(type) { this.type = type; } },
+    PointerEvent: class FakePointerEvent { constructor(type) { this.type = type; } },
+    KeyboardEvent: class FakeKeyEvent { constructor(type) { this.type = type; } },
+  };
+  sandbox.globalThis = sandbox;
+
+  const snap = JSON.parse(vm.runInNewContext(buildSnapshotScript({ maxElements: 10 }), sandbox));
+  assert.equal(snap.url, "https://demo.example.com/search");
+  assert.equal(snap.title, "Demo Search");
+  assert.equal(snap.elements.length, 2);
+  assert.equal(snap.elements[0].ref, "e1");
+  assert.equal(snap.elements[1].ref, "e2");
+
+  const typeRes = JSON.parse(vm.runInNewContext(buildTypeScript({ ref: "e1", text: "Keyline" }), sandbox));
+  assert.equal(typeRes.ok, true);
+  assert.equal(inputEl.value, "Keyline");
+
+  const clickRes = JSON.parse(vm.runInNewContext(buildClickScript({ ref: "e2" }), sandbox));
+  assert.equal(clickRes.ok, true);
+  assert.equal(clicked, true);
+
+  const scrollRes = JSON.parse(vm.runInNewContext(buildScrollScript("down", 500), sandbox));
+  assert.equal(scrollRes.scrollY, 500);
+
+  const metaRes = JSON.parse(vm.runInNewContext(buildPageMetaScript(), sandbox));
+  assert.equal(metaRes.title, "Demo Search");
+});
+
+test("EmbeddedWebViewDriver routes every hostCall by tabId", async () => {
+  const hostCalls = [];
+  const driver = new EmbeddedWebViewDriver(async (method, args) => {
+    hostCalls.push({ method, args });
+    if (method === "browser_tab_create") return { tabId: args.tabId, url: args.url, title: "Home" };
+    if (method === "browser_tab_navigate") return { tabId: args.tabId, url: args.url ?? "https://a.test", title: "Nav" };
+    if (method === "browser_tab_eval") return { result: JSON.stringify({ url: "https://a.test", title: "Eval", textExcerpt: "ok", elements: [] }) };
+    if (method === "browser_tab_screenshot") return { base64: "AAAA", mimeType: "image/png" };
+    return { ok: true };
+  });
+
+  const created = await driver.createTab("tab_1", "https://a.test");
+  assert.equal(created.title, "Home");
+  await driver.snapshot("tab_1");
+  await driver.screenshot("tab_1");
+  await driver.revealTab({ tabId: "tab_1", reason: "login" });
+  await driver.closeTab("tab_1");
+
+  assert.deepEqual(
+    hostCalls.map((c) => [c.method, c.args.tabId]),
+    [
+      ["browser_tab_create", "tab_1"],
+      ["browser_tab_eval", "tab_1"],
+      ["browser_tab_screenshot", "tab_1"],
+      ["browser_reveal_tab", "tab_1"],
+      ["browser_tab_close", "tab_1"],
+    ],
+  );
+});
+
+test("ControlledBrowserManager isolates concurrent tasks, agents, and user tabs cleanly", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({
+    hostCall: async () => ({ ok: true }),
+    driver,
+    resolveOwnerLabels: ({ taskId, rootTaskId, agentId }) => ({
+      taskTitle: (rootTaskId || taskId) === "task-A" ? "竞品调研" : (rootTaskId || taskId) === "task-B" ? "报销审批" : undefined,
+      agentName: agentId === "agent-1" ? "研发助手" : agentId === "agent-2" ? "审校助手" : undefined,
+    }),
+    requestTakeoverApproval: async () => ({ status: "approved", chosenOptionId: "resume" }),
+  });
+
+  // 1. User opens a personal tab first -> becomes active tab
+  const userTab = await manager.open({ url: "https://github.com", context: { actor: "human" } });
+  assert.equal(manager.getSnapshot().activeTabId, userTab.tabId);
+
+  // 2. Task A / Agent 1 opens a tab -> must NOT steal user's active tab!
+  const ctxA1 = { actor: "agent", rootTaskId: "task-A", taskId: "task-A", agentId: "agent-1", runId: "run-1", channelId: "ch-1" };
+  const tabA1 = await manager.open({ url: "https://site-a.example.com", context: ctxA1 });
+  assert.notEqual(tabA1.tabId, userTab.tabId);
+  assert.equal(manager.getSnapshot().activeTabId, userTab.tabId);
+
+  // 3. Task B / Agent 2 simultaneously opens a tab -> separate isolated tab!
+  const ctxB2 = { actor: "agent", rootTaskId: "task-B", taskId: "task-B", agentId: "agent-2", runId: "run-2", channelId: "ch-2" };
+  const tabB2 = await manager.open({ url: "https://site-b.example.com", context: ctxB2 });
+  assert.notEqual(tabB2.tabId, tabA1.tabId);
+
+  // 4. Same Task A, different collaborator Agent 2 -> separate tab, SAME task group color, adjacent to tabA1!
+  const ctxA2 = { actor: "agent", rootTaskId: "task-A", taskId: "subtask-A2", agentId: "agent-2", runId: "run-3", channelId: "ch-1" };
+  const tabA2 = await manager.open({ url: "https://docs-a.example.com", context: ctxA2 });
+  assert.notEqual(tabA2.tabId, tabA1.tabId);
+
+  const snap = manager.getSnapshot();
+  assert.equal(snap.tabs.length, 4);
+  const idxA1 = snap.tabs.findIndex((t) => t.tabId === tabA1.tabId);
+  const idxA2 = snap.tabs.findIndex((t) => t.tabId === tabA2.tabId);
+  assert.equal(idxA2, idxA1 + 1, "tabs from same task should sit adjacent in the tab strip");
+  assert.equal(snap.tabs[idxA1].owner.groupColorIndex, snap.tabs[idxA2].owner.groupColorIndex);
+  assert.equal(snap.tabs[idxA1].owner.taskTitle, "竞品调研");
+  assert.equal(snap.tabs[idxA1].owner.agentName, "研发助手");
+  assert.equal(snap.tabs[idxA2].owner.agentName, "审校助手");
+
+  // 5. Cross-ownership protection: Agent 1 cannot snapshot/click/close Agent 2's tab or User's tab
+  await assert.rejects(() => manager.snapshot({ tabId: tabB2.tabId, context: ctxA1 }), /无权操作/);
+  await assert.rejects(() => manager.click({ tabId: userTab.tabId, ref: "e1", context: ctxA1 }), /无权操作/);
+  await assert.rejects(() => manager.closeTab({ tabId: tabA2.tabId, context: ctxA1 }), /无权操作/);
+
+  // 6. Agent 1 can open a second tab in its own scope, list only its own tabs, and switch between them
+  const tabA1Second = await manager.open({ url: "https://compare.example.com", newTab: true, context: ctxA1 });
+  const a1Tabs = manager.listTabs(ctxA1);
+  assert.equal(a1Tabs.length, 2);
+  assert.ok(a1Tabs.every((t) => t.tabId === tabA1.tabId || t.tabId === tabA1Second.tabId));
+  manager.switchTab({ tabId: tabA1.tabId, context: ctxA1 });
+  const snapA1 = await manager.snapshot({ context: ctxA1 });
+  assert.equal(snapA1.tabId, tabA1.tabId);
+
+  // 7. Batch close Task A tabs leaves user tab and Task B tab intact
+  const afterCloseA = await manager.closeScopeTabs("task-A");
+  assert.deepEqual(
+    afterCloseA.tabs.map((t) => t.tabId).sort(),
+    [userTab.tabId, tabB2.tabId].sort(),
+  );
+});
+
+test("User interaction auto-pauses only the touched agent tab while other agents keep running", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({
+    hostCall: async () => ({ ok: true }),
+    driver,
+    requestTakeoverApproval: async () => ({ status: "approved", chosenOptionId: "resume" }),
+  });
+
+  const ctx1 = { actor: "agent", rootTaskId: "task-1", agentId: "agent-1", runId: "run-1", channelId: "ch-1" };
+  const ctx2 = { actor: "agent", rootTaskId: "task-2", agentId: "agent-2", runId: "run-2", channelId: "ch-2" };
+
+  const tab1 = await manager.open({ url: "https://one.example.com", context: ctx1 });
+  const tab2 = await manager.open({ url: "https://two.example.com", context: ctx2 });
+
+  // User clicks directly inside tab1 -> auto-pauses ONLY tab1
+  await manager.handleNativeEvent({ type: "user_interact", tabId: tab1.tabId });
+  const pausedSnap = manager.getSnapshot();
+  assert.equal(pausedSnap.tabs.find((t) => t.tabId === tab1.tabId)?.controlState, "human");
+  assert.equal(pausedSnap.tabs.find((t) => t.tabId === tab2.tabId)?.controlState, "agent");
+
+  // Agent 1's next call waits on tab1's manual gate
+  let agent1Resolved = false;
+  const agent1Pending = manager.click({ ref: "e1", context: ctx1 }).then((res) => {
+    agent1Resolved = true;
+    return res;
+  });
+
+  // Agent 2 on tab2 executes immediately with zero blocking!
+  const agent2Res = await manager.click({ ref: "e1", context: ctx2 });
+  assert.equal(agent2Res.ok, true);
+  assert.equal(agent1Resolved, false);
+
+  // User hands tab1 back -> Agent 1 resumes and completes
+  await manager.resumeFromHuman(tab1.tabId);
+  const agent1Res = await agent1Pending;
+  assert.equal(agent1Res.ok, true);
+  assert.equal(agent1Resolved, true);
+
+  // Completing run-1 transitions tab1 to idle without closing it
+  manager.markRunCompleted("run-1");
+  assert.equal(manager.getSnapshot().tabs.find((t) => t.tabId === tab1.tabId)?.controlState, "idle");
+  assert.equal(manager.getSnapshot().tabs.find((t) => t.tabId === tab2.tabId)?.controlState, "agent");
+});
+
+test("Native meta updates and target=_blank new_tab inherit parent tab ownership", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({
+    hostCall: async () => ({ ok: true }),
+    driver,
+    resolveOwnerLabels: () => ({ taskTitle: "资料收集", agentName: "研究伙伴" }),
+    requestTakeoverApproval: async () => ({ status: "approved", chosenOptionId: "resume" }),
+  });
+
+  const ctx = { actor: "agent", rootTaskId: "task-research", agentId: "agent-r", runId: "run-r", channelId: "ch-r" };
+  const parent = await manager.open({ url: "https://root.example.com", context: ctx });
+
+  await manager.handleNativeEvent({
+    type: "meta",
+    tabId: parent.tabId,
+    url: "https://root.example.com/loaded",
+    title: "已加载标题",
+    isLoading: false,
+    progress: 1,
+    canGoBack: true,
+    canGoForward: false,
+  });
+  const afterMeta = manager.getSnapshot().tabs[0];
+  assert.equal(afterMeta.title, "已加载标题");
+  assert.equal(afterMeta.canGoBack, true);
+
+  // target="_blank" spawns child tab with identical owner & group
+  await manager.handleNativeEvent({
+    type: "new_tab",
+    parentTabId: parent.tabId,
+    url: "https://child.example.com/detail",
+  });
+  const snap = manager.getSnapshot();
+  assert.equal(snap.tabs.length, 2);
+  const child = snap.tabs[1];
+  assert.equal(child.owner.kind, "agent");
+  assert.equal(child.owner.scopeKey, "task-research");
+  assert.equal(child.owner.agentId, "agent-r");
+  assert.equal(child.owner.groupColorIndex, afterMeta.owner.groupColorIndex);
+});
+
+test("requestHumanTakeover reveals exact tab and integrates with TeamOrchestrator + remote IM approval", async (t) => {
+  const dir = tempDir(t);
+  const store = new AgentStore(dir);
+  const orchestrator = new TeamOrchestrator(store, {
+    onStateChange: () => {},
+    onPublish: () => {},
+    onTickBackground: () => {},
+  });
+  const driver = createFakeEmbeddedDriver();
+  const agents = store.workspace.listAgents();
+  const agent = agents[0];
+  const submission = store.begin({
+    requestId: "req-takeover",
+    text: "帮我登录后台",
+    channelId: DEFAULT_CHANNEL_ID,
+    agentId: agent.id,
+  }, "帮我登录后台");
+
+  let createdApproval = null;
+  const manager = new ControlledBrowserManager({
+    hostCall: async () => ({ ok: true }),
+    driver,
+    resolveOwnerLabels: () => ({ taskTitle: "登录后台", agentName: agent.name }),
+    requestTakeoverApproval: (input, signal, onCreated) =>
+      orchestrator.requestApprovalDecision(input, signal, (approval) => {
+        createdApproval = approval;
+        onCreated?.(approval);
+      }),
+    resolveApproval: (approvalId, status, note, chosenOptionId) =>
+      orchestrator.resolveApproval(approvalId, status, note, chosenOptionId),
+  });
+
+  const ctx = {
+    actor: "agent",
+    channelId: DEFAULT_CHANNEL_ID,
+    agentId: agent.id,
+    runId: submission.runId,
+  };
+  const opened = await manager.open({ url: "https://portal.example.com/login", context: ctx });
+
+  const takeoverPromise = manager.requestHumanTakeover({
+    tabId: opened.tabId,
+    reason: "login",
+    summary: "请扫码登录后台账号",
+    channelId: DEFAULT_CHANNEL_ID,
+    runId: submission.runId,
+    agentId: agent.id,
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(createdApproval, "takeover should create a browser_takeover approval");
+  assert.equal(createdApproval.detail?.tabId, opened.tabId);
+  assert.equal(driver.revealed.length, 1);
+  assert.equal(driver.revealed[0].tabId, opened.tabId);
+  assert.equal(manager.getSnapshot().awaitingTakeoverCount, 1);
+
+  const prompt = formatRemoteApprovalPrompt({
+    approval: createdApproval,
+    shortCode: "A1",
+    agentName: agent.name,
+  });
+  assert.match(prompt, /扫码 \/ 账号登录/);
+  const parsed = parseOwnerApprovalReply("A1 已完成，已登录", [
+    { shortCode: "A1", approval: createdApproval },
+  ]);
+  assert.equal(parsed?.status, "approved");
+
+  orchestrator.resolveApproval(createdApproval.id, parsed.status, parsed.note, parsed.chosenOptionId);
+  const outcome = await takeoverPromise;
+  assert.equal(outcome.resumed, true);
+  assert.equal(outcome.tabId, opened.tabId);
+  assert.equal(manager.getSnapshot().awaitingTakeoverCount, 0);
+});
+
+test("LocalMcpBridge exposes multi-tab embedded browser tools and enforces per-grant isolation", async (t) => {
+  const dir = tempDir(t);
+  const store = new AgentStore(dir);
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({
+    hostCall: async () => ({ ok: true }),
+    driver,
+    requestTakeoverApproval: async () => ({ status: "approved", chosenOptionId: "resume" }),
+  });
+  const mcp = new LocalMcpBridge(store, {
+    hostCall: async () => ({ ok: true }),
+    browser: manager,
+  });
+  t.after(() => mcp.close());
+
+  const agents = store.workspace.listAgents();
+  const agent = agents[0];
+
+  const grant1 = await mcp.issueToken({
+    runId: "run-mcp-1",
+    channelId: DEFAULT_CHANNEL_ID,
+    agentId: agent.id,
+    role: "leader",
+    agent,
+    taskId: "task-mcp-1",
+    rootTaskId: "task-mcp-1",
+    cwd: dir,
+    taskDir: dir,
+    externalTrustScope: "owner",
+  });
+  const grant2 = await mcp.issueToken({
+    runId: "run-mcp-2",
+    channelId: DEFAULT_CHANNEL_ID,
+    agentId: agent.id,
+    role: "leader",
+    agent,
+    taskId: "task-mcp-2",
+    rootTaskId: "task-mcp-2",
+    cwd: dir,
+    taskDir: dir,
+    externalTrustScope: "owner",
+  });
+
+  async function callMcp(grant, method, params) {
+    const res = await fetch(grant.url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${grant.token}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+    const body = await res.json();
+    if (body.error) throw new Error(body.error.message);
+    return body.result;
+  }
+
+  // By default browser tools live in on-demand `browser` toolset; unlocking via keyline_toolset_help exposes them
+  const initialList = await callMcp(grant1, "tools/list", {});
+  assert.ok(initialList.tools.some((t) => t.name === "keyline_toolset_help"));
+  assert.equal(initialList.tools.some((t) => t.name === "browser_open"), false, "browser tools stay on-demand unless hotContext.browser is set");
+  const helpBrowser = JSON.parse((await callMcp(grant1, "tools/call", {
+    name: "keyline_toolset_help",
+    arguments: { toolset: "browser" },
+  })).content[0].text);
+  assert.ok(helpBrowser.tools.some((t) => t.name === "browser_open"));
+
+  const list = await callMcp(grant1, "tools/list", {});
+  const names = list.tools.map((tool) => tool.name);
+  assert.ok(names.includes("browser_open"));
+  assert.ok(names.includes("browser_tabs"));
+  assert.ok(names.includes("browser_snapshot"));
+  const openSchema = list.tools.find((tool) => tool.name === "browser_open").inputSchema;
+  assert.equal("backend" in openSchema.properties, false, "external Chrome CDP backend param should be removed");
+
+  const opened1 = JSON.parse((await callMcp(grant1, "tools/call", {
+    name: "browser_open",
+    arguments: { url: "https://task1.example.com" },
+  })).content[0].text);
+  const opened2 = JSON.parse((await callMcp(grant2, "tools/call", {
+    name: "browser_open",
+    arguments: { url: "https://task2.example.com" },
+  })).content[0].text);
+
+  assert.notEqual(opened1.tabId, opened2.tabId);
+
+  const tabs1 = JSON.parse((await callMcp(grant1, "tools/call", {
+    name: "browser_list_tabs",
+    arguments: {},
+  })).content[0].text).tabs;
+  assert.equal(tabs1.length, 1);
+  assert.equal(tabs1[0].tabId, opened1.tabId);
+
+  // Grant 1 trying to snapshot Grant 2's tab should error cleanly
+  await assert.rejects(
+    () => callMcp(grant1, "tools/call", {
+      name: "browser_snapshot",
+      arguments: { tabId: opened2.tabId },
+    }),
+    /无权操作/,
+  );
+});
+
+test("ControlledBrowserManager preserves conversation scope on human-opened tabs and supports closeAll", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({
+    hostCall: async () => ({ ok: true }),
+    driver,
+    resolveOwnerLabels: ({ rootTaskId, agentId }) => ({
+      ...(rootTaskId === "matter_1" ? { taskTitle: "竞品分析" } : {}),
+      ...(agentId === "ag_1" ? { agentName: "小研" } : {}),
+    }),
+    requestTakeoverApproval: async () => ({ status: "approved", chosenOptionId: "resume" }),
+  });
+
+  const taskUserTab = await manager.open({
+    url: "https://example.com/task",
+    newTab: true,
+    context: { actor: "human", rootTaskId: "matter_1", taskId: "matter_1" },
+  });
+  const partnerUserTab = await manager.open({
+    url: "https://example.com/chat",
+    newTab: true,
+    context: { actor: "human", channelId: "ch_1", agentId: "ag_1" },
+  });
+  const plainUserTab = await manager.open({
+    url: "https://example.com/plain",
+    newTab: true,
+    context: { actor: "human" },
+  });
+
+  const snap = manager.getSnapshot();
+  const tTask = snap.tabs.find((t) => t.tabId === taskUserTab.tabId);
+  const tChat = snap.tabs.find((t) => t.tabId === partnerUserTab.tabId);
+  const tPlain = snap.tabs.find((t) => t.tabId === plainUserTab.tabId);
+
+  assert.equal(tTask.owner.kind, "user");
+  assert.equal(tTask.owner.rootTaskId, "matter_1");
+  assert.equal(tTask.owner.scopeKey, "matter_1");
+  assert.equal(tTask.owner.taskTitle, "竞品分析");
+
+  assert.equal(tChat.owner.kind, "user");
+  assert.equal(tChat.owner.channelId, "ch_1");
+  assert.equal(tChat.owner.agentId, "ag_1");
+  assert.equal(tChat.owner.agentName, "小研");
+
+  assert.deepEqual(tPlain.owner, { kind: "user" });
+
+  await manager.closeAll();
+  assert.equal(manager.getSnapshot().tabs.length, 0);
+});
+
+test("detached browser_takeover resumes via continuation follow-up instead of flipping Matter to ready_to_close", async (t) => {
+  const store = new AgentStore(tempDir(t));
+  t.after(() => store.close());
+  const agent = store.workspace.getSecretaryAgent();
+
+  const activeRunIds = new Set(["run-takeover-early-exit"]);
+  let tickCount = 0;
+  const orchestrator = new TeamOrchestrator(store, {
+    onStateChange: () => {},
+    scheduleTick: () => { tickCount += 1; },
+    isRunActive: (runId) => activeRunIds.has(runId),
+  });
+
+  const matter = store.createBackgroundTask({
+    requestId: "req-matter-takeover",
+    title: "Mofli 捏宠测试",
+    text: "打开工坊并上传白兔参考图生成首版",
+    channelId: DEFAULT_CHANNEL_ID,
+    assigneeAgentId: agent.id,
+    ownerAgentId: agent.id,
+    taskKind: "matter",
+  });
+  store.updateMatterMeta(matter.id, { status: "completed", matterPhase: "completed", disposition: "needs_action" });
+
+  const followup = store.createBackgroundTask({
+    requestId: "req-followup-takeover",
+    title: "跟进：上传参考图",
+    text: "打开工坊并上传参考图",
+    channelId: DEFAULT_CHANNEL_ID,
+    assigneeAgentId: agent.id,
+    parentTaskId: matter.id,
+    rootTaskId: matter.id,
+    taskKind: "followup",
+  });
+  const submission = store.begin({
+    requestId: "req-run-takeover-early-exit",
+    text: "打开工坊并上传参考图",
+    channelId: DEFAULT_CHANNEL_ID,
+    agentId: agent.id,
+  }, "打开工坊并上传参考图");
+  const earlyRunId = submission.id;
+  activeRunIds.clear();
+  activeRunIds.add(earlyRunId);
+  store.background.updateMatterMeta(followup.id, { status: "running" }, Date.now());
+
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({
+    hostCall: async () => ({ ok: true }),
+    driver,
+    requestTakeoverApproval: (input, signal, onCreated) => orchestrator.requestApprovalDecision(input, signal, onCreated),
+    resolveApproval: (approvalId, status, note, chosenOptionId) =>
+      orchestrator.resolveApproval(approvalId, status, note, chosenOptionId, "desktop"),
+  });
+
+  const opened = await manager.open({
+    url: "https://mofli.superun.yun/studio",
+    context: {
+      actor: "agent",
+      runId: earlyRunId,
+      agentId: agent.id,
+      taskId: followup.id,
+      rootTaskId: matter.id,
+      channelId: DEFAULT_CHANNEL_ID,
+    },
+  });
+
+  const takeoverPromise = manager.requestHumanTakeover({
+    tabId: opened.tabId,
+    reason: "login",
+    summary: "请在工坊完成手机号登录并上传 IMG_2799.JPG 后交还给我。",
+    channelId: DEFAULT_CHANNEL_ID,
+    taskId: followup.id,
+    rootTaskId: matter.id,
+    runId: earlyRunId,
+    agentId: agent.id,
+  });
+
+  await new Promise((r) => setImmediate(r));
+  const pendingBefore = store.workspace.listApprovals({ rootTaskId: matter.id, status: "pending" });
+  assert.equal(pendingBefore.length, 1);
+  assert.equal(manager.getSnapshot().tabs[0].controlState, "awaiting_human");
+
+  // Simulate Codex ending its turn early while the user is still logging in
+  activeRunIds.delete(earlyRunId);
+  store.background.updateMatterMeta(followup.id, { status: "completed", finishedAt: Date.now() }, Date.now());
+  orchestrator.onRunEnded(earlyRunId, "completed");
+  orchestrator.onTaskRunFinished(followup.id, "completed", "已发起接管，请完成登录后点击「已完成，交还伙伴继续」。");
+
+  // Approval MUST remain pending while the user logs in, and Matter stays in needs_boss (not completed)
+  assert.equal(store.workspace.listApprovals({ rootTaskId: matter.id, status: "pending" }).length, 1);
+  assert.equal(store.getMatterXray(matter.id).matter.matterPhase, "needs_boss");
+  assert.equal(manager.getSnapshot().tabs[0].controlState, "awaiting_human");
+
+  // User finishes login and hands control back
+  const ticksBeforeResume = tickCount;
+  await manager.resumeFromHuman(opened.tabId, "已登录并上传兔子图");
+  const outcome = await takeoverPromise;
+
+  assert.equal(outcome.resumed, true);
+  assert.equal(manager.getSnapshot().tabs[0].pendingApprovalId, undefined);
+  assert.equal(manager.getSnapshot().tabs[0].controlState, "idle");
+  assert.ok(tickCount > ticksBeforeResume, "should schedule background tick for continuation follow-up");
+
+  const followupsAfter = store.listFollowupsForMatter(matter.id, false);
+  const continuation = store.background.findRequest(`takeover:${pendingBefore[0].id}`);
+  assert.ok(continuation, "should enqueue a continuation follow-up task when takeover resolves after run exited");
+  assert.equal(followupsAfter.some((f) => f.id === continuation.id), true);
+  assert.equal(continuation.status, "queued");
+  assert.match(continuation.title, /^承接网页接管：/);
+  assert.match(continuation.text, /browser_snapshot/);
+  assert.match(continuation.text, new RegExp(opened.tabId));
+  assert.match(continuation.text, /已登录并上传兔子图/);
+
+  const xrayAfter = store.getMatterXray(matter.id);
+  assert.equal(xrayAfter.matter.matterPhase, "running");
+  assert.equal(xrayAfter.matter.disposition, "in_progress");
+  assert.match(xrayAfter.matter.bossSummary, /已完成网页接管/);
+});
+
+test("cancelling a detached browser_takeover pauses with needs_next_step without cancelling the Matter", async (t) => {
+  const store = new AgentStore(tempDir(t));
+  t.after(() => store.close());
+  const agent = store.workspace.getSecretaryAgent();
+
+  const activeRunIds = new Set(["run-takeover-cancel"]);
+  const orchestrator = new TeamOrchestrator(store, {
+    onStateChange: () => {},
+    scheduleTick: () => {},
+    isRunActive: (runId) => activeRunIds.has(runId),
+  });
+
+  const matter = store.createBackgroundTask({
+    requestId: "req-matter-takeover-cancel",
+    title: "网页操作取消测试",
+    text: "打开后台检查数据",
+    channelId: DEFAULT_CHANNEL_ID,
+    assigneeAgentId: agent.id,
+    ownerAgentId: agent.id,
+    taskKind: "matter",
+  });
+  store.updateMatterMeta(matter.id, { status: "completed", matterPhase: "completed", disposition: "needs_action" });
+
+  const cancelSubmission = store.begin({
+    requestId: "req-run-takeover-cancel",
+    text: "打开后台检查数据",
+    channelId: DEFAULT_CHANNEL_ID,
+    agentId: agent.id,
+  }, "打开后台检查数据");
+  const cancelRunId = cancelSubmission.id;
+  activeRunIds.clear();
+  activeRunIds.add(cancelRunId);
+
+  let approvalId = "";
+  const approvalPromise = orchestrator.requestApprovalDecision({
+    channelId: DEFAULT_CHANNEL_ID,
+    taskId: matter.id,
+    rootTaskId: matter.id,
+    runId: cancelRunId,
+    agentId: agent.id,
+    actionKind: "browser_takeover",
+    title: "网页需要你接管：扫码 / 账号登录",
+    summary: "请登录后继续",
+    options: [
+      { id: "resume", label: "已完成，交还伙伴继续", tone: "primary" },
+      { id: "cancel", label: "停止当前网页操作", tone: "destructive" },
+    ],
+  }, undefined, (ap) => { approvalId = ap.id; });
+
+  activeRunIds.delete(cancelRunId);
+  orchestrator.onRunEnded(cancelRunId, "completed");
+
+  orchestrator.resolveApproval(approvalId, "rejected", "先不登了", "cancel", "desktop");
+  const decision = await approvalPromise;
+  assert.equal(decision.status, "rejected");
+  assert.equal(decision.detached, true);
+
+  const xray = store.getMatterXray(matter.id);
+  assert.notEqual(xray.matter.matterPhase, "cancelled", "cancelling a browser step must not cancel the parent Matter");
+  assert.equal(xray.matter.disposition, "needs_action");
+  assert.match(xray.matter.bossSummary, /已停止当前网页操作/);
+  assert.equal(store.listFollowupsForMatter(matter.id, false).length, 0);
+});
+
+test("live browser_takeover resumes in-turn without creating a duplicate continuation follow-up", async (t) => {
+  const store = new AgentStore(tempDir(t));
+  t.after(() => store.close());
+  const agent = store.workspace.getSecretaryAgent();
+
+  const activeRunIds = new Set(["run-takeover-live"]);
+  const orchestrator = new TeamOrchestrator(store, {
+    onStateChange: () => {},
+    scheduleTick: () => {},
+    isRunActive: (runId) => activeRunIds.has(runId),
+  });
+
+  const matter = store.createBackgroundTask({
+    requestId: "req-matter-takeover-live",
+    title: "同轮网页接管恢复",
+    text: "打开网站登录并抓取结果",
+    channelId: DEFAULT_CHANNEL_ID,
+    assigneeAgentId: agent.id,
+    ownerAgentId: agent.id,
+    taskKind: "matter",
+  });
+  store.background.updateMatterMeta(matter.id, { status: "running", matterPhase: "running" }, Date.now());
+
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({
+    hostCall: async () => ({ ok: true }),
+    driver,
+    requestTakeoverApproval: (input, signal, onCreated) => orchestrator.requestApprovalDecision(input, signal, onCreated),
+    resolveApproval: (approvalId, status, note, chosenOptionId) =>
+      orchestrator.resolveApproval(approvalId, status, note, chosenOptionId, "desktop"),
+  });
+
+  const liveSubmission = store.begin({
+    requestId: "req-run-takeover-live",
+    text: "打开网站登录并抓取结果",
+    channelId: DEFAULT_CHANNEL_ID,
+    agentId: agent.id,
+  }, "打开网站登录并抓取结果");
+  const liveRunId = liveSubmission.id;
+  activeRunIds.clear();
+  activeRunIds.add(liveRunId);
+
+  const opened = await manager.open({
+    url: "https://example.com/login",
+    context: {
+      actor: "agent",
+      runId: liveRunId,
+      agentId: agent.id,
+      taskId: matter.id,
+      rootTaskId: matter.id,
+      channelId: DEFAULT_CHANNEL_ID,
+    },
+  });
+
+  const takeoverPromise = manager.requestHumanTakeover({
+    tabId: opened.tabId,
+    reason: "login",
+    summary: "请登录账号",
+    channelId: DEFAULT_CHANNEL_ID,
+    taskId: matter.id,
+    rootTaskId: matter.id,
+    runId: liveRunId,
+    agentId: agent.id,
+  });
+
+  await new Promise((r) => setImmediate(r));
+  await manager.resumeFromHuman(opened.tabId);
+  const outcome = await takeoverPromise;
+
+  assert.equal(outcome.resumed, true);
+  assert.equal(manager.getSnapshot().tabs[0].controlState, "agent");
+  assert.equal(store.listFollowupsForMatter(matter.id, false).length, 0);
+  const xray = store.getMatterXray(matter.id);
+  assert.equal(xray.matter.matterPhase, "running");
+  assert.equal(xray.matter.bossSummary, "已完成网页接管，伙伴正在继续执行");
+});

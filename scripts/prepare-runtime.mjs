@@ -1,7 +1,7 @@
 import { build } from "esbuild";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -77,16 +77,28 @@ const runtimeBuildOptions = {
   metafile: true,
   write: false,
 };
+const builtinSkillIds = [
+  "data-charts",
+  "mermaid-diagrams",
+  "feishu-liaison",
+  "keyline-micro-tools",
+  "keyline-partner-admin",
+  "keyline-connectors",
+  "keyline-browser",
+  "keyline-ui-cards",
+];
 const compiled = await Promise.all([
   build({
     ...runtimeBuildOptions,
-    entryPoints: { runner: "runtime/runner.cjs", "ai-runner": "runtime/ai-runner.mjs" },
-    format: "cjs",
-    outExtension: { ".js": ".cjs" },
-  }),
-  build({
-    ...runtimeBuildOptions,
-    entryPoints: { "agent-runner": "packages/agent/index.ts", "extension-command-runner": "runtime/extension-command-runner.mjs" },
+    entryPoints: {
+      "agent-runner": "packages/agent/index.ts",
+      "mcp-stdio-bridge": "runtime/mcp-stdio-bridge.mjs",
+    },
+    define: {
+      ...runtimeBuildOptions.define,
+      KEYLINE_BUILTIN_SKILLS: JSON.stringify(builtinSkillIds.map((id) =>
+        readFileSync(path.join("packages", "agent", "skills", id, "SKILL.md"), "utf8"))),
+    },
     format: "esm",
     outExtension: { ".js": ".mjs" },
     banner: { js: 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url);' },
@@ -97,7 +109,17 @@ for (const output of compiled.flatMap((result) => result.outputFiles)) {
   writeFileSync(temporary, output.contents);
   renameSync(temporary, output.path);
 }
-rmSync(path.join(resources, "agent-tool-runner.mjs"), { force: true });
+for (const obsolete of ["agent-tool-runner.mjs", "extension-command-runner.mjs", "runner.cjs", "ai-runner.cjs"]) {
+  rmSync(path.join(resources, obsolete), { force: true });
+}
+const builtinSkillsSrc = path.join("packages", "agent", "skills");
+const builtinSkillsDest = path.join(resources, "builtin-skills");
+rmSync(builtinSkillsDest, { recursive: true, force: true });
+if (existsSync(builtinSkillsSrc)) {
+  cpSync(builtinSkillsSrc, builtinSkillsDest, { recursive: true, force: true });
+}
+// Clean up any stale curated-skills folder left over from older builds.
+rmSync(path.join(resources, "curated-skills"), { recursive: true, force: true });
 
 const packages = new Set(["node_modules/tinyld"]);
 for (const input of compiled.flatMap((result) => Object.keys(result.metafile.inputs))) {
@@ -110,5 +132,8 @@ for (const base of packages) {
   if (license) copyFileSync(path.join(base, license), path.join(licenses, name + ".txt"));
 }
 copyFileSync("runtime/licenses/pi.txt", path.join(licenses, "pi.txt"));
-copyFileSync("node_modules/@earendil-works/pi-schema/THIRD_PARTY_NOTICES/typebox-LICENSE", path.join(licenses, "pi-typebox.txt"));
-console.log("Prepared Raycast, AI, and Agent runtimes");
+const piTypeboxLicense = "node_modules/@earendil-works/pi-schema/THIRD_PARTY_NOTICES/typebox-LICENSE";
+if (existsSync(piTypeboxLicense)) {
+  copyFileSync(piTypeboxLicense, path.join(licenses, "pi-typebox.txt"));
+}
+console.log("Prepared Agent and MCP runtimes");

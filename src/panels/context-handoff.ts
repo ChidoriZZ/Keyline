@@ -1,29 +1,21 @@
-import { invoke } from "@tauri-apps/api/core";
-import type { DesktopContext } from "../extensions/api";
-import type { OpenView } from "../extensions/raycast/types";
-import type { PackageViewTarget } from "../extensions/commands";
-import type { JsonValue } from "../../packages/sdk/index.js";
+import type { DesktopContext } from "../../packages/sdk/index.js";
 
-export type ContextSnapshot = Omit<DesktopContext, "selectedImage"> & {
+export type ContextSnapshot = Omit<DesktopContext, "selectedImage" | "selectedFiles"> & {
   contextId: string;
   selectedImage?: { id: string; name: string; type: string };
   selectedFiles?: { id: string; name: string; type?: string }[];
+  selectedFolders?: { id: string; name: string; path: string; entryCount: number }[];
 };
 
-export type ContextHandoffTarget =
-  | { kind: "registered"; command: PackageViewTarget; state?: JsonValue }
-  | { kind: "raycast"; view: OpenView }
-  | { kind: "agent" };
+export type ContextHandoffTarget = {
+  kind: "agent";
+  agentId?: string;
+  channelId?: string;
+  promptText?: string;
+  sendImmediately?: boolean;
+};
 
 export interface ContextHandoff {
   target: ContextHandoffTarget;
   snapshot: ContextSnapshot;
-}
-
-export async function readContextSelection({ contextId: _, selectedImage, ...context }: ContextSnapshot): Promise<DesktopContext> {
-  if (!selectedImage) return context;
-  const bytes = await invoke<ArrayBuffer>("context_image", { id: selectedImage.id }).catch(() => null);
-  if (!(bytes instanceof ArrayBuffer) || !bytes.byteLength) return context;
-  const { name, type } = selectedImage;
-  return { ...context, selectedImage: new File([bytes], name, { type }) };
 }

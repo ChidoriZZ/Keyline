@@ -1,0 +1,1559 @@
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import {
+  formatQuotaWindowLabel,
+  normalizeQuotaTimestampMs,
+  parseStreamRateLimitObject,
+} from "./execution-trace.ts";
+import type {
+  RuntimeAuthStateInfo,
+  RuntimeBillingMode,
+  RuntimeLocalUsageSummary,
+  RuntimeProviderRecord,
+  RuntimeQuotaCoverage,
+  RuntimeQuotaSnapshot,
+  RuntimeQuotaWindow,
+  RuntimeRateLimitAlert,
+} from "./protocol.ts";
+import {
+  extendedEnv,
+  extraPathsForCommand,
+  resolveExecutable,
+  type CliProcessConfig,
+} from "./runtime-adapter.ts";
+import { findRuntimeCatalogEntry } from "./runtime-catalog.ts";
+
+export const RUNTIME_QUOTA_CACHE_SETTING_KEY = "runtime_quota_stream_cache_v1";
+
+const QUOTA_CACHE_TTL_MS = 60_000;
+const CODEX_APP_SERVER_TIMEOUT_MS = 5_500;
+const CLAUDE_AUTH_TIMEOUT_MS = 4_500;
+const AGY_USAGE_TIMEOUT_MS = 12_000;
+const ALERT_FALLBACK_TTL_MS = 6 * 60 * 60 * 1000;
+const STREAM_WINDOW_FALLBACK_TTL_MS = 24 * 60 * 60 * 1000;
+const MIN_VALID_QUOTA_RESET_MS = Date.UTC(2000, 0, 1);
+const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+
+export type RuntimeQuickHealthStatus = "ok" | "warning" | "rate_limited" | "unavailable";
+
+export interface RuntimeQuickHealth {
+  providerId: string;
+  providerName?: string;
+  preset?: RuntimeProviderRecord["preset"];
+  status: RuntimeQuickHealthStatus;
+  maxUsedPercent?: number;
+  resetsAt?: number;
+  detail?: string;
+}
+
+export interface PersistedProviderStreamState {
+  windows?: RuntimeQuotaWindow[];
+  limitReached?: boolean;
+  updatedAt?: number;
+  rateLimitAlert?: RuntimeRateLimitAlert;
+}
+
+export interface PersistedRuntimeQuotaState {
+  version: 1;
+  providers: Record<string, PersistedProviderStreamState>;
+}
+
+export interface RuntimeQuotaServiceOptions {
+  getLocalUsageByProvider: (now?: number) => Record<string, RuntimeLocalUsageSummary>;
+  getAuthState?: (provider: RuntimeProviderRecord) => Promise<RuntimeAuthStateInfo | undefined> | RuntimeAuthStateInfo | undefined;
+  loadPersistedState?: () => PersistedRuntimeQuotaState | null;
+  savePersistedState?: (state: PersistedRuntimeQuotaState) => void;
+  codexProbeOverride?: (provider: RuntimeProviderRecord) => Promise<{ account?: unknown; rateLimits?: unknown } | null>;
+  claudeProbeOverride?: (provider: RuntimeProviderRecord) => Promise<{ code: number | null; stdout: string; stderr: string } | null>;
+  agyProbeOverride?: (provider: RuntimeProviderRecord) => Promise<{ code: number | null; stdout: string; stderr: string } | null>;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  nowFn?: () => number;
+}
+
+export { parseStreamRateLimitObject };
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function asNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+export function emptyLocalUsageSummary(providerId: string): RuntimeLocalUsageSummary {
+  return {
+    providerId,
+    todayRuns: 0,
+    todayInputTokens: 0,
+    todayOutputTokens: 0,
+    todayEstimatedCostUsd: 0,
+    monthRuns: 0,
+    monthInputTokens: 0,
+    monthOutputTokens: 0,
+    monthEstimatedCostUsd: 0,
+  };
+}
+
+export function maskAccountEmail(raw?: string | null): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const atIndex = trimmed.indexOf("@");
+  if (atIndex > 0) {
+    const local = trimmed.slice(0, atIndex);
+    const domain = trimmed.slice(atIndex + 1);
+    const visible = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+    return `${visible}***@${domain}`;
+  }
+  return trimmed.length > 40 ? `${trimmed.slice(0, 39)}…` : trimmed;
+}
+
+export function formatCreditsBalance(balance?: string | number | null, unlimited?: boolean): string | undefined {
+  if (unlimited) return "无限额";
+  if (balance === null || balance === undefined) return undefined;
+  const raw = typeof balance === "number" ? String(balance) : balance.trim();
+  if (!raw) return undefined;
+  const parsed = Number(raw);
+  if (Number.isFinite(parsed)) {
+    return new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(parsed);
+  }
+  return raw;
+}
+
+function mapCodexPlanType(planType?: string | null): { planLabel: string; billingMode: RuntimeBillingMode } | undefined {
+  if (typeof planType !== "string") return undefined;
+  const key = planType.trim().toLowerCase();
+  if (!key || key === "unknown") return undefined;
+  switch (key) {
+    case "pro":
+      return { planLabel: "ChatGPT Pro", billingMode: "subscription" };
+    case "prolite":
+      return { planLabel: "ChatGPT Pro Lite", billingMode: "subscription" };
+    case "plus":
+      return { planLabel: "ChatGPT Plus", billingMode: "subscription" };
+    case "team":
+      return { planLabel: "ChatGPT Team", billingMode: "enterprise" };
+    case "business":
+      return { planLabel: "ChatGPT Business", billingMode: "enterprise" };
+    case "self_serve_business_usage_based":
+      return { planLabel: "ChatGPT Business 按量", billingMode: "mixed" };
+    case "enterprise":
+    case "enterprise_cbp_usage_based":
+      return { planLabel: "ChatGPT Enterprise", billingMode: "enterprise" };
+    case "edu":
+      return { planLabel: "ChatGPT Edu", billingMode: "subscription" };
+    case "go":
+      return { planLabel: "ChatGPT Go", billingMode: "subscription" };
+    case "free":
+      return { planLabel: "ChatGPT Free", billingMode: "free" };
+    default:
+      return { planLabel: `ChatGPT ${planType.trim()}`, billingMode: "subscription" };
+  }
+}
+
+function parseCodexWindow(id: string, raw: unknown): RuntimeQuotaWindow | undefined {
+  const rec = asRecord(raw);
+  if (!rec) return undefined;
+  const rawUsed = asNumber(rec.usedPercent ?? rec.used_percent);
+  if (rawUsed === undefined) return undefined;
+  const usedPercent = Math.max(0, Math.min(100, Math.round(rawUsed * 10) / 10));
+  const remainingPercent = Math.max(0, Math.min(100, Math.round((100 - usedPercent) * 10) / 10));
+  const windowMinutes = asNumber(rec.windowDurationMins ?? rec.window_duration_mins ?? rec.windowMinutes);
+  const resetsAt = normalizeQuotaTimestampMs(rec.resetsAt ?? rec.resets_at);
+  const status: RuntimeQuotaWindow["status"] = usedPercent >= 100
+    ? "limit_reached"
+    : usedPercent >= 80
+      ? "warning"
+      : "ok";
+  return {
+    id,
+    label: formatQuotaWindowLabel(windowMinutes, id),
+    usedPercent,
+    remainingPercent,
+    ...(windowMinutes !== undefined && windowMinutes > 0 ? { windowMinutes } : {}),
+    ...(resetsAt !== undefined ? { resetsAt } : {}),
+    status,
+  };
+}
+
+export interface ParsedCodexQuota {
+  coverage: RuntimeQuotaCoverage;
+  source: string;
+  billingMode: RuntimeBillingMode;
+  planLabel?: string;
+  accountLabel?: string;
+  windows: RuntimeQuotaWindow[];
+  creditsBalance?: string;
+  limitReached?: boolean;
+  note?: string;
+}
+
+export function parseCodexQuotaPayload(accountRes: unknown, rateLimitsRes: unknown): ParsedCodexQuota {
+  const acctRoot = asRecord(accountRes);
+  const account = asRecord(acctRoot?.account);
+  const requiresOpenaiAuth = acctRoot?.requiresOpenaiAuth === true;
+
+  const rlRoot = asRecord(rateLimitsRes);
+  const byLimitId = asRecord(rlRoot?.rateLimitsByLimitId);
+  const primarySnapshot = asRecord(byLimitId?.codex) ?? asRecord(rlRoot?.rateLimits);
+
+  const accountType = typeof account?.type === "string" ? account.type : "";
+  const rawPlanType = (typeof account?.planType === "string" ? account.planType : undefined)
+    ?? (typeof primarySnapshot?.planType === "string" ? primarySnapshot.planType : undefined);
+
+  let billingMode: RuntimeBillingMode = "unknown";
+  let planLabel: string | undefined;
+  let note: string | undefined;
+
+  if (accountType === "apiKey") {
+    billingMode = "api_key";
+    planLabel = "OpenAI API 按量";
+    note = "当前通过 OpenAI API Key 按量计费，剩余余额请以 OpenAI 账单页为准";
+  } else if (accountType === "amazonBedrock") {
+    billingMode = "enterprise";
+    planLabel = "AWS Bedrock";
+  } else if (accountType === "gcp") {
+    billingMode = "enterprise";
+    planLabel = "Google Cloud";
+  } else {
+    const mapped = mapCodexPlanType(rawPlanType);
+    if (mapped) {
+      planLabel = mapped.planLabel;
+      billingMode = mapped.billingMode;
+    } else if (accountType === "chatgpt") {
+      planLabel = "ChatGPT 订阅";
+      billingMode = "subscription";
+    }
+  }
+
+  const workspaceName = typeof account?.workspaceName === "string" && account.workspaceName.trim()
+    ? account.workspaceName.trim()
+    : undefined;
+  const accountLabel = workspaceName ?? maskAccountEmail(typeof account?.email === "string" ? account.email : undefined);
+
+  const windows: RuntimeQuotaWindow[] = [];
+  if (primarySnapshot) {
+    const primaryWin = parseCodexWindow("primary", primarySnapshot.primary);
+    const secondaryWin = parseCodexWindow("secondary", primarySnapshot.secondary);
+    if (primaryWin) windows.push(primaryWin);
+    if (secondaryWin) windows.push(secondaryWin);
+
+    if (windows.length === 0) {
+      const individual = asRecord(primarySnapshot.individualLimit);
+      const remaining = asNumber(individual?.remainingPercent);
+      if (remaining !== undefined) {
+        const clampedRem = Math.max(0, Math.min(100, Math.round(remaining * 10) / 10));
+        const usedPercent = Math.max(0, Math.min(100, Math.round((100 - clampedRem) * 10) / 10));
+        const resetsAt = normalizeQuotaTimestampMs(individual?.resetsAt);
+        windows.push({
+          id: "individual",
+          label: "个人限额",
+          usedPercent,
+          remainingPercent: clampedRem,
+          ...(resetsAt ? { resetsAt } : {}),
+          status: usedPercent >= 100 ? "limit_reached" : usedPercent >= 80 ? "warning" : "ok",
+        });
+      }
+    }
+  }
+
+  const creditsRec = asRecord(primarySnapshot?.credits);
+  const creditsBalance = creditsRec && (creditsRec.unlimited === true || creditsRec.hasCredits === true)
+    ? formatCreditsBalance(
+      typeof creditsRec.balance === "string" || typeof creditsRec.balance === "number" ? creditsRec.balance : undefined,
+      creditsRec.unlimited === true,
+    )
+    : undefined;
+
+  const limitReached = Boolean(
+    primarySnapshot?.rateLimitReachedType
+    || primarySnapshot?.spendControlReached === true
+    || rlRoot?.ordinaryUsageAllowed === false
+    || windows.some((w) => w.status === "limit_reached"),
+  );
+
+  let coverage: RuntimeQuotaCoverage = "local_only";
+  let source = "Keyline 本地用量统计";
+  if (windows.length > 0 || creditsBalance || limitReached) {
+    coverage = "live_quota";
+    source = "Codex 官方实时额度";
+  } else if (planLabel) {
+    coverage = "official_plan";
+    source = "Codex 账号状态";
+  } else if (!account && requiresOpenaiAuth) {
+    note = "尚未登录 Codex 账号，登录后可实时显示套餐与剩余额度";
+  }
+
+  return {
+    coverage,
+    source,
+    billingMode,
+    ...(planLabel ? { planLabel } : {}),
+    ...(accountLabel ? { accountLabel } : {}),
+    windows,
+    ...(creditsBalance ? { creditsBalance } : {}),
+    ...(limitReached ? { limitReached: true } : {}),
+    ...(note ? { note } : {}),
+  };
+}
+
+function mapClaudeSubscriptionType(sub?: string | null): { planLabel: string; billingMode: RuntimeBillingMode } | undefined {
+  if (typeof sub !== "string") return undefined;
+  const raw = sub.trim();
+  const key = raw.toLowerCase().replace(/[\s-]+/g, "_");
+  if (!key || key === "none" || key === "unknown") return undefined;
+  if (key.includes("max_20") || key.includes("max20")) return { planLabel: "Claude Max 20x", billingMode: "subscription" };
+  if (key.includes("max_5") || key.includes("max5")) return { planLabel: "Claude Max 5x", billingMode: "subscription" };
+  if (key.includes("max")) return { planLabel: "Claude Max", billingMode: "subscription" };
+  if (key.includes("pro")) return { planLabel: "Claude Pro", billingMode: "subscription" };
+  if (key.includes("team")) return { planLabel: "Claude Team", billingMode: "enterprise" };
+  if (key.includes("enterprise")) return { planLabel: "Claude Enterprise", billingMode: "enterprise" };
+  if (key.includes("free")) return { planLabel: "Claude Free", billingMode: "free" };
+  return { planLabel: `Claude ${raw}`, billingMode: "subscription" };
+}
+
+export interface ParsedClaudeAuth {
+  loggedIn: boolean;
+  coverage: RuntimeQuotaCoverage;
+  source: string;
+  billingMode: RuntimeBillingMode;
+  planLabel?: string;
+  accountLabel?: string;
+  note?: string;
+}
+
+export function parseClaudeAuthStatusPayload(
+  stdout: string,
+  env: NodeJS.ProcessEnv = process.env,
+): ParsedClaudeAuth {
+  const hasApiKeyEnv = Boolean(env.ANTHROPIC_API_KEY?.trim());
+  const trimmed = stdout.trim();
+  let parsed: Record<string, unknown> | undefined;
+  if (trimmed) {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start >= 0 && end > start) {
+      try {
+        parsed = asRecord(JSON.parse(trimmed.slice(start, end + 1)));
+      } catch {
+        parsed = undefined;
+      }
+    }
+  }
+
+  const loggedIn = parsed?.loggedIn === true;
+  const authMethod = typeof parsed?.authMethod === "string" ? parsed.authMethod.trim().toLowerCase() : "";
+  const apiProvider = typeof parsed?.apiProvider === "string" ? parsed.apiProvider.trim().toLowerCase() : "";
+  const subType = typeof parsed?.subscriptionType === "string" ? parsed.subscriptionType : undefined;
+  const orgName = typeof parsed?.orgName === "string" && parsed.orgName.trim() ? parsed.orgName.trim() : undefined;
+  const email = typeof parsed?.email === "string" ? maskAccountEmail(parsed.email) : undefined;
+  const accountLabel = orgName ?? email;
+
+  if (apiProvider === "bedrock") {
+    return {
+      loggedIn: true,
+      coverage: "official_plan",
+      source: "Claude 账号状态",
+      billingMode: "enterprise",
+      planLabel: "AWS Bedrock",
+      ...(accountLabel ? { accountLabel } : {}),
+    };
+  }
+  if (apiProvider === "vertex") {
+    return {
+      loggedIn: true,
+      coverage: "official_plan",
+      source: "Claude 账号状态",
+      billingMode: "enterprise",
+      planLabel: "Google Vertex AI",
+      ...(accountLabel ? { accountLabel } : {}),
+    };
+  }
+  if (apiProvider === "foundry" || apiProvider === "azure") {
+    return {
+      loggedIn: true,
+      coverage: "official_plan",
+      source: "Claude 账号状态",
+      billingMode: "enterprise",
+      planLabel: "Azure AI Foundry",
+      ...(accountLabel ? { accountLabel } : {}),
+    };
+  }
+
+  if (hasApiKeyEnv && (!loggedIn || authMethod === "api_key" || authMethod === "apikey" || authMethod === "none")) {
+    return {
+      loggedIn: true,
+      coverage: "official_plan",
+      source: "环境变量检测",
+      billingMode: "api_key",
+      planLabel: "Anthropic API 按量",
+      note: "当前通过 ANTHROPIC_API_KEY 按量计费，实际消耗以 Anthropic Console 为准",
+    };
+  }
+
+  if (loggedIn) {
+    if (authMethod === "api_key" || authMethod === "apikey" || authMethod === "console") {
+      return {
+        loggedIn: true,
+        coverage: "official_plan",
+        source: "Claude 账号状态",
+        billingMode: "api_key",
+        planLabel: "Anthropic API 按量",
+        ...(accountLabel ? { accountLabel } : {}),
+        note: "当前通过 Anthropic API 按量计费",
+      };
+    }
+    const mapped = mapClaudeSubscriptionType(subType);
+    return {
+      loggedIn: true,
+      coverage: "official_plan",
+      source: "Claude 账号状态",
+      billingMode: mapped?.billingMode ?? "subscription",
+      planLabel: mapped?.planLabel ?? (hasApiKeyEnv ? "Anthropic API 按量" : "Claude 订阅账号"),
+      ...(accountLabel ? { accountLabel } : {}),
+      note: "完成一次 Claude 对话后自动同步 5 小时 / 7 天限额窗口",
+    };
+  }
+
+  return {
+    loggedIn: false,
+    coverage: "local_only",
+    source: "Keyline 本地用量统计",
+    billingMode: "unknown",
+    note: "尚未登录 Claude 账号，登录后可识别套餐并捕获限额窗口",
+  };
+}
+
+export interface ParsedAgyQuota {
+  coverage: RuntimeQuotaCoverage;
+  source: string;
+  billingMode: RuntimeBillingMode;
+  planLabel?: string;
+  accountLabel?: string;
+  windows: RuntimeQuotaWindow[];
+  limitReached?: boolean;
+  note?: string;
+}
+
+const AGY_UNAUTHENTICATED_RE = /\b(?:not\s+logged\s+in|unauthenticated|sign\s+in|login\s+required|no\s+credentials|auth(?:entication)?\s+(?:required|failed|expired))\b/i;
+
+function extractJsonObjectFromOutput(raw: string): Record<string, unknown> | undefined {
+  const cleaned = raw.replace(ANSI_ESCAPE_RE, "").trim();
+  if (!cleaned) return undefined;
+  try {
+    return asRecord(JSON.parse(cleaned));
+  } catch {
+    // Fall through to line/substring extraction
+  }
+  const lines = cleaned.split(/\r?\n/).reverse();
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) continue;
+    try {
+      const parsed = asRecord(JSON.parse(trimmed));
+      if (parsed) return parsed;
+    } catch {
+      // continue
+    }
+  }
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    try {
+      return asRecord(JSON.parse(cleaned.slice(start, end + 1)));
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function formatAgyGroupLabel(rawName?: string): string {
+  const trimmed = (rawName ?? "").trim();
+  if (!trimmed) return "";
+  if (/^gemini\b/i.test(trimmed)) return "Gemini";
+  if (/claude/i.test(trimmed) && /gpt/i.test(trimmed)) return "Claude/GPT";
+  return trimmed.replace(/\s+models?$/i, "").trim() || trimmed;
+}
+
+function parseAgyWindowMeta(
+  windowRaw?: string,
+  nameRaw?: string,
+  idRaw?: string,
+): { windowMinutes?: number; shortLabel: string; fullLabel: string; sortRank: number } {
+  const hint = `${windowRaw ?? ""} ${nameRaw ?? ""} ${idRaw ?? ""}`.toLowerCase();
+  if (/\b5h\b|five[_\s-]*hour|5[_\s-]*hour/.test(hint)) {
+    return { windowMinutes: 300, shortLabel: "5 小时", fullLabel: "5 小时窗口", sortRank: 1 };
+  }
+  if (/\b(?:daily|24h|1d)\b|one[_\s-]*day/.test(hint)) {
+    return { windowMinutes: 1440, shortLabel: "24 小时", fullLabel: "24 小时窗口", sortRank: 2 };
+  }
+  if (/\b(?:weekly|7d)\b|seven[_\s-]*day|week/.test(hint)) {
+    return { windowMinutes: 10080, shortLabel: "7 天", fullLabel: "7 天窗口", sortRank: 3 };
+  }
+  if (/\b(?:monthly|30d)\b|month/.test(hint)) {
+    return { windowMinutes: 43200, shortLabel: "30 天", fullLabel: "30 天窗口", sortRank: 4 };
+  }
+  const cleanedName = (nameRaw ?? "")
+    .replace(/\blimit\s+remaining\b/i, "")
+    .replace(/\bremaining\b/i, "")
+    .trim();
+  const fallback = cleanedName || (windowRaw ?? "").trim() || (idRaw ?? "").trim() || "限额";
+  return { shortLabel: fallback, fullLabel: fallback, sortRank: 9 };
+}
+
+function sanitizeAgyResetMs(rawReset: unknown, remainingPercent: number, now: number): number | undefined {
+  const ts = normalizeQuotaTimestampMs(rawReset);
+  if (ts === undefined || ts < MIN_VALID_QUOTA_RESET_MS) return undefined;
+  if (remainingPercent >= 100 && ts <= now) return undefined;
+  return ts;
+}
+
+function buildAgyWindow(
+  params: {
+    id: string;
+    groupLabel: string;
+    windowRaw?: string;
+    nameRaw?: string;
+    remainingPercent: number;
+    rawReset?: unknown;
+    now: number;
+  },
+): { sortRank: number; window: RuntimeQuotaWindow } {
+  const remainingPercent = Math.max(0, Math.min(100, Math.round(params.remainingPercent * 10) / 10));
+  const usedPercent = Math.max(0, Math.min(100, Math.round((100 - remainingPercent) * 10) / 10));
+  const meta = parseAgyWindowMeta(params.windowRaw, params.nameRaw, params.id);
+  const resetsAt = sanitizeAgyResetMs(params.rawReset, remainingPercent, params.now);
+  const status: RuntimeQuotaWindow["status"] = remainingPercent <= 0 || usedPercent >= 100
+    ? "limit_reached"
+    : remainingPercent <= 20 || usedPercent >= 80
+      ? "warning"
+      : "ok";
+  const label = params.groupLabel ? `${params.groupLabel} · ${meta.shortLabel}` : meta.fullLabel;
+  return {
+    sortRank: meta.sortRank,
+    window: {
+      id: params.id,
+      ...(params.groupLabel ? { group: params.groupLabel } : {}),
+      label,
+      usedPercent,
+      remainingPercent,
+      ...(meta.windowMinutes !== undefined ? { windowMinutes: meta.windowMinutes } : {}),
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+      status,
+    },
+  };
+}
+
+function parseAgyTsvFallback(text: string, now: number): RuntimeQuotaWindow[] {
+  const byGroup = new Map<string, Array<{ sortRank: number; window: RuntimeQuotaWindow }>>();
+  let idx = 0;
+  for (const rawLine of text.replace(ANSI_ESCAPE_RE, "").split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || !trimmed.includes("\t")) continue;
+    const cols = trimmed.split("\t").map((col) => col.trim());
+    if (cols.length < 3) continue;
+    const pctMatch = /^(\d+(?:\.\d+)?)%$/.exec(cols[2] ?? "");
+    if (!pctMatch) continue;
+    const remainingPercent = Number(pctMatch[1]);
+    if (!Number.isFinite(remainingPercent)) continue;
+    const groupLabel = formatAgyGroupLabel(cols[0]);
+    const bucketName = cols[1] ?? "";
+    const resetRaw = cols[3];
+    const groupKey = groupLabel || "_default";
+    const entry = buildAgyWindow({
+      id: `agy-tsv-${idx++}`,
+      groupLabel,
+      nameRaw: bucketName,
+      remainingPercent,
+      rawReset: resetRaw,
+      now,
+    });
+    const list = byGroup.get(groupKey) ?? [];
+    list.push(entry);
+    byGroup.set(groupKey, list);
+  }
+  const windows: RuntimeQuotaWindow[] = [];
+  for (const list of byGroup.values()) {
+    list.sort((a, b) => a.sortRank - b.sortRank);
+    for (const item of list) windows.push(item.window);
+  }
+  return windows;
+}
+
+export function parseAgyUsagePayload(
+  stdout: string,
+  stderr = "",
+  exitCode: number | null = 0,
+  now = Date.now(),
+): ParsedAgyQuota {
+  const parsed = extractJsonObjectFromOutput(stdout);
+  const statusStr = typeof parsed?.status === "string" ? parsed.status.trim().toUpperCase() : "";
+  const explicitFailure = statusStr === "ERROR" || statusStr === "FAILED" || Boolean(parsed?.error);
+
+  const commandRec = asRecord(parsed?.command);
+  const dataRec = asRecord(commandRec?.data) ?? parsed;
+  const accountRec = asRecord(dataRec?.account);
+  const accountLabel = maskAccountEmail(
+    typeof accountRec?.email === "string"
+      ? accountRec.email
+      : typeof dataRec?.email === "string"
+        ? dataRec.email
+        : undefined,
+  );
+  const rawPlan = typeof accountRec?.plan === "string"
+    ? accountRec.plan.trim()
+    : typeof accountRec?.tier === "string"
+      ? accountRec.tier.trim()
+      : typeof dataRec?.plan === "string"
+        ? dataRec.plan.trim()
+        : typeof dataRec?.tier === "string"
+          ? dataRec.tier.trim()
+          : "";
+  const planLabel = rawPlan || "Antigravity 账号";
+
+  const windows: RuntimeQuotaWindow[] = [];
+  const seenIds = new Set<string>();
+
+  if (!explicitFailure && Array.isArray(dataRec?.groups)) {
+    for (let gIdx = 0; gIdx < dataRec.groups.length; gIdx++) {
+      const group = asRecord(dataRec.groups[gIdx]);
+      if (!group || !Array.isArray(group.buckets)) continue;
+      const groupLabel = formatAgyGroupLabel(typeof group.name === "string" ? group.name : undefined);
+      const groupEntries: Array<{ sortRank: number; window: RuntimeQuotaWindow }> = [];
+      for (let bIdx = 0; bIdx < group.buckets.length; bIdx++) {
+        const bucket = asRecord(group.buckets[bIdx]);
+        if (!bucket) continue;
+        const frac = asNumber(bucket.remaining_fraction ?? bucket.remainingFraction);
+        const remPct = asNumber(bucket.remaining_percent ?? bucket.remainingPercent);
+        const usedPct = asNumber(bucket.used_percent ?? bucket.usedPercent);
+        const util = asNumber(bucket.utilization);
+        let remainingPercent: number | undefined;
+        if (frac !== undefined) {
+          remainingPercent = frac <= 1 ? frac * 100 : frac;
+        } else if (remPct !== undefined) {
+          remainingPercent = remPct;
+        } else if (usedPct !== undefined) {
+          remainingPercent = 100 - usedPct;
+        } else if (util !== undefined) {
+          remainingPercent = 100 - (util <= 1 ? util * 100 : util);
+        }
+        if (remainingPercent === undefined) continue;
+        const rawId = typeof bucket.id === "string" && bucket.id.trim()
+          ? bucket.id.trim()
+          : `agy-${gIdx}-${bIdx}`;
+        if (seenIds.has(rawId)) continue;
+        seenIds.add(rawId);
+        groupEntries.push(buildAgyWindow({
+          id: rawId,
+          groupLabel,
+          windowRaw: typeof bucket.window === "string" ? bucket.window : undefined,
+          nameRaw: typeof bucket.name === "string" ? bucket.name : undefined,
+          remainingPercent,
+          rawReset: bucket.reset_time ?? bucket.resetTime ?? bucket.resetsAt ?? bucket.resets_at,
+          now,
+        }));
+      }
+      groupEntries.sort((a, b) => a.sortRank - b.sortRank);
+      for (const item of groupEntries) windows.push(item.window);
+    }
+  }
+
+  if (!explicitFailure && windows.length === 0) {
+    const responseText = typeof parsed?.response === "string" ? parsed.response : stdout;
+    windows.push(...parseAgyTsvFallback(responseText, now));
+  }
+
+  if (windows.length > 0) {
+    const limitReached = windows.some((w) => w.status === "limit_reached");
+    return {
+      coverage: "live_quota",
+      source: "Antigravity 官方实时额度",
+      billingMode: "subscription",
+      planLabel,
+      ...(accountLabel ? { accountLabel } : {}),
+      windows,
+      ...(limitReached ? { limitReached: true } : {}),
+    };
+  }
+
+  const combinedErr = [
+    typeof parsed?.error === "string" ? parsed.error : "",
+    typeof parsed?.response === "string" ? parsed.response : "",
+    stderr,
+    exitCode !== 0 ? stdout : "",
+  ].join(" ");
+  if (AGY_UNAUTHENTICATED_RE.test(combinedErr)) {
+    return {
+      coverage: "local_only",
+      source: "Keyline 本地用量统计",
+      billingMode: "unknown",
+      windows: [],
+      note: "尚未登录 Antigravity 账号，请先启动 Antigravity 或运行 agy 完成登录",
+    };
+  }
+
+  return {
+    coverage: "official_plan",
+    source: "本机环境检测",
+    billingMode: "subscription",
+    planLabel: "Antigravity 账号",
+    windows: [],
+    note: "暂未能读取 Antigravity 实时额度，可稍后点击「刷新额度」重试",
+  };
+}
+
+const RATE_LIMIT_ERROR_RE = /(?:\b(?:http|status|code|error)\s*[:=]?\s*429\b|\b429\s+too\s+many\s+requests\b|rate[_\s-]*limit(?:ed|s|\s*exceeded)?|too\s+many\s+requests|quota[_\s-]*exceeded|insufficient[_\s-]*quota|exceeded\s+your\s+current\s+quota|usage\s+limit|hit\s+your\s+(?:\d+\s*(?:hour|day)\s+)?limit|usage\s+cap|配额已用尽|额度已用完|额度不足|请求过于频繁|触发限流)/i;
+
+function parseResetHintFromErrorText(text: string, now: number): number | undefined {
+  const isoMatch = text.match(/\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/);
+  if (isoMatch?.[1]) {
+    const ts = Date.parse(isoMatch[1]);
+    if (Number.isFinite(ts) && ts > now) return ts;
+  }
+  const hmMatch = text.match(/(?:try again|retry|resets?)\s+(?:in|after)\s+(?:(\d+)\s*(?:h|hr|hrs|hour|hours)\s*)?(?:(\d+)\s*(?:m|min|mins|minute|minutes)\s*)?(?:(\d+)\s*(?:s|sec|secs|second|seconds))?/i);
+  if (hmMatch) {
+    const hours = Number(hmMatch[1] ?? 0);
+    const mins = Number(hmMatch[2] ?? 0);
+    const secs = Number(hmMatch[3] ?? 0);
+    const totalMs = ((hours * 3600) + (mins * 60) + secs) * 1000;
+    if (totalMs > 0 && totalMs <= 14 * 24 * 3600 * 1000) {
+      return now + totalMs;
+    }
+  }
+  return undefined;
+}
+
+export function detectRateLimitFromErrorText(
+  errorText: string,
+  now = Date.now(),
+): RuntimeRateLimitAlert | undefined {
+  const cleaned = errorText.replace(/\s+/g, " ").trim();
+  if (!cleaned || !RATE_LIMIT_ERROR_RE.test(cleaned)) return undefined;
+  const resetsAt = parseResetHintFromErrorText(cleaned, now);
+  const shortDetail = cleaned.length > 140 ? `${cleaned.slice(0, 139)}…` : cleaned;
+  return {
+    message: `最近调用触发上游限额或限流：${shortDetail}`,
+    detectedAt: now,
+    ...(resetsAt ? { resetsAt } : {}),
+  };
+}
+
+function readJsonFileSafe(filePath: string): Record<string, unknown> | undefined {
+  try {
+    if (!existsSync(filePath)) return undefined;
+    const raw = readFileSync(filePath, "utf8");
+    return asRecord(JSON.parse(raw));
+  } catch {
+    return undefined;
+  }
+}
+
+function readTextFileSafe(filePath: string): string | undefined {
+  try {
+    if (!existsSync(filePath)) return undefined;
+    return readFileSync(filePath, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+function extractProviderExtraEnv(provider: RuntimeProviderRecord): Record<string, string> {
+  const cfg = asRecord(provider.config) as CliProcessConfig | undefined;
+  const extra = cfg?.env && typeof cfg.env === "object" ? cfg.env : undefined;
+  if (!extra) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(extra)) {
+    if (typeof v === "string") out[k] = v;
+  }
+  return out;
+}
+
+function extractProviderEnv(provider: RuntimeProviderRecord, baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const extra = extractProviderExtraEnv(provider);
+  return Object.keys(extra).length > 0 ? { ...baseEnv, ...extra } : baseEnv;
+}
+
+function probeGenericRuntimePlan(
+  provider: RuntimeProviderRecord,
+  authInfo: RuntimeAuthStateInfo | undefined,
+  env: NodeJS.ProcessEnv,
+  homeDir: string,
+): {
+  coverage: RuntimeQuotaCoverage;
+  source: string;
+  billingMode: RuntimeBillingMode;
+  planLabel?: string;
+  note?: string;
+} {
+  const preset = provider.preset ?? findRuntimeCatalogEntry(provider)?.preset;
+
+  if (preset === "gemini") {
+    if (env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim()) {
+      return {
+        coverage: "official_plan",
+        source: "环境变量检测",
+        billingMode: "api_key",
+        planLabel: "Gemini API 按量",
+        note: "当前通过 Gemini API Key 计费，可在 Google AI Studio 查看详细用量",
+      };
+    }
+    const settings = readJsonFileSafe(join(homeDir, ".gemini", "settings.json"));
+    const securityAuth = asRecord(asRecord(settings?.security)?.auth);
+    const authType = String(securityAuth?.selectedType ?? settings?.selectedAuthType ?? "").toLowerCase();
+    if (authType.includes("vertex")) {
+      return { coverage: "official_plan", source: "本机配置检测", billingMode: "enterprise", planLabel: "Google Vertex AI" };
+    }
+    if (authType.includes("api-key") || authType.includes("apikey")) {
+      return { coverage: "official_plan", source: "本机配置检测", billingMode: "api_key", planLabel: "Gemini API 按量" };
+    }
+    if (authType.includes("oauth") || existsSync(join(homeDir, ".gemini", "oauth_creds.json"))) {
+      return {
+        coverage: "official_plan",
+        source: "本机配置检测",
+        billingMode: "subscription",
+        planLabel: "Google 账号登录",
+        note: "Gemini CLI 官方暂未提供剩余配额查询接口，下方展示 Keyline 本地统计",
+      };
+    }
+  }
+
+  if (preset === "qwen") {
+    const settings = readJsonFileSafe(join(homeDir, ".qwen", "settings.json"));
+    const authType = String(settings?.authType ?? asRecord(settings?.security)?.authType ?? "").toLowerCase();
+    if (authType.includes("qwen-oauth") || authType.includes("oauth") || existsSync(join(homeDir, ".qwen", "oauth_creds.json"))) {
+      return {
+        coverage: "official_plan",
+        source: "本机配置检测",
+        billingMode: "free",
+        planLabel: "Qwen OAuth 免费额度",
+      };
+    }
+    if (env.DASHSCOPE_API_KEY?.trim() || env.OPENAI_API_KEY?.trim() || authType.includes("openai")) {
+      return {
+        coverage: "official_plan",
+        source: "本机配置检测",
+        billingMode: "api_key",
+        planLabel: "阿里云百炼 / API 按量",
+      };
+    }
+  }
+
+  if (preset === "copilot") {
+    if (authInfo?.status === "authenticated" || existsSync(join(homeDir, ".config", "github-copilot"))) {
+      return {
+        coverage: "official_plan",
+        source: "本机配置检测",
+        billingMode: "subscription",
+        planLabel: "GitHub Copilot 订阅",
+        note: "Premium 请求余量请点击右侧「官方用量」查看 GitHub Copilot 设置页",
+      };
+    }
+  }
+
+  if (preset === "dsh") {
+    if (env.DEEPSEEK_API_KEY?.trim()) {
+      return {
+        coverage: "official_plan",
+        source: "环境变量检测",
+        billingMode: "api_key",
+        planLabel: "DeepSeek API 按量",
+      };
+    }
+    if (provider.available) {
+      return {
+        coverage: "official_plan",
+        source: "本机环境检测",
+        billingMode: "subscription",
+        planLabel: "DeepSeek Harness",
+      };
+    }
+  }
+
+  if (preset === "agy" && provider.available) {
+    return {
+      coverage: "official_plan",
+      source: "本机环境检测",
+      billingMode: "subscription",
+      planLabel: "Antigravity 账号",
+    };
+  }
+
+  if (preset === "cursor") {
+    if (env.CURSOR_API_KEY?.trim()) {
+      return { coverage: "official_plan", source: "环境变量检测", billingMode: "api_key", planLabel: "Cursor API Key" };
+    }
+    if (authInfo?.status === "authenticated" || existsSync(join(homeDir, ".cursor"))) {
+      return { coverage: "official_plan", source: "本机配置检测", billingMode: "subscription", planLabel: "Cursor 订阅" };
+    }
+  }
+
+  if (preset === "kimi") {
+    if (env.MOONSHOT_API_KEY?.trim() || env.KIMI_API_KEY?.trim()) {
+      return { coverage: "official_plan", source: "环境变量检测", billingMode: "api_key", planLabel: "Moonshot API 按量" };
+    }
+    if (existsSync(join(homeDir, ".kimi"))) {
+      return { coverage: "official_plan", source: "本机配置检测", billingMode: "subscription", planLabel: "Kimi 账号 / API" };
+    }
+  }
+
+  if (preset === "codebuddy" && provider.available) {
+    return {
+      coverage: "official_plan",
+      source: "本机环境检测",
+      billingMode: "subscription",
+      planLabel: "腾讯云 CodeBuddy",
+    };
+  }
+
+  if (preset === "doubao") {
+    if (authInfo?.status === "authenticated") {
+      return {
+        coverage: "official_plan",
+        source: "豆包账号状态",
+        billingMode: "subscription",
+        planLabel: "豆包工作账号",
+      };
+    }
+  }
+
+  if (preset === "openclaw") {
+    return {
+      coverage: "official_plan",
+      source: "多模型网关",
+      billingMode: "mixed",
+      planLabel: "多模型 / Gateway",
+      note: "由 OpenClaw Gateway 配置的模型服务商分别计费，下方展示 Keyline 累计调用统计",
+    };
+  }
+
+  if (
+    preset === "opencode"
+    || preset === "hermes"
+    || preset === "goose"
+    || preset === "cline"
+    || preset === "aider"
+    || preset === "pi"
+    || preset === "crush"
+  ) {
+    return {
+      coverage: "official_plan",
+      source: "多模型模式",
+      billingMode: "mixed",
+      planLabel: "多模型 / BYOK",
+      note: "由引擎本地配置的模型服务商分别计费，下方展示 Keyline 累计调用统计",
+    };
+  }
+
+  if (authInfo?.status === "authenticated") {
+    return {
+      coverage: "official_plan",
+      source: "账号状态检测",
+      billingMode: "subscription",
+      planLabel: "已登录账号",
+    };
+  }
+
+  return {
+    coverage: "local_only",
+    source: "Keyline 本地用量统计",
+    billingMode: "unknown",
+  };
+}
+
+function runExecFileQuiet(
+  executable: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolveRun) => {
+    execFile(
+      executable,
+      [...args],
+      { timeout: timeoutMs, env, maxBuffer: 2 * 1024 * 1024 },
+      (error, stdout, stderr) => {
+        const exitCode = error && typeof (error as { code?: unknown }).code === "number"
+          ? (error as { code: number }).code
+          : error ? 1 : 0;
+        resolveRun({ code: exitCode, stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+      },
+    );
+  });
+}
+
+function killChildQuietly(child: ChildProcessWithoutNullStreams): void {
+  try {
+    if (!child.killed) child.kill("SIGTERM");
+  } catch { /* ignore */ }
+  setTimeout(() => {
+    try {
+      if (!child.killed && child.exitCode === null) child.kill("SIGKILL");
+    } catch { /* ignore */ }
+  }, 400).unref();
+}
+
+function probeCodexAppServer(
+  executable: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs = CODEX_APP_SERVER_TIMEOUT_MS,
+): Promise<{ account?: unknown; rateLimits?: unknown } | null> {
+  return new Promise((resolveProbe) => {
+    let settled = false;
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(executable, ["app-server"], {
+        env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch {
+      resolveProbe(null);
+      return;
+    }
+
+    const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    let accountRes: unknown;
+    let rateLimitsRes: unknown;
+    let gotAccount = false;
+    let gotRateLimits = false;
+
+    const finish = (result: { account?: unknown; rateLimits?: unknown } | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { rl.close(); } catch { /* ignore */ }
+      killChildQuietly(child);
+      resolveProbe(result);
+    };
+
+    const timer = setTimeout(() => {
+      if (gotAccount || gotRateLimits) {
+        finish({ account: accountRes, rateLimits: rateLimitsRes });
+      } else {
+        finish(null);
+      }
+    }, timeoutMs);
+    timer.unref();
+
+    const writeFrame = (payload: object) => {
+      if (child.stdin.writable) {
+        child.stdin.write(JSON.stringify(payload) + "\n");
+      }
+    };
+
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      if (msg.id === 1) {
+        if (msg.error) {
+          finish(null);
+          return;
+        }
+        writeFrame({ jsonrpc: "2.0", method: "initialized" });
+        writeFrame({ jsonrpc: "2.0", id: 2, method: "account/read", params: { refreshToken: false } });
+        writeFrame({ jsonrpc: "2.0", id: 3, method: "account/rateLimits/read", params: {} });
+        return;
+      }
+      if (msg.id === 2) {
+        gotAccount = true;
+        if (!msg.error) accountRes = msg.result;
+      } else if (msg.id === 3) {
+        gotRateLimits = true;
+        if (!msg.error) rateLimitsRes = msg.result;
+      }
+      if (gotAccount && gotRateLimits) {
+        finish({ account: accountRes, rateLimits: rateLimitsRes });
+      }
+    });
+
+    child.once("error", () => finish(null));
+    child.once("exit", () => {
+      if (gotAccount || gotRateLimits) {
+        finish({ account: accountRes, rateLimits: rateLimitsRes });
+      } else {
+        finish(null);
+      }
+    });
+
+    writeFrame({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { clientInfo: { name: "keyline", version: "0.4.0" }, capabilities: null },
+    });
+  });
+}
+
+function activeStreamWindows(state: PersistedProviderStreamState | undefined, now: number): RuntimeQuotaWindow[] {
+  if (!state?.windows?.length) return [];
+  const updatedAt = state.updatedAt ?? 0;
+  return state.windows.filter((win) => {
+    if (win.resetsAt !== undefined) return win.resetsAt > now;
+    return updatedAt > 0 && now - updatedAt < STREAM_WINDOW_FALLBACK_TTL_MS;
+  });
+}
+
+function activeRateLimitAlert(state: PersistedProviderStreamState | undefined, now: number): RuntimeRateLimitAlert | undefined {
+  const alert = state?.rateLimitAlert;
+  if (!alert) return undefined;
+  if (alert.resetsAt !== undefined) {
+    return alert.resetsAt > now ? alert : undefined;
+  }
+  return now - alert.detectedAt < ALERT_FALLBACK_TTL_MS ? alert : undefined;
+}
+
+export class RuntimeQuotaService {
+  private readonly getLocalUsageByProvider: (now?: number) => Record<string, RuntimeLocalUsageSummary>;
+  private readonly getAuthState?: (provider: RuntimeProviderRecord) => Promise<RuntimeAuthStateInfo | undefined> | RuntimeAuthStateInfo | undefined;
+  private readonly savePersistedState?: (state: PersistedRuntimeQuotaState) => void;
+  private readonly codexProbeOverride?: (provider: RuntimeProviderRecord) => Promise<{ account?: unknown; rateLimits?: unknown } | null>;
+  private readonly claudeProbeOverride?: (provider: RuntimeProviderRecord) => Promise<{ code: number | null; stdout: string; stderr: string } | null>;
+  private readonly agyProbeOverride?: (provider: RuntimeProviderRecord) => Promise<{ code: number | null; stdout: string; stderr: string } | null>;
+  private readonly baseEnv: NodeJS.ProcessEnv;
+  private readonly homeDir: string;
+  private readonly nowFn: () => number;
+
+  private readonly snapshotCache = new Map<string, RuntimeQuotaSnapshot>();
+  private readonly inflightProbes = new Map<string, Promise<RuntimeQuotaSnapshot>>();
+  private readonly streamStateByProvider = new Map<string, PersistedProviderStreamState>();
+
+  constructor(options: RuntimeQuotaServiceOptions) {
+    this.getLocalUsageByProvider = options.getLocalUsageByProvider;
+    this.getAuthState = options.getAuthState;
+    this.savePersistedState = options.savePersistedState;
+    this.codexProbeOverride = options.codexProbeOverride;
+    this.claudeProbeOverride = options.claudeProbeOverride;
+    this.agyProbeOverride = options.agyProbeOverride;
+    this.baseEnv = options.env ?? process.env;
+    this.homeDir = options.homeDir ?? homedir();
+    this.nowFn = options.nowFn ?? (() => Date.now());
+
+    const persisted = options.loadPersistedState?.();
+    if (persisted?.providers && typeof persisted.providers === "object") {
+      for (const [providerId, state] of Object.entries(persisted.providers)) {
+        if (state && typeof state === "object") {
+          this.streamStateByProvider.set(providerId, state);
+        }
+      }
+    }
+  }
+
+  private persistStreamState(): void {
+    if (!this.savePersistedState) return;
+    const providers: Record<string, PersistedProviderStreamState> = {};
+    for (const [providerId, state] of this.streamStateByProvider.entries()) {
+      providers[providerId] = state;
+    }
+    try {
+      this.savePersistedState({ version: 1, providers });
+    } catch {
+      // Non-fatal persistence error
+    }
+  }
+
+  recordStreamQuota(
+    providerId: string,
+    payload: { windows?: RuntimeQuotaWindow[]; limitReached?: boolean; resetsAt?: number; message?: string },
+  ): void {
+    const now = this.nowFn();
+    const existing = this.streamStateByProvider.get(providerId) ?? {};
+    const mergedWindows = [...activeStreamWindows(existing, now)];
+    for (const incoming of payload.windows ?? []) {
+      const idx = mergedWindows.findIndex((item) => item.id === incoming.id);
+      if (idx >= 0) mergedWindows[idx] = incoming;
+      else mergedWindows.push(incoming);
+    }
+    const nextState: PersistedProviderStreamState = {
+      ...existing,
+      windows: mergedWindows,
+      limitReached: payload.limitReached === true || mergedWindows.some((w) => w.status === "limit_reached"),
+      updatedAt: now,
+      ...(payload.limitReached
+        ? {
+          rateLimitAlert: {
+            message: payload.message ?? "当前已触发官方周期限额，请等待额度重置或切换引擎",
+            detectedAt: now,
+            ...(payload.resetsAt ? { resetsAt: payload.resetsAt } : {}),
+          },
+        }
+        : {}),
+    };
+    this.streamStateByProvider.set(providerId, nextState);
+    this.snapshotCache.delete(providerId);
+    this.persistStreamState();
+  }
+
+  recordRateLimitAlert(providerId: string, alert: RuntimeRateLimitAlert): void {
+    const existing = this.streamStateByProvider.get(providerId) ?? {};
+    this.streamStateByProvider.set(providerId, {
+      ...existing,
+      rateLimitAlert: alert,
+    });
+    this.snapshotCache.delete(providerId);
+    this.persistStreamState();
+  }
+
+  clearRateLimitAlert(providerId: string): void {
+    const existing = this.streamStateByProvider.get(providerId);
+    if (!existing?.rateLimitAlert) return;
+    const { rateLimitAlert: _removed, ...rest } = existing;
+    this.streamStateByProvider.set(providerId, rest);
+    this.snapshotCache.delete(providerId);
+    this.persistStreamState();
+  }
+
+  invalidate(providerId?: string): void {
+    if (providerId) {
+      this.snapshotCache.delete(providerId);
+    } else {
+      this.snapshotCache.clear();
+    }
+  }
+
+  /**
+   * Synchronous, non-blocking health read for task routing, team rosters, and
+   * pre-flight failover decisions. Uses live cached snapshots + persisted stream
+   * rate-limit alerts without spawning external CLI probes.
+   */
+  getQuickHealth(provider?: RuntimeProviderRecord | null, now = this.nowFn()): RuntimeQuickHealth {
+    if (!provider) {
+      return {
+        providerId: "",
+        status: "unavailable",
+        detail: "未绑定执行引擎",
+      };
+    }
+    if (!provider.available) {
+      return {
+        providerId: provider.id,
+        providerName: provider.name,
+        preset: provider.preset,
+        status: "unavailable",
+        detail: "引擎当前不可用或未安装",
+      };
+    }
+
+    const streamState = this.streamStateByProvider.get(provider.id);
+    const alert = activeRateLimitAlert(streamState, now);
+    const streamWindows = activeStreamWindows(streamState, now);
+    const cached = this.snapshotCache.get(provider.id);
+    const cachedWindows = cached?.windows ?? [];
+    const mergedWindows = streamWindows.length > 0 ? streamWindows : cachedWindows;
+
+    let maxUsedPercent: number | undefined;
+    let earliestReset: number | undefined = alert?.resetsAt;
+    let limitWindow: RuntimeQuotaWindow | undefined;
+    for (const win of mergedWindows) {
+      if (typeof win.usedPercent === "number" && Number.isFinite(win.usedPercent)) {
+        maxUsedPercent = maxUsedPercent === undefined ? win.usedPercent : Math.max(maxUsedPercent, win.usedPercent);
+      }
+      if (win.status === "limit_reached" || win.usedPercent >= 99) {
+        limitWindow = win;
+        if (win.resetsAt && (!earliestReset || win.resetsAt < earliestReset)) {
+          earliestReset = win.resetsAt;
+        }
+      }
+    }
+
+    if (alert || cached?.limitReached || limitWindow) {
+      return {
+        providerId: provider.id,
+        providerName: provider.name,
+        preset: provider.preset,
+        status: "rate_limited",
+        ...(maxUsedPercent !== undefined ? { maxUsedPercent } : {}),
+        ...(earliestReset ? { resetsAt: earliestReset } : {}),
+        detail: alert?.message ?? (limitWindow ? `${limitWindow.label} 额度已用尽` : "当前引擎已触发限流"),
+      };
+    }
+
+    if (maxUsedPercent !== undefined && maxUsedPercent >= 85) {
+      return {
+        providerId: provider.id,
+        providerName: provider.name,
+        preset: provider.preset,
+        status: "warning",
+        maxUsedPercent,
+        detail: `周期额度已使用 ${Math.round(maxUsedPercent)}%`,
+      };
+    }
+
+    return {
+      providerId: provider.id,
+      providerName: provider.name,
+      preset: provider.preset,
+      status: "ok",
+      ...(maxUsedPercent !== undefined ? { maxUsedPercent } : {}),
+    };
+  }
+
+  private hydrateSnapshot(
+    base: RuntimeQuotaSnapshot,
+    localUsageMap: Record<string, RuntimeLocalUsageSummary>,
+    now: number,
+  ): RuntimeQuotaSnapshot {
+    const localUsage = localUsageMap[base.providerId] ?? emptyLocalUsageSummary(base.providerId);
+    const streamState = this.streamStateByProvider.get(base.providerId);
+    const alert = activeRateLimitAlert(streamState, now);
+    const streamWindows = activeStreamWindows(streamState, now);
+
+    const windows = base.windows.length > 0 ? base.windows : streamWindows;
+    const coverage: RuntimeQuotaCoverage = base.windows.length > 0
+      ? base.coverage
+      : streamWindows.length > 0
+        ? "stream_quota"
+        : base.coverage;
+    const source = base.windows.length > 0
+      ? base.source
+      : streamWindows.length > 0
+        ? (base.planLabel ? `${base.source} + 实时限额流` : "实时限额流")
+        : base.source;
+    const limitReached = Boolean(
+      base.limitReached
+      || (base.windows.length === 0 && streamState?.limitReached && streamWindows.length > 0)
+      || windows.some((w) => w.status === "limit_reached"),
+    );
+
+    return {
+      ...base,
+      coverage,
+      source,
+      windows,
+      ...(limitReached ? { limitReached: true } : { limitReached: undefined }),
+      ...(alert ? { rateLimitAlert: alert } : { rateLimitAlert: undefined }),
+      ...(windows.length > 0 && base.note?.includes("完成一次 Claude 对话") ? { note: undefined } : {}),
+      localUsage,
+    };
+  }
+
+  private async probeSingleProvider(
+    provider: RuntimeProviderRecord,
+    localUsageMap: Record<string, RuntimeLocalUsageSummary>,
+  ): Promise<RuntimeQuotaSnapshot> {
+    const now = this.nowFn();
+    const entry = findRuntimeCatalogEntry(provider);
+    const preset = provider.preset ?? entry?.preset;
+    const usagePageUrl = entry?.usagePageUrl;
+    const localUsage = localUsageMap[provider.id] ?? emptyLocalUsageSummary(provider.id);
+    const providerExtraEnv = extractProviderExtraEnv(provider);
+    const providerEnv = extractProviderEnv(provider, this.baseEnv);
+
+    if (!provider.available) {
+      return this.hydrateSnapshot({
+        providerId: provider.id,
+        ...(preset ? { preset } : {}),
+        coverage: "local_only",
+        source: "Keyline 本地用量统计",
+        billingMode: "unknown",
+        windows: [],
+        ...(usagePageUrl ? { usagePageUrl } : {}),
+        localUsage,
+        checkedAt: now,
+      }, localUsageMap, now);
+    }
+
+    // L1: Codex CLI via official `codex app-server` JSON-RPC
+    if (preset === "codex") {
+      let probed: { account?: unknown; rateLimits?: unknown } | null = null;
+      if (this.codexProbeOverride) {
+        probed = await this.codexProbeOverride(provider).catch(() => null);
+      } else if (provider.command) {
+        const executable = resolveExecutable(provider.command, extraPathsForCommand(provider.command, "codex"));
+        if (executable) {
+          probed = await probeCodexAppServer(executable, extendedEnv(providerExtraEnv));
+        }
+      }
+
+      if (probed && (probed.account !== undefined || probed.rateLimits !== undefined)) {
+        const parsed = parseCodexQuotaPayload(probed.account, probed.rateLimits);
+        return this.hydrateSnapshot({
+          providerId: provider.id,
+          preset: "codex",
+          coverage: parsed.coverage,
+          source: parsed.source,
+          billingMode: parsed.billingMode,
+          ...(parsed.planLabel ? { planLabel: parsed.planLabel } : {}),
+          ...(parsed.accountLabel ? { accountLabel: parsed.accountLabel } : {}),
+          windows: parsed.windows,
+          ...(parsed.creditsBalance ? { creditsBalance: parsed.creditsBalance } : {}),
+          ...(parsed.limitReached ? { limitReached: true } : {}),
+          ...(usagePageUrl ? { usagePageUrl } : {}),
+          ...(parsed.note ? { note: parsed.note } : {}),
+          localUsage,
+          checkedAt: now,
+        }, localUsageMap, now);
+      }
+
+      // Graceful fallback when `codex app-server` is unavailable or offline
+      const hasOpenAiKey = Boolean(providerEnv.OPENAI_API_KEY?.trim());
+      const codexConfigText = readTextFileSafe(join(this.homeDir, ".codex", "config.toml")) ?? "";
+      const hasCustomBaseUrl = /\bmodel_provider\s*=|\bbase_url\s*=/i.test(codexConfigText);
+      const authInfo = await this.getAuthState?.(provider);
+      const fallbackPlan = hasOpenAiKey
+        ? { planLabel: "OpenAI API 按量", billingMode: "api_key" as const, coverage: "official_plan" as const }
+        : authInfo?.status === "authenticated"
+          ? { planLabel: hasCustomBaseUrl ? "Codex 自定义后端" : "ChatGPT / Codex 账号", billingMode: "subscription" as const, coverage: "official_plan" as const }
+          : { planLabel: undefined, billingMode: "unknown" as const, coverage: "local_only" as const };
+      return this.hydrateSnapshot({
+        providerId: provider.id,
+        preset: "codex",
+        coverage: fallbackPlan.coverage,
+        source: fallbackPlan.planLabel ? "Codex 本机状态" : "Keyline 本地用量统计",
+        billingMode: fallbackPlan.billingMode,
+        ...(fallbackPlan.planLabel ? { planLabel: fallbackPlan.planLabel } : {}),
+        windows: [],
+        ...(usagePageUrl ? { usagePageUrl } : {}),
+        ...(fallbackPlan.coverage === "local_only" ? { note: "未能读取 Codex 实时额度，请确认已完成 `codex login` 并联网" } : {}),
+        localUsage,
+        checkedAt: now,
+      }, localUsageMap, now);
+    }
+
+    // L1/L2: Claude Code CLI via `claude auth status --json` + passive stream `rate_limit_event`
+    if (preset === "claude") {
+      let stdout = "";
+      if (this.claudeProbeOverride) {
+        const res = await this.claudeProbeOverride(provider).catch(() => null);
+        stdout = res?.stdout ?? "";
+      } else if (provider.command) {
+        const executable = resolveExecutable(provider.command, extraPathsForCommand(provider.command, "claude"));
+        if (executable) {
+          const res = await runExecFileQuiet(
+            executable,
+            ["auth", "status", "--json"],
+            extendedEnv(providerExtraEnv),
+            CLAUDE_AUTH_TIMEOUT_MS,
+          );
+          stdout = res.stdout;
+        }
+      }
+      const parsed = parseClaudeAuthStatusPayload(stdout, providerEnv);
+      return this.hydrateSnapshot({
+        providerId: provider.id,
+        preset: "claude",
+        coverage: parsed.coverage,
+        source: parsed.source,
+        billingMode: parsed.billingMode,
+        ...(parsed.planLabel ? { planLabel: parsed.planLabel } : {}),
+        ...(parsed.accountLabel ? { accountLabel: parsed.accountLabel } : {}),
+        windows: [],
+        ...(usagePageUrl ? { usagePageUrl } : {}),
+        ...(parsed.note ? { note: parsed.note } : {}),
+        localUsage,
+        checkedAt: now,
+      }, localUsageMap, now);
+    }
+
+    // L1: Antigravity CLI via official `agy usage --json`
+    if (preset === "agy") {
+      let res: { code: number | null; stdout: string; stderr: string } | null = null;
+      if (this.agyProbeOverride) {
+        res = await this.agyProbeOverride(provider).catch(() => null);
+      } else {
+        const command = provider.command?.trim() || entry?.command || "agy";
+        const executable = resolveExecutable(command, extraPathsForCommand(command, "agy"));
+        if (executable) {
+          res = await runExecFileQuiet(
+            executable,
+            ["usage", "--json"],
+            extendedEnv(providerExtraEnv),
+            AGY_USAGE_TIMEOUT_MS,
+          );
+        }
+      }
+      const parsed = parseAgyUsagePayload(res?.stdout ?? "", res?.stderr ?? "", res?.code ?? null, now);
+      return this.hydrateSnapshot({
+        providerId: provider.id,
+        preset: "agy",
+        coverage: parsed.coverage,
+        source: parsed.source,
+        billingMode: parsed.billingMode,
+        ...(parsed.planLabel ? { planLabel: parsed.planLabel } : {}),
+        ...(parsed.accountLabel ? { accountLabel: parsed.accountLabel } : {}),
+        windows: parsed.windows,
+        ...(parsed.limitReached ? { limitReached: true } : {}),
+        ...(usagePageUrl ? { usagePageUrl } : {}),
+        ...(parsed.note ? { note: parsed.note } : {}),
+        localUsage,
+        checkedAt: now,
+      }, localUsageMap, now);
+    }
+
+    // L2/L3: Other external CLI & ACP engines
+    const authInfo = await this.getAuthState?.(provider);
+    const generic = probeGenericRuntimePlan(provider, authInfo, providerEnv, this.homeDir);
+    return this.hydrateSnapshot({
+      providerId: provider.id,
+      ...(preset ? { preset } : {}),
+      coverage: generic.coverage,
+      source: generic.source,
+      billingMode: generic.billingMode,
+      ...(generic.planLabel ? { planLabel: generic.planLabel } : {}),
+      windows: [],
+      ...(usagePageUrl ? { usagePageUrl } : {}),
+      ...(generic.note ? { note: generic.note } : {}),
+      localUsage,
+      checkedAt: now,
+    }, localUsageMap, now);
+  }
+
+  async getQuotaStatus(
+    provider: RuntimeProviderRecord,
+    options: { force?: boolean; localUsageMap?: Record<string, RuntimeLocalUsageSummary> } = {},
+  ): Promise<RuntimeQuotaSnapshot> {
+    const now = this.nowFn();
+    const localUsageMap = options.localUsageMap ?? this.getLocalUsageByProvider(now);
+    const cached = this.snapshotCache.get(provider.id);
+    if (!options.force && cached && now - cached.checkedAt < QUOTA_CACHE_TTL_MS) {
+      return this.hydrateSnapshot(cached, localUsageMap, now);
+    }
+
+    const existingInflight = this.inflightProbes.get(provider.id);
+    if (!options.force && existingInflight) {
+      const resolved = await existingInflight;
+      return this.hydrateSnapshot(resolved, localUsageMap, this.nowFn());
+    }
+
+    const probePromise = this.probeSingleProvider(provider, localUsageMap)
+      .then((snapshot) => {
+        this.snapshotCache.set(provider.id, snapshot);
+        return snapshot;
+      })
+      .finally(() => {
+        if (this.inflightProbes.get(provider.id) === probePromise) {
+          this.inflightProbes.delete(provider.id);
+        }
+      });
+
+    this.inflightProbes.set(provider.id, probePromise);
+    return probePromise;
+  }
+
+  async getQuotaStatuses(
+    providers: readonly RuntimeProviderRecord[],
+    options: { force?: boolean; providerId?: string } = {},
+  ): Promise<RuntimeQuotaSnapshot[]> {
+    const now = this.nowFn();
+    const localUsageMap = this.getLocalUsageByProvider(now);
+    const targetProviders = options.providerId
+      ? providers.filter((p) => p.id === options.providerId)
+      : providers.filter((p) => p.available);
+
+    return Promise.all(
+      targetProviders.map((provider) =>
+        this.getQuotaStatus(provider, { force: options.force, localUsageMap }),
+      ),
+    );
+  }
+}

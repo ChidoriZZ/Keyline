@@ -1,0 +1,223 @@
+import type { RuntimeProviderRecord } from "../../packages/agent/protocol.ts";
+import { findRuntimeCatalogEntry } from "../../packages/agent/runtime-catalog.ts";
+
+export const MAX_INLINE_RUNTIME_SLOTS = 6;
+
+export type RuntimePickerFilterMode = "all" | "ready";
+
+export function isExternalRuntimeProvider(
+  provider: Pick<RuntimeProviderRecord, "kind"> & { kind: string },
+): boolean {
+  return provider.kind === "cli_process" || provider.kind === "acp_local";
+}
+
+export function providerDisplayLabel(provider: Pick<RuntimeProviderRecord, "kind" | "name" | "preset" | "id" | "command"> | Pick<RuntimeProviderRecord, "kind" | "name">): string {
+  const trimmed = provider.name.trim();
+  if (/^Claude\s+Code\s+CLI$/i.test(trimmed)) return "Claude Code";
+  if (/^Antigravity\s+CLI$/i.test(trimmed)) return "Antigravity";
+  if (/^dsh\s+CLI$/i.test(trimmed)) return "DeepSeek Harness";
+  if (/^OpenCode\s*\(ACP\)$/i.test(trimmed)) return "OpenCode";
+  if (/^Hermes\s+Agent$/i.test(trimmed)) return "Hermes";
+  if (/^OpenClaw\s+CLI$/i.test(trimmed)) return "OpenClaw";
+  if (/^Cursor\s+Agent\s+CLI$/i.test(trimmed)) return "Cursor Agent";
+  if (/^GitHub\s+Copilot\s+CLI$/i.test(trimmed)) return "Copilot CLI";
+  if (/^Qwen\s+Code\s+CLI$/i.test(trimmed)) return "Qwen Code";
+  if (/^Kimi\s+Code\s+CLI$/i.test(trimmed)) return "Kimi CLI";
+  if (/^CodeBuddy(?:\s*\/\s*WorkBuddy)?\s+CLI$/i.test(trimmed)) return "CodeBuddy / WorkBuddy";
+  if (/^Doubao\s+CLI$/i.test(trimmed)) return "豆包工作";
+  if (/^Trae\s+CLI$/i.test(trimmed)) return "Trae";
+  if (/^Qoder\s+CLI$/i.test(trimmed)) return "Qoder";
+  if (/^iFlow\s+CLI$/i.test(trimmed)) return "iFlow 心流";
+  return trimmed;
+}
+
+export type RuntimeAuthStatusMap = Record<string, { status?: string } | undefined>;
+
+export function isRuntimeProviderReady(
+  provider: Pick<RuntimeProviderRecord, "kind" | "available">,
+): boolean {
+  return isExternalRuntimeProvider(provider) && provider.available;
+}
+
+export interface RuntimeCapabilityBadge {
+  id: "mcp" | "resume" | "protocol";
+  label: string;
+  supported: boolean;
+  tooltip: string;
+}
+
+export function providerSupportsMcp(
+  provider?: Pick<RuntimeProviderRecord, "id" | "kind" | "preset" | "name" | "command"> | null,
+): boolean {
+  if (!provider) return false;
+  if (provider.kind === "acp_local") return true;
+  return findRuntimeCatalogEntry(provider)?.supportsMcp === true;
+}
+
+export function runtimeCapabilityBadges(
+  provider?: Pick<RuntimeProviderRecord, "id" | "kind" | "preset" | "name" | "command"> | null,
+): RuntimeCapabilityBadge[] {
+  if (!provider) return [];
+  const entry = findRuntimeCatalogEntry(provider);
+  const supportsMcp = providerSupportsMcp(provider);
+  const supportsResume = provider.kind === "acp_local" || entry?.supportsResume === true;
+  return [
+    {
+      id: "protocol",
+      label: provider.kind === "acp_local" ? "ACP" : "CLI",
+      supported: true,
+      tooltip: provider.kind === "acp_local" ? "基于 ACP 结构化协议接入" : "基于本地 CLI 进程接入",
+    },
+    {
+      id: "mcp",
+      label: supportsMcp ? "MCP" : "无 MCP",
+      supported: supportsMcp,
+      tooltip: supportsMcp
+        ? "支持注入 Keyline MCP 与外部 MCP 工具、团队协作和长期记忆写入"
+        : "仅支持环境变量传入，无法调用团队协作、外部 MCP 或扩展工具",
+    },
+    {
+      id: "resume",
+      label: supportsResume ? "多轮续接" : "单轮",
+      supported: supportsResume,
+      tooltip: supportsResume ? "支持复用外部引擎会话上下文" : "每轮独立调用",
+    },
+  ];
+}
+
+export function revealInFileManagerLabel(): string {
+  if (typeof navigator !== "undefined" && navigator.platform.startsWith("Mac")) {
+    return "在访达中打开";
+  }
+  return "在文件管理器中打开";
+}
+
+/**
+ * Readiness priority for displaying configured runtimes:
+ * 0 = available and ready to run (authenticated or no separate login required)
+ * 1 = available on disk, but explicitly waiting for login/auth
+ * 2 = unavailable / binary not found
+ */
+export function runtimeProviderReadinessRank(
+  provider: Pick<RuntimeProviderRecord, "id" | "available">,
+  authById?: RuntimeAuthStatusMap,
+): number {
+  if (!provider.available) return 2;
+  if (authById?.[provider.id]?.status === "unauthenticated") return 1;
+  return 0;
+}
+
+export function sortRuntimeProvidersByReadiness<
+  T extends Pick<RuntimeProviderRecord, "id" | "available">,
+>(
+  providers: readonly T[],
+  authById?: RuntimeAuthStatusMap,
+): T[] {
+  return providers
+    .map((provider, index) => ({
+      provider,
+      index,
+      rank: runtimeProviderReadinessRank(provider, authById),
+    }))
+    .sort((a, b) => (a.rank - b.rank) || (a.index - b.index))
+    .map((item) => item.provider);
+}
+
+export function selectVisibleRuntimeProviders<
+  T extends Pick<RuntimeProviderRecord, "id" | "kind" | "available">,
+>(
+  providers: readonly T[],
+  selectedId: string | undefined,
+  maxSlots: number = MAX_INLINE_RUNTIME_SLOTS,
+): { visible: T[]; overflowCount: number } {
+  const external = sortRuntimeProvidersByReadiness(providers.filter(isExternalRuntimeProvider));
+  if (external.length <= maxSlots) {
+    return { visible: external, overflowCount: 0 };
+  }
+
+  const visibleSlots = Math.max(1, maxSlots - 1);
+  const visible = external.slice(0, visibleSlots);
+  if (selectedId && !visible.some((item) => item.id === selectedId)) {
+    const selected = external.find((item) => item.id === selectedId);
+    if (selected) {
+      visible[visible.length - 1] = selected;
+    }
+  }
+
+  return {
+    visible,
+    overflowCount: external.length - visible.length,
+  };
+}
+
+export function filterRuntimeProviders<
+  T extends Pick<RuntimeProviderRecord, "id" | "kind" | "name" | "available" | "preset" | "command" | "detectedVersion">,
+>(
+  providers: readonly T[],
+  query: string,
+  filterMode: RuntimePickerFilterMode,
+): T[] {
+  const normalizedQuery = query.trim().toLowerCase();
+  return providers.filter((provider) => {
+    if (!isExternalRuntimeProvider(provider)) return false;
+    if (filterMode === "ready" && !isRuntimeProviderReady(provider)) {
+      return false;
+    }
+    if (!normalizedQuery) return true;
+    const haystack = [
+      providerDisplayLabel(provider),
+      provider.name,
+      provider.id,
+      provider.preset ?? "",
+      provider.command ?? "",
+      provider.detectedVersion ?? "",
+    ].join(" ").toLowerCase();
+    return haystack.includes(normalizedQuery);
+  });
+}
+
+export interface CliModelPresetSpec {
+  placeholder: string;
+  suggestions: readonly string[];
+  hint: string;
+}
+
+export function cliModelPresetsForProvider(
+  provider?: Pick<RuntimeProviderRecord, "kind" | "preset" | "id" | "name" | "command"> | null,
+): CliModelPresetSpec {
+  const catalogEntry = findRuntimeCatalogEntry(provider);
+  if (catalogEntry) {
+    return {
+      placeholder: catalogEntry.modelPlaceholder,
+      suggestions: catalogEntry.modelSuggestions,
+      hint: catalogEntry.modelHint,
+    };
+  }
+  return {
+    placeholder: "输入模型名覆盖默认配置（留空沿用本机 CLI 默认）",
+    suggestions: [],
+    hint: "留空则沿用本机 CLI 自身的默认模型设置。",
+  };
+}
+
+export function readAgentModelOverride(
+  agent?: { runtimeOverride?: Record<string, unknown> } | null,
+): string {
+  const raw = agent?.runtimeOverride?.model;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+export function withAgentModelOverride(
+  existingOverride: Record<string, unknown> | undefined,
+  model: string,
+): Record<string, unknown> | undefined {
+  const clean = model.trim();
+  const next: Record<string, unknown> = { ...(existingOverride ?? {}) };
+  if (clean) {
+    next.model = clean;
+  } else {
+    delete next.model;
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
