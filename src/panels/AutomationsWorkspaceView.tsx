@@ -7,14 +7,18 @@ import type {
   GitHubWatcher,
   MatterSummary,
   PlatformEndpoint,
+  SignalFlowRule,
+  SignalFlowRuleInput,
   TaskProject,
   TaskSchedule,
+  ToolRegistryRecord,
 } from "../../packages/agent/protocol.ts";
 import type { AutomationDraft } from "../../packages/agent/automation-draft.ts";
 import type { PartnerConnectorRecord } from "../../packages/agent/connectors/types.ts";
-import { Button, Menu, SegmentedCapsule, Tooltip } from "../../packages/ui/index.js";
+import { Button, SegmentedCapsule, Tooltip } from "../../packages/ui/index.js";
 import { resolveMatterInteractionState } from "../shared/matter-disposition";
 import { AutomationCenterView } from "./AutomationCenterView";
+import { SignalFlowEditorModal } from "./SignalFlowEditorModal";
 import {
   countAutomationMattersByRule,
   filterAutomationTriggeredMatters,
@@ -55,6 +59,8 @@ export interface AutomationsWorkspaceViewProps {
   schedules: readonly TaskSchedule[];
   watchers: readonly FolderWatcher[];
   githubWatchers?: readonly GitHubWatcher[];
+  signalFlows?: readonly SignalFlowRule[];
+  tools?: readonly ToolRegistryRecord[];
   connectors?: readonly PartnerConnectorRecord[];
   endpoints?: readonly PlatformEndpoint[];
   activeChannelId?: string;
@@ -91,11 +97,22 @@ export interface AutomationsWorkspaceViewProps {
   onToggleGitHubWatcher?: (watcherId: string, enabled: boolean) => void;
   onDeleteGitHubWatcher?: (watcherId: string) => void;
   onPollGitHubWatcherNow?: (watcherId: string) => Promise<void> | void;
-  onAutomationApplied?: (result: { kind: "schedule" | "watcher"; title: string }) => Promise<void> | void;
+  onSignalFlowsChanged?: () => Promise<void> | void;
+  onAutomationApplied?: (result: { kind: "schedule" | "watcher" | "signal_flow"; title: string }) => Promise<void> | void;
   onFineTuneAutomationDraft?: (draft: AutomationDraft) => void;
 }
 
 function RuleKindGlyph({ kind }: { kind: UnifiedAutomationRule["kind"] }) {
+  if (kind === "signal_flow") {
+    return (
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
+        <circle cx="3.3" cy="8" r="1.7" />
+        <circle cx="12.7" cy="4.2" r="1.7" />
+        <circle cx="12.7" cy="11.8" r="1.7" />
+        <path d="M5 7.4 11 4.8M5 8.6l6 2.6" />
+      </svg>
+    );
+  }
   if (kind === "schedule") {
     return (
       <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
@@ -129,6 +146,8 @@ export function AutomationsWorkspaceView({
   schedules,
   watchers,
   githubWatchers = [],
+  signalFlows = [],
+  tools = [],
   connectors = [],
   endpoints = [],
   activeChannelId,
@@ -154,10 +173,13 @@ export function AutomationsWorkspaceView({
   onToggleGitHubWatcher,
   onDeleteGitHubWatcher,
   onPollGitHubWatcherNow,
+  onSignalFlowsChanged,
   onAutomationApplied,
   onFineTuneAutomationDraft,
 }: AutomationsWorkspaceViewProps) {
-  const totalRuleCount = schedules.length + watchers.length + githubWatchers.length;
+  const totalRuleCount = schedules.length + watchers.length + githubWatchers.length + signalFlows.length;
+  const [flowEditorOpen, setFlowEditorOpen] = useState(false);
+  const [editingFlow, setEditingFlow] = useState<SignalFlowRule | SignalFlowRuleInput | null>(null);
   const [viewMode, setViewMode] = useState<AutomationStageViewMode>(() => (
     launchRequest?.viewMode
     ?? (launchRequest?.ruleKey ? "tasks" : resolveInitialAutomationStageView(totalRuleCount))
@@ -166,8 +188,6 @@ export function AutomationsWorkspaceView({
   const [detailMatterId, setDetailMatterId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<string[]>([]);
-  const [headerCreateMenuOpen, setHeaderCreateMenuOpen] = useState(false);
-  const [railCreateMenuOpen, setRailCreateMenuOpen] = useState(false);
   const [fetchedScopeMatters, setFetchedScopeMatters] = useState<MatterSummary[]>([]);
   const [fetchedRuleMatters, setFetchedRuleMatters] = useState<MatterSummary[]>([]);
   const [loadingMatters, setLoadingMatters] = useState(false);
@@ -243,8 +263,8 @@ export function AutomationsWorkspaceView({
   );
 
   const allUnifiedRules = useMemo(
-    () => sortUnifiedAutomationRules(schedules, watchers, githubWatchers),
-    [schedules, watchers, githubWatchers],
+    () => sortUnifiedAutomationRules(schedules, watchers, githubWatchers, signalFlows),
+    [schedules, watchers, githubWatchers, signalFlows],
   );
   const normalizedQuery = searchQuery.trim();
   const filteredRules = useMemo(
@@ -428,6 +448,42 @@ export function AutomationsWorkspaceView({
     setFetchNonce((n) => n + 1);
   }, [onPollGitHubWatcherNow]);
 
+  const pollSignalFlowInWorkspace = useCallback(async (flowId: string) => {
+    await invoke("agent_workspace_rpc", { method: "signal_flow_poll_now", args: { flowId } });
+    await Promise.resolve(onSignalFlowsChanged?.());
+    setFetchNonce((n) => n + 1);
+  }, [onSignalFlowsChanged]);
+
+  const toggleSignalFlowInWorkspace = useCallback((flowId: string, enabled: boolean) => {
+    void invoke("agent_workspace_rpc", { method: "signal_flow_set_enabled", args: { flowId, enabled } })
+      .then(() => onSignalFlowsChanged?.());
+  }, [onSignalFlowsChanged]);
+
+  const deleteSignalFlowInWorkspace = useCallback((flowId: string) => {
+    void invoke("agent_workspace_rpc", { method: "signal_flow_delete", args: { flowId } })
+      .then(() => onSignalFlowsChanged?.());
+  }, [onSignalFlowsChanged]);
+
+  const handleFineTuneDraftInWorkspace = useCallback((draft: AutomationDraft) => {
+    if (draft.kind === "signal_flow" && draft.signalFlow) {
+      setEditingFlow(draft.signalFlow);
+      setFlowEditorOpen(true);
+      return;
+    }
+    onFineTuneAutomationDraft?.(draft);
+  }, [onFineTuneAutomationDraft]);
+
+  const stageSignalFlows = useMemo(() => {
+    const allowedIds = new Set(
+      filteredRules.filter((r) => r.kind === "signal_flow").map((r) => r.flow.id),
+    );
+    return signalFlows.filter((f) => {
+      if (!allowedIds.has(f.id)) return false;
+      if (!normalizedQuery && f.projectId && archivedProjectIds.has(f.projectId) && !f.enabled) return false;
+      return true;
+    });
+  }, [signalFlows, filteredRules, normalizedQuery, archivedProjectIds]);
+
   const stageSchedules = useMemo(() => {
     const allowedIds = new Set(
       filteredRules.filter((r) => r.kind === "schedule").map((r) => r.schedule.id),
@@ -461,22 +517,10 @@ export function AutomationsWorkspaceView({
     });
   }, [githubWatchers, filteredRules, normalizedQuery, archivedProjectIds]);
 
-  const createMenuGroups = useMemo(() => [{
-    actions: [
-      {
-        title: "定时执行",
-        onSelect: () => onCreateSchedule(undefined),
-      },
-      ...(onCreateWatcher ? [{
-        title: "文件夹有新文件时",
-        onSelect: () => onCreateWatcher(undefined),
-      }] : []),
-      ...(onCreateGitHubWatcher ? [{
-        title: "GitHub 仓库有新 Issue / PR 时",
-        onSelect: () => onCreateGitHubWatcher(undefined),
-      }] : []),
-    ],
-  }], [onCreateSchedule, onCreateWatcher, onCreateGitHubWatcher]);
+  const openUnifiedCreateModal = useCallback(() => {
+    setEditingFlow(null);
+    setFlowEditorOpen(true);
+  }, []);
 
   const sidebarToggle = (
     <DeskListSidebarToggle
@@ -490,11 +534,15 @@ export function AutomationsWorkspaceView({
     const title = getUnifiedAutomationRuleTitle(rule);
     const subtitle = formatAutomationRuleRailSubtitle(rule);
     const isActive = viewMode === "tasks" && selectedRuleKey === rule.id;
-    const runMeta = rule.kind === "schedule"
-      ? (onRunScheduleNow ? { label: "立即运行", run: () => { void runScheduleInWorkspace(rule.schedule.id, { focusRule: true }); } } : null)
-      : rule.kind === "watcher"
-        ? (onScanWatcherNow ? { label: "立即扫描", run: () => { void scanWatcherInWorkspace(rule.watcher.id); } } : null)
-        : (onPollGitHubWatcherNow ? { label: "立即检查", run: () => { void pollGitHubWatcherInWorkspace(rule.githubWatcher.id); } } : null);
+    const runMeta = rule.kind === "signal_flow"
+      ? (rule.flow.source.kind !== "connector_event" && rule.flow.source.kind !== "webhook"
+        ? { label: "立即检测", run: () => { void pollSignalFlowInWorkspace(rule.flow.id); } }
+        : null)
+      : rule.kind === "schedule"
+        ? (onRunScheduleNow ? { label: "立即运行", run: () => { void runScheduleInWorkspace(rule.schedule.id, { focusRule: true }); } } : null)
+        : rule.kind === "watcher"
+          ? (onScanWatcherNow ? { label: "立即扫描", run: () => { void scanWatcherInWorkspace(rule.watcher.id); } } : null)
+          : (onPollGitHubWatcherNow ? { label: "立即检查", run: () => { void pollGitHubWatcherInWorkspace(rule.githubWatcher.id); } } : null);
     const count = taskCountsByRule.get(rule.id) ?? 0;
 
     return (
@@ -586,22 +634,7 @@ export function AutomationsWorkspaceView({
                   规则配置
                 </Button>
               </SegmentedCapsule>
-              {(onCreateWatcher || onCreateGitHubWatcher) ? (
-                <Menu
-                  open={headerCreateMenuOpen}
-                  onOpenChange={setHeaderCreateMenuOpen}
-                  label="新建自动化规则"
-                  placement="down"
-                  align="end"
-                  contentClassName="pp-auto-create-menu"
-                  groups={createMenuGroups}
-                  renderAnchor={(props) => (
-                    <Button {...props} variant="glass">+ 新建</Button>
-                  )}
-                />
-              ) : (
-                <Button variant="glass" onClick={() => onCreateSchedule(undefined)}>+ 新建</Button>
-              )}
+              <Button variant="glass" onClick={openUnifiedCreateModal}>+ 新建</Button>
             </div>
           )}
         />
@@ -648,44 +681,19 @@ export function AutomationsWorkspaceView({
                   )}
                 </label>
 
-                {(onCreateWatcher || onCreateGitHubWatcher) ? (
-                  <Menu
-                    open={railCreateMenuOpen}
-                    onOpenChange={setRailCreateMenuOpen}
-                    label="新建自动化规则"
-                    placement="down"
-                    align="end"
-                    contentClassName="pp-auto-create-menu"
-                    groups={createMenuGroups}
-                    renderAnchor={(props) => (
-                      <button
-                        {...props}
-                        type="button"
-                        className="pp-task-rail-filter-trigger pp-task-rail-create-btn"
-                        title="新建自动化规则"
-                        aria-label="新建自动化规则"
-                      >
-                        <svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" aria-hidden="true">
-                          <path d="M8 3.2v9.6M3.2 8h9.6" />
-                        </svg>
-                      </button>
-                    )}
-                  />
-                ) : (
-                  <Tooltip content="新建定时任务" placement="down" renderAnchor={(props) => (
-                    <button
-                      {...props}
-                      type="button"
-                      className="pp-task-rail-filter-trigger pp-task-rail-create-btn"
-                      aria-label="新建定时任务"
-                      onClick={() => onCreateSchedule(undefined)}
-                    >
-                      <svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" aria-hidden="true">
-                        <path d="M8 3.2v9.6M3.2 8h9.6" />
-                      </svg>
-                    </button>
-                  )} />
-                )}
+                <Tooltip content="新建自动化" placement="down" renderAnchor={(props) => (
+                  <button
+                    {...props}
+                    type="button"
+                    className="pp-task-rail-filter-trigger pp-task-rail-create-btn"
+                    aria-label="新建自动化"
+                    onClick={openUnifiedCreateModal}
+                  >
+                    <svg width="13.5" height="13.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" aria-hidden="true">
+                      <path d="M8 3.2v9.6M3.2 8h9.6" />
+                    </svg>
+                  </button>
+                )} />
               </div>
             </div>
           )}
@@ -890,6 +898,7 @@ export function AutomationsWorkspaceView({
               schedules={stageSchedules}
               watchers={stageWatchers}
               githubWatchers={stageGitHubWatchers}
+              signalFlows={stageSignalFlows}
               agentsById={agentsById}
               projectsById={projectsById}
               mattersById={automationMattersById}
@@ -912,13 +921,49 @@ export function AutomationsWorkspaceView({
               onDeleteGitHubWatcher={onDeleteGitHubWatcher}
               onEditGitHubWatcher={onEditGitHubWatcher}
               onPollGitHubWatcherNow={onPollGitHubWatcherNow ? (watcherId) => pollGitHubWatcherInWorkspace(watcherId) : undefined}
+              onToggleSignalFlow={toggleSignalFlowInWorkspace}
+              onDeleteSignalFlow={deleteSignalFlowInWorkspace}
+              onEditSignalFlow={(flow) => {
+                setEditingFlow(flow);
+                setFlowEditorOpen(true);
+              }}
+              onPollSignalFlowNow={pollSignalFlowInWorkspace}
               onOpenAutomationMatter={openMatterDetail}
               onAutomationApplied={onAutomationApplied}
-              onFineTuneAutomationDraft={onFineTuneAutomationDraft}
+              onFineTuneAutomationDraft={handleFineTuneDraftInWorkspace}
             />
           )}
         </section>
       </div>
+      <SignalFlowEditorModal
+        open={flowEditorOpen}
+        initialMode={editingFlow ? "manual" : "ai"}
+        initialFlow={editingFlow}
+        orgId={orgId}
+        activeChannelId={activeChannelId}
+        projects={projects}
+        agents={agents}
+        endpoints={endpoints}
+        tools={tools}
+        onClose={() => {
+          setFlowEditorOpen(false);
+          setEditingFlow(null);
+        }}
+        onSaved={async () => {
+          await Promise.resolve(onSignalFlowsChanged?.());
+          setFetchNonce((n) => n + 1);
+        }}
+        onAutomationApplied={async (res) => {
+          await Promise.resolve(onAutomationApplied?.(res));
+          await Promise.resolve(onSignalFlowsChanged?.());
+          setFetchNonce((n) => n + 1);
+        }}
+        onFineTuneExternalDraft={(draft) => {
+          onFineTuneAutomationDraft?.(draft);
+        }}
+        onSwitchToSchedule={() => onCreateSchedule(undefined)}
+        onOpenMatter={(matterId) => onOpenMatterXray(matterId)}
+      />
     </div>
   );
 }

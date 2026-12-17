@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Button, Tooltip } from "../../packages/ui/index.js";
 import type { AutomationDraft } from "../../packages/agent/automation-draft.ts";
+import type { SignalFlowDryRunResult } from "../../packages/agent/protocol.ts";
 import { useImeCompositionGuard } from "../shared/useImeGuard";
 
 const INSPIRATION_PILLS: readonly string[] = [
+  "盯住飞书多维表格里状态为待排查的记录，自动建任务修复并回写待验证",
   "工作日 9:00 汇总昨日重要动态",
   "下载文件夹有新 PDF 发票时提取金额",
-  "每晚 20:00 整理今日工作日报",
 ];
 
 function workspaceRpc<T>(method: string, args: Record<string, unknown> = {}) {
@@ -33,7 +34,7 @@ export interface AutomationNLComposerProps {
   channelId?: string;
   hideInspirationPills?: boolean;
   externalPromptRequest?: { id: number; prompt: string } | null;
-  onAutomationApplied: (result: { kind: "schedule" | "watcher"; title: string }) => Promise<void> | void;
+  onAutomationApplied: (result: { kind: "schedule" | "watcher" | "signal_flow"; title: string }) => Promise<void> | void;
   onFineTuneAutomationDraft: (draft: AutomationDraft) => void;
 }
 
@@ -51,6 +52,8 @@ export function AutomationNLComposer({
   const [onlyOnChange, setOnlyOnChange] = useState(false);
   const [drafting, setDrafting] = useState(false);
   const [applying, setApplying] = useState(false);
+  const [dryRunning, setDryRunning] = useState(false);
+  const [dryRunResult, setDryRunResult] = useState<SignalFlowDryRunResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [successToast, setSuccessToast] = useState<string | null>(null);
 
@@ -103,6 +106,7 @@ export function AutomationNLComposer({
     if (overridePrompt !== undefined) setPrompt(overridePrompt);
     setDrafting(true);
     setError(null);
+    setDryRunResult(null);
     setSuccessToast(null);
     try {
       const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai";
@@ -143,8 +147,13 @@ export function AutomationNLComposer({
       setDraft(null);
       setEditedTitle("");
       setPrompt("");
-      const kindText = effective.kind === "schedule" ? "定时任务" : "文件夹监听";
+      const kindText = effective.kind === "schedule"
+        ? "定时任务"
+        : effective.kind === "signal_flow"
+          ? "自动化规则"
+          : "文件夹监听";
       showSuccessToast(`已启用${kindText}「${effective.title}」`);
+      setDryRunResult(null);
       await Promise.resolve(onAutomationApplied({ kind: effective.kind, title: effective.title }));
     } catch (failure) {
       setError(errorMessageText(failure));
@@ -168,13 +177,35 @@ export function AutomationNLComposer({
     requestAnimationFrame(() => inputRef.current?.focus());
   };
 
+  const handleDryRunDraft = async () => {
+    const effective = buildEffectiveDraft();
+    if (!effective || effective.kind !== "signal_flow" || !effective.signalFlow || dryRunning) return;
+    setDryRunning(true);
+    setError(null);
+    setDryRunResult(null);
+    try {
+      const res = await workspaceRpc<SignalFlowDryRunResult>("signal_flow_dry_run", {
+        flow: { ...effective.signalFlow, title: effective.title },
+        limit: 4,
+      });
+      setDryRunResult(res);
+      if (!res.ok && res.error) setError(res.error);
+    } catch (failure) {
+      setError(errorMessageText(failure));
+    } finally {
+      setDryRunning(false);
+    }
+  };
+
   const showInspirationPills = !hideInspirationPills && !prompt.trim() && !draft && !drafting;
   const actionPreview = draft
     ? (draft.playbookTitle
       ? `/${draft.playbookTitle}`
       : draft.kind === "schedule"
         ? (draft.schedule?.text || draft.title)
-        : (draft.watcher?.promptTemplate || draft.title))
+        : draft.kind === "signal_flow"
+          ? draft.summary
+          : (draft.watcher?.promptTemplate || draft.title))
     : "";
 
   return (
@@ -298,7 +329,7 @@ export function AutomationNLComposer({
           <div className="pp-nl-auto-preview-head">
             <div className="pp-nl-auto-preview-title-row">
               <span className="pp-nl-auto-kind-badge" data-kind={draft.kind}>
-                {draft.kind === "schedule" ? "定时执行" : "文件夹触发"}
+                {draft.kind === "schedule" ? "定时执行" : draft.kind === "signal_flow" ? "事件触发" : "文件夹触发"}
               </span>
               <input
                 type="text"
@@ -392,15 +423,52 @@ export function AutomationNLComposer({
             </div>
           )}
 
+          {dryRunResult && (
+            <div className="pp-auto-dryrun-box">
+              <div className="pp-auto-dryrun-summary">
+                试跑结果：共读取 <strong>{dryRunResult.totalFetched}</strong> 条 · 命中 <strong>{dryRunResult.matchedCount}</strong> 条 · 将触发 <strong>{dryRunResult.wouldDispatchCount}</strong> 条（未建任务）
+              </div>
+              {dryRunResult.samples.length > 0 && (
+                <div className="pp-auto-dryrun-samples">
+                  {dryRunResult.samples.map((s, idx) => (
+                    <div key={idx} className="pp-auto-dryrun-item">
+                      <div className="pp-auto-dryrun-item-head">
+                        <span className="pp-auto-dryrun-item-title">{s.signal.title || s.signal.entityKey}</span>
+                        <span
+                          className="pp-auto-dryrun-item-status"
+                          data-matched={(s.matched && (s.dedupAction === "new" || s.dedupAction === "update_linked")) || undefined}
+                        >
+                          {s.matched && s.resolvedTargetPreview ? s.resolvedTargetPreview : (s.skipReason || "跳过")}
+                        </span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="pp-nl-auto-footer">
-            <Button
-              variant="glass"
-              size="small"
-              disabled={applying}
-              onClick={handleFineTune}
-            >
-              微调详情
-            </Button>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <Button
+                variant="glass"
+                size="small"
+                disabled={applying}
+                onClick={handleFineTune}
+              >
+                微调详情
+              </Button>
+              {draft.kind === "signal_flow" && draft.signalFlow && (
+                <Button
+                  variant="glass"
+                  size="small"
+                  disabled={applying || dryRunning}
+                  onClick={() => { void handleDryRunDraft(); }}
+                >
+                  {dryRunning ? "试跑中…" : "试跑预览"}
+                </Button>
+              )}
+            </div>
             <div className="pp-nl-auto-footer-right">
               <Button
                 variant="text"

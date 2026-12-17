@@ -106,6 +106,8 @@ export interface RuntimeLaunchRequest {
   stableWritableDir?: string;
   /** Optional additional session-stable writable directories for CLI sandbox policies (e.g. lark-cli state dirs in owner sessions). */
   extraWritableDirs?: readonly string[];
+  /** Optional workspace-level environment variables injected by Worktree/Environment plugins (e.g. PORT). */
+  extraEnv?: Record<string, string>;
   timeoutMs: number;
   /** Optional inactivity timeout (ms) that resets whenever runtime output/progress arrives. */
   idleTimeoutMs?: number;
@@ -1689,6 +1691,14 @@ export function buildCliProcessArgs(params: {
         args.push("--add-dir", clean);
       }
     }
+    if (quickMode) {
+      if (!args.includes("--effort") && !args.some((a) => a.startsWith("--effort="))) {
+        args.push("--effort", "low");
+      }
+      if (!args.includes("--disable-slash-commands")) {
+        args.push("--disable-slash-commands");
+      }
+    }
     if (modelOverride && !templateUsesModel && !hasModelFlag(args)) {
       args.push("--model", modelOverride);
     }
@@ -2237,6 +2247,7 @@ export class CliProcessAdapter implements AgentRuntimeAdapter {
     });
     const envExtra: Record<string, string> = {
       ...(cfg.env ?? {}),
+      ...(request.extraEnv ?? {}),
       KEYLINE_RUN_ID: request.runId,
       KEYLINE_CHANNEL_ID: request.channelId,
       KEYLINE_AGENT_ID: request.agent.id,
@@ -2946,6 +2957,7 @@ const ACP_POOL_IDLE_TTL_MS = 120_000;
 export class AcpLocalAdapter implements AgentRuntimeAdapter {
   readonly kind: RuntimeKind = "acp_local";
   private readonly pool = new Map<string, AcpPooledProcess>();
+  private readonly sessionLocks = new Map<string, Promise<void>>();
 
   probe(provider: RuntimeProviderRecord): Promise<RuntimeProbeResult> {
     return probeLocalProvider(provider);
@@ -3382,6 +3394,61 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
   }
 
   async run(request: RuntimeLaunchRequest, emit: (event: RuntimeEvent) => void): Promise<void> {
+    if (request.signal.aborted) {
+      emit({ type: "failed", error: "运行已停止。" });
+      return;
+    }
+    const resumeSid = request.resumeSessionId?.trim();
+    const sessionLockKey = resumeSid ? `${request.provider.id}:${resumeSid}` : "";
+    let releaseSessionLock: (() => void) | undefined;
+    if (sessionLockKey) {
+      let waited = false;
+      while (this.sessionLocks.has(sessionLockKey)) {
+        if (!waited) {
+          waited = true;
+          emit({
+            type: "cli_log",
+            stream: "stderr",
+            line: "[acp] 同一会话已有活跃执行，正在排队等待前序步骤释放会话…",
+          });
+        }
+        const prev = this.sessionLocks.get(sessionLockKey)!;
+        const aborted = await new Promise<boolean>((resolve) => {
+          if (request.signal.aborted) {
+            resolve(true);
+            return;
+          }
+          const onWaitAbort = () => resolve(true);
+          request.signal.addEventListener("abort", onWaitAbort, { once: true });
+          void prev.finally(() => {
+            request.signal.removeEventListener("abort", onWaitAbort);
+            resolve(false);
+          });
+        });
+        if (aborted || request.signal.aborted) {
+          emit({ type: "failed", error: "运行已停止。" });
+          return;
+        }
+      }
+      let resolveLock!: () => void;
+      const lockPromise = new Promise<void>((resolve) => { resolveLock = resolve; });
+      this.sessionLocks.set(sessionLockKey, lockPromise);
+      releaseSessionLock = () => {
+        if (this.sessionLocks.get(sessionLockKey) === lockPromise) {
+          this.sessionLocks.delete(sessionLockKey);
+        }
+        resolveLock();
+      };
+    }
+
+    try {
+      await this.runUnlocked(request, emit);
+    } finally {
+      releaseSessionLock?.();
+    }
+  }
+
+  private async runUnlocked(request: RuntimeLaunchRequest, emit: (event: RuntimeEvent) => void): Promise<void> {
     if (request.signal.aborted) {
       emit({ type: "failed", error: "运行已停止。" });
       return;

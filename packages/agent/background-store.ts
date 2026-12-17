@@ -215,6 +215,10 @@ export function deriveAutomationTaskSource(
   if (ghMatch?.[1]) {
     return { kind: "github_watcher", ruleId: ghMatch[1] };
   }
+  const sflowMatch = req.match(/^sflow:(flow:[^:]+|[^:]+):/);
+  if (sflowMatch?.[1]) {
+    return { kind: "signal_flow", ruleId: sflowMatch[1] };
+  }
   return undefined;
 }
 
@@ -856,6 +860,15 @@ export class BackgroundStore {
       LIMIT 1`).get(rootTaskId, rootTaskId));
   }
 
+  hasActiveMatterAgentTurn(rootTaskId: string, agentId: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM background_tasks
+      WHERE (id = ? OR root_task_id = ?)
+        AND COALESCE(task_kind, 'matter') IN ('matter', 'followup', 'recovery', 'review', 'subtask')
+        AND status = 'running'
+        AND COALESCE(assignee_agent_id, owner_agent_id) = ?
+      LIMIT 1`).get(rootTaskId, rootTaskId, agentId));
+  }
+
   listRunningLeadTaskIds(rootTaskId: string): string[] {
     const rows = this.db.prepare(`SELECT id FROM background_tasks
       WHERE (id = ? OR root_task_id = ?)
@@ -943,20 +956,35 @@ export class BackgroundStore {
     return rows.map(taskFromRow);
   }
 
-  hasDispatchedRelayChildSince(rootTaskId: string, parentTaskId: string, sinceAt: number): boolean {
+  hasDispatchedRelayChildSince(
+    rootTaskId: string,
+    parentTaskId: string,
+    sinceAt: number,
+    opts?: { includeInterrupted?: boolean },
+  ): boolean {
+    const statusClause = opts?.includeInterrupted
+      ? "status IN ('queued', 'running', 'completed', 'interrupted')"
+      : "status IN ('queued', 'running', 'completed')";
     return Boolean(this.db.prepare(`SELECT 1 FROM background_tasks
       WHERE root_task_id = ?
         AND parent_task_id = ?
         AND id != ?
         AND id != ?
         AND created_at >= ?
-        AND status IN ('queued', 'running', 'completed')
+        AND ${statusClause}
         AND (
           task_kind = 'review'
           OR substr(request_id, 1, 6) = 'relay:'
           OR substr(request_id, 1, 5) = 'mail:'
         )
       LIMIT 1`).get(rootTaskId, parentTaskId, rootTaskId, parentTaskId, sinceAt));
+  }
+
+  supersedeInterruptedTask(id: string, nextStatus: "completed" | "stopped", at: number): boolean {
+    const info = this.db.prepare(`UPDATE background_tasks
+      SET status = ?, error = NULL, finished_at = COALESCE(finished_at, ?), updated_at = ?
+      WHERE id = ? AND status = 'interrupted'`).run(nextStatus, at, at, id);
+    return Number(info.changes ?? 0) > 0;
   }
 
   hasActiveReviews(rootTaskId: string, excludeTaskId?: string): boolean {
@@ -2066,8 +2094,12 @@ export class BackgroundStore {
       const prefix = filter.ruleId ? `ghwatch:${filter.ruleId}:` : "ghwatch:";
       conditions.push("substr(request_id, 1, ?) = ?");
       params.push(prefix.length, prefix);
+    } else if (filter.ruleKind === "signal_flow") {
+      const prefix = filter.ruleId ? `sflow:${filter.ruleId}:` : "sflow:";
+      conditions.push("substr(request_id, 1, ?) = ?");
+      params.push(prefix.length, prefix);
     } else {
-      conditions.push("(schedule_id IS NOT NULL OR substr(request_id, 1, 8) = 'watcher:' OR substr(request_id, 1, 8) = 'ghwatch:')");
+      conditions.push("(schedule_id IS NOT NULL OR substr(request_id, 1, 8) = 'watcher:' OR substr(request_id, 1, 8) = 'ghwatch:' OR substr(request_id, 1, 6) = 'sflow:')");
     }
     const cap = Math.max(1, Math.min(120, Math.round(filter.limit ?? 60)));
     params.push(cap);

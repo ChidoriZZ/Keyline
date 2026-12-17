@@ -15,6 +15,7 @@ import type {
   ToolRegistryRecord,
   WorkspacePolicy,
 } from "../../packages/agent/protocol.ts";
+import type { ExecutionBackendDescriptor } from "../../packages/agent/plugins/types.ts";
 import {
   hasHardcodedOrgName,
   normalizeOrgNameMentionsToVariable,
@@ -397,7 +398,7 @@ const SETTING_NAV_GROUPS: ReadonlyArray<{
       { id: "workspace", label: "工作区与记忆", subtitle: "控制本地文件隔离边界、记忆读写策略与默认工作目录" },
       { id: "prompt", label: "专属提示词", subtitle: "定义伙伴的思考方式、沟通风格、专业视角与输出边界" },
       { id: "permissions", label: "协作与权限", subtitle: "控制该伙伴参与团队协作、拆解任务与管理其他伙伴的能力边界" },
-      { id: "tools", label: "微工具与 MCP", subtitle: "配置 Keyline 0-Token 微工具授权，以及为伙伴挂载共享的外部 MCP 服务" },
+      { id: "tools", label: "小工具与 MCP", subtitle: "配置 Keyline 0-Token 小工具授权，以及为伙伴挂载共享的外部 MCP 服务" },
       { id: "context", label: "快捷呼出", subtitle: "配置在系统任意位置右键选中文本、代码或文件时快捷唤起此伙伴" },
     ],
   },
@@ -535,6 +536,7 @@ export interface PartnerSettingsViewProps {
   onViewPartnerTasks: (agentId: string) => void;
   onOpenRemoteApprovalSettings?: () => void;
   onOpenGlobalConnections?: () => void;
+  onShareAgent?: (agent: AgentProfile) => void;
 }
 
 export function PartnerSettingsView({
@@ -561,6 +563,7 @@ export function PartnerSettingsView({
   onViewPartnerTasks,
   onOpenRemoteApprovalSettings,
   onOpenGlobalConnections,
+  onShareAgent,
 }: PartnerSettingsViewProps) {
   const externalProviders = useMemo(
     () => sortRuntimeProvidersByReadiness(providers.filter(isExternalRuntimeProvider)),
@@ -597,6 +600,40 @@ export function PartnerSettingsView({
   const [advancedNavOpen, setAdvancedNavOpen] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
+  const [executionBackends, setExecutionBackends] = useState<ExecutionBackendDescriptor[]>([]);
+  const [partnerBackendId, setPartnerBackendId] = useState<string>("local");
+
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<ExecutionBackendDescriptor[]>("agent_workspace_rpc", {
+      method: "execution_backends_list",
+      args: {},
+    })
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) setExecutionBackends(list);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!selectedId || creating) {
+      setPartnerBackendId("local");
+      return;
+    }
+    let cancelled = false;
+    void invoke<{ backendId: string }>("agent_workspace_rpc", {
+      method: "execution_backend_binding_get",
+      args: { agentId: selectedId },
+    })
+      .then((res) => {
+        if (!cancelled) setPartnerBackendId(res?.backendId || "local");
+      })
+      .catch(() => {
+        if (!cancelled) setPartnerBackendId("local");
+      });
+    return () => { cancelled = true; };
+  }, [selectedId, creating]);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [removing, setRemoving] = useState(false);
@@ -1159,6 +1196,16 @@ export function PartnerSettingsView({
         },
       });
       if (saved) {
+        if (executionBackends.length > 1) {
+          await invoke("agent_workspace_rpc", {
+            method: "execution_backend_binding_set",
+            args: {
+              scope: "partner",
+              targetId: saved.id,
+              backendId: partnerBackendId || "local",
+            },
+          }).catch(() => {});
+        }
         const nextDraft = draftFromAgent(saved, defaultProviderId);
         setCreating(false);
         setSelectedId(saved.id);
@@ -1635,6 +1682,16 @@ export function PartnerSettingsView({
                   <h2 className="pp-partner-hero-name">{activeSectionMeta.label}</h2>
                   <p className="pp-partner-hero-sub">{activeSectionMeta.subtitle}</p>
                 </div>
+                {!creating && selectedAgent && onShareAgent && activeSection === "general" && (
+                  <Button
+                    type="button"
+                    size="small"
+                    variant="glass"
+                    onClick={() => onShareAgent(selectedAgent)}
+                  >
+                    一键分享伙伴
+                  </Button>
+                )}
                 {creating && activeSection === "general" && (
                   <div className="pp-partner-presets" role="group" aria-label="快捷模板">
                     {PARTNER_PRESETS.map((preset) => (
@@ -2467,6 +2524,34 @@ export function PartnerSettingsView({
                         </CapsuleSelect>
                       </div>
                     </div>
+                    {executionBackends.length > 1 && (() => {
+                      const activeBackend = executionBackends.find((b) => b.id === partnerBackendId) ?? executionBackends[0];
+                      return (
+                        <div className="pp-set-row">
+                          <div className="pp-set-label-wrap">
+                            <label className="pp-set-label" htmlFor="partner-exec-backend">执行后端</label>
+                            <SettingsInfoTip content="选择该伙伴默认运行在本机，还是由已安装插件提供的 Docker 容器、Apple Container 或远程 SSH 开发机中。" />
+                          </div>
+                          <div className="pp-set-control" style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <CapsuleSelect
+                              id="partner-exec-backend"
+                              className="pp-set-select"
+                              variant="compact"
+                              selectedLabel={activeBackend?.label || "本机进程（默认）"}
+                              value={partnerBackendId}
+                              onChange={(e) => setPartnerBackendId(e.target.value)}
+                            >
+                              {executionBackends.map((b) => (
+                                <option key={b.id} value={b.id}>{b.label}</option>
+                              ))}
+                            </CapsuleSelect>
+                            {activeBackend?.isolationStrength === "container" && (
+                              <span className="kl-plugin-tag" data-tone="ok">容器强隔离 · 可安心全自动</span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
                     <div className="pp-set-row">
                       <div className="pp-set-label-wrap">
                         <label className="pp-set-label" htmlFor="partner-memory">记忆模式</label>

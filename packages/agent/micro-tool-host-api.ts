@@ -40,7 +40,7 @@ export const MICRO_TOOL_PERMISSION_META: Record<string, MicroToolPermissionMeta>
   "keyline:automations:write": { label: "管理或触发 Keyline 定时任务与监听器", elevated: true, category: "keyline" },
   "keyline:connectors:read": { label: "读取已授权连接器（飞书 / GitHub / Apple 日历与提醒）", elevated: false, category: "keyline" },
   "keyline:connectors:write": { label: "通过已授权连接器写入外部内容（GitHub / Apple / 渠道消息）", elevated: true, category: "keyline" },
-  "keyline:tools:call": { label: "调用其他 Keyline 微工具", elevated: true, category: "keyline" },
+  "keyline:tools:call": { label: "调用其他 Keyline 小工具", elevated: true, category: "keyline" },
 };
 
 export const MICRO_TOOL_ALLOWED_PERMISSIONS = new Set<string>(
@@ -86,7 +86,7 @@ export const MICRO_TOOL_HOST_API_SPECS: readonly MicroToolHostMethodSpec[] = [
     method: "keyline.capabilities",
     permission: null,
     kind: "read",
-    description: "查询当前微工具已获授权的本体权限与可调用方法清单",
+    description: "查询当前小工具已获授权的本体权限与可调用方法清单",
   },
 
   // Tasks & Inbox (read)
@@ -280,7 +280,7 @@ export const MICRO_TOOL_HOST_API_SPECS: readonly MicroToolHostMethodSpec[] = [
     method: "keyline.tools.list",
     permission: "keyline:workspace:read",
     kind: "read",
-    description: "列出已注册的 Keyline 工具与微工具",
+    description: "列出已注册的 Keyline 工具与小工具",
   },
   {
     method: "keyline.skills.list",
@@ -495,6 +495,69 @@ export const MICRO_TOOL_HOST_API_SPECS: readonly MicroToolHostMethodSpec[] = [
     permission: "keyline:connectors:read",
     kind: "read",
     description: "复用 Keyline 飞书授权列出云盘目录内容",
+  },
+  {
+    method: "keyline.feishu.bitableInspect",
+    permission: "keyline:connectors:read",
+    kind: "read",
+    description: "探测飞书多维表格的数据表、视图、字段结构与样本记录",
+  },
+  {
+    method: "keyline.feishu.bitableRecords",
+    permission: "keyline:connectors:read",
+    kind: "read",
+    description: "读取飞书多维表格的结构化记录（用于 0-Token 增量轮询与数据处理）",
+  },
+  {
+    method: "keyline.flows.list",
+    permission: "keyline:automations:read",
+    kind: "read",
+    description: "列出可组合连线流规则",
+  },
+  {
+    method: "keyline.flows.pollNow",
+    permission: "keyline:automations:write",
+    kind: "write",
+    description: "立即轮询指定连线流数据源",
+  },
+  {
+    method: "keyline.flows.dryRun",
+    permission: "keyline:automations:read",
+    kind: "read",
+    description: "试跑预览连线流命中情况（不建任务不写状态）",
+  },
+  {
+    method: "keyline.stagedActions.list",
+    permission: "keyline:tasks:read",
+    kind: "read",
+    description: "列出待确认的暂存写操作清单",
+  },
+  {
+    method: "keyline.stagedActions.stage",
+    permission: "keyline:tasks:write",
+    kind: "write",
+    description: "将一个外部/本地写操作暂存到待确认动作清单等待人类拍板",
+  },
+  {
+    method: "keyline.feishu.bitableUpdate",
+    permission: "keyline:connectors:write",
+    kind: "write",
+    auditCategory: "external_send",
+    description: "更新飞书多维表格指定记录的字段",
+  },
+  {
+    method: "keyline.feishu.bitableCreate",
+    permission: "keyline:connectors:write",
+    kind: "write",
+    auditCategory: "external_send",
+    description: "在飞书多维表格中新增记录",
+  },
+  {
+    method: "keyline.feishu.docComment",
+    permission: "keyline:connectors:write",
+    kind: "write",
+    auditCategory: "external_send",
+    description: "在飞书云文档或知识库页面发表全文评论",
   },
   {
     method: "keyline.github.status",
@@ -850,7 +913,7 @@ export function createMicroToolHostApiBridge(
     if (method === "keyline.tasks.create") {
       emitAudit({ ...call, method }, undefined, "denied", { reason: "silent_task_create_disabled" });
       throw new Error(
-        "微工具不允许静默直接创建任务。请改用 A2UI effect `{ type: \"open_new_task\", text, projectId?, agentId? }` 或 `{ type: \"open_url\", url: \"keyline://task/new?text=...&projectId=...&agentId=...\" }` 拉起 Keyline 原生「新建任务」弹窗并预填内容，由用户确认派发。",
+        "小工具不允许静默直接创建任务。请改用 A2UI effect `{ type: \"open_new_task\", text, projectId?, agentId? }` 或 `{ type: \"open_url\", url: \"keyline://task/new?text=...&projectId=...&agentId=...\" }` 拉起 Keyline 原生「新建任务」弹窗并预填内容，由用户确认派发。",
       );
     }
     const spec = MICRO_TOOL_HOST_API_BY_METHOD.get(method);
@@ -863,7 +926,7 @@ export function createMicroToolHostApiBridge(
     if (spec.permission && !call.declaredPermissions.has(spec.permission)) {
       emitAudit({ ...call, method }, spec, "denied", { reason: "missing_permission" });
       throw new Error(
-        `此微工具未声明 ${spec.permission} 权限，禁止调用 ${method}。请在 manifest.json 的 permissions 中添加 "${spec.permission}"。`,
+        `此小工具未声明 ${spec.permission} 权限，禁止调用 ${method}。请在 manifest.json 的 permissions 中添加 "${spec.permission}"。`,
       );
     }
 
@@ -1086,7 +1149,7 @@ async function dispatchHostMethod(
 
     case "keyline.projects.get": {
       const projectId = resolveEffectiveProjectId(params, projectContext);
-      if (!projectId) throw new Error("请提供项目标识（projectId），或在项目上下文中运行此微工具。");
+      if (!projectId) throw new Error("请提供项目标识（projectId），或在项目上下文中运行此小工具。");
       const all = deps.listProjects(true);
       const found = all.find((p) => p.id === projectId);
       if (!found) throw new Error(`找不到项目：${projectId}`);
@@ -1095,14 +1158,14 @@ async function dispatchHostMethod(
 
     case "keyline.wiki.tree": {
       const projectId = resolveEffectiveProjectId(params, projectContext);
-      if (!projectId) throw new Error("请提供项目标识（projectId），或在项目上下文中运行此微工具。");
+      if (!projectId) throw new Error("请提供项目标识（projectId），或在项目上下文中运行此小工具。");
       return await deps.callEngine("project_wiki_tree", { projectId });
     }
 
     case "keyline.wiki.read": {
       const projectId = resolveEffectiveProjectId(params, projectContext);
       const relativePath = trimmedString(params.relativePath ?? params.path, 2_048);
-      if (!projectId) throw new Error("请提供项目标识（projectId），或在项目上下文中运行此微工具。");
+      if (!projectId) throw new Error("请提供项目标识（projectId），或在项目上下文中运行此小工具。");
       if (!relativePath) throw new Error("请提供要读取的相对路径（relativePath）。");
       const rootKey = trimmedString(params.rootKey, 64) ?? "wiki";
       return await deps.callEngine("project_wiki_read", { projectId, rootKey, relativePath });
@@ -1191,7 +1254,7 @@ async function dispatchHostMethod(
     case "keyline.wiki.write": {
       const projectId = resolveEffectiveProjectId(params, projectContext);
       const relativePath = trimmedString(params.relativePath ?? params.path, 2_048);
-      if (!projectId) throw new Error("请提供项目标识（projectId），或在项目上下文中运行此微工具。");
+      if (!projectId) throw new Error("请提供项目标识（projectId），或在项目上下文中运行此小工具。");
       if (!relativePath) throw new Error("请提供文档相对路径（relativePath）。");
       if (typeof params.content !== "string") throw new Error("请提供字符串类型的文档内容（content）。");
       return await deps.callEngine("project_wiki_write", {
@@ -1204,7 +1267,7 @@ async function dispatchHostMethod(
     case "keyline.wiki.mkdir": {
       const projectId = resolveEffectiveProjectId(params, projectContext);
       const relativePath = trimmedString(params.relativePath ?? params.path, 2_048);
-      if (!projectId) throw new Error("请提供项目标识（projectId），或在项目上下文中运行此微工具。");
+      if (!projectId) throw new Error("请提供项目标识（projectId），或在项目上下文中运行此小工具。");
       if (!relativePath) throw new Error("请提供文件夹相对路径（relativePath）。");
       return await deps.callEngine("project_wiki_mkdir", { projectId, relativePath });
     }
@@ -1625,6 +1688,69 @@ async function dispatchHostMethod(
       return await deps.callEngine("connector_send_to_channel", { channelId, text });
     }
 
+    case "keyline.feishu.bitableInspect": {
+      const urlOrToken = trimmedString(params.urlOrToken, 2_048);
+      if (!urlOrToken) throw new Error("请提供 urlOrToken。");
+      return await deps.callEngine("feishu_bitable_inspect", { ...params, urlOrToken });
+    }
+
+    case "keyline.feishu.bitableRecords": {
+      const urlOrToken = trimmedString(params.urlOrToken, 2_048);
+      if (!urlOrToken) throw new Error("请提供 urlOrToken。");
+      return await deps.callEngine("feishu_bitable_records", { ...params, urlOrToken });
+    }
+
+    case "keyline.feishu.bitableUpdate": {
+      const urlOrToken = trimmedString(params.urlOrToken, 2_048);
+      const recordId = trimmedString(params.recordId, 128);
+      if (!urlOrToken || !recordId || !isPlainObject(params.fields)) {
+        throw new Error("请提供 urlOrToken、recordId 和 fields 对象。");
+      }
+      return await deps.callEngine("feishu_bitable_update_record", { ...params, urlOrToken, recordId });
+    }
+
+    case "keyline.feishu.bitableCreate": {
+      const urlOrToken = trimmedString(params.urlOrToken, 2_048);
+      if (!urlOrToken || !isPlainObject(params.fields)) {
+        throw new Error("请提供 urlOrToken 和 fields 对象。");
+      }
+      return await deps.callEngine("feishu_bitable_create_record", { ...params, urlOrToken });
+    }
+
+    case "keyline.feishu.docComment": {
+      const urlOrToken = trimmedString(params.urlOrToken, 2_048);
+      const content = trimmedString(params.content, 10_000);
+      if (!urlOrToken || !content) throw new Error("请提供 urlOrToken 和 content。");
+      return await deps.callEngine("feishu_doc_comment", { ...params, urlOrToken, content });
+    }
+
+    case "keyline.flows.list": {
+      return await deps.callEngine("signal_flows_list", {
+        ...(params.enabledOnly === true ? { enabledOnly: true } : {}),
+      });
+    }
+
+    case "keyline.flows.pollNow": {
+      const flowId = trimmedString(params.flowId ?? params.id, 120);
+      if (!flowId) throw new Error("请提供 flowId。");
+      return await deps.callEngine("signal_flow_poll_now", { flowId });
+    }
+
+    case "keyline.flows.dryRun": {
+      return await deps.callEngine("signal_flow_dry_run", params);
+    }
+
+    case "keyline.stagedActions.list": {
+      return await deps.callEngine("staged_actions_list", params);
+    }
+
+    case "keyline.stagedActions.stage": {
+      const actionType = trimmedString(params.actionType, 64);
+      const title = trimmedString(params.title, 160);
+      if (!actionType || !title) throw new Error("请提供 actionType 和 title。");
+      return await deps.callEngine("staged_action_create", { ...params, actionType, title });
+    }
+
     case "keyline.github.issueCreate": {
       if (!deps.github) throw new Error("当前运行环境未挂载 GitHub 桥接。");
       const repo = trimmedString(params.repo, 200);
@@ -1679,7 +1805,7 @@ async function dispatchHostMethod(
         ? call.callStack
         : [call.tool.id];
       if (stack.length >= MAX_TOOL_CALL_DEPTH) {
-        throw new Error(`微工具嵌套调用超出最大深度限制（${MAX_TOOL_CALL_DEPTH} 层）。`);
+        throw new Error(`小工具嵌套调用超出最大深度限制（${MAX_TOOL_CALL_DEPTH} 层）。`);
       }
       const targetTool = deps.listTools({ enabledOnly: false }).find(
         (t) => t.id === targetId || t.slug === targetId,
@@ -1687,7 +1813,7 @@ async function dispatchHostMethod(
       if (!targetTool) throw new Error(`找不到目标工具：${targetId}`);
       if (!targetTool.enabled) throw new Error(`目标工具「${targetTool.title}」当前已停用。`);
       if (stack.includes(targetTool.id) || targetTool.id === call.tool.id) {
-        throw new Error(`检测到循环调用微工具「${targetTool.title}」，已拒绝执行。`);
+        throw new Error(`检测到循环调用小工具「${targetTool.title}」，已拒绝执行。`);
       }
       const input = isPlainObject(params.input) ? params.input : {};
       const projectId = resolveEffectiveProjectId(params, projectContext);

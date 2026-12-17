@@ -649,14 +649,18 @@ fn rpc_timeout_for_method(method: &str) -> Duration {
         | "connector_send_to_channel"
         | "connector_digest_now"
         | "connector_channel_history_search"
-        | "connector_extension_inspect"
-        | "connector_extension_import"
-        | "connector_extension_toggle"
-        | "connector_extension_uninstall"
-        | "connector_extension_sidecar_install"
-        | "connector_extension_sidecar_install_status"
-        | "connector_extension_sidecar_install_cancel"
-        | "connector_extension_sidecar_install_list"
+        | "plugin_inspect"
+        | "plugin_import"
+        | "plugin_toggle"
+        | "plugin_uninstall"
+        | "plugin_sidecar_install"
+        | "plugin_sidecar_status"
+        | "plugin_sidecar_install_cancel"
+        | "plugin_sidecar_install_list"
+        | "plugin_rpc"
+        | "plugin_action_invoke"
+        | "execution_backend_probe"
+        | "execution_backend_port_forward"
         | "github_status"
         | "github_repos_list"
         | "github_gh_cli_inspect"
@@ -664,6 +668,15 @@ fn rpc_timeout_for_method(method: &str) -> Duration {
         | "github_watcher_poll_now"
         | "web_watcher_poll_now"
         | "watcher_scan_now"
+        | "feishu_bitable_inspect"
+        | "feishu_bitable_records"
+        | "feishu_bitable_update_record"
+        | "feishu_bitable_create_record"
+        | "feishu_doc_comment"
+        | "signal_flow_poll_now"
+        | "signal_flow_dry_run"
+        | "staged_action_execute"
+        | "staged_actions_execute_batch"
         | "workspace_sync_test_connection"
         | "workspace_sync_conflict_resolve"
         | "cloud_auth_send_code"
@@ -1443,6 +1456,7 @@ impl Client {
             Some("agent-update-state") => Some("agent-update-state"),
             Some("agent-update-resumed") => Some("agent-update-resumed"),
             Some("cloud-state-update") => Some("cloud-state-update"),
+            Some("plugin-event") => Some("plugin-event"),
             _ => None,
         };
         if let Some(event_name) = update_event_name {
@@ -1769,7 +1783,7 @@ impl Client {
         }
         // Legacy native extension host RPCs have been retired; all tools now run in the unified 0-token micro-tool plane.
         let _ = (args, method);
-        self.finish_host_call(id, Err("旧版原生扩展宿主接口已下线，请使用统一微工具接口。".into()));
+        self.finish_host_call(id, Err("旧版原生扩展宿主接口已下线，请使用统一小工具接口。".into()));
     }
 
     fn finish_host_call(&self, id: Value, result: Reply) {
@@ -1934,15 +1948,26 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "endpoint_delete",
     "endpoint_sync_now",
     "connector_platforms_list",
-    "connector_extensions_list",
-    "connector_extension_inspect",
-    "connector_extension_import",
-    "connector_extension_toggle",
-    "connector_extension_uninstall",
-    "connector_extension_sidecar_install",
-    "connector_extension_sidecar_install_status",
-    "connector_extension_sidecar_install_cancel",
-    "connector_extension_sidecar_install_list",
+    "plugins_list",
+    "plugin_inspect",
+    "plugin_import",
+    "plugin_toggle",
+    "plugin_uninstall",
+    "plugin_sidecar_install",
+    "plugin_sidecar_status",
+    "plugin_sidecar_install_cancel",
+    "plugin_sidecar_install_list",
+    "plugin_project_settings_list",
+    "plugin_project_settings_set",
+    "plugin_workspace_contributions",
+    "plugin_panel_html",
+    "plugin_rpc",
+    "plugin_action_invoke",
+    "execution_backends_list",
+    "execution_backend_binding_get",
+    "execution_backend_binding_set",
+    "execution_backend_probe",
+    "execution_backend_port_forward",
     "github_status",
     "github_repos_list",
     "github_gh_cli_inspect",
@@ -2045,7 +2070,7 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "tools_sync_builtins",
     "tool_inspect_import",
     "tool_import_package",
-    "tool_import_kltool",
+    "tool_import_ktool",
     "tool_export_package",
     "tool_data_info",
     "tool_data_clear",
@@ -2131,6 +2156,19 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "cloud_workstation_stop",
     "cloud_approval_resolve",
     "cloud_engine_consistency",
+    "marketplace_catalog_list",
+    "marketplace_template_detail",
+    "marketplace_mine_list",
+    "marketplace_installed_list",
+    "marketplace_preflight_pack",
+    "marketplace_export_kpack",
+    "marketplace_publish",
+    "marketplace_update_published",
+    "marketplace_delete_published",
+    "marketplace_toggle_star",
+    "marketplace_report",
+    "marketplace_inspect_template",
+    "marketplace_install_remix",
     "audit_trail_list",
     "audit_trail_summary",
     "audit_trail_export",
@@ -2172,6 +2210,29 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "automation_draft_from_text",
     "automation_apply_draft",
     "automation_webhook_trigger",
+    "feishu_bitable_inspect",
+    "feishu_bitable_records",
+    "feishu_bitable_update_record",
+    "feishu_bitable_create_record",
+    "feishu_doc_comment",
+    "signal_flows_list",
+    "signal_flow_upsert",
+    "signal_flow_set_enabled",
+    "signal_flow_delete",
+    "signal_flow_poll_now",
+    "signal_flow_dry_run",
+    "signal_flow_runs_list",
+    "signal_flow_entities_list",
+    "signal_flow_entity_set_status",
+    "signal_flow_entity_reset",
+    "signal_flow_settings_get",
+    "signal_flow_settings_update",
+    "staged_actions_list",
+    "staged_action_create",
+    "staged_action_update",
+    "staged_action_cancel",
+    "staged_action_execute",
+    "staged_actions_execute_batch",
     "browser_status",
     "browser_tab_create",
     "browser_tab_activate",
@@ -4032,7 +4093,7 @@ pub(crate) async fn agent_secret_approval_submit(
                 let tool_slug = target
                     .get("toolSlug")
                     .and_then(Value::as_str)
-                    .ok_or_else(|| "缺少微工具标识。".to_owned())?;
+                    .ok_or_else(|| "缺少小工具标识。".to_owned())?;
                 let project_scope = target.get("projectScope").and_then(Value::as_str);
                 for item in &submitted {
                     credentials::tool_secret_set(
@@ -4174,7 +4235,7 @@ pub(crate) async fn agent_tool_secret_set(
     let allowed = matches!(label, "launcher" | crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL)
         || crate::launcher::pinned::is_pinned_label(label);
     if !allowed {
-        return Err("当前窗口无权写入微工具密钥。".into());
+        return Err("当前窗口无权写入小工具密钥。".into());
     }
     let tool_id = tool_id.trim().to_owned();
     let key = key.trim().to_owned();
@@ -4207,7 +4268,7 @@ pub(crate) async fn agent_tool_secret_set(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if !allowed_perm {
-            return Err("该微工具未声明 secrets 权限，已拒绝写入密钥。".into());
+            return Err("该小工具未声明 secrets 权限，已拒绝写入密钥。".into());
         }
         let slug = resolved
             .get("slug")
@@ -4232,7 +4293,7 @@ pub(crate) async fn agent_tool_secret_delete(
     let allowed = matches!(label, "launcher" | crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL)
         || crate::launcher::pinned::is_pinned_label(label);
     if !allowed {
-        return Err("当前窗口无权删除微工具密钥。".into());
+        return Err("当前窗口无权删除小工具密钥。".into());
     }
     let tool_id = tool_id.trim().to_owned();
     let key = key.trim().to_owned();
