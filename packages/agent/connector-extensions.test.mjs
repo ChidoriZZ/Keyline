@@ -248,6 +248,7 @@ test("full .kplugin connector lifecycle: pack, inspect, SHA-256 import, QR onboa
   assert.ok(extMeta);
   assert.equal(extMeta.isBuiltin, false);
   assert.equal(extMeta.pluginSlug, "agent-wechat");
+  assert.deepEqual(extMeta.identities, ["user_oauth"]);
   assert.ok((extMeta.configFields?.length ?? 0) >= 3);
 
   // 4. Generic QR onboarding delegated to the connector plugin
@@ -277,9 +278,10 @@ test("full .kplugin connector lifecycle: pack, inspect, SHA-256 import, QR onboa
   );
   assert.equal(qrPoll2.status, "success");
   assert.equal(qrPoll2.endpoint.platform, "ext:agent-wechat");
+  assert.equal(qrPoll2.endpoint.identityKind, "user_oauth");
   assert.ok(qrPoll2.record);
-  // Default conservative guardrails applied automatically
-  assert.equal(qrPoll2.record.binding.scope.dmPolicy, "owner_only");
+  // Personal-account IM defaults: open friend DMs + disabled groups + approval required before outbound replies
+  assert.equal(qrPoll2.record.binding.scope.dmPolicy, "open");
   assert.equal(qrPoll2.record.binding.scope.groupPolicy, "disabled");
   assert.equal(qrPoll2.record.binding.outboundPolicy, "require_approval");
 
@@ -857,4 +859,333 @@ test("declarative sidecar one-click installer: strict manifest validation, manag
   assert.deepEqual(activeJobs, []);
   const cancelMissing = await engine.handle("plugin_sidecar_install_cancel", { slug: "install-check" });
   assert.equal(cancelMissing, null);
+});
+
+test("managed sidecar startup runs after worker initialize so preflight data repairs apply before sidecar boot", async (t) => {
+  const srcDir = makeTempDir("keyline-sidecar-preflight-");
+  t.after(() => rmSync(srcDir, { recursive: true, force: true }));
+  mkdirSync(join(srcDir, "bin"), { recursive: true });
+
+  const port = await new Promise((resolvePort) => {
+    const tmp = createServer();
+    tmp.listen(0, "127.0.0.1", () => {
+      const p = tmp.address().port;
+      tmp.close(() => resolvePort(p));
+    });
+  });
+
+  writeFileSync(join(srcDir, "bin", "sidecar.mjs"), `
+import { existsSync, readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+const port = Number(process.argv[2]);
+const markerPath = join(process.env.KEYLINE_PLUGIN_DATA_DIR || "", "preflight.txt");
+const markerAtBoot = existsSync(markerPath) ? readFileSync(markerPath, "utf8").trim() : "missing";
+const srv = createServer((req, res) => {
+  if (req.url === "/health") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, markerAtBoot }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+srv.listen(port, "127.0.0.1");
+process.on("SIGTERM", () => srv.close(() => process.exit(0)));
+`, "utf8");
+  chmodSync(join(srcDir, "bin", "sidecar.mjs"), 0o755);
+
+  writeFileSync(join(srcDir, "bridge.mjs"), `
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize") {
+    writeFileSync(join(process.env.KEYLINE_PLUGIN_DATA_DIR || "", "preflight.txt"), "repaired-before-sidecar", "utf8");
+    return send({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } });
+  }
+  if (method === "qr.begin") {
+    const res = await fetch(params.config.baseUrl + "/health");
+    const data = await res.json();
+    return send({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        sessionId: "sess-preflight",
+        verificationUri: "https://example.test/qr?marker=" + encodeURIComponent(data.markerAtBoot),
+        expiresInSeconds: 120,
+        intervalSeconds: 1,
+      },
+    });
+  }
+  if (method === "qr.poll") {
+    return send({ jsonrpc: "2.0", id, result: { status: "pending", intervalSeconds: 1 } });
+  }
+  if (method === "qr.cancel") {
+    return send({ jsonrpc: "2.0", id, result: { ok: true } });
+  }
+  send({ jsonrpc: "2.0", id, error: { code: -32601, message: "unknown" } });
+});
+`, "utf8");
+
+  writeFileSync(join(srcDir, "manifest.json"), JSON.stringify({
+    schemaVersion: 1,
+    kind: "plugin",
+    slug: "preflight-sidecar",
+    name: "Preflight Sidecar IM",
+    shortName: "PreflightIM",
+    version: "1.0.0",
+    category: "测试插件",
+    tagline: "验证 initialize 先于托管 Sidecar 启动",
+    runtime: {
+      mode: "daemon",
+      transport: "stdio",
+      entry: "bridge.mjs",
+      permissions: ["net:localhost", "fs:data", "process:sidecar"],
+      sidecar: {
+        command: "bin/sidecar.mjs",
+        args: ["${config.port}"],
+        healthcheckUrl: "${config.baseUrl}/health",
+        startupTimeoutMs: 8000,
+        toggleConfigKey: "manageSidecar",
+        restartPolicy: "on-failure",
+      },
+    },
+    contributes: {
+      connectors: [
+        {
+          role: "im_chat",
+          capabilities: {
+            ingestion: ["push_ws"],
+            identities: ["bot"],
+            outbound: { canReply: true, canSendProactive: true, supportsThreads: false, supportsInteractiveCard: false, maxTextChars: 2000 },
+            supportsQrOnboarding: true,
+          },
+          configFields: [
+            { key: "baseUrl", label: "URL", type: "url", defaultValue: `http://127.0.0.1:${port}` },
+            { key: "port", label: "Port", type: "number", defaultValue: port },
+            { key: "manageSidecar", label: "托管 Sidecar", type: "boolean", defaultValue: true },
+          ],
+        },
+      ],
+    },
+  }, null, 2), "utf8");
+
+  const { manager, registry } = createHarness(t);
+  await registry.importPlugin({ directoryPath: srcDir });
+  t.after(() => registry.uninstallPlugin("preflight-sidecar", { purgeData: true }).catch(() => {}));
+
+  const qrService = new QrOnboardingService(fetch, (platform) => {
+    const plugin = manager.tryGetPlugin(platform);
+    return plugin ? { plugin, meta: manager.getPlatformMeta(platform) } : undefined;
+  });
+  const begun = await qrService.begin({
+    platform: "ext:preflight-sidecar",
+    config: { baseUrl: `http://127.0.0.1:${port}`, port, manageSidecar: true },
+  });
+  assert.equal(begun.verificationUri, "https://example.test/qr?marker=repaired-before-sidecar");
+  await qrService.cancel(begun.sessionId);
+});
+
+test("personal-account IM DM policies: allowlist matches allowChatIds and open + require_approval gates friend replies", async (t) => {
+  const dir = makeTempDir("keyline-personal-dm-");
+  const store = new AgentStore(dir);
+  const agent = store.workspace.listAgents()[0];
+  const triggers = [];
+  const approvals = [];
+  const manager = new ConnectorManager({
+    store: store.connectors,
+    getAgentName: (id) => store.workspace.getAgent(id).name,
+    getAgentOrgId: (id) => store.workspace.getAgent(id).orgId,
+    ensureChannelRecord: (input) => {
+      try {
+        store.workspace.getChannel(input.id);
+      } catch {
+        store.workspace.createChannel({
+          id: input.id,
+          orgId: input.orgId,
+          kind: "direct",
+          title: input.title,
+          description: input.description,
+          primaryAgentId: input.primaryAgentId,
+          memberAgentIds: [input.primaryAgentId],
+        });
+      }
+    },
+    onTriggerPartnerTurn: async (payload) => {
+      triggers.push(payload);
+      return { replyText: `回复 ${payload.event.senderName}: 收到` };
+    },
+    onRequestExternalSendApproval: (req) => {
+      approvals.push(req);
+    },
+  });
+  const registry = new KeylinePluginRegistry({
+    dataDir: dir,
+    connectorManager: manager,
+    disableSandbox: true,
+  });
+  t.after(async () => {
+    await registry.stopAll({ preserveDetachedSidecars: false });
+    manager.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const srcDir = makeTempDir("keyline-personal-im-plugin-");
+  t.after(() => rmSync(srcDir, { recursive: true, force: true }));
+  writeFileSync(join(srcDir, "bridge.mjs"), `
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const { id, method } = JSON.parse(line);
+  if (method === "initialize") return send({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } });
+  if (method === "verify") return send({ jsonrpc: "2.0", id, result: { ok: true, message: "ok" } });
+  if (method === "stream.start" || method === "stream.stop") return send({ jsonrpc: "2.0", id, result: { ok: true } });
+  send({ jsonrpc: "2.0", id, error: { code: -32601, message: "unknown" } });
+});
+`, "utf8");
+  writeFileSync(join(srcDir, "manifest.json"), JSON.stringify({
+    schemaVersion: 1,
+    kind: "plugin",
+    slug: "personal-im",
+    name: "Personal IM",
+    shortName: "PersonalIM",
+    version: "1.0.0",
+    category: "测试插件",
+    tagline: "Personal account IM plugin",
+    runtime: {
+      mode: "daemon",
+      transport: "stdio",
+      entry: "bridge.mjs",
+      permissions: ["net:localhost"],
+    },
+    contributes: {
+      connectors: [
+        {
+          role: "im_chat",
+          capabilities: {
+            ingestion: ["pull_poll"],
+            identities: ["user_oauth"],
+            outbound: { canReply: true, canSendProactive: true, supportsThreads: false, supportsInteractiveCard: false, maxTextChars: 2000 },
+            supportsGroups: true,
+          },
+          defaultPolicies: {
+            dmPolicy: "open",
+            groupPolicy: "disabled",
+            outboundPolicy: "require_approval",
+          },
+        },
+      ],
+    },
+  }, null, 2), "utf8");
+
+  await registry.importPlugin({ directoryPath: srcDir });
+  const meta = manager.listPlatformCatalog().find((m) => m.platform === "ext:personal-im");
+  assert.ok(meta);
+  assert.deepEqual(meta.identities, ["user_oauth"]);
+  assert.equal(meta.defaultPolicies?.dmPolicy, "open");
+
+  // 1. dmPolicy: "allowlist" must match allowChatIds (configured via UI)
+  const record = await manager.upsertPartnerConnector({
+    agentId: agent.id,
+    platform: "ext:personal-im",
+    identityKind: "user_oauth",
+    label: "Personal IM",
+    enabled: false,
+    modes: ["interactive"],
+    outboundPolicy: "require_approval",
+    scope: {
+      allowDm: true,
+      dmPolicy: "allowlist",
+      ownerCanonicalIds: ["wxid_self"],
+      allowChatIds: ["wxid_friend_allowed"],
+      groupPolicy: "disabled",
+    },
+  });
+  store.connectors.setBindingEnabled(record.binding.id, true);
+
+  await manager.handleInboundEvent({
+    externalEventId: "ev_blocked_dm",
+    externalMessageId: "msg_blocked_dm",
+    endpointId: record.endpoint.id,
+    platform: "ext:personal-im",
+    sourceKind: "peer_dm",
+    externalChatId: "wxid_stranger",
+    senderOpenId: "wxid_stranger",
+    senderCanonicalId: "wxid_stranger",
+    senderName: "陌生人",
+    text: "在吗",
+    mentions: [],
+    mentionsBotSelf: false,
+    mentionsAll: false,
+    timestamp: Date.now(),
+  });
+  assert.equal(triggers.length, 0, "unlisted peer DM must be dropped under allowlist policy");
+
+  await manager.handleInboundEvent({
+    externalEventId: "ev_allowed_dm",
+    externalMessageId: "msg_allowed_dm",
+    endpointId: record.endpoint.id,
+    platform: "ext:personal-im",
+    sourceKind: "peer_dm",
+    externalChatId: "wxid_friend_allowed",
+    senderOpenId: "wxid_friend_allowed",
+    senderCanonicalId: "wxid_friend_allowed",
+    senderName: "余闲",
+    text: "你好",
+    mentions: [],
+    mentionsBotSelf: false,
+    mentionsAll: false,
+    timestamp: Date.now(),
+  });
+  assert.equal(triggers.length, 1, "allowChatIds must allow matching peer DM");
+  assert.equal(triggers[0].channelLink.trustScope, "trusted_external");
+  assert.equal(approvals.length, 1, "require_approval must gate outbound reply to friend DM");
+
+  // 2. dmPolicy: "open" allows any friend DM while still requiring approval on outbound reply
+  await manager.upsertPartnerConnector({
+    bindingId: record.binding.id,
+    endpointId: record.endpoint.id,
+    agentId: agent.id,
+    platform: "ext:personal-im",
+    identityKind: "user_oauth",
+    label: "Personal IM",
+    enabled: false,
+    modes: ["interactive"],
+    outboundPolicy: "require_approval",
+    scope: {
+      allowDm: true,
+      dmPolicy: "open",
+      ownerCanonicalIds: ["wxid_self"],
+      allowChatIds: [],
+      groupPolicy: "disabled",
+    },
+  });
+  store.connectors.setBindingEnabled(record.binding.id, true);
+
+  await manager.handleInboundEvent({
+    externalEventId: "ev_open_dm",
+    externalMessageId: "msg_open_dm",
+    endpointId: record.endpoint.id,
+    platform: "ext:personal-im",
+    sourceKind: "peer_dm",
+    externalChatId: "wxid_other_friend",
+    senderOpenId: "wxid_other_friend",
+    senderCanonicalId: "wxid_other_friend",
+    senderName: "新好友",
+    text: "约个时间聊下",
+    mentions: [],
+    mentionsBotSelf: false,
+    mentionsAll: false,
+    timestamp: Date.now(),
+  });
+  assert.equal(triggers.length, 2, "open DM policy must deliver incoming friend messages");
+  assert.equal(approvals.length, 2, "require_approval must still gate outbound reply under open DM policy");
 });

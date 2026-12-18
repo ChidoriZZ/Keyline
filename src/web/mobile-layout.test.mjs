@@ -1,0 +1,307 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  shouldCloseMobileListRailOnClick,
+  shouldCloseMobileNavOnClick,
+} from "../shared/mobile-web.ts";
+import {
+  buildMobilePartnerRows,
+  computeMobileSheetStatusBarColor,
+  describeMobileMatterStatus,
+  detectMobileInstallEnvironment,
+  extractHandoffCodeFromText,
+  filterMobileMatters,
+  formatMobileBytes,
+  formatMobileTime,
+  mergePendingApprovals,
+  resolveAgentAvatarEmoji,
+  sanitizeExternalHref,
+} from "./mobile/mobile-helpers.ts";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, "../..");
+
+function makeElement({ classes = [], attrs = {}, tag = "button", parent = null } = {}) {
+  const classSet = new Set(classes);
+  const tagLower = tag.toLowerCase();
+  const el = {
+    tagName: tag.toUpperCase(),
+    parentElement: parent,
+    hasAttribute: (name) => Object.prototype.hasOwnProperty.call(attrs, name),
+    getAttribute: (name) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+    matches(selector) {
+      return selector.split(",").some((raw) => {
+        const part = raw.trim();
+        if (!part) return false;
+        const tokens = part.split(/\s+/);
+        if (tokens.length > 1) {
+          const leaf = tokens[tokens.length - 1];
+          const ancestor = tokens.slice(0, -1).join(" ");
+          return this.matches(leaf) && Boolean(this.parentElement?.closest(ancestor));
+        }
+        const attrMatch = part.match(/^\[([a-zA-Z0-9_-]+)(?:=['"]([^'"]+)['"])?\]$/);
+        if (attrMatch) {
+          const [, name, val] = attrMatch;
+          if (!this.hasAttribute(name)) return false;
+          return val === undefined || this.getAttribute(name) === val;
+        }
+        if (part.startsWith(".")) return classSet.has(part.slice(1));
+        return part.toLowerCase() === tagLower;
+      });
+    },
+    closest(selector) {
+      let cur = this;
+      while (cur) {
+        if (cur.matches(selector)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    },
+  };
+  return el;
+}
+
+test("WebWorkbenchShell cleanly splits desktop 1:1 workbench and pure mobile PWA via lazy chunks", () => {
+  const shellSrc = fs.readFileSync(path.join(repoRoot, "src/web/WebWorkbenchShell.tsx"), "utf8");
+  const mainSrc = fs.readFileSync(path.join(repoRoot, "src/web/main.tsx"), "utf8");
+  const mobileCss = fs.readFileSync(path.join(repoRoot, "src/web/mobile/mobile.css"), "utf8");
+  const webHtml = fs.readFileSync(path.join(repoRoot, "web.html"), "utf8");
+
+  assert.match(shellSrc, /lazy\(\(\)\s*=>\s*import\("\.\/DesktopWebWorkbench"\)/);
+  assert.match(shellSrc, /lazy\(\(\)\s*=>\s*import\("\.\/mobile\/MobileWorkbenchApp"\)/);
+  assert.match(shellSrc, /isMobileWeb\s*\?/);
+  assert.doesNotMatch(shellSrc, /kl-web-mobile-fab/, "mobile PWA must not use floating desktop hamburger drawer hacks");
+
+  // Desktop UI CSS must be deferred to DesktopWebWorkbench, not eagerly imported by main.tsx
+  assert.doesNotMatch(mainSrc, /panel\.css/);
+  assert.match(mainSrc, /tokens\.css/);
+
+  // Mobile PWA matches Keyline desktop opaque paper aesthetic + fixes iOS 26 top blur
+  const partnersSrc = fs.readFileSync(path.join(repoRoot, "src/web/mobile/MobilePartnersTab.tsx"), "utf8");
+  const tasksSrc = fs.readFileSync(path.join(repoRoot, "src/web/mobile/MobileTasksTab.tsx"), "utf8");
+  assert.match(partnersSrc, /PartnerAvatar/, "mobile partners list must reuse Desktop Mofli PartnerAvatar");
+  assert.match(tasksSrc, /MatterStatusGlyph/, "mobile tasks list must reuse Desktop MatterStatusGlyph");
+  const primitivesSrc = fs.readFileSync(path.join(repoRoot, "src/web/mobile/MobilePrimitives.tsx"), "utf8");
+  const approvalsTabSrc = fs.readFileSync(path.join(repoRoot, "src/web/mobile/MobileApprovalsTab.tsx"), "utf8");
+  const authGateSrc = fs.readFileSync(path.join(repoRoot, "src/web/WebAuthGate.tsx"), "utf8");
+  const mobileAppSrc = fs.readFileSync(path.join(repoRoot, "src/web/mobile/MobileWorkbenchApp.tsx"), "utf8");
+  const partnerAvatarCss = fs.readFileSync(path.join(repoRoot, "src/panels/partner-avatar.css"), "utf8");
+  const themeRuntimeSrc = fs.readFileSync(path.join(repoRoot, "src/shared/theme-runtime.ts"), "utf8");
+  assert.match(mobileCss, /\.m-tabbar\b/);
+  assert.match(mobileCss, /\.m-tab-btn\.is-active\s*\{\s*color:\s*var\(--m-accent\);\s*\}/, "active tab must use crisp theme accent color with zero background tile");
+  assert.doesNotMatch(mobileCss, /\.m-tab-btn\.is-active\s+\.m-tab-icon-wrap/, "active tab must never paint an icon-only pill background");
+  assert.match(primitivesSrc, /TasksTabIcon[\s\S]*fill="currentColor"/, "active tab icons must render solid filled variants");
+  assert.match(primitivesSrc, /setMetaThemeColorOverride/, "bottom sheet must sync iOS status bar theme-color with its backdrop scrim");
+  assert.match(themeRuntimeSrc, /el\.remove\(\)/, "theme-runtime must remove static duplicate meta[name=theme-color] tags so iOS honors live updates");
+  assert.match(mobileCss, /data-mobile-sheet-open="true"/, "root html/body must sync overscroll & status-bar color when a sheet is open");
+  assert.match(partnerAvatarCss, /\.pp-mofli-avatar\s+\.pp-conv-dot[\s\S]*position:\s*absolute/, "PartnerAvatar dot must be self-contained position:absolute so busy avatars never squish");
+  assert.match(partnerAvatarCss, /grid-template-rows:\s*100%/, "PartnerAvatar grid must lock row height so children cannot compress the Mofli canvas");
+  assert.match(approvalsTabSrc, /MobileBottomSheet/, "Approvals tab must list compact rows and open details in a Bottom Sheet on demand");
+  assert.match(approvalsTabSrc, /m-flat-list/, "Approvals tab must render a compact flat list instead of expanded detail cards");
+  assert.match(authGateSrc, /showPreLoginInstallCard/, "Login gate must surface Add-to-Home-Screen guide before mobile browser users sign in");
+  assert.match(authGateSrc, /redeemHandoffCode/, "Login gate must support 60s one-time handoff code sign-in");
+  assert.doesNotMatch(mobileAppSrc, /MobileInstallBanner/, "Authenticated mobile workspace must not repeat the top install banner");
+  assert.match(mobileCss, /\.m-navbar\b/);
+  assert.match(mobileCss, /\.m-sheet\b/);
+  assert.match(mobileCss, /\.m-pushed-page\b/);
+  assert.match(mobileCss, /\.m-sheet-portal\s*\{[\s\S]*--m-surface-elevated/);
+  assert.match(mobileCss, /--m-primary-bg:\s*var\(--pp-primary-bg,\s*#18191c\)/);
+  assert.match(mobileCss, /html\[data-web-mobile-pwa="true"\]:not\(\[data-mobile-pushed="true"\]\)/);
+  assert.doesNotMatch(mobileCss, /backdrop-filter\s*:/, "mobile navbar/tabbar must stay strictly opaque to prevent iOS 26 top blur");
+  assert.match(mobileCss, /:where\(\.m-app,\s*\.m-sheet-portal\)\s*:where\(button/);
+  assert.match(mobileCss, /env\(safe-area-inset-bottom/);
+  assert.match(mobileCss, /env\(safe-area-inset-top/);
+  assert.match(mobileCss, /var\(--m-vvh/);
+  assert.match(mobileCss, /font-size:\s*16px/);
+  assert.match(webHtml, /interactive-widget=resizes-content/);
+});
+
+test("mobile task detail and partner chat auto-scroll to the bottom on open and hydration", () => {
+  const matterDetailSrc = fs.readFileSync(path.join(repoRoot, "src/web/mobile/MobileMatterDetail.tsx"), "utf8");
+  const partnerChatSrc = fs.readFileSync(path.join(repoRoot, "src/web/mobile/MobilePartnerChat.tsx"), "utf8");
+  const mobileAppSrc = fs.readFileSync(path.join(repoRoot, "src/web/mobile/MobileWorkbenchApp.tsx"), "utf8");
+  const mobileCss = fs.readFileSync(path.join(repoRoot, "src/web/mobile/mobile.css"), "utf8");
+
+  // MobileMatterDetail uses the shared conversation stream auto-scroll controller
+  assert.match(matterDetailSrc, /useConversationStreamScroll\(/);
+  assert.match(matterDetailSrc, /resetKey:\s*`\$\{taskId\}:\$\{tab\}:\$\{isThreadReady \? "ready" : "loading"\}`/);
+  assert.match(matterDetailSrc, /ref=\{threadScroll\.streamRef\}/);
+  assert.match(matterDetailSrc, /ref=\{threadScroll\.contentRef\}/);
+  assert.match(matterDetailSrc, /onScroll=\{threadScroll\.handleScroll\}/);
+  assert.match(matterDetailSrc, /threadScroll\.showLatest[\s\S]*m-scroll-bottom-btn/);
+  assert.match(matterDetailSrc, /threadScroll\.scrollToBottom\("instant"\)/);
+
+  // Pending approvals render at the bottom of the task thread so auto-scrolling to bottom reveals them
+  const entriesIdx = matterDetailSrc.indexOf("threadModel?.entries.map");
+  const approvalsIdx = matterDetailSrc.indexOf("pendingDecisions.map((ap) =>");
+  assert.ok(entriesIdx !== -1 && approvalsIdx > entriesIdx, "pending task approvals must render at the bottom of the thread");
+
+  // MobilePartnerChat uses the same auto-scroll controller and keeps pending approvals at the bottom
+  assert.match(partnerChatSrc, /useConversationStreamScroll\(/);
+  assert.match(partnerChatSrc, /resetKey:\s*`\$\{target\.channelId\}:\$\{isChatReady \? "ready" : "loading"\}`/);
+  assert.match(partnerChatSrc, /ref=\{chatScroll\.streamRef\}/);
+  assert.match(partnerChatSrc, /ref=\{chatScroll\.contentRef\}/);
+  assert.match(partnerChatSrc, /onScroll=\{chatScroll\.handleScroll\}/);
+  assert.match(partnerChatSrc, /chatScroll\.showLatest[\s\S]*m-scroll-bottom-btn/);
+  const activeRunsIdx = partnerChatSrc.indexOf("activeRuns.map((run) =>");
+  const channelApprovalsIdx = partnerChatSrc.indexOf("channelApprovals.map((ap) =>");
+  assert.ok(activeRunsIdx !== -1 && channelApprovalsIdx > activeRunsIdx, "pending chat approvals must render at the bottom of the stream");
+
+  // Pushed detail views are keyed by target ID so switching resets view & scroll cleanly
+  assert.match(mobileAppSrc, /<MobileMatterDetail[\s\S]*key=\{activeMatterId\}/);
+  assert.match(mobileAppSrc, /<MobilePartnerChat[\s\S]*key=\{activeChat\.channelId\}/);
+
+  // Stream stage & inner wrapper ensure ResizeObserver tracks content growth and floats Latest pill above composer
+  assert.match(mobileCss, /\.m-chat-stream-stage\s*\{[\s\S]*position:\s*relative;/);
+  assert.match(mobileCss, /\.m-chat-stream-inner\s*\{[\s\S]*flex-direction:\s*column;/);
+  assert.match(mobileCss, /\.m-scroll-bottom-btn\s*\{[\s\S]*bottom:\s*12px;/);
+});
+
+test("filterMobileMatters partitions matters by interaction state, project, and search query", () => {
+  const now = Date.now();
+  const makeMatter = (overrides) => ({
+    task: {
+      id: overrides.id,
+      title: overrides.title,
+      text: overrides.text ?? "",
+      status: overrides.status ?? "completed",
+      projectId: overrides.projectId,
+      createdAt: now - 10_000,
+      updatedAt: now - 5_000,
+    },
+    ownerAgentId: overrides.ownerAgentId ?? "ag_1",
+    collaboratorIds: [],
+    matterPhase: overrides.matterPhase ?? "completed",
+    disposition: overrides.disposition ?? "needs_action",
+    lastDeliveredAt: overrides.lastDeliveredAt ?? now - 2_000,
+    lastViewedAt: overrides.lastViewedAt,
+    progressDone: 0,
+    progressTotal: 0,
+    bossSummary: overrides.bossSummary ?? "",
+    pendingDecisionCount: overrides.pendingDecisionCount ?? 0,
+    subtaskCount: 0,
+    artifactCount: 0,
+  });
+
+  const matters = [
+    makeMatter({ id: "m_appr", title: "Deploy Prod", pendingDecisionCount: 1, projectId: "p1", ownerAgentId: "ag_1" }),
+    makeMatter({ id: "m_run", title: "Build Mobile PWA", status: "running", matterPhase: "running", disposition: "in_progress", projectId: "p1", ownerAgentId: "ag_2" }),
+    makeMatter({ id: "m_done", title: "Audit Logs", disposition: "closed", projectId: "p2", ownerAgentId: "ag_1" }),
+  ];
+
+  const agentsById = new Map([
+    ["ag_1", { id: "ag_1", name: "Alice" }],
+    ["ag_2", { id: "ag_2", name: "Bob" }],
+  ]);
+
+  const allRes = filterMobileMatters({ matters, filter: "all", projectId: "all", query: "", agentsById });
+  assert.equal(allRes.counts.all, 3);
+  assert.equal(allRes.counts.my_turn, 1);
+  assert.equal(allRes.counts.in_progress, 1);
+  assert.equal(allRes.counts.closed, 1);
+  assert.equal(allRes.items[0].task.id, "m_appr");
+
+  const projRes = filterMobileMatters({ matters, filter: "all", projectId: "p1", query: "", agentsById });
+  assert.equal(projRes.items.length, 2);
+
+  const searchRes = filterMobileMatters({ matters, filter: "all", projectId: "all", query: "bob", agentsById });
+  assert.equal(searchRes.items.length, 1);
+  assert.equal(searchRes.items[0].task.id, "m_run");
+
+  const statusAppr = describeMobileMatterStatus(matters[0], 1);
+  assert.equal(statusAppr.state, "awaiting_approval");
+  assert.equal(statusAppr.tone, "warn");
+});
+
+test("mergePendingApprovals deduplicates bridge and bundle records and drops non-pending entries", () => {
+  const merged = mergePendingApprovals(
+    [
+      { id: "ap_1", channelId: "c1", agentId: "a1", actionKind: "destructive_command", title: "rm", detail: {}, status: "pending", createdAt: 100 },
+      { id: "ap_2", channelId: "c1", agentId: "a1", actionKind: "plan_approval", title: "plan", detail: {}, status: "approved", createdAt: 200 },
+    ],
+    [
+      { approvalId: "ap_1", channelId: "c1", agentId: "a1", actionKind: "destructive_command", title: "rm live", detail: {}, status: "pending", createdAt: 150 },
+      { approvalId: "ap_3", channelId: "c2", agentId: "a2", actionKind: "external_send", title: "send", detail: {}, status: "pending", createdAt: 300 },
+    ],
+  );
+
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].id, "ap_3");
+  assert.equal(merged[1].id, "ap_1");
+});
+
+test("buildMobilePartnerRows prioritizes pending approvals and active runs", () => {
+  const agents = [
+    { id: "a_idle", slug: "idle", name: "Idle Bot", description: "", avatar: { icon: "bot" }, runtimeProviderId: "p", systemPrompt: "", workspacePolicy: "workspace", skillIds: [], extensionIds: [], mcpPolicy: {}, memoryMode: "auto", maxConcurrency: 1, isBuiltin: false, archived: false, createdAt: 1, updatedAt: 100 },
+    { id: "a_busy", slug: "busy", name: "Busy Bot", description: "", avatar: { icon: "🤖" }, runtimeProviderId: "p", systemPrompt: "", workspacePolicy: "workspace", skillIds: [], extensionIds: [], mcpPolicy: {}, memoryMode: "auto", maxConcurrency: 1, isBuiltin: false, archived: false, createdAt: 1, updatedAt: 50 },
+    { id: "a_appr", slug: "appr", name: "Approval Bot", description: "", avatar: { icon: "spark" }, runtimeProviderId: "p", systemPrompt: "", workspacePolicy: "workspace", skillIds: [], extensionIds: [], mcpPolicy: {}, memoryMode: "auto", maxConcurrency: 1, isBuiltin: false, archived: false, createdAt: 1, updatedAt: 10 },
+  ];
+  const channels = [
+    { id: "ch_idle", kind: "direct", title: "Idle", primaryAgentId: "a_idle", archived: false, lastActivityAt: 100 },
+    { id: "ch_busy", kind: "direct", title: "Busy", primaryAgentId: "a_busy", archived: false, lastActivityAt: 50 },
+    { id: "ch_appr", kind: "direct", title: "Appr", primaryAgentId: "a_appr", archived: false, lastActivityAt: 10 },
+  ];
+  const approvals = [
+    { id: "ap1", channelId: "ch_appr", agentId: "a_appr", actionKind: "destructive_command", title: "cmd", detail: {}, status: "pending", createdAt: 99 },
+  ];
+  const liveRuns = [
+    { id: "r1", channelId: "ch_busy", agentId: "a_busy", phase: "answer", kind: "chat", startedAt: 80 },
+  ];
+
+  const res = buildMobilePartnerRows({
+    agents,
+    channels,
+    approvals,
+    liveRuns,
+    activeAsyncCommands: [],
+  });
+
+  assert.deepEqual(res.partners.map((p) => p.agent.id), ["a_appr", "a_busy", "a_idle"]);
+  assert.equal(resolveAgentAvatarEmoji(agents[0]), undefined);
+  assert.equal(resolveAgentAvatarEmoji(agents[1]), "🤖");
+  assert.equal(resolveAgentAvatarEmoji(agents[2]), undefined);
+});
+
+test("mobile formatting and URL sanitization helpers handle edge cases safely", () => {
+  const now = new Date("2026-12-18T14:30:00+08:00").getTime();
+  assert.ok(formatMobileTime(now - 5_000, now).length > 0);
+  assert.equal(formatMobileBytes(512), "512 B");
+  assert.equal(formatMobileBytes(2048), "2.0 KB");
+  assert.equal(sanitizeExternalHref("https://example.com/docs"), "https://example.com/docs");
+  assert.equal(sanitizeExternalHref("javascript:alert(1)"), null);
+  assert.equal(computeMobileSheetStatusBarColor("#ffffff", false), "#a4a5a6");
+  assert.equal(computeMobileSheetStatusBarColor("#1c1c1e", true), "#0d0d0e");
+  assert.equal(computeMobileSheetStatusBarColor("#f7f4ee", false), "#9f9e9c");
+  assert.equal(detectMobileInstallEnvironment("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", true), "standalone");
+  assert.equal(detectMobileInstallEnvironment("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 MicroMessenger/8.0.50", false), "in_app_browser");
+  assert.equal(detectMobileInstallEnvironment("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", false), "ios_safari");
+  assert.equal(detectMobileInstallEnvironment("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/130.0.0.0 Mobile/15E148 Safari/604.1", false), "ios_other");
+  assert.equal(detectMobileInstallEnvironment("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36", false), "android_browser");
+  assert.equal(extractHandoffCodeFromText("KL-A7K9-M4P2"), "KL-A7K9-M4P2");
+  assert.equal(extractHandoffCodeFromText("  kl a7k9 m4p2  "), "KL-A7K9-M4P2");
+  assert.equal(extractHandoffCodeFromText("A7K9M4P2"), "KL-A7K9-M4P2");
+  assert.equal(extractHandoffCodeFromText("口令：KL-A7K9-M4P2（60秒内有效）"), "KL-A7K9-M4P2");
+  assert.equal(extractHandoffCodeFromText("not-a-code"), null);
+});
+
+test("legacy shared mobile drawer helpers remain intact for desktop components", () => {
+  const sidebar = makeElement({ tag: "aside", classes: ["pp-sidebar"] });
+  const navTasks = makeElement({ tag: "button", classes: ["pp-nav-item"], parent: sidebar });
+  const orgTrigger = makeElement({
+    tag: "button",
+    classes: ["pp-org-switcher-btn"],
+    attrs: { "aria-expanded": "false" },
+    parent: sidebar,
+  });
+  assert.equal(shouldCloseMobileNavOnClick(navTasks), true);
+  assert.equal(shouldCloseMobileNavOnClick(orgTrigger), false);
+
+  const pane = makeElement({ tag: "aside", classes: ["pp-list-rail-pane"] });
+  const railItem = makeElement({ tag: "button", classes: ["pp-rail-item"], parent: pane });
+  const searchInput = makeElement({ tag: "input", parent: pane });
+  assert.equal(shouldCloseMobileListRailOnClick(railItem), true);
+  assert.equal(shouldCloseMobileListRailOnClick(searchInput), false);
+});

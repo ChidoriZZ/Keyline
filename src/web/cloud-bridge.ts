@@ -1,3 +1,6 @@
+import { DEFAULT_CHANNEL_ID } from "../../packages/agent/protocol.ts";
+import { getLocale, tr } from "../shared/i18n.ts";
+
 export interface CloudUser {
   id: string;
   email: string;
@@ -91,6 +94,7 @@ export class CloudApiError extends Error {
 
 const SESSION_KEY = "keyline_cloud_web_session_v1";
 const DEVICE_ID_KEY = "keyline_cloud_web_device_id_v1";
+const WEB_WS_CONNECT_TIMEOUT_MS = 15_000;
 const WEB_WS_HEARTBEAT_INTERVAL_MS = 25_000;
 const WEB_WS_PONG_TIMEOUT_MS = 60_000;
 const WEB_REFRESH_TIMEOUT_MS = 15_000;
@@ -124,12 +128,16 @@ function getOrCreateWebDeviceId(): string {
 
 function detectWebDeviceName(): string {
   const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
-  if (/iPhone/i.test(ua)) return "iPhone 浏览器";
-  if (/iPad/i.test(ua)) return "iPad 浏览器";
-  if (/Android/i.test(ua)) return "Android 手机浏览器";
-  if (/Macintosh|Mac OS X/i.test(ua)) return "Mac 浏览器";
-  if (/Windows/i.test(ua)) return "Windows 浏览器";
-  return "Keyline 网页端";
+  const standalone = typeof window !== "undefined" && Boolean(
+    window.matchMedia?.("(display-mode: standalone)").matches
+    || (navigator as { standalone?: boolean }).standalone === true,
+  );
+  if (/iPhone/i.test(ua)) return standalone ? tr("iPhone 桌面应用", "iPhone Home App") : tr("iPhone 浏览器", "iPhone Browser");
+  if (/iPad/i.test(ua)) return standalone ? tr("iPad 桌面应用", "iPad Home App") : tr("iPad 浏览器", "iPad Browser");
+  if (/Android/i.test(ua)) return standalone ? tr("Android 桌面应用", "Android Home App") : tr("Android 手机浏览器", "Android Browser");
+  if (/Macintosh|Mac OS X/i.test(ua)) return tr("Mac 浏览器", "Mac Browser");
+  if (/Windows/i.test(ua)) return tr("Windows 浏览器", "Windows Browser");
+  return tr("Keyline 网页端", "Keyline Web");
 }
 
 function detectWebPlatform(): string {
@@ -149,6 +157,21 @@ export function isDesktopWorkstationDevice(device: CloudDevice): boolean {
 async function rawRequest<T>(path: string, init: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
   const { timeoutMs, ...restInit } = init;
   const headers = new Headers(restInit.headers);
+  if (!headers.has("Accept-Language")) {
+    headers.set("Accept-Language", getLocale());
+  }
+  if (!headers.has("X-Keyline-Locale")) {
+    headers.set("X-Keyline-Locale", getLocale());
+  }
+  if (!headers.has("X-Keyline-Client-Kind")) {
+    headers.set("X-Keyline-Client-Kind", "web");
+  }
+  if (!headers.has("X-Keyline-Client-Version")) {
+    headers.set("X-Keyline-Client-Version", "web-0.4.0");
+  }
+  if (!headers.has("X-Keyline-Protocol-Version")) {
+    headers.set("X-Keyline-Protocol-Version", "1");
+  }
   if (restInit.body && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
@@ -169,7 +192,7 @@ async function rawRequest<T>(path: string, init: RequestInit & { timeoutMs?: num
   }
   if (!res.ok) {
     throw new CloudApiError(
-      typeof json.message === "string" && json.message ? json.message : `请求失败 (${res.status})`,
+      typeof json.message === "string" && json.message ? json.message : tr("请求失败 ({status})", "Request failed ({status})", { status: res.status }),
       {
         status: res.status,
         code: typeof json.code === "string" ? json.code : undefined,
@@ -185,6 +208,15 @@ async function rawRequest<T>(path: string, init: RequestInit & { timeoutMs?: num
 type EventListenerFn = (payload: unknown) => void;
 type StateListenerFn = () => void;
 
+function snapshotRequestKey(args: Record<string, unknown>): string {
+  const { channelId, targetDeviceId, ...options } = args;
+  return JSON.stringify([
+    typeof channelId === "string" ? channelId.trim() || DEFAULT_CHANNEL_ID : DEFAULT_CHANNEL_ID,
+    typeof targetDeviceId === "string" ? targetDeviceId.trim() : "",
+    Object.entries(options).sort(([left], [right]) => left.localeCompare(right)),
+  ]);
+}
+
 export class CloudWebBridge {
   private meta: CloudMetaResponse | null = null;
   private session: StoredSession | null = null;
@@ -196,10 +228,11 @@ export class CloudWebBridge {
   private cachedSnapshot: CloudBridgeSnapshot | null = null;
 
   private ws: WebSocket | null = null;
+  private connectTimer: number | null = null;
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
-  private refreshWorkspaceTimer: number | null = null;
-  private pendingRefreshChannelId: string | null = null;
+  private snapshotRequests = new Map<string, Promise<unknown>>();
+  private snapshotRefreshTimers = new Map<string, number>();
   private reconnectAttempt = 0;
   private consecutiveHandshakeFailures = 0;
   private lastWsActivityAt = 0;
@@ -318,7 +351,7 @@ export class CloudWebBridge {
       defaultServerUrl: origin,
       isCustomServer: false,
       deviceId: this.session?.deviceId ?? "",
-      deviceName: this.session?.deviceName ?? "Keyline 网页工作台",
+      deviceName: this.session?.deviceName ?? tr("Keyline 网页工作台", "Keyline Web Workspace"),
       platform: "web",
       arch: "",
       user: this.session?.user ?? null,
@@ -400,14 +433,50 @@ export class CloudWebBridge {
     });
   }
 
+  private buildWebDevicePayload() {
+    return {
+      deviceId: getOrCreateWebDeviceId(),
+      deviceName: detectWebDeviceName(),
+      platform: detectWebPlatform(),
+      arch: "browser",
+      appVersion: "web-0.4.0",
+      capabilities: {
+        supportsWorkstation: false,
+        isWebClient: true,
+      },
+    };
+  }
+
+  private applyAuthenticatedSession(res: {
+    user: CloudUser;
+    device: { deviceId: string; name: string };
+    tokens: { accessToken: string; refreshToken: string; expiresAt: number };
+  }): StoredSession {
+    const next: StoredSession = {
+      user: res.user,
+      deviceId: res.device.deviceId,
+      deviceName: res.device.name,
+      accessToken: res.tokens.accessToken,
+      refreshToken: res.tokens.refreshToken,
+      expiresAt: res.tokens.expiresAt,
+    };
+    this.snapshotRequests.clear();
+    this.session = next;
+    this.kickedReason = null;
+    this.lastError = null;
+    this.saveStoredSession(next);
+    this.emitState();
+    void this.refreshDevices();
+    this.connectRealtime();
+    return next;
+  }
+
   async verifyEmailOtp(params: {
     email: string;
     code: string;
     displayName?: string;
     inviteCode?: string;
   }): Promise<StoredSession> {
-    const deviceId = getOrCreateWebDeviceId();
-    const deviceName = detectWebDeviceName();
     const res = await rawRequest<{
       user: CloudUser;
       device: { deviceId: string; name: string };
@@ -419,41 +488,39 @@ export class CloudWebBridge {
         code: params.code.trim(),
         ...(params.displayName?.trim() ? { displayName: params.displayName.trim() } : {}),
         ...(params.inviteCode?.trim() ? { inviteCode: params.inviteCode.trim() } : {}),
-        device: {
-          deviceId,
-          deviceName,
-          platform: detectWebPlatform(),
-          arch: "browser",
-          appVersion: "web-0.4.0",
-          capabilities: {
-            supportsWorkstation: false,
-            isWebClient: true,
-          },
-        },
+        device: this.buildWebDevicePayload(),
       }),
     });
 
-    const next: StoredSession = {
-      user: res.user,
-      deviceId: res.device.deviceId,
-      deviceName: res.device.name,
-      accessToken: res.tokens.accessToken,
-      refreshToken: res.tokens.refreshToken,
-      expiresAt: res.tokens.expiresAt,
-    };
-    this.session = next;
-    this.kickedReason = null;
-    this.lastError = null;
-    this.saveStoredSession(next);
-    this.emitState();
-    void this.refreshDevices();
-    this.connectRealtime();
-    return next;
+    return this.applyAuthenticatedSession(res);
+  }
+
+  async createHandoffCode(): Promise<{ code: string; expiresInSeconds: number; expiresAt: number }> {
+    return this.authedJson<{ code: string; expiresInSeconds: number; expiresAt: number }>(
+      "/v1/auth/handoff/create",
+      { method: "POST" },
+    );
+  }
+
+  async redeemHandoffCode(code: string): Promise<StoredSession> {
+    const res = await rawRequest<{
+      user: CloudUser;
+      device: { deviceId: string; name: string };
+      tokens: { accessToken: string; refreshToken: string; expiresAt: number };
+    }>("/v1/auth/handoff/redeem", {
+      method: "POST",
+      body: JSON.stringify({
+        code: code.trim(),
+        device: this.buildWebDevicePayload(),
+      }),
+    });
+
+    return this.applyAuthenticatedSession(res);
   }
 
   private async ensureFreshSession(opts?: { forceRefresh?: boolean }): Promise<StoredSession> {
     if (!this.session) {
-      throw new CloudApiError("尚未登录官方云账号。", { status: 401, code: "UNAUTHORIZED" });
+      throw new CloudApiError(tr("尚未登录官方云账号。", "Not signed in to a Keyline Cloud account."), { status: 401, code: "UNAUTHORIZED" });
     }
     if (!opts?.forceRefresh && Date.now() < this.session.expiresAt - 45_000) {
       return this.session;
@@ -489,9 +556,10 @@ export class CloudWebBridge {
           // Transient 502/503/network errors during cloud restarts must keep the session intact and retry.
           if (isTerminalWebRefreshError(err)) {
             this.disconnectRealtime();
+            this.snapshotRequests.clear();
             this.session = null;
             this.saveStoredSession(null);
-            this.lastError = "登录状态已过期，请重新登录。";
+            this.lastError = tr("登录状态已过期，请重新登录。", "Session expired. Please sign in again.");
             this.emitState();
           }
           throw err;
@@ -537,6 +605,20 @@ export class CloudWebBridge {
     method: string,
     args: Record<string, unknown> = {},
   ): Promise<T> {
+    if (method !== "snapshot") return this.requestWorkspaceRpc<T>(method, args);
+
+    const key = snapshotRequestKey(args);
+    const existing = this.snapshotRequests.get(key);
+    if (existing) return existing as Promise<T>;
+
+    const request = this.requestWorkspaceRpc<T>(method, args).finally(() => {
+      if (this.snapshotRequests.get(key) === request) this.snapshotRequests.delete(key);
+    });
+    this.snapshotRequests.set(key, request);
+    return request;
+  }
+
+  private async requestWorkspaceRpc<T>(method: string, args: Record<string, unknown>): Promise<T> {
     const res = await this.authedJson<{ ok: boolean; result: T; message?: string }>("/v1/workspace/rpc", {
       method: "POST",
       body: JSON.stringify({ method, args }),
@@ -572,13 +654,39 @@ export class CloudWebBridge {
       body: file,
     });
     if (!uploadRes.ok) {
-      throw new Error(`附件上传失败 (HTTP ${uploadRes.status})`);
+      throw new Error(tr("附件上传失败 (HTTP {status})", "Attachment upload failed (HTTP {status})", { status: uploadRes.status }));
     }
     return {
       attachmentId: presigned.attachmentId,
       filename: filename || "attachment.bin",
       mimeType: mimeType || "application/octet-stream",
       sizeBytes: file.size,
+    };
+  }
+
+  markApprovalResolved(approvalId: string): void {
+    const cleanId = approvalId.trim();
+    if (!cleanId) return;
+    const before = this.pendingApprovals.length;
+    this.pendingApprovals = this.pendingApprovals.filter(
+      (a) => String(a.approvalId || a.id || "").trim() !== cleanId,
+    );
+    if (this.pendingApprovals.length !== before) {
+      this.emitState();
+    }
+  }
+
+  private normalizePendingApproval(raw: Record<string, unknown>): Record<string, unknown> {
+    const resolvedId = String(raw.approvalId || raw.id || "").trim();
+    if (!resolvedId) return raw;
+    const detail = raw.detail && typeof raw.detail === "object" && !Array.isArray(raw.detail)
+      ? raw.detail
+      : {};
+    return {
+      ...raw,
+      id: resolvedId,
+      approvalId: resolvedId,
+      detail,
     };
   }
 
@@ -613,6 +721,7 @@ export class CloudWebBridge {
   async logout(): Promise<void> {
     const current = this.session;
     this.disconnectRealtime();
+    this.snapshotRequests.clear();
     this.session = null;
     this.devices = [];
     this.pendingApprovals = [];
@@ -725,7 +834,7 @@ export class CloudWebBridge {
     }
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${proto}//${window.location.host}/v1/ws?token=${encodeURIComponent(active.accessToken)}`;
+    const wsUrl = `${proto}//${window.location.host}/v1/ws?token=${encodeURIComponent(active.accessToken)}&clientKind=web&clientVersion=web-0.4.0&protocolVersion=1`;
     let socket: WebSocket;
     try {
       socket = new WebSocket(wsUrl);
@@ -737,10 +846,54 @@ export class CloudWebBridge {
     }
     this.ws = socket;
     let opened = false;
+    let settled = false;
+
+    const handleSocketDrop = (closeCode?: number, dropOpts?: { closeStaleSocket?: boolean }) => {
+      if (settled || this.ws !== socket) return;
+      settled = true;
+      this.ws = null;
+      this.clearTimers();
+      if (dropOpts?.closeStaleSocket) {
+        try {
+          socket.close(4000, "Handshake timeout");
+        } catch {
+          // ignore
+        }
+      }
+      if (!this.session) {
+        this.wsStatus = "disconnected";
+        this.emitState();
+        return;
+      }
+      if (closeCode === 4003) {
+        this.kickedReason = tr("当前网页会话已在其他端被下线。", "This web session was signed out from another device.");
+        void this.logout();
+        return;
+      }
+      if (!opened) {
+        this.consecutiveHandshakeFailures += 1;
+      } else {
+        this.consecutiveHandshakeFailures = 0;
+      }
+      this.scheduleReconnect();
+    };
+
+    if (this.connectTimer !== null) {
+      window.clearTimeout(this.connectTimer);
+    }
+    this.connectTimer = window.setTimeout(() => {
+      this.connectTimer = null;
+      if (this.ws !== socket || opened || settled) return;
+      handleSocketDrop(undefined, { closeStaleSocket: true });
+    }, WEB_WS_CONNECT_TIMEOUT_MS);
 
     socket.onopen = () => {
-      if (this.ws !== socket) return;
+      if (this.ws !== socket || settled) return;
       opened = true;
+      if (this.connectTimer !== null) {
+        window.clearTimeout(this.connectTimer);
+        this.connectTimer = null;
+      }
       this.reconnectAttempt = 0;
       this.consecutiveHandshakeFailures = 0;
       this.lastWsActivityAt = Date.now();
@@ -768,7 +921,7 @@ export class CloudWebBridge {
     };
 
     socket.onmessage = (event) => {
-      if (this.ws !== socket) return;
+      if (this.ws !== socket || settled) return;
       this.lastWsActivityAt = Date.now();
       try {
         const msg = JSON.parse(String(event.data || "{}")) as Record<string, unknown>;
@@ -779,29 +932,13 @@ export class CloudWebBridge {
     };
 
     socket.onclose = (ev) => {
-      if (this.ws !== socket) return;
-      this.ws = null;
-      this.clearTimers();
-      if (!this.session) {
-        this.wsStatus = "disconnected";
-        this.emitState();
-        return;
-      }
-      if (ev.code === 4003) {
-        this.kickedReason = "当前网页会话已在其他端被下线。";
-        void this.logout();
-        return;
-      }
-      if (!opened) {
-        this.consecutiveHandshakeFailures += 1;
-      } else {
-        this.consecutiveHandshakeFailures = 0;
-      }
-      this.scheduleReconnect();
+      handleSocketDrop(ev.code);
     };
 
     socket.onerror = () => {
-      // onclose schedules reconnect
+      if (!opened) {
+        handleSocketDrop();
+      }
     };
   }
 
@@ -818,6 +955,10 @@ export class CloudWebBridge {
   }
 
   private clearTimers(): void {
+    if (this.connectTimer !== null) {
+      window.clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -826,28 +967,30 @@ export class CloudWebBridge {
       window.clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
-    if (this.refreshWorkspaceTimer !== null) {
-      window.clearTimeout(this.refreshWorkspaceTimer);
-      this.refreshWorkspaceTimer = null;
-    }
+    for (const timer of this.snapshotRefreshTimers.values()) window.clearTimeout(timer);
+    this.snapshotRefreshTimers.clear();
     this.eventChunks.clear();
   }
 
-  private scheduleWorkspaceRefresh(channelId?: string): void {
-    if (channelId && channelId.trim()) {
-      this.pendingRefreshChannelId = channelId.trim();
-    }
-    if (this.refreshWorkspaceTimer !== null) return;
-    this.refreshWorkspaceTimer = window.setTimeout(() => {
-      this.refreshWorkspaceTimer = null;
-      const cid = this.pendingRefreshChannelId;
-      this.pendingRefreshChannelId = null;
-      void this.invokeCloudWorkspaceRpc("snapshot", cid ? { channelId: cid } : {})
-        .then((snap) => {
-          if (snap) this.emitEvent("agent-event", snap);
-        })
-        .catch(() => {});
+  scheduleChannelSnapshotRefresh(channelId: string): void {
+    if (!this.session || this.snapshotRefreshTimers.has(channelId)) return;
+
+    const args = { channelId };
+    const sessionSeq = this.wsSessionSeq;
+    const timer: number = window.setTimeout(async () => {
+      // A request started before the change may have read the previous snapshot.
+      await this.snapshotRequests.get(snapshotRequestKey(args))?.catch(() => {});
+      if (this.snapshotRefreshTimers.get(channelId) !== timer) return;
+
+      this.snapshotRefreshTimers.delete(channelId);
+      try {
+        const snapshot = await this.invokeCloudWorkspaceRpc("snapshot", args);
+        if (snapshot && this.wsSessionSeq === sessionSeq) this.emitEvent("agent-event", snapshot);
+      } catch {
+        // The next update or a manual refresh can retry.
+      }
     }, 180);
+    this.snapshotRefreshTimers.set(channelId, timer);
   }
 
   private handleWsFrame(msg: Record<string, unknown>): void {
@@ -865,7 +1008,9 @@ export class CloudWebBridge {
         }));
       }
       if (Array.isArray(msg.pendingApprovals)) {
-        this.pendingApprovals = msg.pendingApprovals as Array<Record<string, unknown>>;
+        this.pendingApprovals = (msg.pendingApprovals as Array<Record<string, unknown>>)
+          .filter((a) => Boolean(a && typeof a === "object"))
+          .map((a) => this.normalizePendingApproval(a));
       }
       this.emitState();
       this.emitEvent("cloud-workspace-updated", {
@@ -903,7 +1048,6 @@ export class CloudWebBridge {
       const matterIds = Array.isArray(msg.matterIds) ? (msg.matterIds as string[]) : [];
       const chIds = Array.isArray(msg.channelIds) ? (msg.channelIds as string[]) : [];
       this.emitEvent("cloud-workspace-updated", { changedTypes, matterIds, channelIds: chIds });
-      this.scheduleWorkspaceRefresh(chIds[0]);
       return;
     }
 
@@ -958,30 +1102,39 @@ export class CloudWebBridge {
     }
 
     if (type === "approval:request") {
-      const id = String(msg.approvalId || "");
+      const normalized = this.normalizePendingApproval(msg);
+      const id = String(normalized.approvalId || "");
       if (id) {
         this.pendingApprovals = [
-          msg,
-          ...this.pendingApprovals.filter((a) => String(a.approvalId || "") !== id),
+          normalized,
+          ...this.pendingApprovals.filter((a) => String(a.approvalId || a.id || "") !== id),
         ];
         this.emitState();
-        this.scheduleWorkspaceRefresh();
+        this.emitEvent("cloud-workspace-updated", {
+          changedTypes: ["approval"],
+          matterIds: [],
+          channelIds: typeof msg.channelId === "string" && msg.channelId ? [msg.channelId] : [],
+        });
       }
       return;
     }
 
     if (type === "approval:resolved") {
-      const id = String(msg.approvalId || "");
+      const id = String(msg.approvalId || msg.id || "");
       if (id) {
-        this.pendingApprovals = this.pendingApprovals.filter((a) => String(a.approvalId || "") !== id);
+        this.pendingApprovals = this.pendingApprovals.filter((a) => String(a.approvalId || a.id || "") !== id);
         this.emitState();
-        this.scheduleWorkspaceRefresh();
+        this.emitEvent("cloud-workspace-updated", {
+          changedTypes: ["approval"],
+          matterIds: [],
+          channelIds: typeof msg.channelId === "string" && msg.channelId ? [msg.channelId] : [],
+        });
       }
       return;
     }
 
     if (type === "device:kicked") {
-      this.kickedReason = typeof msg.reason === "string" ? msg.reason : "当前设备已被下线。";
+      this.kickedReason = typeof msg.reason === "string" ? msg.reason : tr("当前设备已被下线。", "This device has been signed out.");
       void this.logout();
     }
   }

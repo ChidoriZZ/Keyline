@@ -35,7 +35,7 @@ export const MCP_TOOLSET_METADATA: Readonly<Record<McpToolsetId, McpToolsetMeta>
   },
   micro_tool_dev: {
     id: "micro_tool_dev",
-    summary: "build, sandbox-test, import/export, manage micro-tools & trace distill",
+    summary: "build, sandbox-test, import/export & manage micro-tools, plugins (.kplugin), packs (.kpack) & trace distill",
     skillHint: "keyline-micro-tools",
     capabilityHint: "extensions",
   },
@@ -194,6 +194,7 @@ export function normalizeCanonicalToolInvocation(
             ...(args.scope !== undefined ? { scope: args.scope } : {}),
             key: args.key,
             value: args.value,
+            ...(args.scopeIntent !== undefined ? { scopeIntent: args.scopeIntent } : {}),
           },
         };
       }

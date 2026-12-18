@@ -323,9 +323,33 @@ test("MatterXrayView docks queued followups into ComposerQueueTray above compose
 
   // Queue direct-send action is an icon-only button labeled "直接发送" rather than a "插队" text pill
   assert.match(traySrc, /pp-queue-action-btn pp-queue-action-icon pp-queue-action-send/);
-  assert.match(traySrc, /content=\{isBusy \? "正在发送…" : "直接发送"\}/);
-  assert.match(traySrc, /aria-label=\{isBusy \? "正在发送" : "直接发送"\}/);
+  assert.match(traySrc, /content=\{isBusy \? (?:"正在发送…"|tr\("正在发送…",[^)]*\)) : (?:"直接发送"|tr\("直接发送",[^)]*\))\}/);
+  assert.match(traySrc, /aria-label=\{isBusy \? (?:"正在发送"|tr\("正在发送",[^)]*\)) : (?:"直接发送"|tr\("直接发送",[^)]*\))\}/);
   assert.doesNotMatch(traySrc, /插队/);
   assert.match(cssSrc, /\.pp-queue-action-send:hover:not\(:disabled\)\s*\{/);
   assert.doesNotMatch(cssSrc, /\.pp-queue-action-prioritize\b/);
+});
+
+test("ComposerQueueTray prevents flex-shrinking rows from overlapping adjacent queued items when expanded", () => {
+  const traySrc = readFileSync(new URL("../panels/ComposerQueueTray.tsx", import.meta.url), "utf8");
+  const cssSrc = readFileSync(new URL("../panels/styles/desk-workbench-and-rail.css", import.meta.url), "utf8");
+
+  assert.match(traySrc, /data-has-expanded=\{hasExpandedItem \|\| undefined\}/);
+
+  const headBlock = cssSrc.match(/\.pp-queue-tray-head\s*\{([^}]*)\}/);
+  assert.ok(headBlock, "expected .pp-queue-tray-head rule");
+  assert.match(headBlock[1], /\bflex:\s*none\b|\bflex-shrink:\s*0\b/);
+
+  const listBlock = cssSrc.match(/\.pp-queue-tray-list\s*\{([^}]*)\}/);
+  assert.ok(listBlock, "expected .pp-queue-tray-list rule");
+  assert.match(listBlock[1], /overscroll-behavior:\s*contain\b/);
+
+  const itemBlock = cssSrc.match(/\.pp-queue-tray-item\s*\{([^}]*)\}/);
+  assert.ok(itemBlock, "expected .pp-queue-tray-item rule");
+  assert.match(itemBlock[1], /\bflex:\s*0\s+0\s+auto\b|\bflex-shrink:\s*0\b/);
+
+  const expandedBtnBlock = cssSrc.match(/\.pp-queue-tray-item\[data-expanded="true"\]\s+\.pp-queue-item-text-btn\s*\{([^}]*)\}/);
+  assert.ok(expandedBtnBlock, "expected expanded text button rule");
+  assert.match(expandedBtnBlock[1], /\bdisplay:\s*block\s*;/);
+  assert.match(expandedBtnBlock[1], /\bwidth:\s*100%\s*;/);
 });

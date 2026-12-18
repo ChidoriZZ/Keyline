@@ -3,10 +3,18 @@ import assert from "node:assert/strict";
 import {
   cliModelPresetsForProvider,
   filterRuntimeProviders,
+  groupRuntimeProvidersByEngine,
+  isBindOnlyOAuthSlot,
+  isOAuthLikeSlot,
   readAgentModelOverride,
+  readAgentPinProviderSlot,
+  readProviderAuthMode,
+  readProviderSlotLabel,
+  readProviderSlotRole,
   selectVisibleRuntimeProviders,
   sortRuntimeProvidersByReadiness,
   withAgentModelOverride,
+  withAgentPinProviderSlot,
 } from "./runtime-provider-picker.ts";
 
 function makeProvider(id, overrides = {}) {
@@ -117,4 +125,92 @@ test("sorts installed runtimes so ready engines appear above unauthenticated and
     sorted.map((p) => p.id),
     ["rt:codex", "rt:agy", "rt:dsh", "rt:claude", "rt:missing"],
   );
+});
+
+test("groups same-preset multi-slot providers cleanly and manages pinProviderSlot override", () => {
+  const providers = [
+    {
+      ...makeProvider("rt:codex:work", { name: "Codex · 公司 Pro", preset: "codex", available: true }),
+      config: { slotLabel: "公司 Pro", poolOrder: 10, poolRole: "active" },
+      createdAt: 200,
+    },
+    {
+      ...makeProvider("rt:codex", { name: "Codex CLI", preset: "codex", available: true }),
+      config: { poolOrder: 0, poolRole: "active" },
+      createdAt: 100,
+    },
+    {
+      ...makeProvider("rt:codex:off", { name: "Codex · 停用", preset: "codex", available: true }),
+      config: { slotLabel: "停用", poolOrder: 20, poolRole: "disabled" },
+      createdAt: 300,
+    },
+    {
+      ...makeProvider("rt:claude", { name: "Claude Code CLI", preset: "claude", available: true }),
+      config: {},
+      createdAt: 150,
+    },
+  ];
+
+  const groups = groupRuntimeProvidersByEngine(providers);
+  assert.equal(groups.length, 2);
+  const codexGroup = groups.find((g) => g.preset === "codex");
+  assert.ok(codexGroup);
+  assert.equal(codexGroup.hasMultiSlots, true);
+  assert.equal(codexGroup.primary.id, "rt:codex");
+  assert.deepEqual(codexGroup.slots.map((s) => s.id), ["rt:codex", "rt:codex:work", "rt:codex:off"]);
+  assert.deepEqual(codexGroup.enabledSlots.map((s) => s.id), ["rt:codex", "rt:codex:work"]);
+  assert.equal(readProviderSlotLabel(codexGroup.slots[1]), "公司 Pro");
+  assert.equal(readProviderSlotRole(codexGroup.slots[2]), "disabled");
+
+  assert.equal(readAgentPinProviderSlot({ runtimeOverride: { pinProviderSlot: true } }), true);
+  assert.equal(readAgentPinProviderSlot({}), false);
+  assert.deepEqual(withAgentPinProviderSlot({ model: "gpt-5.4" }, true), { model: "gpt-5.4", pinProviderSlot: true });
+  assert.deepEqual(withAgentPinProviderSlot({ model: "gpt-5.4", pinProviderSlot: true }, false), { model: "gpt-5.4" });
+  assert.equal(withAgentPinProviderSlot({ pinProviderSlot: true }, false), undefined);
+});
+
+test("strict compliance grouping distinguishes bind-only oauth_isolated slots from compliant auto-pool slots", () => {
+  const onlyOAuthProviders = [
+    {
+      ...makeProvider("rt:codex", { name: "Codex CLI", preset: "codex", available: true }),
+      config: { poolOrder: 0, poolRole: "active" },
+      createdAt: 100,
+    },
+    {
+      ...makeProvider("rt:codex:work", { name: "Codex · 公司", preset: "codex", available: true }),
+      config: { slotLabel: "公司", authMode: "oauth_isolated", poolOrder: 10, poolRole: "active" },
+      createdAt: 200,
+    },
+  ];
+
+  const oauthOnlyGroup = groupRuntimeProvidersByEngine(onlyOAuthProviders)[0];
+  assert.ok(oauthOnlyGroup);
+  assert.equal(oauthOnlyGroup.hasMultiSlots, true);
+  assert.equal(oauthOnlyGroup.hasBindOnlyOAuthSlots, true);
+  assert.equal(oauthOnlyGroup.hasAutoPool, false, "default + oauth_isolated must NOT advertise an auto-rotation pool");
+  assert.deepEqual(oauthOnlyGroup.poolEligibleSlots.map((s) => s.id), ["rt:codex"]);
+  assert.equal(readProviderAuthMode(onlyOAuthProviders[0]), "default");
+  assert.equal(readProviderAuthMode(onlyOAuthProviders[1]), "oauth_isolated");
+  assert.equal(isBindOnlyOAuthSlot(onlyOAuthProviders[1]), true);
+  assert.equal(isOAuthLikeSlot(onlyOAuthProviders[0]), true);
+
+  const withApiBackup = [
+    ...onlyOAuthProviders,
+    {
+      ...makeProvider("rt:codex:api", { name: "Codex · API 兜底", preset: "codex", available: true }),
+      config: {
+        slotLabel: "API 兜底",
+        authMode: "api_key",
+        poolOrder: 20,
+        poolRole: "fallback_only",
+        env: { OPENAI_API_KEY: "sk-test" },
+      },
+      createdAt: 300,
+    },
+  ];
+  const mixedGroup = groupRuntimeProvidersByEngine(withApiBackup)[0];
+  assert.ok(mixedGroup);
+  assert.equal(mixedGroup.hasAutoPool, true, "default + api_key fallback forms a compliant auto-pool");
+  assert.deepEqual(mixedGroup.poolEligibleSlots.map((s) => s.id), ["rt:codex", "rt:codex:api"]);
+  assert.equal(isOAuthLikeSlot(withApiBackup[2]), false);
 });

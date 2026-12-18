@@ -183,3 +183,266 @@ test("CloudWebBridge clears session and stops reconnecting on terminal 401 INVAL
     env.restore();
   }
 });
+
+test("CloudWebBridge normalizes incoming remote approvals with id & approvalId and markApprovalResolved updates snapshot immediately", async () => {
+  const sockets = [];
+  const env = installMockBrowserEnv({
+    onCreateSocket: (sock) => {
+      sockets.push(sock);
+      queueMicrotask(() => {
+        if (sock.readyState === 0) sock.triggerOpen();
+      });
+    },
+    fetchImpl: async () => new Response(JSON.stringify({ ok: true, result: { messages: [], runs: [] } }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    }),
+  });
+
+  try {
+    env.storage.set("keyline_cloud_web_session_v1", JSON.stringify({
+      user: { id: "u1", email: "phone@keyline.ai", displayName: "Phone", plan: "beta", region: "cn-hangzhou" },
+      deviceId: "web_iphone_1",
+      deviceName: "iPhone 浏览器",
+      accessToken: "tok-valid",
+      refreshToken: "ref-valid",
+      expiresAt: Date.now() + 900_000,
+    }));
+
+    const bridge = new CloudWebBridge();
+    const stateEvents = [];
+    bridge.addEventListener("cloud-state-update", (snap) => stateEvents.push(snap));
+    bridge.connectRealtime();
+    await waitUntil(() => sockets.length === 1 && bridge.getSnapshot().wsStatus === "connected");
+
+    sockets[0].onmessage?.({
+      data: JSON.stringify({
+        type: "welcome",
+        devices: [],
+        pendingApprovals: [
+          {
+            approvalId: "appr_100",
+            requestDeviceId: "mac_1",
+            requestDeviceName: "MacBook Pro",
+            actionKind: "destructive_command",
+            title: "运行测试",
+            summary: "npm test",
+            status: "pending",
+            createdAt: 1000,
+          },
+        ],
+      }),
+    });
+
+    const beforeSnap = bridge.getSnapshot();
+    assert.equal(beforeSnap.pendingApprovals.length, 1);
+    assert.equal(beforeSnap.pendingApprovals[0]?.id, "appr_100");
+    assert.equal(beforeSnap.pendingApprovals[0]?.approvalId, "appr_100");
+
+    bridge.markApprovalResolved("appr_100");
+    assert.equal(bridge.getSnapshot().pendingApprovals.length, 0);
+    const lastState = stateEvents[stateEvents.length - 1];
+    assert.equal(Array.isArray(lastState?.remotePendingApprovals), true);
+    assert.equal(lastState.remotePendingApprovals.length, 0);
+
+    bridge.disconnectRealtime();
+  } finally {
+    env.restore();
+  }
+});
+
+test("web tauri-core-shim returns full CloudStatusSnapshotView for cloud_approval_resolve and forwards id fallback for approval_resolve", async () => {
+  const rpcCalls = [];
+  const env = installMockBrowserEnv({
+    onCreateSocket: () => {},
+    fetchImpl: async (path, init) => {
+      if (String(path) === "/v1/workspace/rpc") {
+        const body = JSON.parse(String(init?.body || "{}"));
+        rpcCalls.push(body);
+        return new Response(JSON.stringify({
+          ok: true,
+          result: { ok: true, approvalId: body.args?.approvalId, status: body.args?.status },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+
+  try {
+    const { cloudBridge } = await import("./cloud-bridge.ts");
+    const { invoke } = await import("./tauri-core-shim.ts");
+    cloudBridge.session = {
+      user: { id: "u1", email: "phone@keyline.ai", displayName: "Phone", plan: "beta", region: "cn-hangzhou" },
+      deviceId: "web_iphone_2",
+      deviceName: "iPhone 浏览器",
+      accessToken: "tok-valid",
+      refreshToken: "ref-valid",
+      expiresAt: Date.now() + 900_000,
+    };
+    cloudBridge.pendingApprovals = [
+      { id: "appr_banner_1", approvalId: "appr_banner_1", title: "批准命令", status: "pending" },
+      { id: "appr_dock_2", approvalId: "appr_dock_2", title: "批准计划", status: "pending" },
+    ];
+
+    const cloudRes = await invoke("agent_workspace_rpc", {
+      method: "cloud_approval_resolve",
+      args: { approvalId: "appr_banner_1", targetDeviceId: "mac_1", status: "approved", chosenOptionId: "accept" },
+    });
+    assert.equal(cloudRes.sent, true);
+    assert.equal(typeof cloudRes.status, "object");
+    assert.equal(cloudRes.status.signedIn, true);
+    assert.equal(cloudRes.status.remotePendingApprovals.length, 1);
+    assert.equal(cloudRes.status.remotePendingApprovals[0]?.approvalId, "appr_dock_2");
+
+    const dockRes = await invoke("agent_workspace_rpc", {
+      method: "approval_resolve",
+      args: { id: "appr_dock_2", status: "approved", chosenOptionId: "accept" },
+    });
+    assert.equal(dockRes.ok, true);
+    assert.equal(rpcCalls[1]?.args?.approvalId, "appr_dock_2");
+    assert.equal(cloudBridge.getSnapshot().pendingApprovals.length, 0);
+  } finally {
+    env.restore();
+  }
+});
+
+test("CloudWebBridge recovers when WebSocket emits onerror without onclose during handshake", async () => {
+  const sockets = [];
+  const env = installMockBrowserEnv({
+    onCreateSocket: (sock) => {
+      const idx = sockets.length;
+      sockets.push(sock);
+      queueMicrotask(() => {
+        if (sock.readyState !== 0) return;
+        if (idx === 0) {
+          sock.onerror?.(new Event("error"));
+          return;
+        }
+        sock.triggerOpen();
+      });
+    },
+    fetchImpl: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+  });
+
+  try {
+    env.storage.set("keyline_cloud_web_session_v1", JSON.stringify({
+      user: { id: "u1", email: "phone@keyline.ai", displayName: "Phone", plan: "beta", region: "cn-hangzhou" },
+      deviceId: "web_iphone_3",
+      deviceName: "iPhone 浏览器",
+      accessToken: "tok-valid",
+      refreshToken: "ref-valid",
+      expiresAt: Date.now() + 900_000,
+    }));
+
+    const bridge = new CloudWebBridge();
+    bridge.connectRealtime();
+    await waitUntil(() => sockets.length === 2 && bridge.getSnapshot().wsStatus === "connected", 4000);
+    assert.equal(bridge.getSnapshot().wsStatus, "connected");
+    bridge.disconnectRealtime();
+  } finally {
+    env.restore();
+  }
+});
+
+test("CloudWebBridge shares in-flight snapshot reads for the same channel and retries after failure", async () => {
+  const defaultRead = Promise.withResolvers();
+  const calls = [];
+  const env = installMockBrowserEnv({
+    onCreateSocket: () => {},
+    fetchImpl: async (path, init) => {
+      assert.equal(path, "/v1/workspace/rpc");
+      const { args } = JSON.parse(init.body);
+      calls.push(args);
+      if (calls.length === 1) return defaultRead.promise;
+      return Response.json({ ok: true, result: args });
+    },
+  });
+
+  try {
+    env.storage.set("keyline_cloud_web_session_v1", JSON.stringify({
+      user: { id: "snapshot-user" },
+      deviceId: "web-snapshot-reader",
+      accessToken: "test-access",
+      refreshToken: "test-refresh",
+      expiresAt: Date.now() + 900_000,
+    }));
+    const bridge = new CloudWebBridge();
+    const first = bridge.invokeCloudWorkspaceRpc("snapshot");
+    const duplicate = bridge.invokeCloudWorkspaceRpc("snapshot", { channelId: " channel:general " });
+    const otherChannel = bridge.invokeCloudWorkspaceRpc("snapshot", { channelId: "channel:other" });
+    const otherWorkstation = bridge.invokeCloudWorkspaceRpc("snapshot", { channelId: "channel:general", targetDeviceId: "other-device" });
+    const failed = Promise.allSettled([first, duplicate]);
+
+    await Promise.all([otherChannel, otherWorkstation]);
+    assert.equal(calls.length, 3);
+    defaultRead.resolve(Response.json({ message: "Temporarily unavailable" }, { status: 503 }));
+    assert.deepEqual((await failed).map((result) => result.status), ["rejected", "rejected"]);
+
+    assert.deepEqual(await bridge.invokeCloudWorkspaceRpc("snapshot"), {});
+    assert.equal(calls.length, 4);
+  } finally {
+    env.restore();
+  }
+});
+
+test("CloudWebBridge leaves snapshot refresh to the active view and coalesces changes during a read", async () => {
+  const firstRead = Promise.withResolvers();
+  const sockets = [];
+  const calls = [];
+  const updates = [];
+  const snapshots = [];
+  const args = { channelId: "channel:active" };
+  const env = installMockBrowserEnv({
+    onCreateSocket: (socket) => {
+      sockets.push(socket);
+      queueMicrotask(() => socket.triggerOpen());
+    },
+    fetchImpl: async (_path, init) => {
+      calls.push(JSON.parse(init.body));
+      if (calls.length === 1) return firstRead.promise;
+      return Response.json({ ok: true, result: { ...args, messages: ["fresh"] } });
+    },
+  });
+
+  try {
+    env.storage.set("keyline_cloud_web_session_v1", JSON.stringify({
+      user: { id: "snapshot-user" },
+      deviceId: "web-snapshot-reader",
+      accessToken: "test-access",
+      refreshToken: "test-refresh",
+      expiresAt: Date.now() + 900_000,
+    }));
+    const bridge = new CloudWebBridge();
+    bridge.connectRealtime();
+    try {
+      await waitUntil(() => bridge.getSnapshot().wsStatus === "connected");
+      bridge.addEventListener("cloud-workspace-updated", (event) => updates.push(event));
+      bridge.addEventListener("agent-event", (snapshot) => snapshots.push(snapshot));
+      const frame = { type: "workspace:updated", changedTypes: ["message"], channelIds: [args.channelId] };
+      sockets[0].onmessage({ data: JSON.stringify(frame) });
+      assert.equal(updates.length, 1);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(calls.length, 0, "the Web workspace bundle handles invalidation without a second bridge read");
+
+      const initial = bridge.invokeCloudWorkspaceRpc("snapshot", args);
+      await waitUntil(() => calls.length === 1);
+      bridge.scheduleChannelSnapshotRefresh(args.channelId);
+      bridge.scheduleChannelSnapshotRefresh(args.channelId);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.equal(calls.length, 1, "refresh waits for the in-flight read to finish");
+
+      firstRead.resolve(Response.json({ ok: true, result: { ...args, messages: ["old"] } }));
+      await initial;
+      await waitUntil(() => snapshots.length === 1);
+      assert.deepEqual(snapshots[0], { ...args, messages: ["fresh"] });
+      assert.deepEqual(calls, [
+        { method: "snapshot", args },
+        { method: "snapshot", args },
+      ]);
+    } finally {
+      bridge.disconnectRealtime();
+    }
+  } finally {
+    env.restore();
+  }
+});

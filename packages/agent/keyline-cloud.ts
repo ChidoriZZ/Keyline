@@ -17,6 +17,7 @@ const CLOUD_STATE_SETTING_KEY = "keyline_cloud_state_v1";
 const CLOUD_DEVICE_PUBKEY_SETTING_KEY = "keyline_cloud_device_pubkey_v1";
 
 const DEFAULT_WS_RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 15_000, 30_000];
+const DEFAULT_WS_CONNECT_TIMEOUT_MS = 15_000;
 const DEFAULT_WS_HEARTBEAT_INTERVAL_MS = 25_000;
 const DEFAULT_WS_PONG_TIMEOUT_MS = 60_000;
 const DEFAULT_REFRESH_TIMEOUT_MS = 15_000;
@@ -89,6 +90,34 @@ export interface KeylineCloudAgentCapability {
   runtimePreset?: string;
 }
 
+export const KEYLINE_CLOUD_PROTOCOL_VERSION = 1;
+
+export function buildCloudClientHeaders(extraHeaders: Record<string, string> = {}): Record<string, string> {
+  return {
+    "x-keyline-client-kind": "desktop",
+    "x-keyline-client-version": KEYLINE_APP_VERSION,
+    "x-keyline-protocol-version": String(KEYLINE_CLOUD_PROTOCOL_VERSION),
+    ...extraHeaders,
+  };
+}
+
+export interface CloudServerCompatibilityInfo {
+  serverVersion?: string;
+  protocolVersion?: number;
+  minDesktopVersion?: string;
+  recommendedDesktopVersion?: string;
+  capabilities?: string[];
+}
+
+export interface CloudClientUpgradeRequiredInfo {
+  message: string;
+  minDesktopVersion?: string;
+  recommendedDesktopVersion?: string;
+  downloadMacUrl?: string;
+  downloadWinUrl?: string;
+  detectedAt: number;
+}
+
 export interface KeylineCloudDeviceCapabilities {
   engines: KeylineCloudEngineCapability[];
   agents?: KeylineCloudAgentCapability[];
@@ -96,6 +125,8 @@ export interface KeylineCloudDeviceCapabilities {
   supportsWorkstation: boolean;
   supportsRpcTunnel?: boolean;
   appVersion: string;
+  protocolVersion?: number;
+  supportedFeatures?: string[];
   [key: string]: unknown;
 }
 
@@ -183,6 +214,8 @@ export interface KeylineCloudStatusSnapshot {
   activeRemoteRuns: CloudRemoteWorkstationRun[];
   oauthProviders: Array<{ provider: "github" | "google"; configured: boolean }>;
   registrationPolicy?: KeylineCloudRegistrationPolicy;
+  serverCompatibility?: CloudServerCompatibilityInfo;
+  upgradeRequired?: CloudClientUpgradeRequiredInfo;
   lastError?: string;
 }
 
@@ -212,6 +245,9 @@ export interface CloudInboundApprovalResolve {
   status: "approved" | "rejected" | "expired";
   chosenOptionId?: string;
   note?: string;
+  overrideText?: string;
+  rememberPreference?: boolean;
+  preferenceText?: string;
   responderDeviceId: string;
   responderDeviceName: string;
   resolvedAt: number;
@@ -361,6 +397,14 @@ export function buildDeviceCapabilitiesSnapshot(store: AgentStore): KeylineCloud
     supportsWorkstation: true,
     supportsRpcTunnel: true,
     appVersion: KEYLINE_APP_VERSION,
+    protocolVersion: KEYLINE_CLOUD_PROTOCOL_VERSION,
+    supportedFeatures: [
+      "sync.v3",
+      "workspace_projection.v1",
+      "spaces.v1",
+      "marketplace.v1",
+      "runtime_pool.v1",
+    ],
   };
 }
 
@@ -382,6 +426,7 @@ export class KeylineCloudService {
   private readonly fetchImpl: typeof fetch;
   private readonly WebSocketCtor: typeof WebSocket | undefined;
   private readonly wsReconnectDelaysMs: number[];
+  private readonly wsConnectTimeoutMs: number;
   private readonly wsHeartbeatIntervalMs: number;
   private readonly wsPongTimeoutMs: number;
   private readonly refreshTimeoutMs: number;
@@ -393,6 +438,7 @@ export class KeylineCloudService {
 
   private ws: WebSocket | null = null;
   private wsStatus: CloudWsStatus = "disconnected";
+  private wsConnectTimer?: ReturnType<typeof setTimeout>;
   private wsReconnectTimer?: ReturnType<typeof setTimeout>;
   private wsHeartbeatTimer?: ReturnType<typeof setInterval>;
   private wsReconnectAttempt = 0;
@@ -410,6 +456,9 @@ export class KeylineCloudService {
   private activeRemoteRuns = new Map<string, CloudRemoteWorkstationRun>();
   private oauthProviders: Array<{ provider: "github" | "google"; configured: boolean }> = [];
   private registrationPolicy: KeylineCloudRegistrationPolicy | null = null;
+  private serverCompatibility: CloudServerCompatibilityInfo | null = null;
+  private serverCapabilities: Set<string> | null = null;
+  private upgradeRequired: CloudClientUpgradeRequiredInfo | null = null;
   private pendingOAuth = new Map<string, PendingOAuthPkce>();
   private lastError?: string;
 
@@ -420,6 +469,7 @@ export class KeylineCloudService {
     fetchImpl?: typeof fetch;
     webSocketCtor?: typeof WebSocket;
     wsReconnectDelaysMs?: number[];
+    wsConnectTimeoutMs?: number;
     wsHeartbeatIntervalMs?: number;
     wsPongTimeoutMs?: number;
     refreshTimeoutMs?: number;
@@ -433,6 +483,7 @@ export class KeylineCloudService {
       opts.wsReconnectDelaysMs && opts.wsReconnectDelaysMs.length > 0
         ? opts.wsReconnectDelaysMs
         : DEFAULT_WS_RECONNECT_DELAYS_MS;
+    this.wsConnectTimeoutMs = Math.max(50, opts.wsConnectTimeoutMs ?? DEFAULT_WS_CONNECT_TIMEOUT_MS);
     this.wsHeartbeatIntervalMs = Math.max(20, opts.wsHeartbeatIntervalMs ?? DEFAULT_WS_HEARTBEAT_INTERVAL_MS);
     this.wsPongTimeoutMs = Math.max(this.wsHeartbeatIntervalMs + 10, opts.wsPongTimeoutMs ?? DEFAULT_WS_PONG_TIMEOUT_MS);
     this.refreshTimeoutMs = Math.max(500, opts.refreshTimeoutMs ?? DEFAULT_REFRESH_TIMEOUT_MS);
@@ -470,6 +521,58 @@ export class KeylineCloudService {
     return this.state.serverUrl;
   }
 
+  getClientHeaders(extraHeaders: Record<string, string> = {}): Record<string, string> {
+    return buildCloudClientHeaders(extraHeaders);
+  }
+
+  getServerCompatibility(): CloudServerCompatibilityInfo | null {
+    return this.serverCompatibility ? { ...this.serverCompatibility } : null;
+  }
+
+  /**
+   * Returns whether the connected cloud server supports the given capability.
+   * When the server has not advertised a `capabilities` list yet (e.g. before meta fetch or
+   * legacy mock server), returns `true` optimistically so requests still proceed.
+   */
+  supports(capability: string): boolean {
+    if (!this.serverCapabilities) return true;
+    return this.serverCapabilities.has(capability);
+  }
+
+  assertCapability(capability: string, featureLabel: string): void {
+    if (!this.supports(capability)) {
+      throw new Error(`当前连接的云端服务版本暂不支持「${featureLabel}」，请升级云端服务后重试。`);
+    }
+  }
+
+  private applyServerCompatibility(raw: {
+    serverVersion?: unknown;
+    protocolVersion?: unknown;
+    minDesktopVersion?: unknown;
+    recommendedDesktopVersion?: unknown;
+    capabilities?: unknown;
+  }): void {
+    const caps = Array.isArray(raw.capabilities)
+      ? raw.capabilities.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      : undefined;
+    if (caps) {
+      this.serverCapabilities = new Set(caps);
+    }
+    const next: CloudServerCompatibilityInfo = {
+      ...(this.serverCompatibility ?? {}),
+      ...(typeof raw.serverVersion === "string" && raw.serverVersion.trim() ? { serverVersion: raw.serverVersion.trim() } : {}),
+      ...(typeof raw.protocolVersion === "number" && Number.isFinite(raw.protocolVersion) ? { protocolVersion: raw.protocolVersion } : {}),
+      ...(typeof raw.minDesktopVersion === "string" && raw.minDesktopVersion.trim() ? { minDesktopVersion: raw.minDesktopVersion.trim() } : {}),
+      ...(typeof raw.recommendedDesktopVersion === "string" && raw.recommendedDesktopVersion.trim()
+        ? { recommendedDesktopVersion: raw.recommendedDesktopVersion.trim() }
+        : {}),
+      ...(caps ? { capabilities: caps } : {}),
+    };
+    if (Object.keys(next).length > 0) {
+      this.serverCompatibility = next;
+    }
+  }
+
   isSignedIn(): boolean {
     return Boolean(this.state.user && (this.cachedTokens?.accessToken || this.cachedTokens?.refreshToken));
   }
@@ -495,6 +598,8 @@ export class KeylineCloudService {
       activeRemoteRuns: [...this.activeRemoteRuns.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 12),
       oauthProviders: [...this.oauthProviders],
       ...(this.registrationPolicy ? { registrationPolicy: { ...this.registrationPolicy } } : {}),
+      ...(this.serverCompatibility ? { serverCompatibility: { ...this.serverCompatibility } } : {}),
+      ...(this.upgradeRequired ? { upgradeRequired: { ...this.upgradeRequired } } : {}),
       ...(this.lastError ? { lastError: this.lastError } : {}),
     };
   }
@@ -582,6 +687,9 @@ export class KeylineCloudService {
     this.activeRemoteRuns.clear();
     this.oauthProviders = [];
     this.registrationPolicy = null;
+    this.serverCompatibility = null;
+    this.serverCapabilities = null;
+    this.upgradeRequired = null;
     this.lastError = undefined;
     this.tokensLoadedForNs = null;
     this.cachedTokens = null;
@@ -683,10 +791,10 @@ export class KeylineCloudService {
         : undefined;
     const res = await this.fetchImpl(url, {
       method: init.method ?? "GET",
-      headers: {
+      headers: buildCloudClientHeaders({
         ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
         ...(init.headers ?? {}),
-      },
+      }),
       ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
       ...(signal ? { signal } : {}),
     });
@@ -698,10 +806,24 @@ export class KeylineCloudService {
       json = { message: text || `HTTP ${res.status}` };
     }
     if (!res.ok) {
+      const code = typeof json.code === "string" ? json.code : undefined;
       const msg = typeof json.message === "string" && json.message ? json.message : `Keyline 云服务请求失败（HTTP ${res.status}）`;
+      if (res.status === 426 || code === "CLIENT_UPGRADE_REQUIRED") {
+        this.upgradeRequired = {
+          message: msg,
+          ...(typeof json.minDesktopVersion === "string" ? { minDesktopVersion: json.minDesktopVersion } : {}),
+          ...(typeof json.recommendedDesktopVersion === "string" ? { recommendedDesktopVersion: json.recommendedDesktopVersion } : {}),
+          ...(typeof json.downloadMacUrl === "string" ? { downloadMacUrl: json.downloadMacUrl } : {}),
+          ...(typeof json.downloadWinUrl === "string" ? { downloadWinUrl: json.downloadWinUrl } : {}),
+          detectedAt: Date.now(),
+        };
+        this.lastError = msg;
+        this.disconnectRealtime();
+        this.emitState();
+      }
       const err = new Error(msg) as Error & { statusCode?: number; code?: string };
       err.statusCode = res.status;
-      err.code = typeof json.code === "string" ? json.code : undefined;
+      err.code = code;
       throw err;
     }
     return json as T;
@@ -724,6 +846,11 @@ export class KeylineCloudService {
         wsUrl: string;
         storageEndpoint: string;
         registrationPolicy?: KeylineCloudRegistrationPolicy;
+        serverVersion?: string;
+        protocolVersion?: number;
+        minDesktopVersion?: string;
+        recommendedDesktopVersion?: string;
+        capabilities?: string[];
       }>(
         norm,
         "/v1/meta/region",
@@ -737,6 +864,7 @@ export class KeylineCloudService {
     if (regionMeta.registrationPolicy) {
       this.registrationPolicy = { ...regionMeta.registrationPolicy };
     }
+    this.applyServerCompatibility(regionMeta);
     return {
       ok: Boolean(regionMeta.ok),
       region: regionMeta.region,
@@ -1030,6 +1158,9 @@ export class KeylineCloudService {
     this.activeRemoteRuns.clear();
     this.oauthProviders = [];
     this.registrationPolicy = null;
+    this.serverCompatibility = null;
+    this.serverCapabilities = null;
+    this.upgradeRequired = null;
     this.lastError = undefined;
     this.savePersistedState();
     this.emitState();
@@ -1174,7 +1305,24 @@ export class KeylineCloudService {
 
   async connectRealtime(opts?: { resetBackoff?: boolean }): Promise<void> {
     if (this.closed || !this.WebSocketCtor || !this.state.user) return;
-    if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) return;
+    if (this.ws) {
+      if (this.ws.readyState === 1) return;
+      if (this.ws.readyState === 0) {
+        if (!opts?.resetBackoff) return;
+        // Explicit recovery trigger (e.g. Refresh): abort any stalled CONNECTING socket before reconnecting.
+        this.stopWsConnectTimer();
+        const stale = this.ws;
+        this.ws = null;
+        try {
+          stale.close(1000, "Reconnect");
+        } catch {
+          // ignore
+        }
+      } else {
+        this.stopWsConnectTimer();
+        this.ws = null;
+      }
+    }
 
     if (opts?.resetBackoff) {
       this.wsReconnectAttempt = 0;
@@ -1213,12 +1361,15 @@ export class KeylineCloudService {
         return;
       }
 
-      if (this.closed || !this.state.user || seq !== this.wsSessionSeq) return;
+      if (this.closed || !this.state.user || this.upgradeRequired || seq !== this.wsSessionSeq) return;
       if (this.ws && (this.ws.readyState === 0 || this.ws.readyState === 1)) return;
 
       const baseWs = deriveWsUrlFromServerUrl(this.state.serverUrl, this.state.regionRouting?.wsUrl);
       const url = new URL(baseWs);
       url.searchParams.set("token", token);
+      url.searchParams.set("clientKind", "desktop");
+      url.searchParams.set("clientVersion", KEYLINE_APP_VERSION);
+      url.searchParams.set("protocolVersion", String(KEYLINE_CLOUD_PROTOCOL_VERSION));
 
       this.wsStatus = this.wsReconnectAttempt > 0 ? "reconnecting" : "connecting";
       this.emitState();
@@ -1234,10 +1385,50 @@ export class KeylineCloudService {
       }
       this.ws = socket;
       let opened = false;
+      let settled = false;
+
+      const handleSocketDrop = (closeCode?: number, dropOpts?: { closeStaleSocket?: boolean }) => {
+        if (settled || this.ws !== socket) return;
+        settled = true;
+        this.ws = null;
+        this.stopWsConnectTimer();
+        this.stopWsHeartbeat();
+        this.resetRpcTunnelState();
+        if (dropOpts?.closeStaleSocket) {
+          try {
+            socket.close(4000, "Handshake timeout");
+          } catch {
+            // ignore
+          }
+        }
+        if (this.closed || !this.state.user) {
+          this.wsStatus = "disconnected";
+          this.emitState();
+          return;
+        }
+        if (closeCode === 4003) {
+          void this.handleLocalSessionInvalidated("该设备已被踢出下线。");
+          return;
+        }
+        if (!opened) {
+          this.wsConsecutiveHandshakeFailures += 1;
+        } else {
+          this.wsConsecutiveHandshakeFailures = 0;
+        }
+        this.scheduleWsReconnect();
+      };
+
+      this.stopWsConnectTimer();
+      this.wsConnectTimer = setTimeout(() => {
+        if (this.ws !== socket || opened || settled) return;
+        handleSocketDrop(undefined, { closeStaleSocket: true });
+      }, this.wsConnectTimeoutMs);
+      this.wsConnectTimer.unref?.();
 
       socket.addEventListener("open", () => {
-        if (this.ws !== socket) return;
+        if (this.ws !== socket || settled) return;
         opened = true;
+        this.stopWsConnectTimer();
         this.wsReconnectAttempt = 0;
         this.wsConsecutiveHandshakeFailures = 0;
         this.wsLastActivityAt = Date.now();
@@ -1252,37 +1443,24 @@ export class KeylineCloudService {
       });
 
       socket.addEventListener("message", (event) => {
-        if (this.ws !== socket) return;
+        if (this.ws !== socket || settled) return;
         this.wsLastActivityAt = Date.now();
         const text = typeof event.data === "string" ? event.data : String(event.data ?? "");
         void this.handleWsMessage(text);
       });
 
       socket.addEventListener("error", () => {
-        // Close handler schedules backoff reconnect
+        // Node 22 undici's built-in WebSocket fires `error` with `readyState === 0` on
+        // handshake failures (HTTP 502/503/401, ECONNREFUSED, DNS errors) and never emits
+        // `close` or transitions `readyState`. Handle pre-open errors directly so reconnect
+        // never deadlocks; trailing `close` events on other runtimes are ignored via `settled`.
+        if (!opened) {
+          handleSocketDrop();
+        }
       });
 
       socket.addEventListener("close", (event) => {
-        if (this.ws !== socket) return;
-        this.ws = null;
-        this.stopWsHeartbeat();
-        this.resetRpcTunnelState();
-        if (this.closed || !this.state.user) {
-          this.wsStatus = "disconnected";
-          this.emitState();
-          return;
-        }
-        const closeCode = (event as CloseEvent)?.code;
-        if (closeCode === 4003) {
-          void this.handleLocalSessionInvalidated("该设备已被踢出下线。");
-          return;
-        }
-        if (!opened) {
-          this.wsConsecutiveHandshakeFailures += 1;
-        } else {
-          this.wsConsecutiveHandshakeFailures = 0;
-        }
-        this.scheduleWsReconnect();
+        handleSocketDrop((event as CloseEvent)?.code);
       });
     })();
 
@@ -1298,6 +1476,7 @@ export class KeylineCloudService {
 
   disconnectRealtime(): void {
     this.wsSessionSeq += 1;
+    this.stopWsConnectTimer();
     if (this.wsReconnectTimer) {
       clearTimeout(this.wsReconnectTimer);
       this.wsReconnectTimer = undefined;
@@ -1317,6 +1496,13 @@ export class KeylineCloudService {
     this.wsReconnectAttempt = 0;
     this.wsConsecutiveHandshakeFailures = 0;
     this.wsLastActivityAt = 0;
+  }
+
+  private stopWsConnectTimer(): void {
+    if (this.wsConnectTimer) {
+      clearTimeout(this.wsConnectTimer);
+      this.wsConnectTimer = undefined;
+    }
   }
 
   private startWsHeartbeat(): void {
@@ -1411,6 +1597,7 @@ export class KeylineCloudService {
     const identity = getOrCreateSyncDeviceIdentity(this.store);
 
     if (type === "welcome") {
+      this.applyServerCompatibility(msg);
       if (Array.isArray(msg.devices)) {
         this.devices = (msg.devices as KeylineCloudDevice[]).map((d) => ({
           ...d,

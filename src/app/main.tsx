@@ -9,7 +9,9 @@ import "../../packages/ui/menu.css";
 import "../../packages/ui/tooltip.css";
 import { LauncherFrame } from "./LauncherFrame";
 import { WindowErrorBoundary } from "./WindowErrorBoundary";
+import { initI18nSync } from "../shared/i18n-sync";
 import { installImePinyinSpaceFix } from "../shared/ime-pinyin-spaces";
+import { initThemeRuntime } from "../shared/theme-runtime";
 
 const PINNED_TOOL_PREFIX = "pinned-tool-";
 const PINNED_SHOT_PREFIX = "pinned-shot-";
@@ -37,6 +39,9 @@ const AgentWorkspaceWindow = lazy(() =>
 );
 const DesktopPetWindow = lazy(() =>
   import("../panels/DesktopPetWindow").then(({ DesktopPetWindow }) => ({ default: DesktopPetWindow })),
+);
+const DynamicIslandWindow = lazy(() =>
+  import("../panels/DynamicIslandWindow").then(({ DynamicIslandWindow }) => ({ default: DynamicIslandWindow })),
 );
 
 type PanelPhase = "opening" | "closing";
@@ -121,6 +126,8 @@ function watchPanelMotion(root: HTMLElement, label: "context" | "launcher") {
 }
 
 const root = document.getElementById("root")!;
+initI18nSync();
+initThemeRuntime();
 installImePinyinSpaceFix(document);
 const label = isTauri() ? getCurrentWindow().label : "launcher";
 const pinned = label.startsWith(PINNED_TOOL_PREFIX);
@@ -148,6 +155,7 @@ createRoot(root).render(
       {pinned ? <PinnedToolWindow /> : pinnedShot ? <PinnedScreenshotWindow /> : label === "context" ? <ContextPanel /> : label === "screenshot" ? <ScreenshotOverlay /> : label === "settings" ? <Settings /> :
         label === "agent-workspace" ? <AgentWorkspaceWindow /> :
         label === "desktop-pet" ? <DesktopPetWindow /> :
+        label === "dynamic-island" ? <DynamicIslandWindow /> :
         isTauri() ? <LauncherFrame><Launcher /></LauncherFrame> : <Launcher />}
     </Suspense>
   </WindowErrorBoundary>,

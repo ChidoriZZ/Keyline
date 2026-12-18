@@ -148,6 +148,10 @@ function lookupIdentifier(ident: string, flatCtx: Record<string, unknown>, snaps
     const key = ident.slice("env.".length);
     return snapshot.env?.[key];
   }
+  if (ident.startsWith("plugin.")) {
+    const key = ident.slice("plugin.".length);
+    return snapshot.pluginContext?.[key];
+  }
   return undefined;
 }
 

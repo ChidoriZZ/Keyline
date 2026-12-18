@@ -1,5 +1,6 @@
 import {
   MOFLI_VALID_EYES,
+  MOFLI_VALID_HANDS,
   MOFLI_VALID_MATERIALS,
   MOFLI_VALID_SHAPE_IDS,
   MOFLI_VALID_SKIN_IDS,
@@ -66,6 +67,10 @@ const READONLY_HIDDEN_TOOLS = new Set([
   "keyline_save_micro_tool",
   "keyline_import_tool_package",
   "keyline_manage_tool",
+  "keyline_install_plugin",
+  "keyline_toggle_plugin",
+  "keyline_uninstall_plugin",
+  "keyline_install_pack",
   "async_command_start",
   "async_command_cancel",
 ]);
@@ -87,7 +92,7 @@ const DECISION_OPTIONS_SCHEMA = {
   },
 } as const;
 
-const CONNECTOR_PLATFORMS = ["feishu", "dingtalk", "wechat", "wecom", "reddit", "webhook"] as const;
+const CONNECTOR_PLATFORMS = ["feishu", "dingtalk", "wechat", "wecom", "webhook"] as const;
 
 const CONNECTOR_BINDING_PROPERTIES = {
   enabled: { type: "boolean" },
@@ -396,6 +401,7 @@ export function buildMcpCatalogForGrant(grant: McpRunGrant, ctx: McpToolContext)
             scope: { type: "string", enum: ["agent", "channel", "global"] },
             key: { type: "string" },
             value: { type: "string", description: "Required when action='save'." },
+            scopeIntent: { type: "string", enum: ["cross_project_preference", "role_methodology", "personal_context"] },
           },
           required: ["action", "key"],
           additionalProperties: false,
@@ -506,19 +512,42 @@ export function buildMcpCatalogForGrant(grant: McpRunGrant, ctx: McpToolContext)
     register(
       {
         name: "project_wiki_read",
-        description: "Read a Markdown/text document from a project's Library (`rootKey`: 'wiki', 'repo', or 'ref:<index>').",
+        description: "Read a Markdown/text document from a project's Library (`rootKey`: 'wiki', 'repo', or 'ref:<index>'). Pass `revision` to read a historical snapshot.",
         inputSchema: {
           type: "object",
           properties: {
             projectId: { type: "string" },
             relativePath: { type: "string" },
             rootKey: { type: "string" },
+            revision: { type: "integer", description: "Optional historical revision number (seq)." },
           },
           required: ["relativePath"],
           additionalProperties: false,
         },
       },
       { expose: true },
+    );
+
+    register(
+      {
+        name: "project_wiki_history",
+        description: "Inspect Project Library revision history (`action='log'`), compare two revisions (`action='diff'`), or trace when a rule/section changed (`action='trace'`).",
+        inputSchema: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["log", "diff", "trace"] },
+            projectId: { type: "string" },
+            relativePath: { type: "string" },
+            matterId: { type: "string" },
+            fromRevision: { type: "integer" },
+            toRevision: { type: "integer" },
+            query: { type: "string" },
+            limit: { type: "integer" },
+          },
+          additionalProperties: false,
+        },
+      },
+      { expose: Boolean(hot.project || unlocked.has("project_admin")), toolset: "project_admin" },
     );
   }
 
@@ -1998,6 +2027,133 @@ export function buildMcpCatalogForGrant(grant: McpRunGrant, ctx: McpToolContext)
         },
         { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
       );
+
+      register(
+        {
+          name: "keyline_list_plugins",
+          description: "List installed Keyline `.kplugin` plugins with enabled/running status, version, riskLevel, permissions, sidecar status, and contribution counts.",
+          inputSchema: {
+            type: "object",
+            properties: {},
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
+      );
+
+      register(
+        {
+          name: "keyline_inspect_plugin",
+          description: "Inspect and validate a `.kplugin` archive (`archivePath` / `archiveBase64`) or local plugin directory (`directoryPath`) before installing, returning permissions, riskLevel, SHA-256 verification, upgrade diff, and contribution summary.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              archivePath: { type: "string" },
+              directoryPath: { type: "string" },
+              archiveBase64: { type: "string" },
+            },
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
+      );
+
+      register(
+        {
+          name: "keyline_install_plugin",
+          description: "Install or upgrade a Keyline `.kplugin` archive (`archivePath` / `archiveBase64`) or local plugin directory (`directoryPath`). Always previews manifest/checksums and requests explicit owner approval before installing. Blocking: await directly without yield_time_ms or 1s polling.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              archivePath: { type: "string" },
+              directoryPath: { type: "string" },
+              archiveBase64: { type: "string" },
+              enable: { type: "boolean", default: true },
+              reason: { type: "string" },
+            },
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
+      );
+
+      register(
+        {
+          name: "keyline_toggle_plugin",
+          description: "Enable or disable an installed Keyline plugin by `slug`. Enabling an elevated plugin requires explicit owner approval. Blocking: await directly without yield_time_ms or 1s polling.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              slug: { type: "string" },
+              enabled: { type: "boolean" },
+              reason: { type: "string" },
+            },
+            required: ["slug", "enabled"],
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
+      );
+
+      register(
+        {
+          name: "keyline_uninstall_plugin",
+          description: "Uninstall an installed Keyline plugin by `slug` (optionally setting `purgeData: true` to wipe its plugin data directory). Always requires explicit owner approval. Blocking: await directly without yield_time_ms or 1s polling.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              slug: { type: "string" },
+              purgeData: { type: "boolean", default: false },
+              reason: { type: "string" },
+            },
+            required: ["slug"],
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
+      );
+
+      register(
+        {
+          name: "keyline_inspect_pack",
+          description: "Inspect a `.kpack` template/bundle archive (`archivePath` / `archiveBase64`) or cloud marketplace `slug` before installing, returning contained plugins, micro-tools, partners, playbooks, skills, automations, conflicts, and security summary.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              archivePath: { type: "string" },
+              archiveBase64: { type: "string" },
+              slug: { type: "string" },
+            },
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
+      );
+
+      register(
+        {
+          name: "keyline_install_pack",
+          description: "Install a `.kpack` template/bundle archive (`archivePath` / `archiveBase64`) or cloud marketplace `slug`. Always previews contents & security summary and requests explicit owner approval before installing. Blocking: await directly without yield_time_ms or 1s polling.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              archivePath: { type: "string" },
+              archiveBase64: { type: "string" },
+              slug: { type: "string" },
+              conflictMode: { type: "string", enum: ["rename_copy", "overwrite", "skip"] },
+              selectedPartnerKeys: { type: "array", items: { type: "string" } },
+              selectedPlaybookKeys: { type: "array", items: { type: "string" } },
+              selectedToolSlugs: { type: "array", items: { type: "string" } },
+              selectedSkillIds: { type: "array", items: { type: "string" } },
+              selectedAutomationKeys: { type: "array", items: { type: "string" } },
+              selectedPluginSlugs: { type: "array", items: { type: "string" } },
+              reason: { type: "string" },
+            },
+            additionalProperties: false,
+          },
+        },
+        { expose: exposeMicroToolDev, toolset: "micro_tool_dev" },
+      );
     }
   }
 
@@ -2606,8 +2762,9 @@ export function buildMcpCatalogForGrant(grant: McpRunGrant, ctx: McpToolContext)
                 shape: { type: "string", enum: [...MOFLI_VALID_SHAPE_IDS] },
                 preset: { type: "string" },
                 eyes: { type: "string", enum: [...MOFLI_VALID_EYES] },
+                hands: { type: "string", enum: [...MOFLI_VALID_HANDS] },
                 temperament: { type: "string", enum: [...MOFLI_VALID_TEMPERAMENTS] },
-                accessories: { type: "array", maxItems: 4, items: { type: "string" } },
+                accessories: { type: "array", maxItems: 6, items: { type: "string" } },
               },
               additionalProperties: false,
             },
@@ -2809,13 +2966,18 @@ export function buildMcpCatalogForGrant(grant: McpRunGrant, ctx: McpToolContext)
     register(
       {
         name: "project_wiki_write",
-        description: "Write a Markdown/text doc (`content`) or archive a durable binary/asset file (`sourcePath` or `artifactId`) into a project's Library (`AGENTS.md`, `wiki/...`, `assets/...`). Never store private keys/secrets here.",
+        description: "Write/patch a Project Library doc (`content` or `mode='upsert_section'|'append_bullets'`) or archive a binary asset (`sourcePath`/`artifactId`). Pass `reason` and optional `baseRevision`.",
         inputSchema: {
           type: "object",
           properties: {
             projectId: { type: "string" },
             relativePath: { type: "string" },
-            content: { type: "string", description: "UTF-8 text/Markdown content (for text docs)." },
+            content: { type: "string", description: "UTF-8 text/Markdown content (full doc or section body)." },
+            mode: { type: "string", enum: ["replace", "upsert_section", "append_bullets"] },
+            sectionHeading: { type: "string", description: "Target H2 heading when mode is upsert_section or append_bullets." },
+            bullets: { type: "array", items: { type: "string" }, description: "Bullet items when mode='append_bullets'." },
+            baseRevision: { type: "integer", description: "Optional optimistic lock seq from project_wiki_read." },
+            reason: { type: "string", description: "Brief rationale recorded in revision history." },
             sourcePath: { type: "string", description: "Local file path to copy/archive (for binary/non-text assets)." },
             artifactId: { type: "string", description: "Artifact ID to copy/archive into Project Library." },
             overwrite: { type: "boolean" },
@@ -2824,7 +2986,7 @@ export function buildMcpCatalogForGrant(grant: McpRunGrant, ctx: McpToolContext)
           additionalProperties: false,
         },
       },
-      { expose: Boolean(hot.project || exposeProjectAdmin), toolset: "project_admin" },
+      { expose: Boolean(hot.project || unlocked.has("project_admin")), toolset: "project_admin" },
     );
 
     register(

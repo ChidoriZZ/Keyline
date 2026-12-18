@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import type { AgentStore } from "./store.ts";
 import { CREDENTIAL_IN_MEMORY } from "./memory.ts";
@@ -5,9 +6,11 @@ import {
   appendWikiLinkToAgentsFile,
   ensureProjectWikiScaffold,
   extractMarkdownTitle,
+  PROJECT_AGENTS_FILENAME,
   writeProjectWikiFile,
 } from "./project-wiki.ts";
-import { boundText, type Memory, type VibeMicroToolDraft } from "./protocol.ts";
+import { boundText, type Memory, type TaskProject, type VibeMicroToolDraft } from "./protocol.ts";
+import { findMisplacedProjectMemories, type MemoryMisplacedProjectEntry } from "./memory-write-guard.ts";
 
 export interface MemoryConflictEntry {
   normalizedKey: string;
@@ -39,6 +42,7 @@ export interface MemoryHealthAuditReport {
   conflicts: MemoryConflictEntry[];
   duplicates: MemoryDuplicatePair[];
   staleEntries: MemoryStaleEntry[];
+  misplacedProjectEntries: MemoryMisplacedProjectEntry[];
   recommendations: string[];
 }
 
@@ -82,7 +86,12 @@ function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
  */
 export function auditMemoryHealth(
   memories: readonly Memory[],
-  options: { now?: number; staleDays?: number; allowedScopes?: ReadonlySet<string> } = {},
+  options: {
+    now?: number;
+    staleDays?: number;
+    allowedScopes?: ReadonlySet<string>;
+    projects?: readonly Pick<TaskProject, "id" | "name" | "slug" | "defaultCwd" | "wikiDir">[];
+  } = {},
 ): MemoryHealthAuditReport {
   const now = options.now ?? Date.now();
   const staleDays = Math.max(1, options.staleDays ?? 30);
@@ -176,6 +185,10 @@ export function auditMemoryHealth(
     }
   }
 
+  const misplacedProjectEntries = options.projects?.length
+    ? findMisplacedProjectMemories(filtered, options.projects)
+    : [];
+
   const recommendations: string[] = [];
   if (conflicts.length > 0) {
     recommendations.push(`发现 ${conflicts.length} 组跨作用域冲突，可调用 memory_consolidate 合并，或向老板发起决策卡确认最终偏好。`);
@@ -186,12 +199,16 @@ export function auditMemoryHealth(
   if (staleEntries.length > 0) {
     recommendations.push(`发现 ${staleEntries.length} 条过期/陈旧的临时情境记忆，建议归档清理。`);
   }
+  if (misplacedProjectEntries.length > 0) {
+    recommendations.push(`发现 ${misplacedProjectEntries.length} 条疑似属于特定项目的记忆误存于跨项目长期记忆中，建议迁入对应项目资料库（project_wiki_write）后清理，避免跨项目串台。`);
+  }
 
   return {
     totalChecked: filtered.length,
     conflicts,
     duplicates,
     staleEntries,
+    misplacedProjectEntries,
     recommendations,
   };
 }
@@ -333,6 +350,8 @@ export function extractMatterWikiAdr(
     relativePath?: string;
     customMarkdown?: string;
     writeToWiki?: boolean;
+    actorAgentId?: string;
+    runId?: string;
   },
 ): MatterWikiAdrResult {
   const detail = store.backgroundDetail(options.rootTaskId, false);
@@ -428,9 +447,44 @@ export function extractMatterWikiAdr(
     const project = store.workspace.listProjects(true).find((p) => p.id === projectId);
     if (!project) throw new Error(`未找到项目：${projectId}`);
     const orgWorkspaceDir = store.orgWorkspaceRoot(project.orgId);
-    const { agentsPath } = ensureProjectWikiScaffold(orgWorkspaceDir, project);
-    const saved = writeProjectWikiFile(orgWorkspaceDir, project, suggestedPath, markdown);
-    appendWikiLinkToAgentsFile(agentsPath, saved.relativePath, extractMarkdownTitle(markdown, saved.relativePath));
+    const { agentsPath, createdAgents } = ensureProjectWikiScaffold(orgWorkspaceDir, project);
+    if (createdAgents) {
+      store.wikiVersions.recordInitialScaffold(orgWorkspaceDir, project);
+    }
+    const mutations: Array<{ op: "write_text"; relativePath: string; content: string }> = [
+      { op: "write_text", relativePath: suggestedPath, content: markdown },
+    ];
+    if (existsSync(agentsPath)) {
+      try {
+        const rawAgents = readFileSync(agentsPath, "utf8");
+        if (!rawAgents.includes(suggestedPath)) {
+          const title = extractMarkdownTitle(markdown, suggestedPath);
+          const bullet = `- [[${suggestedPath}|${title}]]`;
+          const headingMatch = rawAgents.match(/(^##\s+Wiki\s*目录[^\n]*\n)/m);
+          const nextAgents = headingMatch && headingMatch.index !== undefined
+            ? `${rawAgents.slice(0, headingMatch.index + headingMatch[0].length)}${bullet}\n${rawAgents.slice(headingMatch.index + headingMatch[0].length)}`
+            : `${rawAgents}${rawAgents.endsWith("\n") ? "" : "\n"}\n## Wiki 目录\n${bullet}\n`;
+          mutations.push({ op: "write_text", relativePath: PROJECT_AGENTS_FILENAME, content: nextAgents });
+        }
+      } catch {
+        // Non-fatal index update
+      }
+    }
+    const committed = store.wikiVersions.applyChangeset({
+      orgWorkspaceDir,
+      project,
+      mutations,
+      provenance: {
+        actorType: options.actorAgentId ? "agent" : "user",
+        ...(options.actorAgentId ? { actorId: options.actorAgentId } : {}),
+        trustLevel: options.actorAgentId ? 2 : 3,
+        matterId: task.id,
+        ...(options.runId ? { runId: options.runId } : {}),
+        reason: `沉淀事项「${task.title}」的 ${kind === "postmortem" ? "复盘" : "ADR 决策记录"}`,
+      },
+    });
+    const saved = committed.writtenDocs.find((d) => d.relativePath === suggestedPath)
+      ?? writeProjectWikiFile(orgWorkspaceDir, project, suggestedPath, markdown);
     try {
       store.syncProjectWikiFts(project);
     } catch {

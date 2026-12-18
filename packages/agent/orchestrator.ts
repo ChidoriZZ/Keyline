@@ -18,6 +18,7 @@ import {
   computeMatterRelayWaveState,
   findRelayInfoForTask,
   formatRelayHopGuidance,
+  isDirectMentionFanoutRequestId,
   isRelayTaskRequestId,
   MATTER_RELAY_INTENT_LABELS,
   resolveMatterRelayContextMode,
@@ -209,6 +210,88 @@ export class TeamOrchestrator {
       return false;
     }
     return true;
+  }
+
+  getPendingApprovalTitleForRun(runId: string): string | undefined {
+    for (const [approvalId, waiter] of this.pendingApprovals.entries()) {
+      if (waiter.runId !== runId || waiter.detached) continue;
+      const ap = this.store.workspace.getApproval(approvalId);
+      if (ap && ap.status === "pending") return ap.title;
+    }
+    return undefined;
+  }
+
+  /**
+   * Detaches in-memory approval waiters for a broker-hosted run that is surviving a planned restart.
+   * Crucially, this leaves the SQLite approval rows in `pending` state so the new engine can reattach
+   * live waiters to the exact same cards and deliver the user's decision back to the still-running process.
+   */
+  detachRunApprovalsForRestart(runId: string): string[] {
+    if (!runId) return [];
+    const matched: Array<[string, { runId?: string; actionKind: ApprovalRequest["actionKind"]; detached?: boolean; resolve: (decision: ApprovalDecisionResult) => void }]> = [];
+    for (const entry of this.pendingApprovals.entries()) {
+      if (entry[1].runId === runId && !entry[1].detached) {
+        matched.push(entry);
+      }
+    }
+    const ids: string[] = [];
+    for (const [approvalId, waiter] of matched) {
+      ids.push(approvalId);
+      this.pendingApprovals.delete(approvalId);
+      waiter.resolve({ status: "rejected", detached: true, detachedForRestart: true });
+    }
+    return ids;
+  }
+
+  /**
+   * Re-attaches a live approval waiter to an existing SQLite approval row after a broker-backed restart.
+   * If the user already decided the approval before reattach completed, resolves immediately with that decision.
+   */
+  reattachApprovalWaiter(
+    approvalId: string,
+    runId: string,
+    signal?: AbortSignal,
+  ): Promise<ApprovalDecisionResult> {
+    const existing = this.store.workspace.getApproval(approvalId);
+    if (!existing) {
+      return Promise.resolve({ status: "rejected", detached: true, note: "审批记录不存在。" });
+    }
+    if (existing.status !== "pending") {
+      return Promise.resolve({
+        status: existing.status === "approved" ? "approved" : "rejected",
+        ...(existing.chosenOptionId ? { chosenOptionId: existing.chosenOptionId } : {}),
+        ...(existing.decisionNote ? { note: existing.decisionNote } : {}),
+      });
+    }
+    return new Promise<ApprovalDecisionResult>((resolve) => {
+      const cleanup = () => {
+        this.pendingApprovals.delete(existing.id);
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const onAbort = () => {
+        cleanup();
+        try {
+          const expired = this.store.workspace.resolveApproval(existing.id, "expired", "运行已取消。");
+          this.callbacks.onApprovalResolved?.(expired, { source: "desktop" });
+        } catch { /* already decided */ }
+        this.callbacks.onStateChange(existing.channelId);
+        resolve({ status: "rejected", note: "运行已取消。" });
+      };
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.pendingApprovals.set(existing.id, {
+        runId,
+        actionKind: existing.actionKind,
+        detached: false,
+        resolve: (decision) => {
+          cleanup();
+          resolve(decision);
+        },
+      });
+    });
   }
 
   /**
@@ -881,6 +964,161 @@ export class TeamOrchestrator {
       this.callbacks.scheduleTick();
     }
     return this.store.getMatterXray(rootId);
+  }
+
+  /**
+   * Zero-hop parallel fan-out when the user explicitly @mentions 2+ partners in a Matter
+   * (either in the initial `matter_create` prompt or in a follow-up `matter_instruct`).
+   * Launches independent concurrent `subtask` turns for every mentioned partner without
+   * waiting for the lead owner to decompose steps first; once all mentioned partners finish,
+   * `syncMatterAfterSubtaskProgress` automatically triggers a lead-owner final synthesis turn.
+   */
+  dispatchDirectMentionFanout(params: {
+    rootTaskId: string;
+    mentionedAgentIds: readonly string[];
+    rawUserText: string;
+    attachments?: Send["attachments"];
+    deliveryMode?: MatterInstructionDeliveryMode;
+    triggerMeta?: Record<string, unknown>;
+    isInitialMatterCreate?: boolean;
+    deferTick?: boolean;
+  }): { xray: MatterXray; fanoutBatchId: string; tasks: BackgroundTask[] } {
+    const target = this.store.background.task(params.rootTaskId);
+    const rootId = target.taskKind === "matter" ? target.id : (target.rootTaskId ?? target.id);
+    const matter = this.store.backgroundDetail(rootId, false).task;
+    const channelId = matter.channelId ?? DEFAULT_CHANNEL_ID;
+    const cleanText = params.rawUserText.trim();
+    const safeAttachments = Array.isArray(params.attachments) ? params.attachments : [];
+    const attachmentNames = safeAttachments
+      .map((att) => (typeof att === "string" ? att : "artifactId" in att ? att.artifactId : att.name))
+      .filter(Boolean);
+    const displayBody = cleanText
+      || (attachmentNames.length > 0 ? `附上 ${attachmentNames.join("、")}，请各位结合这些文件并行给出判断。` : "请并行给出各自视角的判断。");
+
+    const uniqueIds = [...new Set(params.mentionedAgentIds.map((id) => id.trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) {
+      return { xray: this.store.getMatterXray(rootId), fanoutBatchId: "", tasks: [] };
+    }
+
+    this.addMatterCollaborators(rootId, ...uniqueIds);
+    const fanoutBatchId = randomUUID().slice(0, 8);
+    const priorDisposition = matter.disposition;
+    const partnerProfiles = uniqueIds
+      .map((id) => this.store.workspace.findAgent(id))
+      .filter((a): a is NonNullable<typeof a> => Boolean(a));
+    const partnerNamesLabel = partnerProfiles.map((p) => `「${p.name}」`).join("、");
+    const previousConclusion = params.isInitialMatterCreate ? "" : this.buildRecentGroupTurnsDigest(rootId, matter);
+    const docs = this.store.workspace.listDocuments({ rootTaskId: rootId });
+    const now = Date.now();
+
+    const priorSubtasks = params.isInitialMatterCreate ? [] : this.store.listSubtasksForMatter(rootId, false);
+    const priorFollowups = params.isInitialMatterCreate ? [] : this.store.listFollowupsForMatter(rootId, false);
+    const createdTasks: BackgroundTask[] = [];
+    for (let idx = 0; idx < uniqueIds.length; idx += 1) {
+      const agentId = uniqueIds[idx]!;
+      const profile = this.store.workspace.findAgent(agentId);
+      const partnerName = profile?.name ?? agentId;
+      const peerLabels = partnerProfiles
+        .filter((p) => p.id !== agentId)
+        .map((p) => `「${p.name}」`)
+        .join("、");
+      const hasPriorRun = !params.isInitialMatterCreate && Boolean(
+        this.store.workspace.getActiveSession(channelId, agentId, rootId)
+        || matter.assigneeAgentId === agentId
+        || priorSubtasks.some((s) => s.assigneeAgentId === agentId)
+        || priorFollowups.some((f) => f.assigneeAgentId === agentId),
+      );
+      const contextMode: MatterContextMode = hasPriorRun ? "continue" : "clean";
+
+      const promptSections = [
+        `用户在本任务「${matter.title}」（rootTaskId: ${rootId}）中同时点名了 ${partnerNamesLabel} 并行作答，请你作为「${partnerName}」直接发表你的独立视角：`,
+        displayBody,
+        ...(attachmentNames.length > 0 ? [`随本次消息附带的附件：${attachmentNames.join("、")}`] : []),
+        ...(peerLabels
+          ? [
+            `【并行协同说明】同批被点名的伙伴还有：${peerLabels}，他们正在与你同步盲发并行作答（彼此互不可见）。请专注从你自身的岗位专长、代码/文档实证与项目资料库出发，给出清晰鲜明的独立判断：\n1. 直接亮明核心结论或推荐方案，不写四平八稳的套话；\n2. 列出支撑判断的关键前提、证据或边界条件；\n3. 明确指出你最担心的反面风险或反对理由；\n4. 无需代替同伴发言，也无需对同批已点名伙伴重复调用 \`team_plan_subtasks\` 或 \`team_handoff\`。全部伙伴回复完成后，系统会自动交由任务负责人收敛裁决（必要时发起定向交锋）并输出最终结论。`,
+          ]
+          : []),
+        `---`,
+        ...(!params.isInitialMatterCreate ? [`原始任务要求：\n${boundText(matter.text, 2_000)}`] : []),
+        ...(previousConclusion
+          ? [`近期讨论与交付摘要：\n${boundText(previousConclusion, 3_200)}`]
+          : []),
+        ...(docs.length > 0
+          ? [`当前任务关联文档：\n${docs.map((d) => `- ${d.title}（docKey: ${d.docKey}, kind: ${d.kind}, status: ${d.status}）`).join("\n")}`]
+          : []),
+      ];
+
+      const sub = this.store.createBackgroundTask({
+        ...(matter.orgId ? { orgId: matter.orgId } : {}),
+        ...(matter.projectId ? { projectId: matter.projectId } : {}),
+        requestId: `fanout:${fanoutBatchId}:${contextMode}:${agentId}`,
+        title: `${partnerName}并行视角：${boundText(matter.title, 48)}`,
+        text: promptSections.join("\n\n"),
+        ...(idx === 0 && safeAttachments.length > 0 ? { attachments: safeAttachments } : {}),
+        channelId,
+        assigneeAgentId: agentId,
+        parentTaskId: rootId,
+        rootTaskId: rootId,
+        taskKind: "subtask",
+        workspaceMode: matter.workspaceMode ?? "isolated_dir",
+        ...(matter.workspacePath ? { workspacePath: matter.workspacePath } : {}),
+        priority: (matter.priority ?? 0) + 6,
+      });
+      createdTasks.push(sub);
+    }
+
+    if (!params.isInitialMatterCreate) {
+      const firstAttachments = createdTasks[0]?.attachmentIds ?? [];
+      const mailBody = firstAttachments.length > 0
+        ? (cleanText || displayBody)
+        : (attachmentNames.length > 0 && cleanText
+          ? `${cleanText}\n\n[附件：${attachmentNames.join("、")}]`
+          : displayBody);
+      this.store.workspace.sendMail({
+        channelId,
+        taskId: rootId,
+        rootTaskId: rootId,
+        kind: "boss_instruction",
+        subject: `并行征询（${partnerNamesLabel}）：${matter.title}`,
+        body: mailBody,
+        ...(firstAttachments.length > 0 ? { artifactIds: firstAttachments } : {}),
+        metadata: {
+          ...(params.triggerMeta ?? {}),
+          directMentionFanout: true,
+          fanoutBatchId,
+          mentionedAgentIds: uniqueIds,
+          fanoutTaskIds: createdTasks.map((t) => t.id),
+          ...(priorDisposition === "closed" || priorDisposition === "waiting" ? { priorDisposition } : {}),
+          ...(params.deliveryMode ? { deliveryMode: params.deliveryMode } : {}),
+          ...(attachmentNames.length > 0 ? { attachmentNames } : {}),
+        },
+      }, now);
+    }
+
+    const supersedeRoot = Boolean(params.isInitialMatterCreate)
+      || matter.status === "interrupted"
+      || matter.status === "failed"
+      || matter.status === "stopped";
+    this.store.recomputeMatterProgress(rootId);
+    this.store.updateMatterMeta(rootId, {
+      ...(supersedeRoot ? { status: "completed" as const, error: null, finishedAt: matter.finishedAt ?? now } : {}),
+      matterPhase: "running",
+      disposition: "in_progress",
+      waitingMeta: null,
+      closedAt: null,
+      bossSummary: `已并行唤醒 ${partnerNamesLabel} 各自作答`,
+    });
+
+    if (!params.deferTick) {
+      this.callbacks.onStateChange(channelId);
+      this.callbacks.scheduleTick();
+    }
+    return {
+      xray: this.store.getMatterXray(rootId),
+      fanoutBatchId,
+      tasks: createdTasks,
+    };
   }
 
   private cancelOrStopRecoveries(
@@ -1629,6 +1867,113 @@ export class TeamOrchestrator {
     this.callbacks.scheduleTick();
   }
 
+  private static readonly MAX_WAVE_CONVERGENCE_ROUNDS = 3;
+
+  private resolveWaveSynthesisPlan(rootTaskId: string, updated: BackgroundTask, subtasks: BackgroundTask[]) {
+    const waveState = this.getMatterRelayWaveState(rootTaskId);
+    const waveMails = this.store.workspace.listMail({ rootTaskId, limit: 200 });
+    const waveBossMail = waveState.waveId !== rootTaskId
+      ? waveMails.find((m) => m.id === waveState.waveId)
+      : undefined;
+    const waveFanoutTaskIds = waveBossMail?.metadata?.directMentionFanout === true
+      && Array.isArray(waveBossMail.metadata.fanoutTaskIds)
+      ? new Set(
+        waveBossMail.metadata.fanoutTaskIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0),
+      )
+      : undefined;
+    const waveFinalizePrefix = waveState.waveId === rootTaskId
+      ? `finalize:${rootTaskId}`
+      : `finalize:${rootTaskId}:${waveState.waveId}`;
+    const priorWaveFinalizingMails = waveMails.filter(
+      (m) => m.metadata?.systemNotice === "finalizing" && m.metadata?.waveId === waveState.waveId,
+    );
+    const priorWaveFinalizeTasks = this.store.listFollowupsForMatter(rootTaskId, false).filter((f) => {
+      const reqId = this.store.background.getTaskRequestId(f.id) ?? "";
+      return reqId === waveFinalizePrefix || reqId.startsWith(`${waveFinalizePrefix}:r`);
+    });
+    const convergenceRound = priorWaveFinalizeTasks.length + 1;
+    const finalizeRequestId = convergenceRound === 1
+      ? waveFinalizePrefix
+      : `${waveFinalizePrefix}:r${convergenceRound}`;
+    const alreadySynthesizedIds = new Set<string>();
+    for (const mail of priorWaveFinalizingMails) {
+      const ids = mail.metadata?.synthesizedSubtaskIds;
+      if (Array.isArray(ids)) {
+        for (const id of ids) {
+          if (typeof id === "string" && id.trim()) alreadySynthesizedIds.add(id.trim());
+        }
+      }
+    }
+
+    const plannedSubtasks = subtasks.filter((s) => {
+      const reqId = this.store.background.getTaskRequestId(s.id);
+      if (isRelayTaskRequestId(reqId)) return false;
+      // For non-fanout follow-up waves, never accidentally pull prior waves' @multi-mention fanout tasks.
+      if (waveState.waveId !== rootTaskId && !waveFanoutTaskIds && isDirectMentionFanoutRequestId(reqId)) {
+        return false;
+      }
+      return true;
+    });
+    const wavePlannedSubtasks = waveFanoutTaskIds && waveFanoutTaskIds.size > 0
+      ? plannedSubtasks.filter((s) => {
+        if (waveFanoutTaskIds.has(s.id)) return true;
+        const reqId = this.store.background.getTaskRequestId(s.id);
+        return !isDirectMentionFanoutRequestId(reqId) && s.createdAt >= waveState.waveStartedAt;
+      })
+      : plannedSubtasks.filter((s) => s.createdAt >= waveState.waveStartedAt - 1_000);
+
+    let synthesisSubtasks: BackgroundTask[];
+    if (convergenceRound === 1) {
+      synthesisSubtasks = wavePlannedSubtasks.length > 0 ? wavePlannedSubtasks : plannedSubtasks;
+    } else {
+      const candidatePool = wavePlannedSubtasks.length > 0 ? wavePlannedSubtasks : plannedSubtasks;
+      if (alreadySynthesizedIds.size > 0) {
+        synthesisSubtasks = candidatePool.filter((s) => !alreadySynthesizedIds.has(s.id));
+      } else {
+        const lastFinalizeCreatedAt = priorWaveFinalizeTasks.at(-1)?.createdAt ?? Number.MAX_SAFE_INTEGER;
+        synthesisSubtasks = candidatePool.filter((s) => s.createdAt > lastFinalizeCreatedAt);
+      }
+    }
+
+    const isFanoutWave = synthesisSubtasks.length > 0
+      && synthesisSubtasks.every((s) => isDirectMentionFanoutRequestId(this.store.background.getTaskRequestId(s.id)));
+    const priorRoundWasFanout = priorWaveFinalizingMails.some(
+      (m) => m.metadata?.directMentionFanoutSynthesis === true,
+    );
+    const isRoundtableSynthesis = isFanoutWave || priorRoundWasFanout;
+    const alreadyFinalized = this.store.background.hasTaskByRequestId(finalizeRequestId);
+    const withinConvergenceCap = convergenceRound <= TeamOrchestrator.MAX_WAVE_CONVERGENCE_ROUNDS;
+    const ownerId = updated.ownerAgentId ?? updated.assigneeAgentId;
+    const owner = ownerId ? this.store.workspace.findAgent(ownerId) : undefined;
+    const ownerPrimaryProvider = owner?.runtimeProviderId
+      ? this.store.workspace.findProvider(owner.runtimeProviderId)
+      : undefined;
+    const ownerHasAvailableProvider = Boolean(
+      ownerPrimaryProvider?.available
+      || owner?.fallbackRuntimeProviderIds?.some((id) => this.store.workspace.findProvider(id)?.available),
+    );
+    const canTrigger = Boolean(
+      synthesisSubtasks.length > 0
+      && withinConvergenceCap
+      && owner
+      && ownerHasAvailableProvider
+      && !alreadyFinalized,
+    );
+
+    return {
+      waveState,
+      waveBossMail,
+      synthesisSubtasks,
+      convergenceRound,
+      maxConvergenceRounds: TeamOrchestrator.MAX_WAVE_CONVERGENCE_ROUNDS,
+      finalizeRequestId,
+      isFanoutWave,
+      isRoundtableSynthesis,
+      owner,
+      canTrigger,
+    };
+  }
+
   private syncMatterAfterSubtaskProgress(rootTaskId: string, latestNote: string) {
     const updated = this.store.recomputeMatterProgress(rootTaskId);
     if (!updated || updated.taskKind !== "matter") return;
@@ -1654,44 +1999,75 @@ export class TeamOrchestrator {
       && !rootRunning
     ) {
       this.cancelOrStopRecoveries(rootTaskId, "全部子步骤已完成，取消冗余排查");
-      const waveState = this.getMatterRelayWaveState(rootTaskId);
-      const plannedSubtasks = subtasks.filter(
-        (s) => !isRelayTaskRequestId(this.store.background.getTaskRequestId(s.id)),
-      );
-      const wavePlannedSubtasks = plannedSubtasks.filter((s) => s.createdAt >= waveState.waveStartedAt - 1_000);
-      const synthesisSubtasks = wavePlannedSubtasks.length > 0 ? wavePlannedSubtasks : plannedSubtasks;
-      const finalizeRequestId = waveState.waveId === rootTaskId
-        ? `finalize:${rootTaskId}`
-        : `finalize:${rootTaskId}:${waveState.waveId}`;
-      const alreadyFinalized = this.store.background.hasTaskByRequestId(finalizeRequestId);
-      const owner = updated.assigneeAgentId ? this.store.workspace.findAgent(updated.assigneeAgentId) : undefined;
-      const ownerProvider = owner?.runtimeProviderId
-        ? this.store.workspace.findProvider(owner.runtimeProviderId)
-        : undefined;
+      const plan = this.resolveWaveSynthesisPlan(rootTaskId, updated, subtasks);
+      const {
+        waveState,
+        waveBossMail,
+        synthesisSubtasks,
+        convergenceRound,
+        maxConvergenceRounds,
+        finalizeRequestId,
+        isRoundtableSynthesis,
+        owner,
+        canTrigger,
+      } = plan;
 
       if (
-        synthesisSubtasks.length > 0
+        canTrigger
         && owner
-        && ownerProvider?.available
-        && !alreadyFinalized
         && updated.matterPhase !== "finalizing"
         && updated.matterPhase !== "completed"
       ) {
+        const digestLimit = isRoundtableSynthesis ? 1_400 : 900;
         const subtaskDigest = synthesisSubtasks.map((sub, idx) => {
           const assignee = sub.assigneeAgentId ? this.store.workspace.findAgent(sub.assigneeAgentId) : undefined;
-          const resultSummary = sub.result?.text?.trim() ? boundText(sub.result.text.trim(), 900) : "已完成（无额外文本摘要）";
-          return `${idx + 1}. 「${sub.title}」（负责人：${assignee?.name ?? sub.assigneeAgentId ?? "伙伴"}）\n${resultSummary}`;
+          const resultSummary = sub.result?.text?.trim()
+            ? boundText(sub.result.text.trim(), digestLimit)
+            : "已完成（无额外文本摘要）";
+          return isRoundtableSynthesis
+            ? `${idx + 1}. 伙伴「${assignee?.name ?? sub.assigneeAgentId ?? "伙伴"}」（${sub.title}）\n${resultSummary}`
+            : `${idx + 1}. 「${sub.title}」（负责人：${assignee?.name ?? sub.assigneeAgentId ?? "伙伴"}）\n${resultSummary}`;
         }).join("\n\n");
-        const synthesisPrompt = [
-          `你负责的事项「${updated.title}」的全部 ${synthesisSubtasks.length} 项子步骤均已完成，现在进入最终收官汇总阶段（finalizing）。`,
-          `原始需求：\n${updated.text}`,
-          `各子步骤成果汇总：\n${subtaskDigest}`,
-          `请检查共享工作区中的交付物，整合全部子步骤成果，为用户输出一份结构清晰、可直接落地的最终完整交付报告（如有产物文件请明确指出路径）。`,
-        ].join("\n\n");
+        const fanoutQuestion = waveBossMail?.body?.trim() || updated.text;
+        const canDeepenFurther = convergenceRound < maxConvergenceRounds && waveState.remainingHops > 0;
+        const remainingDeepenRounds = Math.max(0, maxConvergenceRounds - convergenceRound);
+
+        const synthesisPrompt = isRoundtableSynthesis
+          ? [
+            convergenceRound === 1
+              ? `你在事项「${updated.title}」中牵头统筹。用户同时点名了 ${synthesisSubtasks.length} 位伙伴并行作答，目前第 1 轮全部伙伴已发表完毕，现在进入收敛裁决阶段（第 1/${maxConvergenceRounds} 轮）。`
+              : `你在事项「${updated.title}」中牵头统筹。你发起的第 ${convergenceRound} 轮定向补充/交锋（共 ${synthesisSubtasks.length} 项）已全部完成，现在进入第 ${convergenceRound}/${maxConvergenceRounds} 轮收敛裁决阶段。`,
+            ...(waveBossMail
+              ? [`原始任务背景：\n${boundText(updated.text, 1_500)}`, `本轮用户追问：\n${fanoutQuestion}`]
+              : [`用户原始问题：\n${fanoutQuestion}`]),
+            `本轮各伙伴回复汇总：\n${subtaskDigest}`,
+            canDeepenFurther
+              ? [
+                `请你作为牵头负责人先快速判断当前是否已足够收敛（默认优先直接高效收口，避免无意义拉扯）：`,
+                `【情况 A：已收敛，直接输出最终总结】（适用于：各方已达成共识、证据充分，或剩余分歧属于需要用户拍板的业务取舍）`,
+                `请按以下精炼结构直接回复用户（不要机械复述每位伙伴的全文）：\n1. 核心结论与共识：先亮明最终结论与各方一致认同的要点；\n2. 关键分歧与取舍：若有不同意见，写清选项对比、各自代价及你的推荐项；\n3. 下一步行动与沉淀：可直接附 1 组简洁的 \`\`\`a2ui 快捷按钮（如按推荐方案推进、继续深挖某项分歧或交由用户拍板）；若本次讨论形成了可复用的项目级决策或规范，可按需调用 \`project_wiki_write\` 沉淀至项目资料库并注明依据。`,
+                `【情况 B：存在实质硬冲突或关键盲区，自主深化 1 轮】（仅当：伙伴间方案存在直接冲突且彼此未回应核心质疑，或存在未经查证的关键假设/代码事实，硬凑结论会误导用户；本波次最多还可自主深化 ${remainingDeepenRounds} 轮）`,
+                `不必硬凑总结！请直接调用 \`team_plan_subtasks\`（并行定向交锋）或 \`team_handoff\` / \`independent_verify\` 发起下一轮定向补充，并在派单内容里明确写出：\n- 待回应的 1~2 个核心质疑/冲突点（不要让对方重复既有观点）；\n- 反附和纪律：「只针对分歧点给出反驳、实测/代码证据或修正方案；严禁客套附和，若接受对方观点必须说明放弃原方案的依据」。\n新派发的子步骤完成后，系统会自动再次把球交回给你做最终收口。`,
+              ].join("\n\n")
+              : [
+                `当前已达本波次收敛轮次上限（第 ${convergenceRound}/${maxConvergenceRounds} 轮），请不再发起新的子步骤或交接，直接基于全部已有实证为用户输出简洁清晰的最终总结（不要机械复述全文）：`,
+                `1. 核心结论与共识；\n2. 仍存分歧的取舍对比与你的推荐项；\n3. 下一步行动与沉淀（可附简洁 \`\`\`a2ui 快捷按钮；若形成项目级决策或规范可按需调用 \`project_wiki_write\` 沉淀至项目资料库）。`,
+              ].join("\n\n"),
+          ].join("\n\n")
+          : [
+            `你负责的事项「${updated.title}」的全部 ${synthesisSubtasks.length} 项子步骤均已完成，现在进入最终收官汇总阶段（finalizing）。`,
+            `原始需求：\n${updated.text}`,
+            `各子步骤成果汇总：\n${subtaskDigest}`,
+            `请检查共享工作区中的交付物，整合全部子步骤成果，为用户输出一份结构清晰、可直接落地的最终完整交付报告（如有产物文件请明确指出路径）。`,
+          ].join("\n\n");
         const channelId = updated.channelId ?? "channel:general";
         this.store.updateMatterMeta(rootTaskId, {
           matterPhase: "finalizing",
-          bossSummary: `全部 ${synthesisSubtasks.length} 项子步骤已完成，${owner.name} 正在汇总最终交付`,
+          bossSummary: isRoundtableSynthesis
+            ? (convergenceRound === 1
+              ? `全部 ${synthesisSubtasks.length} 位伙伴已完成并行回复，${owner.name} 正在收敛并汇总结论`
+              : `第 ${convergenceRound} 轮 ${synthesisSubtasks.length} 项定向补充已完成，${owner.name} 正在收敛最终结论`)
+            : `全部 ${synthesisSubtasks.length} 项子步骤已完成，${owner.name} 正在汇总最终交付`,
         });
         this.store.workspace.sendMail({
           channelId,
@@ -1699,15 +2075,35 @@ export class TeamOrchestrator {
           rootTaskId,
           toAgentId: owner.id,
           kind: "status",
-          subject: `进入最终汇总：${updated.title}`,
-          body: `全部 ${synthesisSubtasks.length} 项子步骤已完成（最近完成：${latestNote}），请汇总最终交付。`,
-          metadata: { systemNotice: "finalizing", subtaskCount: synthesisSubtasks.length, waveId: waveState.waveId },
+          subject: isRoundtableSynthesis
+            ? (convergenceRound === 1
+              ? `进入多方意见汇总：${updated.title}`
+              : `进入第 ${convergenceRound} 轮意见收敛：${updated.title}`)
+            : `进入最终汇总：${updated.title}`,
+          body: isRoundtableSynthesis
+            ? (convergenceRound === 1
+              ? `全部 ${synthesisSubtasks.length} 位被点名伙伴已完成并行作答（最近完成：${latestNote}），请判断是否收敛并输出最终结论。`
+              : `第 ${convergenceRound} 轮 ${synthesisSubtasks.length} 项定向补充/交锋已完成（最近完成：${latestNote}），请收敛最终结论。`)
+            : `全部 ${synthesisSubtasks.length} 项子步骤已完成（最近完成：${latestNote}），请汇总最终交付。`,
+          metadata: {
+            systemNotice: "finalizing",
+            subtaskCount: synthesisSubtasks.length,
+            waveId: waveState.waveId,
+            convergenceRound,
+            maxConvergenceRounds,
+            synthesizedSubtaskIds: synthesisSubtasks.map((s) => s.id),
+            ...(isRoundtableSynthesis ? { directMentionFanoutSynthesis: true } : {}),
+          },
         });
         this.store.createBackgroundTask({
           ...(updated.orgId ? { orgId: updated.orgId } : {}),
           ...(updated.projectId ? { projectId: updated.projectId } : {}),
           requestId: finalizeRequestId,
-          title: `最终汇总交付：${updated.title}`,
+          title: isRoundtableSynthesis
+            ? (convergenceRound === 1
+              ? `汇总多方意见：${updated.title}`
+              : `第 ${convergenceRound} 轮多方意见收敛：${updated.title}`)
+            : `最终汇总交付：${updated.title}`,
           text: synthesisPrompt,
           channelId,
           assigneeAgentId: owner.id,
@@ -2468,14 +2864,27 @@ export class TeamOrchestrator {
         const activeWakeupWatches = this.callbacks.getActiveWakeupWatchesForMatter?.(rootId) ?? [];
         const summaryLine = extractReadableSummary(resultText, 140) || "已完成跟进并更新交付";
         if (!hasLiveWork && activeAsyncCommands.length === 0 && activeWakeupWatches.length === 0) {
-          this.finalizeMatterDelivery(rootId, {
-            resultText,
-            summaryFallback: summaryLine,
-            matterPhase: "completed",
-            ...(matter.status === "completed" ? { error: null } : {}),
-            runStartedAt: task.createdAt,
-            sourceTaskId: task.id,
-          });
+          // Guard against the race where subtasks spawned during this followup already finished
+          // before this followup turn exited: trigger the next convergence round instead of closing early.
+          const allSubtasks = this.store.listSubtasksForMatter(rootId, false).filter((s) => s.taskKind === "subtask");
+          const pendingSynthesis = allSubtasks.length > 0
+            && allSubtasks.every((s) => s.status === "completed")
+            && this.resolveWaveSynthesisPlan(rootId, matter, allSubtasks).canTrigger;
+          if (pendingSynthesis) {
+            if (matter.matterPhase === "finalizing") {
+              this.store.updateMatterMeta(rootId, { matterPhase: "running", disposition: "in_progress" });
+            }
+            this.syncMatterAfterSubtaskProgress(rootId, summaryLine);
+          } else {
+            this.finalizeMatterDelivery(rootId, {
+              resultText,
+              summaryFallback: summaryLine,
+              matterPhase: "completed",
+              ...(matter.status === "completed" ? { error: null } : {}),
+              runStartedAt: task.createdAt,
+              sourceTaskId: task.id,
+            });
+          }
         } else {
           const keepRelaySummary = Boolean(
             hasLiveWork

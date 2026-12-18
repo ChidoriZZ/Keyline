@@ -1,7 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useState } from "react";
-import { Button } from "../../packages/ui/index.js";
-import { SettingsGroup, SettingsHeading, SettingsRow } from "./controls";
+import { Button, SegmentedCapsule } from "../../packages/ui/index.js";
+import { getIntlLocale, tr as translate, useI18n } from "../shared/i18n";
+import {
+  SettingsGroup,
+  SettingsHeading,
+  SettingsInput,
+  SettingsRow,
+  SettingsSelect,
+  SettingsSwitch,
+} from "./controls";
+import "./security-audit-settings.css";
 
 function workspaceRpc<T>(method: string, args: Record<string, unknown> = {}) {
   return invoke<T>("agent_workspace_rpc", { method, args });
@@ -61,38 +70,246 @@ interface RuntimeCommandGrantView {
   createdAt: number;
 }
 
-const GRANT_ACTION_KIND_LABELS: Record<string, string> = {
-  external_send: "外部发送",
-  destructive_command: "命令执行",
-  outside_cwd_write: "工作区外写入",
-  extension_write: "扩展配置写入",
-  system_change: "权限与系统变更",
-};
+type AdaptiveApprovalLearningMode = "tiered" | "suggest_only" | "off";
 
-const CATEGORY_LABELS: Record<string, string> = {
-  secret_access: "密钥访问",
-  capability_grant: "权限开通",
-  approval: "人工审批",
-  subprocess_exec: "子进程执行",
-  external_send: "外部发送",
-  file_write: "文件写入",
-  browser_takeover: "浏览器接管",
-  sandbox_policy: "沙箱策略",
-  backup_sync: "备份同步",
-  budget_guardrail: "预算护栏",
-  review: "交叉评审",
-  memory_governance: "记忆治理",
-};
+interface AdaptiveApprovalPolicyRuleView {
+  id: string;
+  scenario: string;
+  rationale?: string;
+  effect: "prefer_allow" | "require_ask";
+  riskTier: "low" | "medium";
+  scopeKind: "global" | "project";
+  projectId?: string;
+  projectName?: string;
+  cwdPrefix?: string;
+  actionKinds: string[];
+  matchHints: string[];
+  status: "active" | "suggested" | "paused";
+  source: "auto_learned" | "user_rejection" | "audit_feedback" | "user_pinned";
+  evidenceCount: number;
+  hitCount: number;
+  createdAt: number;
+  updatedAt: number;
+  lastMatchedAt?: number;
+  expiresAt?: number;
+}
 
-const RISK_COLORS: Record<string, string> = {
-  low: "#64748b",
-  medium: "var(--keyline-status-warning, #f59e0b)",
-  high: "var(--keyline-status-error, #ef4444)",
-  critical: "var(--keyline-status-error, #ef4444)",
-};
+interface AdaptiveApprovalPolicyView {
+  mode: AdaptiveApprovalLearningMode;
+  rules: AdaptiveApprovalPolicyRuleView[];
+  lastCuratedAt?: number;
+  lastCuratedDecisionAt?: number;
+  lastCuratedSummary?: string;
+  curating: boolean;
+  stats: {
+    activeAllowCount: number;
+    activeTightenCount: number;
+    suggestedCount: number;
+    pausedCount: number;
+  };
+}
+
+type SecurityTabId = "approvals" | "sandbox" | "audit";
+type TrFn = ReturnType<typeof useI18n>["tr"];
+
+const AUDIT_CATEGORY_KEYS = [
+  "secret_access",
+  "capability_grant",
+  "approval",
+  "subprocess_exec",
+  "external_send",
+  "file_write",
+  "browser_takeover",
+  "sandbox_policy",
+  "backup_sync",
+  "budget_guardrail",
+  "review",
+  "memory_governance",
+] as const;
+
+function getGrantActionKindLabel(kind: string, tr: TrFn): string {
+  switch (kind) {
+    case "external_send":
+      return tr("外部发送", "External Send");
+    case "destructive_command":
+      return tr("命令执行", "Command Execution");
+    case "outside_cwd_write":
+      return tr("工作区外写入", "Outside-Workspace Write");
+    case "extension_write":
+      return tr("扩展配置写入", "Extension Config Write");
+    case "system_change":
+      return tr("权限与系统变更", "Permission & System Change");
+    default:
+      return kind;
+  }
+}
+
+function getCategoryLabel(category: string, tr: TrFn): string {
+  switch (category) {
+    case "secret_access":
+      return tr("密钥访问", "Secret Access");
+    case "capability_grant":
+      return tr("权限开通", "Capability Grant");
+    case "approval":
+      return tr("审批", "Approval");
+    case "subprocess_exec":
+      return tr("子进程", "Subprocess");
+    case "external_send":
+      return tr("外发", "Outbound");
+    case "file_write":
+      return tr("文件写入", "File Write");
+    case "browser_takeover":
+      return tr("浏览器", "Browser");
+    case "sandbox_policy":
+      return tr("沙箱策略", "Sandbox");
+    case "backup_sync":
+      return tr("备份同步", "Backup");
+    case "budget_guardrail":
+      return tr("预算护栏", "Budget");
+    case "review":
+      return tr("交叉评审", "Review");
+    case "memory_governance":
+      return tr("记忆治理", "Memory");
+    default:
+      return category;
+  }
+}
+
+function getAuditActionLabel(action: string, tr: TrFn): string {
+  switch (action) {
+    case "auto_approve_ai_review":
+      return tr("AI 自动放行", "AI Auto-Allowed");
+    case "auto_approve_fallback_allow":
+      return tr("规则兜底放行", "Fallback Auto-Allowed");
+    case "auto_approve_ai_ask":
+      return tr("AI 升级人工确认", "Escalated by AI");
+    case "auto_approve_ai_parse_error":
+      return tr("AI 审查异常转人工", "AI Parse Error -> Ask");
+    case "auto_approve_ai_unavailable":
+      return tr("AI 审查不可用转人工", "AI Unavailable -> Ask");
+    case "auto_approve_nuclear_veto":
+      return tr("L0 安全红线拦截", "L0 Hard Redline Blocked");
+    case "tool_publish:approved":
+      return tr("小工具发布 · 已批准", "Tool Publish Approved");
+    case "tool_publish:rejected":
+      return tr("小工具发布 · 已拒绝", "Tool Publish Rejected");
+    case "destructive_command:approved":
+      return tr("命令执行 · 已批准", "Command Approved");
+    case "destructive_command:rejected":
+      return tr("命令执行 · 已拒绝", "Command Rejected");
+    case "external_send:approved":
+      return tr("外部发送 · 已批准", "External Send Approved");
+    case "external_send:rejected":
+      return tr("外部发送 · 已拒绝", "External Send Rejected");
+    case "outside_cwd_write:approved":
+      return tr("工作区外写入 · 已批准", "Outside-Workspace Write Approved");
+    case "outside_cwd_write:rejected":
+      return tr("工作区外写入 · 已拒绝", "Outside-Workspace Write Rejected");
+    case "system_change:approved":
+      return tr("权限变更 · 已批准", "Permission Change Approved");
+    case "system_change:rejected":
+      return tr("权限变更 · 已拒绝", "Permission Change Rejected");
+    case "os_sandbox_settings_update":
+      return tr("更新沙箱策略", "Sandbox Policy Updated");
+    default:
+      return action;
+  }
+}
+
+function getRiskLabel(risk: string, tr: TrFn): string {
+  switch (risk) {
+    case "low":
+      return tr("低风险", "Low");
+    case "medium":
+      return tr("中风险", "Medium");
+    case "high":
+      return tr("高风险", "High");
+    case "critical":
+      return tr("严重", "Critical");
+    default:
+      return risk;
+  }
+}
+
+function getOutcomeLabel(outcome: AuditEvent["outcome"], tr: TrFn): string {
+  switch (outcome) {
+    case "allowed":
+      return tr("已放行", "Allowed");
+    case "approved":
+      return tr("已批准", "Approved");
+    case "denied":
+      return tr("已拦截", "Blocked");
+    case "rejected":
+      return tr("已拒绝", "Rejected");
+    case "error":
+      return tr("异常", "Error");
+    default:
+      return outcome;
+  }
+}
+
+function getAuditOutcomeTone(ev: AuditEvent): "is-green" | "is-warm" | "is-danger" | "is-accent" {
+  if (ev.outcome === "denied" || ev.outcome === "rejected" || ev.outcome === "error") return "is-danger";
+  if (ev.riskLevel === "high" || ev.riskLevel === "critical") return "is-danger";
+  if (ev.riskLevel === "medium") return "is-warm";
+  if (ev.outcome === "allowed" || ev.outcome === "approved") return "is-green";
+  return "is-accent";
+}
+
+function getAdaptiveModeLabel(mode: AdaptiveApprovalLearningMode, tr: TrFn): string {
+  switch (mode) {
+    case "tiered":
+      return tr("分层自动学习（推荐）", "Tiered Auto-Learn (Recommended)");
+    case "suggest_only":
+      return tr("仅给建议（需确认）", "Suggestions Only");
+    case "off":
+      return tr("关闭学习", "Off");
+  }
+}
+
+function getNetworkPolicyLabel(policy: OsSandboxSettingsView["networkPolicyForMicroTools"], tr: TrFn): string {
+  switch (policy) {
+    case "allow":
+      return tr("按清单权限放行", "Allow per Manifest Permissions");
+    case "localhost_only":
+      return tr("仅允许本机回环 (localhost)", "Localhost Only (Loopback)");
+    case "deny":
+      return tr("完全断网 (离线隔离)", "Deny All Network (Offline)");
+  }
+}
+
+function getAdaptiveRuleSourceLabel(source: AdaptiveApprovalPolicyRuleView["source"], tr: TrFn): string {
+  switch (source) {
+    case "user_rejection":
+      return tr("拒批即时收敛", "From rejection");
+    case "audit_feedback":
+      return tr("审计反向收敛", "From audit");
+    case "user_pinned":
+      return tr("手动确认", "Confirmed");
+    default:
+      return tr("后台自动学习", "Auto-learned");
+  }
+}
+
+function getAdaptiveRuleScopeLabel(rule: AdaptiveApprovalPolicyRuleView, tr: TrFn): string {
+  if (rule.scopeKind === "global") return tr("全局", "Global");
+  if (rule.projectName) return tr("项目：{name}", "Project: {name}", { name: rule.projectName });
+  if (rule.cwdPrefix) {
+    const seg = rule.cwdPrefix.replace(/\/+$/, "").split("/").filter(Boolean).pop();
+    if (seg) return tr("目录：{name}", "Dir: {name}", { name: seg });
+  }
+  return tr("当前项目", "Project");
+}
+
+function compactSingleLine(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
+}
 
 export function SecurityAuditSettings() {
+  const { tr } = useI18n();
+  const [activeTab, setActiveTab] = useState<SecurityTabId>("approvals");
   const [sandbox, setSandbox] = useState<OsSandboxSettingsView | null>(null);
+  const [adaptivePolicy, setAdaptivePolicy] = useState<AdaptiveApprovalPolicyView | null>(null);
   const [mcpGrants, setMcpGrants] = useState<McpElicitationGrantView[]>([]);
   const [commandGrants, setCommandGrants] = useState<RuntimeCommandGrantView[]>([]);
   const [summary, setSummary] = useState<AuditSummary | null>(null);
@@ -101,15 +318,18 @@ export function SecurityAuditSettings() {
   const [riskFilter, setRiskFilter] = useState("");
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState("");
+  const [curatingPolicy, setCuratingPolicy] = useState(false);
+  const [confirmClearPolicies, setConfirmClearPolicies] = useState(false);
+  const [notice, setNotice] = useState<{ text: string; jumpTab?: SecurityTabId; jumpLabel?: string } | null>(null);
   const [error, setError] = useState("");
 
   const loadAll = useCallback(async () => {
     setBusy(true);
     setError("");
     try {
-      const [sb, grantsRes, cmdGrantsRes, sum, listRes] = await Promise.all([
+      const [sb, adaptiveRes, grantsRes, cmdGrantsRes, sum, listRes] = await Promise.all([
         workspaceRpc<OsSandboxSettingsView>("os_sandbox_settings_get"),
+        workspaceRpc<AdaptiveApprovalPolicyView>("adaptive_approval_policy_get").catch(() => null),
         workspaceRpc<{ grants: McpElicitationGrantView[] }>("mcp_elicitation_grants_list").catch(() => ({ grants: [] })),
         workspaceRpc<{ grants: RuntimeCommandGrantView[] }>("runtime_command_grants_list").catch(() => ({ grants: [] })),
         workspaceRpc<AuditSummary>("audit_trail_summary", { days: 30 }),
@@ -121,12 +341,13 @@ export function SecurityAuditSettings() {
         }),
       ]);
       setSandbox(sb);
+      setAdaptivePolicy(adaptiveRes);
       setMcpGrants(grantsRes.grants ?? []);
       setCommandGrants(cmdGrantsRes.grants ?? []);
       setSummary(sum);
       setEvents(listRes.events ?? []);
     } catch (failure) {
-      setError(typeof failure === "string" ? failure : "读取安全与审计配置失败。");
+      setError(typeof failure === "string" ? failure : translate("读取安全与审计配置失败。", "Failed to load security and audit settings."));
     } finally {
       setBusy(false);
     }
@@ -141,10 +362,12 @@ export function SecurityAuditSettings() {
     try {
       const next = await workspaceRpc<OsSandboxSettingsView>("os_sandbox_settings_update", { settings: patch });
       setSandbox(next);
-      setNotice("OS 级硬沙箱策略已更新并写入审计日志。");
+      setNotice({
+        text: tr("内核级硬沙箱策略已更新并写入审计日志。", "Kernel sandbox policy updated and recorded in the audit log."),
+      });
       void loadAll();
     } catch (failure) {
-      setError(typeof failure === "string" ? failure : "更新沙箱策略失败。");
+      setError(typeof failure === "string" ? failure : tr("更新沙箱策略失败。", "Failed to update sandbox policy."));
     }
   };
 
@@ -169,9 +392,11 @@ export function SecurityAuditSettings() {
       a.click();
       a.remove();
       URL.revokeObjectURL(url);
-      setNotice(`已导出审计日志 ${res.filename}。`);
+      setNotice({
+        text: tr("已导出审计日志 {filename}。", "Exported audit log {filename}.", { filename: res.filename }),
+      });
     } catch (failure) {
-      setError(typeof failure === "string" ? failure : "导出审计日志失败。");
+      setError(typeof failure === "string" ? failure : tr("导出审计日志失败。", "Failed to export audit log."));
     } finally {
       setBusy(false);
     }
@@ -181,7 +406,15 @@ export function SecurityAuditSettings() {
     setBusy(true);
     try {
       const res = await workspaceRpc<{ removed: number }>("audit_trail_clear", { olderThanDays: 30 });
-      setNotice(`已清理 30 天前的 ${res.removed} 条历史审计记录。`);
+      setNotice({
+        text: tr(
+          "已清理 30 天前的 {count} 条历史审计记录。",
+          res.removed === 1
+            ? "Cleared {count} audit entry older than 30 days."
+            : "Cleared {count} audit entries older than 30 days.",
+          { count: res.removed },
+        ),
+      });
       await loadAll();
     } finally {
       setBusy(false);
@@ -197,9 +430,15 @@ export function SecurityAuditSettings() {
         { id: grant.id },
       );
       setMcpGrants(res.grants ?? []);
-      setNotice(`已撤销 MCP 服务「${grant.serverName}」的始终允许授权。`);
+      setNotice({
+        text: tr(
+          "已撤销 MCP 服务「{serverName}」的始终允许授权。",
+          "Revoked Always Allow grant for MCP server \"{serverName}\".",
+          { serverName: grant.serverName },
+        ),
+      });
     } catch (failure) {
-      setError(typeof failure === "string" ? failure : "撤销 MCP 授权失败。");
+      setError(typeof failure === "string" ? failure : tr("撤销 MCP 授权失败。", "Failed to revoke MCP grant."));
     } finally {
       setBusy(false);
     }
@@ -213,9 +452,17 @@ export function SecurityAuditSettings() {
         "mcp_elicitation_grants_clear",
       );
       setMcpGrants(res.grants ?? []);
-      setNotice(`已清空 ${res.removed} 条 MCP 始终允许授权（同时已重置当前会话放行缓存）。`);
+      setNotice({
+        text: tr(
+          "已清空 {count} 条 MCP 始终允许授权（同时已重置当前会话放行缓存）。",
+          res.removed === 1
+            ? "Cleared {count} MCP Always Allow grant (session allow cache reset)."
+            : "Cleared {count} MCP Always Allow grants (session allow cache reset).",
+          { count: res.removed },
+        ),
+      });
     } catch (failure) {
-      setError(typeof failure === "string" ? failure : "清空 MCP 授权失败。");
+      setError(typeof failure === "string" ? failure : tr("清空 MCP 授权失败。", "Failed to clear MCP grants."));
     } finally {
       setBusy(false);
     }
@@ -230,9 +477,15 @@ export function SecurityAuditSettings() {
         { id: grant.id },
       );
       setCommandGrants(res.grants ?? []);
-      setNotice(`已撤销命令规则「${grant.label}」的始终允许授权。`);
+      setNotice({
+        text: tr(
+          "已撤销命令规则「{label}」的始终允许授权。",
+          "Revoked Always Allow grant for command rule \"{label}\".",
+          { label: grant.label },
+        ),
+      });
     } catch (failure) {
-      setError(typeof failure === "string" ? failure : "撤销命令授权失败。");
+      setError(typeof failure === "string" ? failure : tr("撤销命令授权失败。", "Failed to revoke command grant."));
     } finally {
       setBusy(false);
     }
@@ -246,233 +499,865 @@ export function SecurityAuditSettings() {
         "runtime_command_grants_clear",
       );
       setCommandGrants(res.grants ?? []);
-      setNotice(`已清空 ${res.removed} 条命令/外发始终允许授权（同时已重置当前会话放行缓存）。`);
+      setNotice({
+        text: tr(
+          "已清空 {count} 条命令/外发始终允许授权（同时已重置当前会话放行缓存）。",
+          res.removed === 1
+            ? "Cleared {count} command/outbound Always Allow grant (session allow cache reset)."
+            : "Cleared {count} command/outbound Always Allow grants (session allow cache reset).",
+          { count: res.removed },
+        ),
+      });
     } catch (failure) {
-      setError(typeof failure === "string" ? failure : "清空命令授权失败。");
+      setError(typeof failure === "string" ? failure : tr("清空命令授权失败。", "Failed to clear command grants."));
     } finally {
       setBusy(false);
     }
   };
 
+  const handleSetAdaptiveMode = async (mode: AdaptiveApprovalLearningMode) => {
+    setBusy(true);
+    setError("");
+    try {
+      const next = await workspaceRpc<AdaptiveApprovalPolicyView>("adaptive_approval_policy_set_mode", { mode });
+      setAdaptivePolicy(next);
+      setNotice({
+        text: tr("已切换「帮我批准」动态学习模式为：{label}。", "Adaptive learning mode switched to: {label}.", {
+          label: getAdaptiveModeLabel(mode, tr),
+        }),
+      });
+    } catch (failure) {
+      setError(typeof failure === "string" ? failure : tr("更新动态学习模式失败。", "Failed to update learning mode."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCurateAdaptiveNow = async () => {
+    setCuratingPolicy(true);
+    setError("");
+    try {
+      const next = await workspaceRpc<
+        AdaptiveApprovalPolicyView & { addedCount?: number; updatedCount?: number; retiredCount?: number }
+      >("adaptive_approval_policy_curate_now");
+      setAdaptivePolicy(next);
+      setNotice({
+        text: next.lastCuratedSummary
+          || tr(
+            "动态审批策略整理完成（新增 {added} 条、更新 {updated} 条）。",
+            "Adaptive approval curation finished ({added} added, {updated} updated).",
+            { added: next.addedCount ?? 0, updated: next.updatedCount ?? 0 },
+          ),
+      });
+      void loadAll();
+    } catch (failure) {
+      setError(typeof failure === "string" ? failure : tr("整理近期审批历史失败。", "Failed to analyze recent approval history."));
+    } finally {
+      setCuratingPolicy(false);
+    }
+  };
+
+  const handleUpdateAdaptiveRule = async (
+    rule: AdaptiveApprovalPolicyRuleView,
+    patch: { status?: "active" | "suggested" | "paused"; effect?: "prefer_allow" | "require_ask" },
+  ) => {
+    setBusy(true);
+    setError("");
+    try {
+      const next = await workspaceRpc<AdaptiveApprovalPolicyView>("adaptive_approval_rule_update", {
+        id: rule.id,
+        ...patch,
+      });
+      setAdaptivePolicy(next);
+      setNotice({
+        text: tr("已更新动态策略「{scenario}」。", "Updated adaptive policy \"{scenario}\".", {
+          scenario: rule.scenario.slice(0, 36),
+        }),
+      });
+    } catch (failure) {
+      setError(typeof failure === "string" ? failure : tr("更新动态审批策略失败。", "Failed to update adaptive policy."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeleteAdaptiveRule = async (rule: AdaptiveApprovalPolicyRuleView) => {
+    setBusy(true);
+    setError("");
+    try {
+      const next = await workspaceRpc<AdaptiveApprovalPolicyView>("adaptive_approval_rule_delete", { id: rule.id });
+      setAdaptivePolicy(next);
+      setNotice({ text: tr("已删除动态策略。", "Deleted adaptive policy.") });
+    } catch (failure) {
+      setError(typeof failure === "string" ? failure : tr("删除动态审批策略失败。", "Failed to delete adaptive policy."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleClearAdaptivePolicies = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const next = await workspaceRpc<AdaptiveApprovalPolicyView & { removed: number }>("adaptive_approval_policy_clear");
+      setAdaptivePolicy(next);
+      setConfirmClearPolicies(false);
+      setNotice({
+        text: tr("已清空 {count} 条动态审批策略。", "Cleared {count} adaptive approval policies.", {
+          count: next.removed ?? 0,
+        }),
+      });
+    } catch (failure) {
+      setError(typeof failure === "string" ? failure : tr("清空动态审批策略失败。", "Failed to clear adaptive policies."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTightenFromAudit = async (ev: AuditEvent) => {
+    setBusy(true);
+    setError("");
+    try {
+      const next = await workspaceRpc<AdaptiveApprovalPolicyView & { rule?: AdaptiveApprovalPolicyRuleView }>(
+        "adaptive_approval_tighten_from_audit",
+        { auditEventId: ev.id },
+      );
+      setAdaptivePolicy(next);
+      setNotice({
+        text: tr(
+          "已生成收敛规则：后续遇到同类操作将弹窗请确认。",
+          "Created tightening policy: similar operations will require confirmation next time.",
+        ),
+        jumpTab: "approvals",
+        jumpLabel: tr("查看动态策略 →", "View Policies →"),
+      });
+    } catch (failure) {
+      setError(typeof failure === "string" ? failure : tr("生成收敛规则失败。", "Failed to create tightening policy."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const suggestedRules = (adaptivePolicy?.rules ?? []).filter((r) => r.status === "suggested");
+  const managedRules = (adaptivePolicy?.rules ?? []).filter((r) => r.status !== "suggested");
+  const intlLocale = getIntlLocale();
+
+  const selectedCategoryLabel = categoryFilter
+    ? getCategoryLabel(categoryFilter, tr)
+    : tr("全部分类", "All Categories");
+  const selectedRiskLabel = riskFilter
+    ? getRiskLabel(riskFilter, tr)
+    : tr("全部风险", "All Risks");
+
   return (
-    <section className="settings-page">
-      {sandbox && (
-        <SettingsGroup>
-          <SettingsHeading title="OS 级硬沙箱封装（macOS Seatbelt）" />
-          <SettingsRow
-            label="启用内核级子进程沙箱"
-            description={sandbox.supported
-              ? "通过 macOS sandbox-exec 在系统内核层兜底隔离外部 CLI 与小工具子进程，默认阻断 ~/.ssh、~/.aws、钥匙串和浏览器 Cookie 越界访问。"
-              : `当前平台（${sandbox.platform}）未检测到 macOS Seatbelt，将自动回退至 Node --permission 与引擎级安全模式。`}
+    <section className="settings-page sec-audit-page" aria-labelledby="security-audit-settings-heading">
+      <SettingsHeading
+        id="security-audit-settings-heading"
+        title={tr("安全沙箱与审计", "Security & Audit")}
+        description={tr(
+          "管理「帮我批准」动态策略、已记住的持久授权、内核级硬沙箱与统一安全审计时间线。",
+          "Manage adaptive approval policies, persistent grants, kernel sandbox, and the unified security audit timeline.",
+        )}
+      />
+
+      <div className="sec-tab-bar">
+        <SegmentedCapsule role="tablist" aria-label={tr("安全与审计视图", "Security & Audit sections")}>
+          <Button
+            variant="capsule"
+            size="small"
+            role="tab"
+            aria-selected={activeTab === "approvals"}
+            onClick={() => setActiveTab("approvals")}
           >
-            <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12 }}>
-              <input
-                type="checkbox"
+            <span className="sec-tab-btn-inner">
+              <span>{tr("审批与授权", "Approvals & Grants")}</span>
+              {suggestedRules.length > 0 && (
+                <span className="sec-tab-badge" aria-label={tr("{n} 条待确认建议", "{n} pending suggestions", { n: suggestedRules.length })}>
+                  {suggestedRules.length}
+                </span>
+              )}
+            </span>
+          </Button>
+          <Button
+            variant="capsule"
+            size="small"
+            role="tab"
+            aria-selected={activeTab === "sandbox"}
+            onClick={() => setActiveTab("sandbox")}
+          >
+            <span className="sec-tab-btn-inner">
+              <span className={`sec-tab-dot ${sandbox?.enabled ? "is-ok" : "is-off"}`} aria-hidden="true" />
+              <span>{tr("内核沙箱", "Kernel Sandbox")}</span>
+            </span>
+          </Button>
+          <Button
+            variant="capsule"
+            size="small"
+            role="tab"
+            aria-selected={activeTab === "audit"}
+            onClick={() => setActiveTab("audit")}
+          >
+            <span className="sec-tab-btn-inner">
+              <span>{tr("审计日志", "Audit Log")}</span>
+            </span>
+          </Button>
+        </SegmentedCapsule>
+
+        <Button variant="text" size="small" disabled={busy || curatingPolicy} onClick={() => void loadAll()}>
+          {busy ? tr("刷新中…", "Refreshing…") : tr("刷新", "Refresh")}
+        </Button>
+      </div>
+
+      {error && (
+        <div className="sec-banner is-error" role="alert">
+          <span className="sec-banner-text">{error}</span>
+          <div className="sec-banner-actions">
+            <Button variant="text" size="small" onClick={() => setError("")}>
+              {tr("关闭", "Dismiss")}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {notice && (
+        <div className="sec-banner is-notice" role="status">
+          <span className="sec-banner-text">{notice.text}</span>
+          <div className="sec-banner-actions">
+            {notice.jumpTab && notice.jumpLabel && activeTab !== notice.jumpTab && (
+              <Button
+                variant="capsule"
+                size="small"
+                onClick={() => {
+                  setActiveTab(notice.jumpTab!);
+                  setNotice(null);
+                }}
+              >
+                {notice.jumpLabel}
+              </Button>
+            )}
+            <Button variant="text" size="small" onClick={() => setNotice(null)}>
+              {tr("关闭", "Dismiss")}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 1: APPROVALS & GRANTS ==================== */}
+      {activeTab === "approvals" && (
+        <>
+          {adaptivePolicy && (
+            <SettingsGroup
+              title={tr("帮我批准 · 动态学习策略", "Adaptive \"Approve for Me\" Policies")}
+              actions={(
+                <Button
+                  variant="capsule"
+                  size="small"
+                  disabled={busy || curatingPolicy}
+                  onClick={() => void handleCurateAdaptiveNow()}
+                >
+                  {curatingPolicy
+                    ? tr("分析中…", "Analyzing…")
+                    : tr("立即分析近期审批", "Analyze Recent Approvals")}
+                </Button>
+              )}
+            >
+              <SettingsRow
+                label={tr("学习模式", "Learning Mode")}
+                htmlFor="sec-adaptive-mode"
+                tooltip={tr(
+                  "L0 硬红线（如破坏系统目录、提权、读私钥/钥匙串、强推远端等）永远不会因学习而放宽。",
+                  "L0 hard redlines (destructive system wipes, sudo, reading SSH/Keychain secrets, force-push) are never relaxed.",
+                )}
+                description={tr(
+                  "低风险高频操作自动放宽，中风险边界先给建议，拒绝或在审计页点「下次问我」立即收敛。",
+                  "Low-risk routines relax automatically, medium-risk boundaries surface as suggestions, and rejections or audit feedback tighten immediately.",
+                )}
+              >
+                <SettingsSelect
+                  id="sec-adaptive-mode"
+                  aria-label={tr("动态学习模式", "Adaptive learning mode")}
+                  value={adaptivePolicy.mode}
+                  selectedLabel={getAdaptiveModeLabel(adaptivePolicy.mode, tr)}
+                  disabled={busy || curatingPolicy}
+                  onChange={(e) => void handleSetAdaptiveMode(e.target.value as AdaptiveApprovalLearningMode)}
+                >
+                  <option value="tiered">{getAdaptiveModeLabel("tiered", tr)}</option>
+                  <option value="suggest_only">{getAdaptiveModeLabel("suggest_only", tr)}</option>
+                  <option value="off">{getAdaptiveModeLabel("off", tr)}</option>
+                </SettingsSelect>
+              </SettingsRow>
+
+              {(adaptivePolicy.rules.length > 0 || adaptivePolicy.lastCuratedSummary) && (
+                <div className="sec-policy-summary-bar">
+                  <div className="sec-policy-pills">
+                    <span className="sync-pill is-green">
+                      {tr("放宽 {n}", "{n} Relax", { n: adaptivePolicy.stats.activeAllowCount })}
+                    </span>
+                    <span className="sync-pill is-danger">
+                      {tr("收敛 {n}", "{n} Tighten", { n: adaptivePolicy.stats.activeTightenCount })}
+                    </span>
+                    {adaptivePolicy.stats.suggestedCount > 0 && (
+                      <span className="sync-pill is-warm">
+                        {tr("待确认 {n}", "{n} Pending", { n: adaptivePolicy.stats.suggestedCount })}
+                      </span>
+                    )}
+                    {adaptivePolicy.lastCuratedSummary && (
+                      <span className="sec-policy-curated-note">{adaptivePolicy.lastCuratedSummary}</span>
+                    )}
+                  </div>
+                  {adaptivePolicy.rules.length > 0 && (
+                    confirmClearPolicies ? (
+                      <div className="sec-confirm-inline">
+                        <Button
+                          variant="capsule"
+                          size="small"
+                          disabled={busy || curatingPolicy}
+                          onClick={() => void handleClearAdaptivePolicies()}
+                        >
+                          {tr("确认清空", "Confirm Clear")}
+                        </Button>
+                        <Button
+                          variant="text"
+                          size="small"
+                          disabled={busy || curatingPolicy}
+                          onClick={() => setConfirmClearPolicies(false)}
+                        >
+                          {tr("取消", "Cancel")}
+                        </Button>
+                      </div>
+                    ) : (
+                      <Button
+                        variant="text"
+                        size="small"
+                        disabled={busy || curatingPolicy}
+                        onClick={() => setConfirmClearPolicies(true)}
+                      >
+                        {tr("全部清空", "Clear All")}
+                      </Button>
+                    )
+                  )}
+                </div>
+              )}
+
+              {suggestedRules.length > 0 && (
+                <div className="sec-suggested-wrap">
+                  <div className="sec-suggested-heading">
+                    {tr("待确认放宽建议（中风险边界需你拍板）", "Pending Relax Suggestions (Medium-Risk Boundaries)")}
+                  </div>
+                  {suggestedRules.map((rule) => (
+                    <div key={rule.id} className="sec-suggested-card">
+                      <div className="sec-rule-top">
+                        <span className="sync-pill is-warm">{tr("待确认建议", "Suggested")}</span>
+                        <span className="sec-scope-pill">{getAdaptiveRuleScopeLabel(rule, tr)}</span>
+                        <span className="sec-meta-muted">
+                          {getAdaptiveRuleSourceLabel(rule.source, tr)} · {tr("依据 {n} 次决策", "{n} decisions", { n: rule.evidenceCount })}
+                        </span>
+                      </div>
+                      <div className="sec-rule-title">{rule.scenario}</div>
+                      {rule.rationale && <div className="sec-rule-rationale">{rule.rationale}</div>}
+                      <div className="sec-rule-footer">
+                        {rule.matchHints.length > 0 && (
+                          <div className="sec-hint-list">
+                            {rule.matchHints.slice(0, 3).map((hint) => (
+                              <span key={hint} className="sec-hint-chip" title={hint}>{hint}</span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="sec-rule-actions">
+                          <Button
+                            variant="filled"
+                            size="small"
+                            disabled={busy}
+                            onClick={() => void handleUpdateAdaptiveRule(rule, { status: "active", effect: "prefer_allow" })}
+                          >
+                            {tr("采纳放行", "Adopt Allow")}
+                          </Button>
+                          <Button
+                            variant="capsule"
+                            size="small"
+                            disabled={busy}
+                            onClick={() => void handleUpdateAdaptiveRule(rule, { status: "active", effect: "require_ask" })}
+                          >
+                            {tr("改为必弹窗", "Always Ask")}
+                          </Button>
+                          <Button
+                            variant="text"
+                            size="small"
+                            disabled={busy}
+                            onClick={() => void handleDeleteAdaptiveRule(rule)}
+                          >
+                            {tr("忽略", "Dismiss")}
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {managedRules.length === 0 && suggestedRules.length === 0 ? (
+                <div className="sec-empty-box with-divider">
+                  <div className="sec-empty-title">{tr("暂未沉淀动态审批策略", "No adaptive approval policies yet")}</div>
+                  <div className="sec-empty-desc">
+                    {tr(
+                      "日常使用「帮我批准」时，连续批准 3 次以上的常规操作会自动沉淀，拒批或在「审计日志」点击「下次问我」会立刻生成收敛规则。",
+                      "Routine actions approved 3+ times consistently are learned automatically. Rejections or clicking Ask Next Time in Audit Log create tightening rules right away.",
+                    )}
+                  </div>
+                </div>
+              ) : (
+                managedRules.map((rule) => {
+                  const isAllow = rule.effect === "prefer_allow";
+                  const isPaused = rule.status === "paused";
+                  const badgeTone = isPaused ? "sec-scope-pill" : isAllow ? "sync-pill is-green" : "sync-pill is-danger";
+                  const badgeText = isPaused
+                    ? tr("已暂停", "Paused")
+                    : isAllow
+                      ? tr("优先放行", "Prefer Allow")
+                      : tr("必弹窗收敛", "Require Ask");
+                  return (
+                    <div key={rule.id} className={`sec-rule-row${isPaused ? " is-paused" : ""}`}>
+                      <div className="sec-rule-top">
+                        <span className={badgeTone}>{badgeText}</span>
+                        <span className="sec-scope-pill">{getAdaptiveRuleScopeLabel(rule, tr)}</span>
+                        <span className="sec-meta-muted">
+                          {getAdaptiveRuleSourceLabel(rule.source, tr)} · {tr("依据 {ev} 次 · 命中 {hits} 次", "{ev} decisions · {hits} hits", {
+                            ev: rule.evidenceCount,
+                            hits: rule.hitCount,
+                          })}
+                        </span>
+                      </div>
+                      <div className="sec-rule-title">{rule.scenario}</div>
+                      {rule.rationale && <div className="sec-rule-rationale">{rule.rationale}</div>}
+                      <div className="sec-rule-footer">
+                        {rule.matchHints.length > 0 && (
+                          <div className="sec-hint-list">
+                            {rule.matchHints.slice(0, 3).map((hint) => (
+                              <span key={hint} className="sec-hint-chip" title={hint}>{hint}</span>
+                            ))}
+                          </div>
+                        )}
+                        <div className="sec-rule-actions">
+                          <Button
+                            variant="capsule"
+                            size="small"
+                            disabled={busy}
+                            onClick={() => void handleUpdateAdaptiveRule(rule, {
+                              effect: isAllow ? "require_ask" : "prefer_allow",
+                              status: "active",
+                            })}
+                          >
+                            {isAllow ? tr("改为必弹窗", "Require Ask") : tr("改为放行", "Prefer Allow")}
+                          </Button>
+                          <Button
+                            variant="capsule"
+                            size="small"
+                            disabled={busy}
+                            onClick={() => void handleUpdateAdaptiveRule(rule, {
+                              status: isPaused ? "active" : "paused",
+                            })}
+                          >
+                            {isPaused ? tr("启用", "Resume") : tr("暂停", "Pause")}
+                          </Button>
+                          <Button
+                            variant="text"
+                            size="small"
+                            disabled={busy}
+                            onClick={() => void handleDeleteAdaptiveRule(rule)}
+                          >
+                            {tr("删除", "Delete")}
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </SettingsGroup>
+          )}
+
+          <SettingsGroup
+            title={mcpGrants.length > 0
+              ? tr("已记住的 MCP 服务授权（{count}）", "Remembered MCP Grants ({count})", { count: mcpGrants.length })
+              : tr("已记住的 MCP 服务授权", "Remembered MCP Grants")}
+            actions={mcpGrants.length > 0 ? (
+              <Button variant="text" size="small" disabled={busy} onClick={() => void handleClearMcpGrants()}>
+                {tr("全部撤销", "Revoke All")}
+              </Button>
+            ) : undefined}
+          >
+            {mcpGrants.length === 0 ? (
+              <div className="sec-empty-box">
+                <div className="sec-empty-title">{tr("暂无 MCP 始终允许规则", "No saved MCP Always Allow rules")}</div>
+                <div className="sec-empty-desc">
+                  {tr(
+                    "在审批卡片中对 MCP 服务点击「始终允许」后，跨会话授权会显示在此处并可随时撤销。",
+                    "When you click Always Allow for an MCP server in an approval card, the persistent grant appears here.",
+                  )}
+                </div>
+              </div>
+            ) : (
+              mcpGrants.map((grant) => {
+                const preview = compactSingleLine(grant.messagePreview || grant.exactKey);
+                return (
+                  <div key={grant.id} className="sec-grant-row">
+                    <div className="sec-grant-copy">
+                      <div className="sec-grant-head">
+                        <span className="sync-pill is-accent">MCP</span>
+                        <span className="sec-grant-title">
+                          {grant.toolName ? `${grant.serverName} · ${grant.toolName}` : grant.serverName}
+                        </span>
+                      </div>
+                      {preview && (
+                        <code className="sec-code-preview" title={grant.messagePreview || grant.exactKey}>
+                          {preview}
+                        </code>
+                      )}
+                      <div className="sec-meta-muted">
+                        {tr("跨会话生效 · 授权于 {time}", "Across sessions · Granted {time}", {
+                          time: new Date(grant.createdAt).toLocaleString(intlLocale),
+                        })}
+                      </div>
+                    </div>
+                    <div className="sec-grant-action">
+                      <Button variant="capsule" size="small" disabled={busy} onClick={() => void handleRevokeMcpGrant(grant)}>
+                        {tr("撤销", "Revoke")}
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </SettingsGroup>
+
+          <SettingsGroup
+            title={commandGrants.length > 0
+              ? tr("已记住的命令与外发授权（{count}）", "Remembered Command & Outbound Grants ({count})", { count: commandGrants.length })
+              : tr("已记住的命令与外发授权", "Remembered Command & Outbound Grants")}
+            actions={commandGrants.length > 0 ? (
+              <Button variant="text" size="small" disabled={busy} onClick={() => void handleClearCommandGrants()}>
+                {tr("全部撤销", "Revoke All")}
+              </Button>
+            ) : undefined}
+          >
+            {commandGrants.length === 0 ? (
+              <div className="sec-empty-box">
+                <div className="sec-empty-title">{tr("暂无命令始终允许规则", "No saved command Always Allow rules")}</div>
+                <div className="sec-empty-desc">
+                  {tr(
+                    "在审批卡片中对命令或 CLI 外发工具点击「始终允许」后显示在此处；高危破坏性命令永远不会被记住。",
+                    "Commands or outbound CLI tools marked Always Allow appear here. High-risk destructive commands are never remembered.",
+                  )}
+                </div>
+              </div>
+            ) : (
+              commandGrants.map((grant) => {
+                const fullCmd = grant.commandPreview || grant.exactKey;
+                const preview = compactSingleLine(fullCmd);
+                const kindTone = grant.actionKind === "external_send" ? "sync-pill is-warm" : "sec-scope-pill";
+                return (
+                  <div key={grant.id} className="sec-grant-row">
+                    <div className="sec-grant-copy">
+                      <div className="sec-grant-head">
+                        <span className={kindTone}>{getGrantActionKindLabel(grant.actionKind, tr)}</span>
+                        <span className="sec-grant-title">{grant.label}</span>
+                      </div>
+                      {preview && (
+                        <code className="sec-code-preview" title={fullCmd}>
+                          {preview}
+                        </code>
+                      )}
+                      <div className="sec-meta-muted">
+                        {grant.engine ? `${grant.engine} · ` : ""}
+                        {tr("授权于 {time}", "Granted {time}", {
+                          time: new Date(grant.createdAt).toLocaleString(intlLocale),
+                        })}
+                      </div>
+                    </div>
+                    <div className="sec-grant-action">
+                      <Button variant="capsule" size="small" disabled={busy} onClick={() => void handleRevokeCommandGrant(grant)}>
+                        {tr("撤销", "Revoke")}
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </SettingsGroup>
+        </>
+      )}
+
+      {/* ==================== TAB 2: KERNEL SANDBOX ==================== */}
+      {activeTab === "sandbox" && !sandbox && (
+        <p className="settings-note" role="status">{tr("正在读取内核沙箱策略…", "Loading kernel sandbox settings…")}</p>
+      )}
+      {activeTab === "sandbox" && sandbox && (
+        <>
+          <SettingsGroup>
+            <div className="sec-hero-card">
+              <div className="sec-hero-main">
+                <span className={`sec-hero-badge${sandbox.enabled ? " is-active" : ""}`} aria-hidden="true">
+                  <svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M8 1.9 13 3.9v3.8c0 3-2.1 5.3-5 6.1-2.9-.8-5-3.1-5-6.1V3.9L8 1.9Z" />
+                    {sandbox.enabled && <path d="m5.8 8 1.5 1.5 3-3.1" />}
+                  </svg>
+                </span>
+                <div className="sec-hero-copy">
+                  <div className="sec-hero-title-row">
+                    <span className="sec-hero-title">
+                      {tr("内核级子进程沙箱（macOS Seatbelt）", "Kernel-Level Subprocess Sandbox (macOS Seatbelt)")}
+                    </span>
+                    <span className={`sync-pill ${sandbox.enabled ? "is-green" : "is-warm"}`}>
+                      {sandbox.enabled ? tr("防护运行中", "Active") : tr("已停用", "Disabled")}
+                    </span>
+                  </div>
+                  <div className="sec-hero-sub">
+                    {sandbox.supported
+                      ? tr(
+                        "通过 macOS sandbox-exec 在系统内核层隔离外部 CLI 与小工具子进程，兜底阻断凭据越界访问。",
+                        "Isolates external CLI and Micro-Tool subprocesses at the OS kernel level via macOS sandbox-exec.",
+                      )
+                      : tr(
+                        "当前平台（{platform}）未检测到 macOS Seatbelt，将自动回退至 Node --permission 与引擎级安全模式。",
+                        "macOS Seatbelt is unavailable on {platform}; falling back to Node --permission and engine security modes.",
+                        { platform: sandbox.platform },
+                      )}
+                  </div>
+                </div>
+              </div>
+              <SettingsSwitch
+                id="sec-sandbox-enabled"
+                aria-label={tr("启用内核级子进程沙箱", "Enable kernel-level subprocess sandbox")}
                 checked={sandbox.enabled}
                 onChange={(e) => void updateSandbox({ enabled: e.target.checked })}
               />
-              {sandbox.enabled ? "已启用" : "已停用"}
-            </label>
-          </SettingsRow>
-          <SettingsRow
-            label="拦截高敏凭据目录"
-            description="强制禁止子进程读取或写入 ~/.ssh、~/.aws、~/.gnupg、~/.kube、Keychains 与浏览器 Cookie/Login Data。"
+            </div>
+          </SettingsGroup>
+
+          <SettingsGroup
+            title={tr("隔离范围与边界", "Isolation Scope & Boundaries")}
+            className={`sec-sandbox-sub${!sandbox.enabled ? " is-disabled" : ""}`}
           >
-            <input
-              type="checkbox"
-              checked={sandbox.protectSensitivePaths}
-              disabled={!sandbox.enabled}
-              onChange={(e) => void updateSandbox({ protectSensitivePaths: e.target.checked })}
-            />
-          </SettingsRow>
-          <SettingsRow
-            label="覆盖外部 CLI 引擎子进程"
-            description="按伙伴的执行安全模式（readonly / workspace_write 等）自动收紧 CLI 进程写入范围。"
-          >
-            <input
-              type="checkbox"
-              checked={sandbox.applyToCliRuntimes}
-              disabled={!sandbox.enabled}
-              onChange={(e) => void updateSandbox({ applyToCliRuntimes: e.target.checked })}
-            />
-          </SettingsRow>
-          <SettingsRow
-            label="覆盖小工具 process:exec 子进程"
-            description="对 Python/CLI 小工具白名单子进程施加 OS 级只读/目录与出站网络策略。"
-          >
-            <input
-              type="checkbox"
-              checked={sandbox.applyToMicroTools}
-              disabled={!sandbox.enabled}
-              onChange={(e) => void updateSandbox({ applyToMicroTools: e.target.checked })}
-            />
-          </SettingsRow>
-          <SettingsRow
-            label="小工具默认出站网络策略"
-            description="当小工具未声明 net:read / net:write 权限时的内核级出站网络约束。"
-          >
-            <select
-              value={sandbox.networkPolicyForMicroTools}
-              disabled={!sandbox.enabled}
-              onChange={(e) => void updateSandbox({
-                networkPolicyForMicroTools: e.target.value as OsSandboxSettingsView["networkPolicyForMicroTools"],
-              })}
-              style={{ fontSize: 12, padding: "4px 8px" }}
-            >
-              <option value="allow">按清单权限放行</option>
-              <option value="localhost_only">仅允许本机回环 (localhost)</option>
-              <option value="deny">完全断网 (离线隔离)</option>
-            </select>
-          </SettingsRow>
-        </SettingsGroup>
-      )}
-
-      <SettingsGroup>
-        <SettingsHeading title="已记住的 MCP 服务授权（始终允许）" />
-        {mcpGrants.length === 0 ? (
-          <SettingsRow
-            label="暂无已保存的 MCP 始终允许规则"
-            description="在对话或事项审批卡片中对 MCP 服务（如 cua_repl）点击「始终允许」后，规则会显示在此处并可随时撤销。"
-          />
-        ) : (
-          <>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 14px" }}>
-              <span style={{ fontSize: 12, opacity: 0.72 }}>共 {mcpGrants.length} 条持久授权（跨会话生效）</span>
-              <Button variant="text" size="small" disabled={busy} onClick={() => void handleClearMcpGrants()}>
-                全部撤销
-              </Button>
-            </div>
-            {mcpGrants.map((grant) => (
-              <SettingsRow
-                key={grant.id}
-                label={grant.toolName ? `${grant.serverName} · ${grant.toolName}` : grant.serverName}
-                description={`${grant.messagePreview || grant.exactKey} · 授权于 ${new Date(grant.createdAt).toLocaleString()}`}
-              >
-                <Button
-                  variant="capsule"
-                  size="small"
-                  disabled={busy}
-                  onClick={() => void handleRevokeMcpGrant(grant)}
-                >
-                  撤销
-                </Button>
-              </SettingsRow>
-            ))}
-          </>
-        )}
-      </SettingsGroup>
-
-      <SettingsGroup>
-        <SettingsHeading title="已记住的命令与外发授权（始终允许）" />
-        {commandGrants.length === 0 ? (
-          <SettingsRow
-            label="暂无已保存的命令始终允许规则"
-            description="在对话或事项审批卡片中对命令或 CLI 外发工具（如 lark-cli）点击「始终允许」后，规则会显示在此处并可随时撤销。高危破坏性命令永远不会被记住。"
-          />
-        ) : (
-          <>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 14px" }}>
-              <span style={{ fontSize: 12, opacity: 0.72 }}>共 {commandGrants.length} 条持久命令授权（跨会话生效）</span>
-              <Button variant="text" size="small" disabled={busy} onClick={() => void handleClearCommandGrants()}>
-                全部撤销
-              </Button>
-            </div>
-            {commandGrants.map((grant) => (
-              <SettingsRow
-                key={grant.id}
-                label={`${GRANT_ACTION_KIND_LABELS[grant.actionKind] ?? grant.actionKind} · ${grant.label}`}
-                description={`${grant.engine ? `${grant.engine} · ` : ""}${grant.commandPreview || grant.exactKey} · 授权于 ${new Date(grant.createdAt).toLocaleString()}`}
-              >
-                <Button
-                  variant="capsule"
-                  size="small"
-                  disabled={busy}
-                  onClick={() => void handleRevokeCommandGrant(grant)}
-                >
-                  撤销
-                </Button>
-              </SettingsRow>
-            ))}
-          </>
-        )}
-      </SettingsGroup>
-
-      {summary && (
-        <SettingsGroup>
-          <SettingsHeading title="近 30 天安全审计总览" />
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 10, padding: "10px 14px" }}>
-            <div>
-              <div style={{ fontSize: 12, opacity: 0.65 }}>审计事件总数</div>
-              <div style={{ fontSize: 20, fontWeight: 600 }}>{summary.total}</div>
-            </div>
-            <div>
-              <div style={{ fontSize: 12, opacity: 0.65 }}>高风险事件</div>
-              <div style={{ fontSize: 20, fontWeight: 600, color: summary.highRiskCount > 0 ? "var(--keyline-status-error, #ef4444)" : undefined }}>
-                {summary.highRiskCount}
-              </div>
-            </div>
-            <div>
-              <div style={{ fontSize: 12, opacity: 0.65 }}>已拦截 / 已拒绝</div>
-              <div style={{ fontSize: 20, fontWeight: 600 }}>{summary.deniedOrRejectedCount}</div>
-            </div>
-          </div>
-        </SettingsGroup>
-      )}
-
-      <SettingsGroup>
-        <SettingsHeading title="统一安全审计时间线" />
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, padding: "8px 14px", alignItems: "center" }}>
-          <select value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)} style={{ fontSize: 12, padding: "4px 6px" }}>
-            <option value="">全部分类</option>
-            {Object.entries(CATEGORY_LABELS).map(([k, label]) => (
-              <option key={k} value={k}>{label}</option>
-            ))}
-          </select>
-          <select value={riskFilter} onChange={(e) => setRiskFilter(e.target.value)} style={{ fontSize: 12, padding: "4px 6px" }}>
-            <option value="">全部风险级别</option>
-            <option value="low">低</option>
-            <option value="medium">中</option>
-            <option value="high">高</option>
-            <option value="critical">严重</option>
-          </select>
-          <input
-            type="search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索动作、目标或伙伴…"
-            style={{ flex: 1, minWidth: 140, fontSize: 12, padding: "4px 8px" }}
-          />
-          <Button variant="capsule" size="small" disabled={busy} onClick={() => void handleExport("json")}>导出 JSON</Button>
-          <Button variant="capsule" size="small" disabled={busy} onClick={() => void handleExport("csv")}>导出 CSV</Button>
-          <Button variant="text" size="small" disabled={busy} onClick={() => void handleClearOld()}>清理 30 天前</Button>
-        </div>
-
-        {events.length === 0 ? (
-          <SettingsRow label="暂无匹配的安全审计记录" description="当发生审批决策、机密盲填、权限开通、外发消息或沙箱变更时会自动记录。" />
-        ) : (
-          events.slice(0, 40).map((ev) => (
             <SettingsRow
-              key={ev.id}
-              label={`${CATEGORY_LABELS[ev.category] ?? ev.category} · ${ev.action}`}
-              description={`${new Date(ev.createdAt).toLocaleString()}${ev.target ? ` · ${ev.target}` : ""}${ev.actorName ? ` · ${ev.actorName}` : ""}`}
+              label={tr("拦截高敏凭据目录", "Block Sensitive Credential Paths")}
+              htmlFor="sec-sandbox-sensitive"
+              description={tr(
+                "强制禁止子进程读写 ~/.ssh、~/.aws、~/.gnupg、~/.kube、钥匙串与浏览器 Cookie / Login Data。",
+                "Forbid subprocesses from reading or writing ~/.ssh, ~/.aws, ~/.gnupg, ~/.kube, Keychains, and browser Cookies/Login Data.",
+              )}
             >
-              <span
-                style={{
-                  fontSize: 11,
-                  fontWeight: 600,
-                  color: RISK_COLORS[ev.riskLevel] ?? "#64748b",
-                  textTransform: "uppercase",
-                }}
-              >
-                {ev.riskLevel} · {ev.outcome}
-              </span>
+              <SettingsSwitch
+                id="sec-sandbox-sensitive"
+                aria-label={tr("拦截高敏凭据目录", "Block sensitive credential paths")}
+                checked={sandbox.protectSensitivePaths}
+                disabled={!sandbox.enabled}
+                onChange={(e) => void updateSandbox({ protectSensitivePaths: e.target.checked })}
+              />
             </SettingsRow>
-          ))
-        )}
-      </SettingsGroup>
 
-      {notice && <p className="settings-note" role="status">{notice}</p>}
-      {error && <p className="settings-error keyline-error-text" role="alert">{error}</p>}
+            <SettingsRow
+              label={tr("覆盖外部 CLI 引擎子进程", "Apply to External CLI Runtimes")}
+              htmlFor="sec-sandbox-cli"
+              description={tr(
+                "按伙伴的执行安全模式（readonly / workspace_write 等）自动收紧 CLI 进程写入范围。",
+                "Automatically restrict CLI write boundaries based on each Partner's execution security mode.",
+              )}
+            >
+              <SettingsSwitch
+                id="sec-sandbox-cli"
+                aria-label={tr("覆盖外部 CLI 引擎子进程", "Apply to external CLI runtimes")}
+                checked={sandbox.applyToCliRuntimes}
+                disabled={!sandbox.enabled}
+                onChange={(e) => void updateSandbox({ applyToCliRuntimes: e.target.checked })}
+              />
+            </SettingsRow>
+
+            <SettingsRow
+              label={tr("覆盖小工具 process:exec 子进程", "Apply to Micro-Tool process:exec")}
+              htmlFor="sec-sandbox-microtools"
+              description={tr(
+                "对 Python / CLI 小工具白名单子进程施加 OS 级只读目录与出站网络策略。",
+                "Enforce OS-level directory and outbound network policies on allowlisted Micro-Tool subprocesses.",
+              )}
+            >
+              <SettingsSwitch
+                id="sec-sandbox-microtools"
+                aria-label={tr("覆盖小工具 process:exec 子进程", "Apply to Micro-Tool subprocesses")}
+                checked={sandbox.applyToMicroTools}
+                disabled={!sandbox.enabled}
+                onChange={(e) => void updateSandbox({ applyToMicroTools: e.target.checked })}
+              />
+            </SettingsRow>
+
+            <SettingsRow
+              label={tr("小工具默认出站网络策略", "Default Micro-Tool Network Policy")}
+              htmlFor="sec-sandbox-net"
+              description={tr(
+                "当小工具未声明 net:read / net:write 权限时的内核级出站网络约束。",
+                "Kernel-level outbound network restriction when a Micro-Tool does not declare network permissions.",
+              )}
+            >
+              <SettingsSelect
+                id="sec-sandbox-net"
+                aria-label={tr("小工具默认出站网络策略", "Default Micro-Tool outbound network policy")}
+                value={sandbox.networkPolicyForMicroTools}
+                selectedLabel={getNetworkPolicyLabel(sandbox.networkPolicyForMicroTools, tr)}
+                disabled={!sandbox.enabled}
+                onChange={(e) => void updateSandbox({
+                  networkPolicyForMicroTools: e.target.value as OsSandboxSettingsView["networkPolicyForMicroTools"],
+                })}
+              >
+                <option value="allow">{getNetworkPolicyLabel("allow", tr)}</option>
+                <option value="localhost_only">{getNetworkPolicyLabel("localhost_only", tr)}</option>
+                <option value="deny">{getNetworkPolicyLabel("deny", tr)}</option>
+              </SettingsSelect>
+            </SettingsRow>
+          </SettingsGroup>
+        </>
+      )}
+
+      {/* ==================== TAB 3: AUDIT LOG ==================== */}
+      {activeTab === "audit" && (
+        <>
+          {summary && (
+            <SettingsGroup title={tr("近 30 天安全审计总览", "30-Day Security Audit Summary")}>
+              <div className="sec-kpi-grid">
+                <div className="sec-kpi-item">
+                  <span className="sec-kpi-label">{tr("审计事件总数", "Total Events")}</span>
+                  <span className="sec-kpi-value">{summary.total.toLocaleString(intlLocale)}</span>
+                  <span className="sec-kpi-sub">{tr("近 30 天记录", "Last 30 days")}</span>
+                </div>
+                <div className="sec-kpi-item">
+                  <span className="sec-kpi-label">{tr("高风险事件", "High-Risk Events")}</span>
+                  <span className={`sec-kpi-value${summary.highRiskCount > 0 ? " is-danger" : ""}`}>
+                    {summary.highRiskCount.toLocaleString(intlLocale)}
+                  </span>
+                  <span className="sec-kpi-sub">{tr("高危与严重级别", "High & critical")}</span>
+                </div>
+                <div className="sec-kpi-item">
+                  <span className="sec-kpi-label">{tr("已拦截 / 已拒绝", "Blocked / Denied")}</span>
+                  <span className="sec-kpi-value">{summary.deniedOrRejectedCount.toLocaleString(intlLocale)}</span>
+                  <span className="sec-kpi-sub">{tr("规则拦截或人工拒批", "Blocked or rejected")}</span>
+                </div>
+              </div>
+            </SettingsGroup>
+          )}
+
+          <SettingsGroup
+            title={tr("统一安全审计时间线", "Unified Security Audit Timeline")}
+            actions={(
+              <div className="settings-inline-controls">
+                <Button variant="capsule" size="small" disabled={busy} onClick={() => void handleExport("json")}>
+                  {tr("导出 JSON", "JSON")}
+                </Button>
+                <Button variant="capsule" size="small" disabled={busy} onClick={() => void handleExport("csv")}>
+                  {tr("导出 CSV", "CSV")}
+                </Button>
+                <Button variant="text" size="small" disabled={busy} onClick={() => void handleClearOld()}>
+                  {tr("清理 30 天前", "Clear > 30d")}
+                </Button>
+              </div>
+            )}
+          >
+            <div className="sec-audit-toolbar">
+              <SettingsInput
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={tr("搜索动作、命令目标或伙伴…", "Search actions, targets, or Partners…")}
+                aria-label={tr("搜索审计记录", "Search audit logs")}
+              />
+              <SettingsSelect
+                aria-label={tr("按分类筛选", "Filter by category")}
+                value={categoryFilter}
+                selectedLabel={selectedCategoryLabel}
+                onChange={(e) => setCategoryFilter(e.target.value)}
+              >
+                <option value="">{tr("全部分类", "All Categories")}</option>
+                {AUDIT_CATEGORY_KEYS.map((k) => (
+                  <option key={k} value={k}>{getCategoryLabel(k, tr)}</option>
+                ))}
+              </SettingsSelect>
+              <SettingsSelect
+                aria-label={tr("按风险级别筛选", "Filter by risk level")}
+                value={riskFilter}
+                selectedLabel={selectedRiskLabel}
+                onChange={(e) => setRiskFilter(e.target.value)}
+              >
+                <option value="">{tr("全部风险", "All Risks")}</option>
+                <option value="low">{getRiskLabel("low", tr)}</option>
+                <option value="medium">{getRiskLabel("medium", tr)}</option>
+                <option value="high">{getRiskLabel("high", tr)}</option>
+                <option value="critical">{getRiskLabel("critical", tr)}</option>
+              </SettingsSelect>
+            </div>
+
+            {events.length === 0 ? (
+              <div className="sec-empty-box">
+                <div className="sec-empty-title">{tr("暂无匹配的安全审计记录", "No matching security audit entries")}</div>
+                <div className="sec-empty-desc">
+                  {tr(
+                    "当发生审批决策、AI 自动放行、机密盲填、权限开通、外发消息或沙箱变更时会自动记录。",
+                    "Approval decisions, AI auto-approvals, secret injections, capability grants, outbound sends, and sandbox changes appear here.",
+                  )}
+                </div>
+              </div>
+            ) : (
+              <>
+                {events.slice(0, 40).map((ev) => {
+                  const canTighten = (ev.action === "auto_approve_ai_review" || ev.action === "auto_approve_fallback_allow")
+                    && ev.outcome === "allowed"
+                    && Boolean(ev.target);
+                  const reasonText = typeof ev.detail?.reason === "string" ? ev.detail.reason.trim() : "";
+                  const targetPreview = ev.target ? compactSingleLine(ev.target) : "";
+                  return (
+                    <div key={ev.id} className="sec-audit-row">
+                      <div className="sec-audit-row-top">
+                        <div className="sec-audit-row-left">
+                          <span className="sec-scope-pill">{getCategoryLabel(ev.category, tr)}</span>
+                          <span className="sec-audit-action">{getAuditActionLabel(ev.action, tr)}</span>
+                        </div>
+                        <div className="sec-audit-row-right">
+                          {canTighten && (
+                            <Button
+                              variant="capsule"
+                              size="small"
+                              disabled={busy}
+                              onClick={() => void handleTightenFromAudit(ev)}
+                            >
+                              {tr("下次问我", "Ask Next Time")}
+                            </Button>
+                          )}
+                          <span className={`sync-pill ${getAuditOutcomeTone(ev)}`}>
+                            {getRiskLabel(ev.riskLevel, tr)} · {getOutcomeLabel(ev.outcome, tr)}
+                          </span>
+                        </div>
+                      </div>
+                      {targetPreview && (
+                        <code className="sec-code-preview" title={ev.target}>
+                          {targetPreview}
+                        </code>
+                      )}
+                      {reasonText && (
+                        <div className="sec-audit-reason">{reasonText}</div>
+                      )}
+                      <div className="sec-audit-meta">
+                        <span>{new Date(ev.createdAt).toLocaleString(intlLocale)}</span>
+                        {ev.actorName && <span>· {ev.actorName}</span>}
+                      </div>
+                    </div>
+                  );
+                })}
+                {events.length > 40 && (
+                  <div className="sec-audit-footer-note">
+                    {tr("仅展示最近 40 条匹配记录，完整历史可使用右上角导出 JSON / CSV。", "Showing latest 40 matching entries. Export JSON / CSV above for full history.")}
+                  </div>
+                )}
+              </>
+            )}
+          </SettingsGroup>
+        </>
+      )}
     </section>
   );
 }

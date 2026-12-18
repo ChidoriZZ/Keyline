@@ -171,13 +171,6 @@ export class ConnectorStore {
       CREATE INDEX IF NOT EXISTS group_relay_chains_lookup_idx ON group_relay_chains(platform, external_chat_id, status, expires_at);
       CREATE INDEX IF NOT EXISTS external_posted_ids_created_idx ON external_posted_ids(created_at);
     `);
-    const epCols = this.db.prepare("PRAGMA table_info(platform_endpoints)").all() as Array<{ name: string }>;
-    if (!epCols.some((c) => c.name === "enabled")) {
-      this.db.exec("ALTER TABLE platform_endpoints ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1");
-      this.db.exec("UPDATE platform_endpoints SET enabled = 0 WHERE status = 'disabled'");
-    }
-    // Hard isolation backfill: group chats must never retain legacy `owner` trustScope.
-    this.db.exec("UPDATE external_channel_links SET trust_scope = 'trusted_external' WHERE source_kind = 'group' AND trust_scope = 'owner'");
   }
 
   private normalizeExternalLinkTrustScope(
@@ -396,7 +389,7 @@ export class ConnectorStore {
       ?? existingEndpoint?.identityKind
       ?? (input.platform === "github"
         ? "user_oauth"
-        : input.platform === "reddit" && input.config?.useRssFallback
+        : input.config?.useRssFallback
           ? "feed_public"
           : "bot");
     const label = input.label.trim() || existingEndpoint?.label || `${input.platform} 连接`;

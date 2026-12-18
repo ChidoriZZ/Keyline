@@ -156,7 +156,11 @@ fn start_apps() -> Result<Vec<StartApp>, String> {
         .map_err(|error| error.to_string())?;
 
     if !output.status.success() {
-        return Err("无法读取 Windows 开始菜单的应用列表。".into());
+        return Err(crate::i18n::tr(
+            "无法读取 Windows 开始菜单的应用列表。",
+            "Unable to read the Windows Start Menu application list.",
+        )
+        .into());
     }
     serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())
 }
@@ -178,7 +182,7 @@ pub fn list_apps() -> Result<Vec<super::AppEntry>, String> {
                 apps.push(super::AppEntry {
                     name,
                     alias: String::new(),
-                    location: "开始菜单".into(),
+                    location: crate::i18n::tr("开始菜单", "Start Menu").into(),
                     icon: None,
                     target: path,
                 });
@@ -195,7 +199,7 @@ pub fn list_apps() -> Result<Vec<super::AppEntry>, String> {
                     apps.push(super::AppEntry {
                         name: app.name,
                         alias: String::new(),
-                        location: "应用程序".into(),
+                        location: crate::i18n::tr("应用程序", "Applications").into(),
                         icon: None,
                         target: PathBuf::from(format!(r"shell:AppsFolder\{}", app.app_id)),
                     });
@@ -225,10 +229,14 @@ pub fn open_app(target: &Path) -> Result<(), String> {
     if result as isize > 32 {
         Ok(())
     } else {
-        Err(format!(
-            "Windows 无法打开这个应用（错误 {}）。",
-            result as isize
-        ))
+        Err(if crate::i18n::is_en() {
+            format!(
+                "Windows could not open this application (error {}).",
+                result as isize
+            )
+        } else {
+            format!("Windows 无法打开这个应用（错误 {}）。", result as isize)
+        })
     }
 }
 
@@ -256,14 +264,22 @@ pub fn reveal_path(target: &Path) -> Result<(), String> {
         .arg(format!("/select,{}", target.display()))
         .spawn()
         .map(|_| ())
-        .map_err(|error| format!("无法在资源管理器中定位该路径：{error}"))
+        .map_err(|error| {
+            if crate::i18n::is_en() {
+                format!("Unable to reveal this path in File Explorer: {error}")
+            } else {
+                format!("无法在资源管理器中定位该路径：{error}")
+            }
+        })
 }
 
 pub fn run_system_action(action_id: &str) -> Result<(), String> {
     match action_id {
-        "toggle_appearance" => {
-            Err("Windows 暂不支持一键切换深浅色模式，可在「系统设置 → 个性化」中调整。".into())
-        }
+        "toggle_appearance" => Err(crate::i18n::tr(
+            "Windows 暂不支持一键切换深浅色模式，可在「系统设置 → 个性化」中调整。",
+            "One-click Light/Dark mode toggle is not supported on Windows. You can change it in Settings → Personalization.",
+        )
+        .into()),
         "lock_screen" => {
             #[link(name = "user32")]
             extern "system" {
@@ -273,12 +289,16 @@ pub fn run_system_action(action_id: &str) -> Result<(), String> {
             if ok != 0 {
                 Ok(())
             } else {
-                Err("无法锁定屏幕。".into())
+                Err(crate::i18n::tr("无法锁定屏幕。", "Unable to lock screen.").into())
             }
         }
         "open_system_settings" => open_app(Path::new("ms-settings:")),
         "open_trash" => open_app(Path::new("shell:RecycleBinFolder")),
-        _ => Err(format!("不支持的系统动作：{action_id}")),
+        _ => Err(if crate::i18n::is_en() {
+            format!("Unsupported system action: {action_id}")
+        } else {
+            format!("不支持的系统动作：{action_id}")
+        }),
     }
 }
 
@@ -305,6 +325,154 @@ pub fn set_desktop_pet_frame_atomic(
         let _ = window.set_position(tauri::PhysicalPosition::new(tx, ty));
     }
     Ok(())
+}
+
+pub fn configure_dynamic_island_window(_window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    Ok(())
+}
+
+pub fn set_dynamic_island_hit_rect(
+    _window: &tauri::WebviewWindow,
+    _x: f64,
+    _y: f64,
+    _w: f64,
+    _h: f64,
+    _expanded: bool,
+) -> tauri::Result<()> {
+    Ok(())
+}
+
+pub fn set_dynamic_island_pointer_cursor(
+    _window: &tauri::WebviewWindow,
+    _interactive: bool,
+) -> tauri::Result<()> {
+    Ok(())
+}
+
+pub fn set_dynamic_island_follow_cursor(
+    _window: &tauri::WebviewWindow,
+    _follow_cursor: bool,
+) -> tauri::Result<()> {
+    Ok(())
+}
+
+pub fn set_dynamic_island_hover_config(
+    _window: &tauri::WebviewWindow,
+    _hover_to_expand: bool,
+    _hover_delay_ms: u32,
+) -> tauri::Result<()> {
+    Ok(())
+}
+
+pub fn set_dynamic_island_enabled(
+    window: &tauri::WebviewWindow,
+    enabled: bool,
+    _initial_boot: bool,
+) -> tauri::Result<()> {
+    if enabled {
+        window.show()
+    } else {
+        window.hide()
+    }
+}
+
+pub fn set_dynamic_island_stage_active(
+    _window: &tauri::WebviewWindow,
+    _mode: i32,
+) -> tauri::Result<()> {
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn morph_dynamic_island_stage(
+    _window: &tauri::WebviewWindow,
+    _mode: i32,
+    _width: f64,
+    _height: f64,
+    _ear_radius: f64,
+    _bottom_radius: f64,
+    _animated: bool,
+) -> tauri::Result<()> {
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sync_dynamic_island_pill(
+    _window: &tauri::WebviewWindow,
+    _pill_width: f64,
+    _bar_height: f64,
+    _expanded_width: f64,
+    _expanded_height: f64,
+    _left_tone: i32,
+    _left_text: String,
+    _right_tone: i32,
+    _right_text: String,
+    _right_percent: f64,
+) -> tauri::Result<()> {
+    Ok(())
+}
+
+pub fn query_island_screen_metrics(
+    app: &tauri::AppHandle,
+    _follow_cursor: bool,
+) -> super::IslandScreenMetrics {
+    if let Ok(Some(monitor)) = app.primary_monitor() {
+        let scale = monitor.scale_factor();
+        let size = monitor.size();
+        return super::IslandScreenMetrics {
+            has_notch: false,
+            notch_width: 0.0,
+            notch_height: 30.0,
+            menu_bar_height: 0.0,
+            screen_width: size.width as f64 / scale.max(1.0),
+            screen_height: size.height as f64 / scale.max(1.0),
+            scale,
+        };
+    }
+    super::IslandScreenMetrics {
+        has_notch: false,
+        notch_width: 0.0,
+        notch_height: 30.0,
+        menu_bar_height: 0.0,
+        screen_width: 1920.0,
+        screen_height: 1080.0,
+        scale: 1.0,
+    }
+}
+
+pub fn set_dynamic_island_frame_top_center(
+    window: &tauri::WebviewWindow,
+    width: f64,
+    height: f64,
+    top_offset: f64,
+    follow_cursor: bool,
+) -> tauri::Result<super::IslandScreenMetrics> {
+    let monitor = if follow_cursor {
+        cursor_monitor(window).ok().flatten()
+    } else {
+        None
+    }
+    .or_else(|| window.primary_monitor().ok().flatten());
+    window.set_size(tauri::LogicalSize::new(width, height))?;
+    if let Some(m) = monitor {
+        let scale = m.scale_factor();
+        let pos = m.position();
+        let size = m.size();
+        let phys_w = (width * scale).round() as i32;
+        let x = pos.x + ((size.width as i32 - phys_w) / 2);
+        let y = pos.y + (top_offset * scale).round() as i32;
+        let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        return Ok(super::IslandScreenMetrics {
+            has_notch: false,
+            notch_width: 0.0,
+            notch_height: 30.0,
+            menu_bar_height: 0.0,
+            screen_width: size.width as f64 / scale.max(1.0),
+            screen_height: size.height as f64 / scale.max(1.0),
+            scale,
+        });
+    }
+    Ok(query_island_screen_metrics(window.app_handle(), follow_cursor))
 }
 
 pub fn sample_screen_color(done: impl FnOnce(Result<Option<String>, String>) + 'static) {
@@ -341,7 +509,11 @@ pub(crate) fn synthesize_paste() -> bool {
 }
 
 pub(crate) fn start_voice_dictation(_app: &tauri::AppHandle, _locale: Option<&str>) -> Result<(), String> {
-    Err("当前系统暂不支持原生语音识别。".into())
+    Err(crate::i18n::tr(
+        "当前系统暂不支持原生语音识别。",
+        "Native speech recognition is not supported on this platform.",
+    )
+    .into())
 }
 
 pub(crate) fn stop_voice_dictation() {}

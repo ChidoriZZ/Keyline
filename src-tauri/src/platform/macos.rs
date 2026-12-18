@@ -22,6 +22,7 @@ use objc2_foundation::{
     NSBundle, NSDataBase64EncodingOptions, NSDictionary, NSFileManager, NSObjectProtocol, NSPoint,
     NSRect, NSSize, NSString, NSURL,
 };
+use tauri::{Emitter, Manager};
 
 use objc2_core_graphics::{CGBlendMode, CGContext, CGPath};
 use objc2_quartz_core::CAMediaTimingFunction;
@@ -422,7 +423,486 @@ pub fn set_desktop_pet_frame_atomic(
     }
 }
 
+static ISLAND_APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+extern "C" fn on_island_hover_changed(inside: std::os::raw::c_int) {
+    if let Some(app) = ISLAND_APP_HANDLE.get() {
+        let _ = app.emit_to(
+            crate::launcher::DYNAMIC_ISLAND_WINDOW_LABEL,
+            "dynamic-island-hover",
+            serde_json::json!({ "inside": inside != 0 }),
+        );
+    }
+}
+
+extern "C" fn on_island_pointer_moved(inside: std::os::raw::c_int, x: f64, y: f64) {
+    if let Some(app) = ISLAND_APP_HANDLE.get() {
+        let _ = app.emit_to(
+            crate::launcher::DYNAMIC_ISLAND_WINDOW_LABEL,
+            "dynamic-island-pointer",
+            serde_json::json!({ "inside": inside != 0, "x": x, "y": y }),
+        );
+    }
+}
+
+extern "C" fn on_island_outside_click() {
+    if let Some(app) = ISLAND_APP_HANDLE.get() {
+        let _ = app.emit_to(
+            crate::launcher::DYNAMIC_ISLAND_WINDOW_LABEL,
+            "dynamic-island-outside-click",
+            (),
+        );
+    }
+}
+
+extern "C" fn on_island_click_expand() {
+    if let Some(app) = ISLAND_APP_HANDLE.get() {
+        let _ = app.emit_to(
+            crate::launcher::DYNAMIC_ISLAND_WINDOW_LABEL,
+            "dynamic-island-click-expand",
+            (),
+        );
+    }
+}
+
+extern "C" fn on_island_hover_expand() {
+    if let Some(app) = ISLAND_APP_HANDLE.get() {
+        let _ = app.emit_to(
+            crate::launcher::DYNAMIC_ISLAND_WINDOW_LABEL,
+            "dynamic-island-hover-expand",
+            (),
+        );
+    }
+}
+
+extern "C" fn on_island_screen_changed(follow_cursor: std::os::raw::c_int) {
+    if let Some(app) = ISLAND_APP_HANDLE.get() {
+        let metrics = read_island_metrics_on_main(follow_cursor != 0);
+        let _ = app.emit_to(
+            crate::launcher::DYNAMIC_ISLAND_WINDOW_LABEL,
+            "dynamic-island-metrics",
+            metrics,
+        );
+    }
+}
+
+pub fn configure_dynamic_island_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let _ = ISLAND_APP_HANDLE.set(window.app_handle().clone());
+    let apply = |win: &tauri::WebviewWindow| -> tauri::Result<()> {
+        let pointer = win.ns_window()?;
+        unsafe {
+            keyline_island_set_callbacks(
+                on_island_hover_changed,
+                on_island_pointer_moved,
+                on_island_outside_click,
+                on_island_click_expand,
+                on_island_hover_expand,
+                on_island_screen_changed,
+            );
+            keyline_island_configure_window(pointer.cast());
+        }
+        Ok(())
+    };
+    if MainThreadMarker::new().is_some() {
+        apply(window)
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let win = window.clone();
+        window.run_on_main_thread(move || {
+            let _ = tx.send(apply(&win));
+        })?;
+        rx.recv().unwrap_or(Ok(()))
+    }
+}
+
+pub fn set_dynamic_island_hit_rect(
+    window: &tauri::WebviewWindow,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    expanded: bool,
+) -> tauri::Result<()> {
+    let apply = move |win: &tauri::WebviewWindow| -> tauri::Result<()> {
+        let pointer = win.ns_window()?;
+        unsafe {
+            keyline_island_set_hit_rect(
+                pointer.cast(),
+                x,
+                y,
+                w,
+                h,
+                if expanded { 1 } else { 0 },
+            );
+        }
+        Ok(())
+    };
+    if MainThreadMarker::new().is_some() {
+        apply(window)
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let win = window.clone();
+        window.run_on_main_thread(move || {
+            let _ = tx.send(apply(&win));
+        })?;
+        rx.recv().unwrap_or(Ok(()))
+    }
+}
+
+pub fn set_dynamic_island_pointer_cursor(
+    window: &tauri::WebviewWindow,
+    interactive: bool,
+) -> tauri::Result<()> {
+    let flag = if interactive { 1 } else { 0 };
+    if MainThreadMarker::new().is_some() {
+        unsafe { keyline_island_set_pointer_cursor(flag) };
+        return Ok(());
+    }
+    window.run_on_main_thread(move || unsafe {
+        keyline_island_set_pointer_cursor(flag);
+    })
+}
+
+pub fn set_dynamic_island_follow_cursor(
+    window: &tauri::WebviewWindow,
+    follow_cursor: bool,
+) -> tauri::Result<()> {
+    let flag = if follow_cursor { 1 } else { 0 };
+    let apply = move |win: &tauri::WebviewWindow| -> tauri::Result<()> {
+        let pointer = win.ns_window()?;
+        unsafe { keyline_island_set_follow_cursor(pointer.cast(), flag) };
+        Ok(())
+    };
+    if MainThreadMarker::new().is_some() {
+        apply(window)
+    } else {
+        let win = window.clone();
+        window.run_on_main_thread(move || {
+            let _ = apply(&win);
+        })
+    }
+}
+
+pub fn set_dynamic_island_hover_config(
+    window: &tauri::WebviewWindow,
+    hover_to_expand: bool,
+    hover_delay_ms: u32,
+) -> tauri::Result<()> {
+    let enabled = if hover_to_expand { 1 } else { 0 };
+    let delay = hover_delay_ms as std::os::raw::c_int;
+    if MainThreadMarker::new().is_some() {
+        unsafe { keyline_island_set_hover_config(enabled, delay) };
+        return Ok(());
+    }
+    window.run_on_main_thread(move || unsafe {
+        keyline_island_set_hover_config(enabled, delay);
+    })
+}
+
+pub fn set_dynamic_island_enabled(
+    window: &tauri::WebviewWindow,
+    enabled: bool,
+    initial_boot: bool,
+) -> tauri::Result<()> {
+    let en_flag = if enabled { 1 } else { 0 };
+    let boot_flag = if initial_boot { 1 } else { 0 };
+    let apply = move |win: &tauri::WebviewWindow| -> tauri::Result<()> {
+        let pointer = win.ns_window()?;
+        unsafe { keyline_island_set_enabled(pointer.cast(), en_flag, boot_flag) };
+        Ok(())
+    };
+    if MainThreadMarker::new().is_some() {
+        apply(window)
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let win = window.clone();
+        window.run_on_main_thread(move || {
+            let _ = tx.send(apply(&win));
+        })?;
+        rx.recv().unwrap_or(Ok(()))
+    }
+}
+
+pub fn set_dynamic_island_stage_active(
+    window: &tauri::WebviewWindow,
+    mode: i32,
+) -> tauri::Result<()> {
+    let apply = move |win: &tauri::WebviewWindow| -> tauri::Result<()> {
+        let pointer = win.ns_window()?;
+        unsafe { keyline_island_set_stage_active(pointer.cast(), mode) };
+        Ok(())
+    };
+    if MainThreadMarker::new().is_some() {
+        apply(window)
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let win = window.clone();
+        window.run_on_main_thread(move || {
+            let _ = tx.send(apply(&win));
+        })?;
+        rx.recv().unwrap_or(Ok(()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn morph_dynamic_island_stage(
+    window: &tauri::WebviewWindow,
+    mode: i32,
+    width: f64,
+    height: f64,
+    ear_radius: f64,
+    bottom_radius: f64,
+    animated: bool,
+) -> tauri::Result<()> {
+    let anim_flag = if animated { 1 } else { 0 };
+    let apply = move |win: &tauri::WebviewWindow| -> tauri::Result<()> {
+        let pointer = win.ns_window()?;
+        unsafe {
+            keyline_island_morph_stage(
+                pointer.cast(),
+                mode,
+                width,
+                height,
+                ear_radius,
+                bottom_radius,
+                anim_flag,
+            );
+        }
+        Ok(())
+    };
+    if MainThreadMarker::new().is_some() {
+        apply(window)
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let win = window.clone();
+        window.run_on_main_thread(move || {
+            let _ = tx.send(apply(&win));
+        })?;
+        rx.recv().unwrap_or(Ok(()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sync_dynamic_island_pill(
+    window: &tauri::WebviewWindow,
+    pill_width: f64,
+    bar_height: f64,
+    expanded_width: f64,
+    expanded_height: f64,
+    left_tone: i32,
+    left_text: String,
+    right_tone: i32,
+    right_text: String,
+    right_percent: f64,
+) -> tauri::Result<()> {
+    let apply = move || {
+        let left_c = std::ffi::CString::new(left_text.replace('\0', "")).unwrap_or_default();
+        let right_c = std::ffi::CString::new(right_text.replace('\0', "")).unwrap_or_default();
+        unsafe {
+            keyline_island_sync_pill(
+                pill_width,
+                bar_height,
+                expanded_width,
+                expanded_height,
+                left_tone,
+                left_c.as_ptr(),
+                right_tone,
+                right_c.as_ptr(),
+                right_percent,
+            );
+        }
+    };
+    if MainThreadMarker::new().is_some() {
+        apply();
+        Ok(())
+    } else {
+        window.run_on_main_thread(apply)
+    }
+}
+
+fn read_island_metrics_on_main(follow_cursor: bool) -> super::IslandScreenMetrics {
+    let mut sx = 0.0f64;
+    let mut sy = 0.0f64;
+    let mut sw = 1440.0f64;
+    let mut sh = 900.0f64;
+    let mut menu_bar_h = 28.0f64;
+    let mut notch_w = 0.0f64;
+    let mut notch_h = 28.0f64;
+    let mut scale = 2.0f64;
+    let mut has_notch = 0i32;
+    let ok = unsafe {
+        keyline_island_screen_metrics(
+            if follow_cursor { 1 } else { 0 },
+            &mut sx,
+            &mut sy,
+            &mut sw,
+            &mut sh,
+            &mut menu_bar_h,
+            &mut notch_w,
+            &mut notch_h,
+            &mut scale,
+            &mut has_notch,
+        )
+    };
+    if ok == 0 {
+        return super::IslandScreenMetrics {
+            has_notch: false,
+            notch_width: 0.0,
+            notch_height: 28.0,
+            menu_bar_height: 28.0,
+            screen_width: 1440.0,
+            screen_height: 900.0,
+            scale: 2.0,
+        };
+    }
+    super::IslandScreenMetrics {
+        has_notch: has_notch != 0,
+        notch_width: notch_w,
+        notch_height: notch_h,
+        menu_bar_height: menu_bar_h,
+        screen_width: sw,
+        screen_height: sh,
+        scale,
+    }
+}
+
+pub fn query_island_screen_metrics(
+    app: &tauri::AppHandle,
+    follow_cursor: bool,
+) -> super::IslandScreenMetrics {
+    if MainThreadMarker::new().is_some() {
+        return read_island_metrics_on_main(follow_cursor);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if app
+        .run_on_main_thread(move || {
+            let _ = tx.send(read_island_metrics_on_main(follow_cursor));
+        })
+        .is_ok()
+    {
+        if let Ok(metrics) = rx.recv() {
+            return metrics;
+        }
+    }
+    super::IslandScreenMetrics {
+        has_notch: false,
+        notch_width: 0.0,
+        notch_height: 28.0,
+        menu_bar_height: 28.0,
+        screen_width: 1440.0,
+        screen_height: 900.0,
+        scale: 2.0,
+    }
+}
+
+pub fn set_dynamic_island_frame_top_center(
+    window: &tauri::WebviewWindow,
+    width: f64,
+    height: f64,
+    top_offset: f64,
+    follow_cursor: bool,
+) -> tauri::Result<super::IslandScreenMetrics> {
+    let apply = move |win: &tauri::WebviewWindow| -> tauri::Result<super::IslandScreenMetrics> {
+        let pointer = win.ns_window()?;
+        unsafe {
+            keyline_island_set_frame_top_center(
+                pointer.cast(),
+                width,
+                height,
+                top_offset,
+                if follow_cursor { 1 } else { 0 },
+            );
+        }
+        Ok(read_island_metrics_on_main(follow_cursor))
+    };
+    if MainThreadMarker::new().is_some() {
+        apply(window)
+    } else {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let win = window.clone();
+        window.run_on_main_thread(move || {
+            let _ = tx.send(apply(&win));
+        })?;
+        rx.recv().unwrap_or_else(|_| {
+            Ok(super::IslandScreenMetrics {
+                has_notch: false,
+                notch_width: 0.0,
+                notch_height: 28.0,
+                menu_bar_height: 28.0,
+                screen_width: 1440.0,
+                screen_height: 900.0,
+                scale: 2.0,
+            })
+        })
+    }
+}
+
 extern "C" {
+    fn keyline_island_set_callbacks(
+        hover_cb: extern "C" fn(std::os::raw::c_int),
+        pointer_cb: extern "C" fn(std::os::raw::c_int, f64, f64),
+        outside_click_cb: extern "C" fn(),
+        click_expand_cb: extern "C" fn(),
+        hover_expand_cb: extern "C" fn(),
+        screen_changed_cb: extern "C" fn(std::os::raw::c_int),
+    );
+    fn keyline_island_set_pointer_cursor(interactive: std::os::raw::c_int);
+    fn keyline_island_set_hover_config(hover_to_expand: std::os::raw::c_int, hover_delay_ms: std::os::raw::c_int);
+    fn keyline_island_set_follow_cursor(ns_window_ptr: *mut std::ffi::c_void, follow_cursor: std::os::raw::c_int);
+    fn keyline_island_set_enabled(
+        ns_window_ptr: *mut std::ffi::c_void,
+        enabled: std::os::raw::c_int,
+        initial_boot: std::os::raw::c_int,
+    );
+    fn keyline_island_set_stage_active(ns_window_ptr: *mut std::ffi::c_void, mode: std::os::raw::c_int);
+    fn keyline_island_morph_stage(
+        ns_window_ptr: *mut std::ffi::c_void,
+        mode: std::os::raw::c_int,
+        width: f64,
+        height: f64,
+        ear_r: f64,
+        bot_r: f64,
+        animated: std::os::raw::c_int,
+    );
+    fn keyline_island_sync_pill(
+        pill_width: f64,
+        bar_height: f64,
+        expanded_width: f64,
+        expanded_height: f64,
+        left_tone: std::os::raw::c_int,
+        left_text: *const std::os::raw::c_char,
+        right_tone: std::os::raw::c_int,
+        right_text: *const std::os::raw::c_char,
+        right_percent: f64,
+    );
+    fn keyline_island_configure_window(ns_window_ptr: *mut std::ffi::c_void);
+    fn keyline_island_set_hit_rect(
+        ns_window_ptr: *mut std::ffi::c_void,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        expanded: std::os::raw::c_int,
+    );
+    fn keyline_island_screen_metrics(
+        follow_cursor: std::os::raw::c_int,
+        screen_x: *mut f64,
+        screen_y: *mut f64,
+        screen_w: *mut f64,
+        screen_h: *mut f64,
+        menu_bar_h: *mut f64,
+        notch_w: *mut f64,
+        notch_h: *mut f64,
+        scale: *mut f64,
+        has_notch: *mut std::os::raw::c_int,
+    ) -> std::os::raw::c_int;
+    fn keyline_island_set_frame_top_center(
+        ns_window_ptr: *mut std::ffi::c_void,
+        width: f64,
+        height: f64,
+        top_offset: f64,
+        follow_cursor: std::os::raw::c_int,
+    ) -> std::os::raw::c_int;
     fn keyline_screenshot_attach_backdrop(ns_window_ptr: *mut std::ffi::c_void);
     fn keyline_screenshot_cursor_screen(
         cocoa_x: *mut f64,
@@ -594,13 +1074,17 @@ pub fn crop_screenshot_png(
         if !ptr.is_null() {
             unsafe { keyline_screenshot_free_bytes(ptr) };
         }
-        return Err("裁切截屏区域失败。".into());
+        return Err(
+            crate::i18n::tr("裁切截屏区域失败。", "Failed to crop screenshot region.").into(),
+        );
     }
     if !need_bytes {
         return Ok(Vec::new());
     }
     if ptr.is_null() || len == 0 {
-        return Err("裁切后的图片为空。".into());
+        return Err(
+            crate::i18n::tr("裁切后的图片为空。", "Cropped screenshot image is empty.").into(),
+        );
     }
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len).to_vec() };
     unsafe { keyline_screenshot_free_bytes(ptr) };
@@ -860,10 +1344,19 @@ pub fn list_apps() -> Result<Vec<AppEntry>, String> {
     autoreleasepool(|_| {
         let mut roots = Vec::new();
         if let Some(home) = std::env::var_os("HOME") {
-            roots.push((PathBuf::from(home).join("Applications"), "用户应用"));
+            roots.push((
+                PathBuf::from(home).join("Applications"),
+                crate::i18n::tr("用户应用", "User Applications"),
+            ));
         }
-        roots.push((PathBuf::from("/Applications"), "应用程序"));
-        roots.push((PathBuf::from("/System/Applications"), "系统应用"));
+        roots.push((
+            PathBuf::from("/Applications"),
+            crate::i18n::tr("应用程序", "Applications"),
+        ));
+        roots.push((
+            PathBuf::from("/System/Applications"),
+            crate::i18n::tr("系统应用", "System Applications"),
+        ));
         let finder = PathBuf::from("/System/Library/CoreServices/Finder.app");
         let running_identifier = NSBundle::mainBundle()
             .bundleIdentifier()
@@ -884,7 +1377,7 @@ pub fn list_apps() -> Result<Vec<AppEntry>, String> {
         }
         add_app(
             finder,
-            "系统应用",
+            crate::i18n::tr("系统应用", "System Applications"),
             running_identifier.as_deref(),
             &mut seen,
             &mut apps,
@@ -933,13 +1426,19 @@ fn add_app(
 }
 
 pub fn open_app(path: &Path) -> Result<(), String> {
-    let path = path.to_str().ok_or("应用路径无法读取。")?;
+    let path = path
+        .to_str()
+        .ok_or_else(|| crate::i18n::tr("应用路径无法读取。", "Unable to read application path."))?;
     let url = NSURL::fileURLWithPath(&NSString::from_str(path));
     let opened = NSWorkspace::sharedWorkspace().openURL(&url);
     if opened {
         Ok(())
     } else {
-        Err("macOS 无法打开这个应用。".into())
+        Err(crate::i18n::tr(
+            "macOS 无法打开这个应用。",
+            "macOS could not open this application.",
+        )
+        .into())
     }
 }
 
@@ -1061,11 +1560,21 @@ pub fn reveal_path(target: &Path) -> Result<(), String> {
         .arg("-R")
         .arg(target)
         .status()
-        .map_err(|error| format!("无法在访达中定位路径：{error}"))?;
+        .map_err(|error| {
+            if crate::i18n::is_en() {
+                format!("Unable to reveal path in Finder: {error}")
+            } else {
+                format!("无法在访达中定位路径：{error}")
+            }
+        })?;
     if status.success() {
         Ok(())
     } else {
-        Err("无法在访达中定位该路径。".into())
+        Err(crate::i18n::tr(
+            "无法在访达中定位该路径。",
+            "Unable to reveal this path in Finder.",
+        )
+        .into())
     }
 }
 
@@ -1078,29 +1587,51 @@ pub fn run_system_action(action_id: &str) -> Result<(), String> {
                     "tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode",
                 ])
                 .output()
-                .map_err(|error| format!("无法执行外观切换：{error}"))?;
+                .map_err(|error| {
+                    if crate::i18n::is_en() {
+                        format!("Unable to toggle appearance: {error}")
+                    } else {
+                        format!("无法执行外观切换：{error}")
+                    }
+                })?;
             if output.status.success() {
                 Ok(())
             } else {
-                Err("无法切换深浅色模式，请在「系统设置 → 隐私与安全性 → 自动化」中允许 Keyline 控制「系统事件」。".into())
+                Err(crate::i18n::tr(
+                    "无法切换深浅色模式，请在「系统设置 → 隐私与安全性 → 自动化」中允许 Keyline 控制「系统事件」。",
+                    "Unable to toggle Light/Dark mode. Please allow Keyline to control \"System Events\" in System Settings → Privacy & Security → Automation.",
+                )
+                .into())
             }
         }
         "lock_screen" => {
             let status = std::process::Command::new("/usr/bin/pmset")
                 .arg("displaysleepnow")
                 .status()
-                .map_err(|error| format!("无法锁定屏幕：{error}"))?;
+                .map_err(|error| {
+                    if crate::i18n::is_en() {
+                        format!("Unable to lock screen: {error}")
+                    } else {
+                        format!("无法锁定屏幕：{error}")
+                    }
+                })?;
             if status.success() {
                 Ok(())
             } else {
-                Err("无法锁定屏幕。".into())
+                Err(crate::i18n::tr("无法锁定屏幕。", "Unable to lock screen.").into())
             }
         }
         "open_system_settings" => {
             let status = std::process::Command::new("/usr/bin/open")
                 .arg("x-apple.systempreferences:")
                 .status()
-                .map_err(|error| format!("无法打开系统设置：{error}"))?;
+                .map_err(|error| {
+                    if crate::i18n::is_en() {
+                        format!("Unable to open System Settings: {error}")
+                    } else {
+                        format!("无法打开系统设置：{error}")
+                    }
+                })?;
             if status.success() {
                 Ok(())
             } else {
@@ -1108,19 +1639,31 @@ pub fn run_system_action(action_id: &str) -> Result<(), String> {
             }
         }
         "open_trash" => {
-            let home = std::env::var_os("HOME").ok_or("无法定位用户目录。")?;
+            let home = std::env::var_os("HOME").ok_or_else(|| {
+                crate::i18n::tr("无法定位用户目录。", "Unable to locate user home directory.")
+            })?;
             let trash = PathBuf::from(home).join(".Trash");
             let status = std::process::Command::new("/usr/bin/open")
                 .arg(&trash)
                 .status()
-                .map_err(|error| format!("无法打开废纸篓：{error}"))?;
+                .map_err(|error| {
+                    if crate::i18n::is_en() {
+                        format!("Unable to open Trash: {error}")
+                    } else {
+                        format!("无法打开废纸篓：{error}")
+                    }
+                })?;
             if status.success() {
                 Ok(())
             } else {
-                Err("无法打开废纸篓。".into())
+                Err(crate::i18n::tr("无法打开废纸篓。", "Unable to open Trash.").into())
             }
         }
-        _ => Err(format!("不支持的系统动作：{action_id}")),
+        _ => Err(if crate::i18n::is_en() {
+            format!("Unsupported system action: {action_id}")
+        } else {
+            format!("不支持的系统动作：{action_id}")
+        }),
     }
 }
 

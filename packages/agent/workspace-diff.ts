@@ -20,6 +20,8 @@ export type WorkspaceDiffFileStatus = "added" | "modified" | "deleted" | "rename
 
 export interface WorkspaceDiffFile {
   path: string;
+  /** Optional generic subgroup badge label contributed by Workspace Diff SPI plugins (e.g. sub-repo or module name). */
+  groupLabel?: string;
   status: WorkspaceDiffFileStatus;
   additions: number;
   deletions: number;
@@ -32,6 +34,8 @@ export interface WorkspaceDiffSummary {
   workspacePath: string;
   targetDir?: string;
   isGitWorktree: boolean;
+  /** Optional generic subgroup summary badge contributed by Workspace Diff SPI plugins (e.g. "2 repos", "3 modules"). */
+  groupSummary?: string;
   canApply: boolean;
   canDiscard: boolean;
   files: WorkspaceDiffFile[];
@@ -54,6 +58,9 @@ const UNTRACKED_RUNTIME_NOISE_DIRS = new Set([
   ".turbo",
   ".parcel-cache",
   ".eslintcache",
+  "node_modules",
+  ".venv",
+  "venv",
 ]);
 
 export function isManagedKeylinePath(relPath: string): boolean {
@@ -256,16 +263,43 @@ function parseGitStatusPorcelainZ(raw: string): ParsedGitStatusEntry[] {
   return entries;
 }
 
-export async function hasMeaningfulWorkspaceChanges(workspaceDir: string): Promise<boolean> {
+function isUntrackedIdenticalToTarget(
+  resolvedWs: string,
+  resolvedTarget: string | undefined,
+  relPath: string,
+): boolean {
+  if (!resolvedTarget || resolvedTarget === resolvedWs) return false;
+  try {
+    const wsPath = join(resolvedWs, relPath);
+    const targetPath = join(resolvedTarget, relPath);
+    if (!existsSync(wsPath) || !existsSync(targetPath)) return false;
+    const wsStat = lstatSync(wsPath);
+    const targetStat = lstatSync(targetPath);
+    if (wsStat.isSymbolicLink() || targetStat.isSymbolicLink()) return false;
+    if (!wsStat.isFile() || !targetStat.isFile()) return false;
+    if (wsStat.size !== targetStat.size) return false;
+    if (wsStat.size > MAX_READ_BYTES_PER_FILE) return false;
+    return readFileSync(wsPath).equals(readFileSync(targetPath));
+  } catch {
+    return false;
+  }
+}
+
+export async function hasMeaningfulWorkspaceChanges(workspaceDir: string, targetDir?: string): Promise<boolean> {
   if (!workspaceDir || !existsSync(workspaceDir)) return false;
   if (!(await isGitWorkingDir(workspaceDir))) return false;
   try {
-    const { stdout } = await execFileAsync("git", ["-C", workspaceDir, "status", "--porcelain=v1", "-uall", "-z"], {
+    const resolvedWs = realpathSafe(workspaceDir);
+    const resolvedTarget = targetDir && existsSync(targetDir) ? realpathSafe(targetDir) : undefined;
+    const { stdout } = await execFileAsync("git", ["-C", resolvedWs, "status", "--porcelain=v1", "-uall", "-z"], {
       timeout: 6_000,
       encoding: "utf8",
       maxBuffer: 4 * 1024 * 1024,
     });
-    return parseGitStatusPorcelainZ(stdout).length > 0;
+    const entries = parseGitStatusPorcelainZ(stdout).filter(
+      (entry) => !(entry.untracked && isUntrackedIdenticalToTarget(resolvedWs, resolvedTarget, entry.path)),
+    );
+    return entries.length > 0;
   } catch {
     return false;
   }
@@ -354,8 +388,6 @@ export async function inspectWorkspaceDiff(
   }
 
   const resolvedWs = realpathSafe(cleanWorkspace);
-  // Only true isolated Git worktrees belonging to `targetDir` are reviewable/applicable.
-  // Non-Git scratch directories never surface raw folder diffs (deliverables use Artifacts instead).
   const isGitWorktree = await isGitWorktreeOfTarget(resolvedWs, resolvedTarget);
   if (!isGitWorktree) {
     return {
@@ -382,7 +414,9 @@ export async function inspectWorkspaceDiff(
     rawStatus = "";
   }
 
-  const entries = parseGitStatusPorcelainZ(rawStatus).slice(0, MAX_FILES_PER_INSPECT);
+  const entries = parseGitStatusPorcelainZ(rawStatus)
+    .filter((entry) => !(entry.untracked && isUntrackedIdenticalToTarget(resolvedWs, resolvedTarget, entry.path)))
+    .slice(0, MAX_FILES_PER_INSPECT);
   const files: WorkspaceDiffFile[] = new Array(entries.length);
   let nextIdx = 0;
   const workerCount = Math.min(DIFF_CONCURRENCY, entries.length);
@@ -551,13 +585,16 @@ export async function applyWorkspaceChanges(
     if (!isWsGit) {
       throw new Error("当前隔离工作区不是 Git 仓库，无法创建新分支提交。");
     }
-    const existingBranch = await gitStdout(resolvedTarget, ["rev-parse", "--verify", "--quiet", `refs/heads/${rawBranch}`]);
-    if (existingBranch) {
-      throw new Error(`分支「${rawBranch}」已存在，请更换分支名。`);
+    const currentBranch = await gitStdout(resolvedWs, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    if (currentBranch !== rawBranch) {
+      const existingBranch = await gitStdout(resolvedTarget, ["rev-parse", "--verify", "--quiet", `refs/heads/${rawBranch}`]);
+      if (existingBranch) {
+        throw new Error(`分支「${rawBranch}」已存在，请更换分支名。`);
+      }
+      await execFileAsync("git", ["-C", resolvedWs, "checkout", "-b", rawBranch], {
+        timeout: 10_000,
+      });
     }
-    await execFileAsync("git", ["-C", resolvedWs, "checkout", "-b", rawBranch], {
-      timeout: 10_000,
-    });
     const appliedFiles: string[] = [];
     for (const file of toApply) {
       assertSafeRelativePath(resolvedWs, file.path);

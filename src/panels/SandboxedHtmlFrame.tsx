@@ -1,5 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useState, type CSSProperties, type Ref } from "react";
+import { useI18n } from "../shared/i18n";
 import {
   exceedsHtmlPreviewLimit,
   htmlPreviewSandbox,
@@ -13,12 +14,15 @@ export interface SandboxedHtmlFrameProps {
   mode: HtmlPreviewMode;
   className?: string;
   style?: CSSProperties;
+  iframeRef?: Ref<HTMLIFrameElement>;
 }
 
 type FrameState =
   | { status: "loading" }
   | { status: "ready"; url: string }
-  | { status: "error"; message: string };
+  | { status: "error"; kind: "limit_exceeded" }
+  | { status: "error"; kind: "init_failed" }
+  | { status: "error"; kind: "custom"; message: string };
 
 export function SandboxedHtmlFrame({
   html,
@@ -26,17 +30,16 @@ export function SandboxedHtmlFrame({
   mode,
   className,
   style,
+  iframeRef,
 }: SandboxedHtmlFrameProps) {
+  const { tr } = useI18n();
   const inTauri = isTauri();
   const [frameState, setFrameState] = useState<FrameState>(() => ({ status: "loading" }));
 
   useEffect(() => {
     if (!inTauri) return;
     if (exceedsHtmlPreviewLimit(html)) {
-      setFrameState({
-        status: "error",
-        message: "HTML 预览内容超过 16 MiB 上限，请保存后使用外部浏览器查看。",
-      });
+      setFrameState({ status: "error", kind: "limit_exceeded" });
       return;
     }
 
@@ -55,12 +58,13 @@ export function SandboxedHtmlFrame({
       })
       .catch((error: unknown) => {
         if (cancelled) return;
-        const message = error instanceof Error
-          ? error.message
-          : typeof error === "string" && error.trim()
-            ? error
-            : "HTML 预览初始化失败。";
-        setFrameState({ status: "error", message });
+        if (error instanceof Error) {
+          setFrameState({ status: "error", kind: "custom", message: error.message });
+        } else if (typeof error === "string" && error.trim()) {
+          setFrameState({ status: "error", kind: "custom", message: error });
+        } else {
+          setFrameState({ status: "error", kind: "init_failed" });
+        }
       });
 
     return () => {
@@ -78,6 +82,7 @@ export function SandboxedHtmlFrame({
   if (!inTauri) {
     return (
       <iframe
+        ref={iframeRef}
         className={className}
         style={style}
         sandbox={sandbox}
@@ -89,9 +94,17 @@ export function SandboxedHtmlFrame({
   }
 
   if (frameState.status === "error") {
+    const errorText = frameState.kind === "limit_exceeded"
+      ? tr(
+        "HTML 预览内容超过 16 MiB 上限，请保存后使用外部浏览器查看。",
+        "HTML preview exceeds the 16 MiB limit. Save the file and open it in an external browser.",
+      )
+      : frameState.kind === "init_failed"
+        ? tr("HTML 预览初始化失败。", "Failed to initialize HTML preview.")
+        : frameState.message;
     return (
       <div className="agent-file-notice" role="alert" style={style}>
-        <span>{frameState.message}</span>
+        <span>{errorText}</span>
       </div>
     );
   }
@@ -103,6 +116,7 @@ export function SandboxedHtmlFrame({
   return (
     <iframe
       key={frameState.url}
+      ref={iframeRef}
       className={className}
       style={style}
       sandbox={sandbox}

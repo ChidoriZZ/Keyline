@@ -1,8 +1,8 @@
 /* ============================================================================
-   Keyline Cloud-Native Unified Web & Mobile PWA Workbench Shell
-   - Edge-to-edge 1:1 AgentWorkspaceWindow on Desktop (zero extra top chrome)
-   - Removes macOS traffic-light spacers cleanly
-   - Crisp mobile PWA sliding drawer on <= 840px
+   Keyline Cloud Adaptive Web & Pure Mobile PWA Shell
+   - Desktop (> 840px): Edge-to-edge 1:1 Desktop Workbench (zero extra chrome)
+   - Mobile / PWA (<= 840px): Dedicated MobileWorkbenchApp (see mobile/mobile.css)
+   - Auth Gate: Native mobile-friendly & desktop-ready OTP sign-in
    ============================================================================ */
 
 html[data-web-shell="true"],
@@ -13,7 +13,7 @@ html[data-web-shell="true"] #root {
   width: 100%;
   height: 100dvh;
   overflow: hidden;
-  background: var(--pp-window-bg, #ffffff);
+  background: var(--pp-window-bg, var(--keyline-surface-canvas, #ffffff));
   color: var(--keyline-text-primary, #18191c);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
@@ -23,9 +23,16 @@ html[data-web-shell="true"] #root {
   html[data-web-shell="true"]:not([data-keyline-appearance="light"]),
   html[data-web-shell="true"]:not([data-keyline-appearance="light"]) body,
   html[data-web-shell="true"]:not([data-keyline-appearance="light"]) #root {
-    background: var(--pp-window-bg, #1c1c1e);
+    background: var(--pp-window-bg, var(--keyline-surface-canvas, #1c1c1e));
     color: var(--keyline-text-primary, #f3f4f6);
   }
+}
+
+html[data-web-shell="true"][data-keyline-appearance="dark"],
+html[data-web-shell="true"][data-keyline-appearance="dark"] body,
+html[data-web-shell="true"][data-keyline-appearance="dark"] #root {
+  background: var(--pp-window-bg, var(--keyline-surface-canvas, #1c1c1e));
+  color: var(--keyline-text-primary, #f3f4f6);
 }
 
 .kl-web-shell {
@@ -36,7 +43,7 @@ html[data-web-shell="true"] #root {
   height: 100%;
   min-height: 0;
   overflow: hidden;
-  background: var(--pp-window-bg, #ffffff);
+  background: var(--pp-window-bg, var(--keyline-surface-canvas, #ffffff));
 }
 
 .kl-web-shell > .pp-desk {
@@ -45,7 +52,7 @@ html[data-web-shell="true"] #root {
   height: 100%;
 }
 
-/* Strip macOS desktop traffic-light gaps cleanly in browser mode */
+/* Strip macOS desktop traffic-light gaps cleanly in desktop browser mode */
 :root[data-web-shell="true"] .pp-shell-traffic-spacer {
   width: 0 !important;
   display: none !important;
@@ -57,7 +64,11 @@ html[data-web-shell="true"] #root {
 }
 
 :root[data-web-shell="true"] .pp-shell-header {
-  padding-left: 16px;
+  padding-left: 18px;
+}
+
+:root[data-web-shell="true"] .pp-shell-header:has(.pp-shell-header-leading) {
+  padding-left: 12px;
 }
 
 /* Initial Suspense Loading State */
@@ -68,8 +79,9 @@ html[data-web-shell="true"] #root {
   align-items: center;
   justify-content: center;
   gap: 12px;
-  font-size: 13px;
+  font-size: 14px;
   color: var(--keyline-text-secondary, #6b7280);
+  padding: 24px;
 }
 
 .kl-web-spinner {
@@ -77,7 +89,7 @@ html[data-web-shell="true"] #root {
   height: 24px;
   border-radius: 999px;
   border: 2.5px solid var(--pp-hairline-strong, rgb(0 0 0 / 12%));
-  border-top-color: var(--keyline-text-primary, #18191c);
+  border-top-color: var(--keyline-accent, #007aff);
   animation: kl-web-spin 700ms linear infinite;
 }
 
@@ -85,45 +97,83 @@ html[data-web-shell="true"] #root {
   to { transform: rotate(360deg); }
 }
 
-/* Auth Gate */
+/* ============================================================================
+   Auth Gate (Responsive Desktop Card & Native Mobile PWA Sign-In)
+   ============================================================================ */
+
 .kl-web-auth-page {
   min-height: 100dvh;
+  height: 100dvh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   display: flex;
   flex-direction: column;
-  background: var(--pp-onboarding-bg, #f7f7f8);
+  background: var(--pp-onboarding-bg, var(--keyline-surface-sidebar, #f2f2f7));
   color: var(--keyline-text-primary, #18191c);
 }
 
 .kl-web-auth-topbar {
-  height: 54px;
-  padding: 0 20px;
+  min-height: calc(52px + env(safe-area-inset-top, 0px));
+  padding: env(safe-area-inset-top, 0px) 16px 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex: none;
 }
 
 .kl-web-brand {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  font-size: 15px;
-  font-weight: 680;
+  font-size: 16px;
+  font-weight: 700;
   text-decoration: none;
   color: inherit;
 }
 
 .kl-web-brand-icon {
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+}
+
+.kl-web-topbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.kl-web-locale-select {
+  appearance: none;
+  -webkit-appearance: none;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--keyline-text-secondary, #6b7280);
+  background: transparent;
+  border: 1px solid var(--pp-hairline-strong, rgb(0 0 0 / 12%));
+  border-radius: 10px;
+  height: 34px;
+  line-height: 32px;
+  padding: 0 11px;
+  cursor: pointer;
+  outline: none;
+}
+
+.kl-web-locale-select:hover,
+.kl-web-locale-select:focus-visible {
+  color: var(--keyline-text-primary, #18191c);
+  background: var(--pp-nav-hover-bg, rgb(0 0 0 / 5%));
 }
 
 .kl-web-ghost-link {
-  font-size: 13px;
+  font-size: 13.5px;
   color: var(--keyline-text-secondary, #6b7280);
   text-decoration: none;
-  padding: 5px 9px;
-  border-radius: 8px;
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
 }
 
 .kl-web-ghost-link:hover {
@@ -136,19 +186,19 @@ html[data-web-shell="true"] #root {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 20px;
+  padding: 16px 16px calc(24px + env(safe-area-inset-bottom, 0px));
 }
 
 .kl-web-auth-card {
   width: 100%;
-  max-width: 404px;
-  padding: 28px 26px 22px;
-  border-radius: 18px;
-  background: var(--pp-window-bg, #ffffff);
+  max-width: 410px;
+  padding: 28px 24px 24px;
+  border-radius: 20px;
+  background: var(--pp-window-bg, var(--keyline-surface-dialog, #ffffff));
   box-shadow: 0 16px 40px -16px rgb(15 23 42 / 14%), 0 0 0 0.5px var(--pp-hairline-strong, rgb(0 0 0 / 10%));
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 20px;
 }
 
 .kl-web-auth-head {
@@ -156,26 +206,26 @@ html[data-web-shell="true"] #root {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
 }
 
 .kl-web-auth-emblem {
-  width: 46px;
-  height: 46px;
-  border-radius: 12px;
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
   margin-bottom: 4px;
 }
 
 .kl-web-auth-head h1 {
   margin: 0;
-  font-size: 19px;
+  font-size: 20px;
   font-weight: 700;
   letter-spacing: -0.02em;
 }
 
 .kl-web-auth-head p {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 13.5px;
   line-height: 1.55;
   color: var(--keyline-text-secondary, #6b7280);
   text-wrap: pretty;
@@ -185,33 +235,38 @@ html[data-web-shell="true"] #root {
   margin-top: 4px;
   display: inline-flex;
   align-items: center;
-  padding: 3px 10px;
+  padding: 4px 11px;
   border-radius: 999px;
   background: rgb(217 119 6 / 12%);
   color: #b45309;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
 }
 
 @media (prefers-color-scheme: dark) {
-  .kl-web-beta-pill {
+  :root:not([data-keyline-appearance="light"]) .kl-web-beta-pill {
     background: rgb(245 158 11 / 16%);
     color: #fbbf24;
   }
 }
 
+:root[data-keyline-appearance="dark"] .kl-web-beta-pill {
+  background: rgb(245 158 11 / 16%);
+  color: #fbbf24;
+}
+
 .kl-web-auth-form {
   display: flex;
   flex-direction: column;
-  gap: 13px;
+  gap: 14px;
 }
 
 .kl-web-field {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  font-size: 12.5px;
-  font-weight: 560;
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .kl-web-field-row {
@@ -227,20 +282,20 @@ html[data-web-shell="true"] #root {
 
 .kl-web-field input {
   width: 100%;
-  height: 38px;
-  padding: 0 12px;
-  border-radius: 10px;
+  height: 44px;
+  padding: 0 13px;
+  border-radius: 12px;
   border: 1px solid var(--pp-hairline-strong, rgb(0 0 0 / 12%));
-  background: var(--pp-surface-subtle, #f7f7f8);
+  background: var(--pp-surface-subtle, var(--keyline-surface-sidebar, #f4f4f6));
   color: var(--keyline-text-primary, #18191c);
-  font-size: 14px;
+  font-size: 16px;
   outline: none;
   box-sizing: border-box;
 }
 
 .kl-web-field input:focus {
-  border-color: var(--keyline-accent, #2563eb);
-  background: var(--pp-window-bg, #ffffff);
+  border-color: var(--keyline-accent, #007aff);
+  background: var(--pp-window-bg, var(--keyline-surface-dialog, #ffffff));
 }
 
 .kl-web-otp-row {
@@ -250,27 +305,45 @@ html[data-web-shell="true"] #root {
 
 .kl-web-otp-row input {
   flex: 1;
+  min-width: 0;
 }
 
 .kl-web-btn-primary {
   appearance: none;
   border: 0;
-  height: 38px;
+  height: 46px;
   padding: 0 16px;
-  border-radius: 10px;
+  border-radius: 11px;
   background: var(--pp-primary-bg, #18191c);
   color: var(--pp-accent-fg, #ffffff);
-  font-size: 13.5px;
+  font-size: 15px;
   font-weight: 600;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   text-decoration: none;
+  transition: transform 110ms ease, opacity 110ms ease;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-keyline-appearance="light"]) .kl-web-btn-primary {
+    background: var(--pp-primary-bg, #f1f2f5);
+    color: var(--pp-accent-fg, #141518);
+  }
+}
+
+:root[data-keyline-appearance="dark"] .kl-web-btn-primary {
+  background: var(--pp-primary-bg, #f1f2f5);
+  color: var(--pp-accent-fg, #141518);
 }
 
 .kl-web-btn-primary:hover:not(:disabled) {
   opacity: 0.92;
+}
+
+.kl-web-btn-primary:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 .kl-web-btn-primary:disabled {
@@ -281,13 +354,13 @@ html[data-web-shell="true"] #root {
 .kl-web-btn-secondary {
   appearance: none;
   border: 1px solid var(--pp-hairline-strong, rgb(0 0 0 / 12%));
-  height: 38px;
+  height: 44px;
   padding: 0 14px;
-  border-radius: 10px;
-  background: var(--pp-window-bg, #ffffff);
+  border-radius: 12px;
+  background: var(--pp-window-bg, var(--keyline-surface-dialog, #ffffff));
   color: var(--keyline-text-primary, #18191c);
-  font-size: 13px;
-  font-weight: 560;
+  font-size: 14px;
+  font-weight: 600;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
@@ -302,95 +375,181 @@ html[data-web-shell="true"] #root {
 }
 
 .kl-web-feedback {
-  padding: 9px 11px;
-  border-radius: 9px;
-  font-size: 12.5px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  font-size: 13px;
   line-height: 1.5;
 }
 
 .kl-web-feedback.is-error {
-  background: rgb(220 38 38 / 10%);
+  background: rgb(220 38 38 / 11%);
   color: #dc2626;
 }
 
 .kl-web-feedback.is-ok {
-  background: rgb(22 163 74 / 10%);
+  background: rgb(22 163 74 / 11%);
   color: #16a34a;
 }
 
 .kl-web-auth-foot {
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 1.55;
   text-align: center;
   color: var(--keyline-text-secondary, #6b7280);
   text-wrap: pretty;
 }
 
-/* ============================================================================
-   Mobile PWA Floating Drawer Trigger & Drawer Layout (<= 840px)
-   ============================================================================ */
-
-.kl-web-mobile-fab,
-.kl-web-mobile-backdrop {
-  display: none;
+/* Pre-login Add-to-Home-Screen Guide Card (Mobile Browser Only) */
+.kl-web-install-tip {
+  padding: 12px 13px;
+  border-radius: 13px;
+  background: var(--pp-surface-subtle, var(--keyline-surface-sidebar, #f4f4f6));
+  border: 0.5px solid var(--pp-hairline-strong, rgb(0 0 0 / 10%));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
-@media (max-width: 840px) {
-  .kl-web-mobile-fab {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    position: fixed;
-    top: calc(6px + env(safe-area-inset-top, 0px));
-    left: 10px;
-    z-index: 48;
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
-    border: 0;
-    background: var(--pp-surface-subtle, #f3f4f6);
-    box-shadow: 0 1px 4px rgb(0 0 0 / 10%), 0 0 0 0.5px var(--pp-hairline-strong, rgb(0 0 0 / 10%));
-    color: var(--keyline-text-primary, #18191c);
-    cursor: pointer;
+.kl-web-install-tip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.kl-web-install-tip-copy {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.kl-web-install-tip-copy strong {
+  font-size: 13px;
+  font-weight: 640;
+  color: var(--keyline-text-primary, #18191c);
+  line-height: 1.35;
+}
+
+.kl-web-install-tip-copy p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--keyline-text-secondary, #6b7280);
+}
+
+.kl-web-install-tip-btn {
+  appearance: none;
+  flex: none;
+  border: 0;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  background: var(--keyline-accent, #007aff);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.kl-web-install-tip-btn:active {
+  opacity: 0.82;
+}
+
+.kl-web-install-steps {
+  margin: 0;
+  padding: 10px 0 0;
+  list-style: none;
+  border-top: 0.5px solid var(--pp-hairline, rgb(0 0 0 / 8%));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.kl-web-install-steps li {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--keyline-text-primary, #18191c);
+}
+
+.kl-web-install-step-ico {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--pp-window-bg, var(--keyline-surface-dialog, #ffffff));
+  border: 0.5px solid var(--pp-hairline-strong, rgb(0 0 0 / 10%));
+  color: var(--keyline-accent, #007aff);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Auth Mode Segmented Tabs (Email OTP vs 60s Handoff Sync Code) */
+.kl-web-auth-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--pp-surface-subtle, var(--keyline-surface-sidebar, #f2f2f5));
+}
+
+.kl-web-auth-tab {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  height: 34px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--keyline-text-secondary, #6b7280);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.kl-web-auth-tab.is-active {
+  background: var(--pp-window-bg, var(--keyline-surface-dialog, #ffffff));
+  color: var(--keyline-text-primary, #18191c);
+  font-weight: 640;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 8%), 0 0 0 0.5px rgb(0 0 0 / 5%);
+}
+
+.kl-web-handoff-hint {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--keyline-text-secondary, #6b7280);
+}
+
+.kl-web-handoff-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  letter-spacing: 0.08em;
+  font-weight: 620;
+}
+
+@media (max-width: 600px) {
+  .kl-web-auth-center {
+    align-items: flex-start;
+    padding-top: 12px;
   }
 
-  :root[data-web-shell="true"] .pp-desk {
-    grid-template-columns: minmax(0, 1fr) !important;
+  .kl-web-auth-card {
+    padding: 24px 18px 20px;
+    border-radius: 18px;
   }
 
-  :root[data-web-shell="true"] .pp-shell-header {
-    padding-left: 48px !important;
+  .kl-web-field input,
+  .kl-web-btn-secondary {
+    height: 48px;
   }
 
-  :root[data-web-shell="true"] .pp-sidebar {
-    position: fixed !important;
-    top: env(safe-area-inset-top, 0px);
-    left: 0;
-    bottom: 0;
-    width: min(264px, 82vw) !important;
-    margin: 0 !important;
-    border-radius: 0 16px 16px 0 !important;
-    z-index: 50;
-    transform: translateX(-105%);
-    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
-    box-shadow: 0 12px 36px rgb(0 0 0 / 26%) !important;
-  }
-
-  :root[data-web-shell="true"][data-web-nav-open="true"] .pp-sidebar {
-    transform: translateX(0);
-  }
-
-  .kl-web-mobile-backdrop {
-    display: block;
-    position: fixed;
-    inset: 0;
-    background: rgb(0 0 0 / 34%);
-    backdrop-filter: blur(2px);
-    z-index: 49;
-  }
-
-  :root[data-web-shell="true"] .agent-composer-wrap,
-  :root[data-web-shell="true"] .pp-composer-dock {
-    padding-bottom: max(8px, env(safe-area-inset-bottom, 0px));
+  .kl-web-btn-primary {
+    height: 48px;
   }
 }

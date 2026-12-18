@@ -88,6 +88,13 @@ import type {
   PartnerConnectorUpsertInput,
 } from "../connectors/types.ts";
 import { buildSkillMarkdown, discoverLocalFilesystemSkills } from "../skills.ts";
+import {
+  KEYLINE_PLUGIN_ELEVATED_PERMISSIONS,
+  type KeylinePluginImportPreview,
+  type KeylinePluginRecord,
+} from "../plugins/types.ts";
+import type { KeylinePluginImportSource } from "../plugins/plugin-registry.ts";
+import type { KpackConflictMode, KpackInstallPreview } from "../template-pack.ts";
 import type { AgentStore } from "../store.ts";
 import { selectBestOwnerLocally } from "../task-router.ts";
 import type { PartnerCapabilityProfile } from "../partner-capabilities.ts";
@@ -114,28 +121,47 @@ import {
   type McpToolContext,
 } from "./types.ts";
 
-const BUILTIN_RENDER_TOOL_ALIASES: Record<string, string> = {
-  json: "keyline.json-viewer",
-  "json-tool": "keyline.json-viewer",
-  "json-viewer": "keyline.json-viewer",
-  "json_viewer": "keyline.json-viewer",
-  diff: "keyline.diff",
-  "text-diff": "keyline.diff",
-  qr: "keyline.qr-code",
-  qrcode: "keyline.qr-code",
-  "qr-code": "keyline.qr-code",
-  color: "keyline.color-picker",
-  "color-picker": "keyline.color-picker",
-  calc: "keyline.calc-converter",
-  calculator: "keyline.calc-converter",
-  "calc-converter": "keyline.calc-converter",
-  clipboard: "keyline.clipboard-history",
-  "clipboard-history": "keyline.clipboard-history",
-  image: "keyline.image-compressor",
-  "image-compressor": "keyline.image-compressor",
-  files: "keyline.quick-files",
-  "quick-files": "keyline.quick-files",
+const RENDER_TOOL_SLUG_ALIASES: Record<string, readonly string[]> = {
+  json: ["json-viewer", "keyline.json-viewer"],
+  "json-tool": ["json-viewer", "keyline.json-viewer"],
+  "json-viewer": ["json-viewer", "keyline.json-viewer"],
+  "json_viewer": ["json-viewer", "keyline.json-viewer"],
+  "keyline.json-viewer": ["json-viewer", "keyline.json-viewer"],
+  diff: ["text-diff", "diff", "keyline.diff"],
+  "text-diff": ["text-diff", "diff", "keyline.diff"],
+  "keyline.diff": ["text-diff", "diff", "keyline.diff"],
+  qr: ["qr-code", "keyline.qr-code"],
+  qrcode: ["qr-code", "keyline.qr-code"],
+  "qr-code": ["qr-code", "keyline.qr-code"],
+  "keyline.qr-code": ["qr-code", "keyline.qr-code"],
+  color: ["color-picker", "keyline.color-picker"],
+  "color-picker": ["color-picker", "keyline.color-picker"],
+  "keyline.color-picker": ["color-picker", "keyline.color-picker"],
+  calc: ["calc-converter", "keyline.calc-converter"],
+  calculator: ["calc-converter", "keyline.calc-converter"],
+  "calc-converter": ["calc-converter", "keyline.calc-converter"],
+  "keyline.calc-converter": ["calc-converter", "keyline.calc-converter"],
+  clipboard: ["keyline.clipboard-history", "clipboard-history"],
+  "clipboard-history": ["keyline.clipboard-history", "clipboard-history"],
+  image: ["image-compressor", "keyline.image-compressor"],
+  "image-compressor": ["image-compressor", "keyline.image-compressor"],
+  "keyline.image-compressor": ["image-compressor", "keyline.image-compressor"],
+  files: ["quick-files", "keyline.quick-files"],
+  "quick-files": ["quick-files", "keyline.quick-files"],
+  "keyline.quick-files": ["quick-files", "keyline.quick-files"],
 };
+
+function matchesOfficialToolRole(tool: { id: string; slug: string; triggers?: string[] }, role: "json" | "diff" | "qr" | "color" | "calc"): boolean {
+  const s = tool.slug.toLowerCase();
+  const id = tool.id.toLowerCase();
+  const tr = tool.triggers ?? [];
+  if (role === "json") return tr.includes("json") || s === "json-viewer" || id === "keyline.json-viewer";
+  if (role === "diff") return tr.includes("diff") || s === "text-diff" || s === "diff" || id === "keyline.diff";
+  if (role === "qr") return tr.includes("qr_generate") || tr.includes("qr_decode") || s === "qr-code" || id === "keyline.qr-code";
+  if (role === "color") return tr.includes("color") || s === "color-picker" || id === "keyline.color-picker";
+  if (role === "calc") return tr.includes("calc") || s === "calc-converter" || id === "keyline.calc-converter";
+  return false;
+}
 
 function formatCompactByteSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
@@ -158,7 +184,7 @@ export async function handleToolsAndSkillsMcpTool(
         const allowedSet = new Set(latestAgent.extensionIds);
         const rawSource = typeof args.sourceKind === "string" ? args.sourceKind : undefined;
         const sourceKind = rawSource === "builtin" || rawSource === "agent_authored"
-          || rawSource === "community_package" || rawSource === "community_mcp"
+          || rawSource === "community_package" || rawSource === "community_mcp" || rawSource === "plugin"
           ? rawSource : undefined;
         const includeDisabled = args.includeDisabled === true;
         const includeAllProjects = args.includeAllProjects === true;
@@ -233,12 +259,29 @@ export async function handleToolsAndSkillsMcpTool(
 
       case "keyline_render_tool": {
         const rawToolId = String(args.toolId ?? "").trim();
-        if (!rawToolId) throw new Error("请提供要渲染的 A2UI 工具标识（toolId 或 slug，例如 keyline.json-viewer）。");
-        const canonicalId = BUILTIN_RENDER_TOOL_ALIASES[rawToolId.toLowerCase()] ?? rawToolId;
-        const tool = ws.findTool(canonicalId) ?? ws.findTool(rawToolId);
+        if (!rawToolId) throw new Error("请提供要渲染的 A2UI 工具标识（toolId 或 slug，例如 json-viewer）。");
+        const candidates = [rawToolId, ...(RENDER_TOOL_SLUG_ALIASES[rawToolId.toLowerCase()] ?? [])];
+        let tool = candidates.map((c) => ws.findTool(c)).find(Boolean);
+        if (!tool) {
+          const aliasKey = rawToolId.toLowerCase();
+          const roleForAlias = aliasKey === "json" || aliasKey === "json-tool" || aliasKey === "json-viewer"
+            ? "json"
+            : aliasKey === "diff" || aliasKey === "text-diff"
+              ? "diff"
+              : aliasKey === "qr" || aliasKey === "qrcode" || aliasKey === "qr-code"
+                ? "qr"
+                : aliasKey === "color" || aliasKey === "color-picker"
+                  ? "color"
+                  : aliasKey === "calc" || aliasKey === "calculator" || aliasKey === "calc-converter"
+                    ? "calc"
+                    : null;
+          if (roleForAlias) {
+            tool = ws.listTools({ enabledOnly: true }).find((t) => matchesOfficialToolRole(t, roleForAlias));
+          }
+        }
         if (!tool) {
           throw new Error(
-            `找不到工具「${rawToolId}」。可用内置 A2UI 工具：keyline.json-viewer、keyline.diff、keyline.qr-code、keyline.color-picker、keyline.calc-converter；或先调用 keyline_list_tools 查看已安装小工具。`,
+            `找不到工具「${rawToolId}」。可调用 keyline_list_tools 查看已安装小工具，或在模板广场安装对应官方小工具（如 json-viewer、text-diff、qr-code、color-picker、calc-converter）。`,
           );
         }
         if (!tool.enabled) {
@@ -278,7 +321,7 @@ export async function handleToolsAndSkillsMcpTool(
             throw new Error("输入文件超过 512 KiB 上限，请改用 artifact_publish 或截取关键片段后再渲染工具小窗。");
           }
           const fileText = readFileSync(resolvedFile, "utf8");
-          if (tool.id === "keyline.diff") {
+          if (matchesOfficialToolRole(tool, "diff")) {
             if (typeof rawInput.before !== "string" && typeof rawInput.after !== "string") {
               rawInput.before = fileText;
             }
@@ -293,7 +336,7 @@ export async function handleToolsAndSkillsMcpTool(
         let subtitle: string | undefined;
         let fallbackMarkdown: string | undefined;
 
-        if (tool.id === "keyline.json-viewer") {
+        if (matchesOfficialToolRole(tool, "json")) {
           if (typeof rawInput.text !== "string") {
             if (rawInput.data !== undefined) {
               rawInput.text = typeof rawInput.data === "string" ? rawInput.data : JSON.stringify(rawInput.data, null, 2);
@@ -330,7 +373,7 @@ export async function handleToolsAndSkillsMcpTool(
             const clipped = jsonSource.length > 3_800 ? `${jsonSource.slice(0, 3_800)}\n…` : jsonSource;
             fallbackMarkdown = `${title ? `**${title}**（${subtitle}）\n` : ""}\`\`\`json\n${clipped}\n\`\`\``;
           }
-        } else if (tool.id === "keyline.diff") {
+        } else if (matchesOfficialToolRole(tool, "diff")) {
           if (typeof rawInput.before !== "string") {
             if (typeof rawInput.left === "string") { rawInput.before = rawInput.left; delete rawInput.left; }
             else if (typeof rawInput.old === "string") { rawInput.before = rawInput.old; delete rawInput.old; }
@@ -351,7 +394,7 @@ export async function handleToolsAndSkillsMcpTool(
           } else {
             fallbackMarkdown = `**${title || tool.title}**（${subtitle}）`;
           }
-        } else if (tool.id === "keyline.qr-code") {
+        } else if (matchesOfficialToolRole(tool, "qr")) {
           const qrText = typeof rawInput.text === "string" ? rawInput.text.trim() : "";
           if (qrText) {
             const byteLen = Buffer.byteLength(qrText, "utf8");
@@ -363,7 +406,7 @@ export async function handleToolsAndSkillsMcpTool(
           } else {
             fallbackMarkdown = `**${title || tool.title}**（请在 Keyline 桌面端使用二维码小窗）`;
           }
-        } else if (tool.id === "keyline.color-picker") {
+        } else if (matchesOfficialToolRole(tool, "color")) {
           const colorStr = typeof rawInput.color === "string" && rawInput.color.trim() ? rawInput.color.trim() : "#2563EB";
           rawInput.color = colorStr;
           const parsed = parseColorString(colorStr);
@@ -371,7 +414,7 @@ export async function handleToolsAndSkillsMcpTool(
             subtitle = `${parsed.hex} · ${parsed.rgb}`;
             fallbackMarkdown = `**${title || "色值与对比度"}**：\`${parsed.hex}\` / \`${parsed.rgb}\` / \`${parsed.hsl}\`（白底 ${parsed.contrastWhite}:1 ${parsed.wcagOnWhite}，黑底 ${parsed.contrastBlack}:1 ${parsed.wcagOnBlack}）`;
           }
-        } else if (tool.id === "keyline.calc-converter") {
+        } else if (matchesOfficialToolRole(tool, "calc")) {
           const expr = typeof rawInput.expression === "string" ? rawInput.expression.trim() : "";
           if (expr) {
             const evaluated = evaluateSafeMathExpression(expr);
@@ -988,6 +1031,313 @@ export async function handleToolsAndSkillsMcpTool(
         throw new Error(`不支持的工具管理动作：${action}`);
       }
 
+      case "keyline_list_plugins": {
+        if (!ctx.callbacks.onListPlugins) {
+          throw new Error("当前宿主环境未启用插件管理能力。");
+        }
+        const plugins = ctx.callbacks.onListPlugins().map((p) => formatMcpPluginSummary(p));
+        return { count: plugins.length, plugins };
+      }
+
+      case "keyline_inspect_plugin": {
+        if (!ctx.callbacks.onInspectPlugin) {
+          throw new Error("当前宿主环境未启用插件管理能力。");
+        }
+        const { source, displayPath } = resolveMcpPluginSource(grant, args);
+        const preview = ctx.callbacks.onInspectPlugin(source);
+        return {
+          ...(displayPath ? { sourcePath: displayPath } : {}),
+          preview: formatMcpPluginPreview(preview),
+        };
+      }
+
+      case "keyline_install_plugin": {
+        if (!ctx.callbacks.onInspectPlugin || !ctx.callbacks.onInstallPlugin) {
+          throw new Error("当前宿主环境未启用插件管理能力。");
+        }
+        const { source, displayPath } = resolveMcpPluginSource(grant, args);
+        const enable = args.enable !== false;
+        const userReason = typeof args.reason === "string" && args.reason.trim()
+          ? boundText(args.reason.trim(), 240)
+          : undefined;
+        const preview = ctx.callbacks.onInspectPlugin(source);
+        const approvalReasonParts: string[] = [];
+        if (userReason) approvalReasonParts.push(userReason);
+        approvalReasonParts.push(
+          preview.isUpgrade
+            ? `升级现有插件（v${preview.existingVersion ?? "?"} → v${preview.version}）`
+            : `全新安装插件（v${preview.version}）`,
+        );
+        approvalReasonParts.push(
+          preview.permissions.length > 0
+            ? `申请权限：${preview.permissions.join("、")}`
+            : "申请权限：无额外权限",
+        );
+        if (preview.elevatedPermissions.length > 0) {
+          approvalReasonParts.push(`高权限：${preview.elevatedPermissions.join("、")}`);
+        }
+        if (preview.riskNotice) {
+          approvalReasonParts.push(`风险说明：${preview.riskNotice}`);
+        }
+        approvalReasonParts.push(
+          `包内文件：${preview.fileCount} 个 · ${preview.checksumVerified ? "SHA-256 校验通过" : "未含 SHA-256 校验"} · 安装后${enable ? "立即启用" : "暂不启用"}`,
+        );
+
+        const decision = await ctx.callbacks.requestApproval({
+          channelId: grant.channelId,
+          taskId: grant.taskId,
+          runId: grant.runId,
+          agentId: grant.agentId,
+          actionKind: "tool_publish",
+          title: preview.isUpgrade
+            ? `允许「${grant.agent.name}」升级插件「${preview.name}」(v${preview.version})？`
+            : `允许「${grant.agent.name}」安装插件「${preview.name}」(v${preview.version})？`,
+          detail: {
+            toolName: `${preview.name} (${preview.slug})`,
+            pluginSlug: preview.slug,
+            pluginName: preview.name,
+            version: preview.version,
+            format: preview.format,
+            isUpgrade: preview.isUpgrade,
+            ...(preview.existingVersion ? { existingVersion: preview.existingVersion } : {}),
+            riskLevel: preview.riskLevel,
+            permissions: preview.permissions,
+            elevatedPermissions: preview.elevatedPermissions,
+            ...(preview.riskNotice ? { riskNotice: preview.riskNotice } : {}),
+            checksumVerified: preview.checksumVerified,
+            supportsSidecar: preview.supportsSidecar,
+            ...(preview.sidecarCommand ? { sidecarCommand: preview.sidecarCommand } : {}),
+            contributionSummary: preview.contributionSummary,
+            enable,
+            ...(displayPath ? { paths: [displayPath] } : {}),
+            reason: approvalReasonParts.join("；"),
+          },
+        });
+        if (decision !== "approved") {
+          return {
+            installed: false,
+            approved: false,
+            preview: formatMcpPluginPreview(preview),
+            message: "用户未批准安装该插件，已取消安装。",
+          };
+        }
+
+        const saved = await ctx.callbacks.onInstallPlugin({ ...source, enable });
+        ctx.callbacks.onMatterChanged?.(grant.channelId);
+        return {
+          installed: true,
+          approved: true,
+          upgraded: preview.isUpgrade,
+          plugin: formatMcpPluginSummary(saved),
+        };
+      }
+
+      case "keyline_toggle_plugin": {
+        if (!ctx.callbacks.onListPlugins || !ctx.callbacks.onTogglePlugin) {
+          throw new Error("当前宿主环境未启用插件管理能力。");
+        }
+        const slug = String(args.slug ?? "").trim();
+        if (!slug) throw new Error("请提供插件标识（slug）。");
+        if (typeof args.enabled !== "boolean") {
+          throw new Error("请提供布尔参数 enabled（true 启用 / false 停用）。");
+        }
+        const existing = ctx.callbacks.onListPlugins().find((p) => p.slug === slug);
+        if (!existing) {
+          throw new Error(`未找到已安装的插件：${slug}`);
+        }
+        const userReason = typeof args.reason === "string" && args.reason.trim()
+          ? boundText(args.reason.trim(), 240)
+          : undefined;
+        const isElevated = existing.manifest.riskLevel === "elevated"
+          || existing.manifest.runtime.permissions.some((perm) => KEYLINE_PLUGIN_ELEVATED_PERMISSIONS.includes(perm));
+        if (args.enabled && !existing.enabled && isElevated) {
+          const decision = await ctx.callbacks.requestApproval({
+            channelId: grant.channelId,
+            taskId: grant.taskId,
+            runId: grant.runId,
+            agentId: grant.agentId,
+            actionKind: "tool_publish",
+            title: `允许「${grant.agent.name}」启用高权限插件「${existing.manifest.name}」(v${existing.manifest.version})？`,
+            detail: {
+              toolName: `${existing.manifest.name} (${existing.slug})`,
+              pluginSlug: existing.slug,
+              pluginName: existing.manifest.name,
+              version: existing.manifest.version,
+              riskLevel: existing.manifest.riskLevel,
+              permissions: existing.manifest.runtime.permissions,
+              ...(existing.manifest.riskNotice ? { riskNotice: existing.manifest.riskNotice } : {}),
+              reason: userReason
+                ? `${userReason}；启用高权限插件将启动其宿主进程与声明能力`
+                : `启用高权限插件「${existing.manifest.name}」（权限：${existing.manifest.runtime.permissions.join("、") || "无"}）`,
+            },
+          });
+          if (decision !== "approved") {
+            return {
+              updated: false,
+              approved: false,
+              plugin: formatMcpPluginSummary(existing),
+              message: "用户未批准启用该高权限插件。",
+            };
+          }
+        }
+        const updated = await ctx.callbacks.onTogglePlugin(slug, args.enabled);
+        ctx.callbacks.onMatterChanged?.(grant.channelId);
+        return {
+          updated: true,
+          approved: true,
+          plugin: formatMcpPluginSummary(updated),
+        };
+      }
+
+      case "keyline_uninstall_plugin": {
+        if (!ctx.callbacks.onListPlugins || !ctx.callbacks.onUninstallPlugin) {
+          throw new Error("当前宿主环境未启用插件管理能力。");
+        }
+        const slug = String(args.slug ?? "").trim();
+        if (!slug) throw new Error("请提供要卸载的插件标识（slug）。");
+        const existing = ctx.callbacks.onListPlugins().find((p) => p.slug === slug);
+        if (!existing) {
+          throw new Error(`未找到已安装的插件：${slug}`);
+        }
+        const purgeData = args.purgeData === true;
+        const userReason = typeof args.reason === "string" && args.reason.trim()
+          ? boundText(args.reason.trim(), 240)
+          : undefined;
+        const decision = await ctx.callbacks.requestApproval({
+          channelId: grant.channelId,
+          taskId: grant.taskId,
+          runId: grant.runId,
+          agentId: grant.agentId,
+          actionKind: "tool_publish",
+          title: `允许「${grant.agent.name}」卸载插件「${existing.manifest.name}」？`,
+          detail: {
+            toolName: `${existing.manifest.name} (${existing.slug})`,
+            pluginSlug: existing.slug,
+            pluginName: existing.manifest.name,
+            version: existing.manifest.version,
+            purgeData,
+            reason: [
+              ...(userReason ? [userReason] : []),
+              purgeData
+                ? `将停止并卸载插件「${existing.manifest.name}」，并永久清空其托管数据目录`
+                : `将停止并卸载插件「${existing.manifest.name}」（保留插件数据目录）`,
+            ].join("；"),
+          },
+        });
+        if (decision !== "approved") {
+          return {
+            uninstalled: false,
+            approved: false,
+            slug,
+            message: "用户未批准卸载该插件。",
+          };
+        }
+        const res = await ctx.callbacks.onUninstallPlugin(slug, { purgeData });
+        ctx.callbacks.onMatterChanged?.(grant.channelId);
+        return {
+          uninstalled: res.removed,
+          approved: true,
+          slug,
+          purgedData: Boolean(res.removed && purgeData),
+        };
+      }
+
+      case "keyline_inspect_pack": {
+        if (!ctx.callbacks.onInspectPack) {
+          throw new Error("当前宿主环境未启用合集包管理能力。");
+        }
+        const { source, displayPath } = resolveMcpPackSource(grant, args);
+        const inspected = await ctx.callbacks.onInspectPack(source);
+        return {
+          source: inspected.source,
+          ...(displayPath || inspected.archivePath ? { archivePath: displayPath ?? inspected.archivePath } : {}),
+          preview: formatMcpPackPreview(inspected.preview),
+        };
+      }
+
+      case "keyline_install_pack": {
+        if (!ctx.callbacks.onInspectPack || !ctx.callbacks.onInstallPack) {
+          throw new Error("当前宿主环境未启用合集包管理能力。");
+        }
+        const { source, displayPath } = resolveMcpPackSource(grant, args);
+        const conflictMode: KpackConflictMode = args.conflictMode === "overwrite" || args.conflictMode === "skip"
+          ? args.conflictMode
+          : "rename_copy";
+        const toOptStrList = (v: unknown) =>
+          Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : undefined;
+        const userReason = typeof args.reason === "string" && args.reason.trim()
+          ? boundText(args.reason.trim(), 240)
+          : undefined;
+
+        const inspected = await ctx.callbacks.onInspectPack(source);
+        const previewSummary = formatMcpPackPreview(inspected.preview);
+        const m = inspected.preview.manifest;
+        const c = m.counts;
+        const sec = m.securitySummary;
+        const reasonParts: string[] = [];
+        if (userReason) reasonParts.push(userReason);
+        reasonParts.push(
+          `包含：插件 ${c.plugins ?? 0} · 小工具 ${c.tools} · 伙伴 ${c.partners} · 流程 ${c.playbooks} · 技能 ${c.skills} · 自动化 ${c.automations}`,
+        );
+        if ((sec.pluginPermissions?.length ?? 0) > 0) {
+          reasonParts.push(`插件权限：${sec.pluginPermissions!.join("、")}`);
+        }
+        if (sec.elevatedToolPermissions.length > 0) {
+          reasonParts.push(`小工具高权限：${sec.elevatedToolPermissions.join("、")}`);
+        }
+        if (sec.toolExecCommands.length > 0) {
+          reasonParts.push(`外部命令白名单：${sec.toolExecCommands.join("、")}`);
+        }
+        reasonParts.push(`冲突策略：${conflictMode} · ${inspected.preview.checksumVerified ? "SHA-256 校验通过" : "未含 SHA-256 校验"}`);
+
+        const decision = await ctx.callbacks.requestApproval({
+          channelId: grant.channelId,
+          taskId: grant.taskId,
+          runId: grant.runId,
+          agentId: grant.agentId,
+          actionKind: "tool_publish",
+          title: `允许「${grant.agent.name}」安装合集包「${m.title}」(v${m.version})？`,
+          detail: {
+            toolName: `${m.title} (${m.slug})`,
+            packSlug: m.slug,
+            packTitle: m.title,
+            version: m.version,
+            counts: c,
+            securitySummary: sec,
+            conflicts: inspected.preview.conflicts,
+            conflictMode,
+            checksumVerified: inspected.preview.checksumVerified,
+            ...(displayPath ? { paths: [displayPath] } : {}),
+            reason: reasonParts.join("；"),
+          },
+        });
+        if (decision !== "approved") {
+          return {
+            installed: false,
+            approved: false,
+            preview: previewSummary,
+            message: "用户未批准安装该合集包，已取消安装。",
+          };
+        }
+
+        const result = await ctx.callbacks.onInstallPack({
+          ...source,
+          conflictMode,
+          selectedPartnerKeys: toOptStrList(args.selectedPartnerKeys),
+          selectedPlaybookKeys: toOptStrList(args.selectedPlaybookKeys),
+          selectedToolSlugs: toOptStrList(args.selectedToolSlugs),
+          selectedSkillIds: toOptStrList(args.selectedSkillIds),
+          selectedAutomationKeys: toOptStrList(args.selectedAutomationKeys),
+          selectedPluginSlugs: toOptStrList(args.selectedPluginSlugs),
+        });
+        ctx.callbacks.onMatterChanged?.(grant.channelId);
+        return {
+          installed: true,
+          approved: true,
+          result,
+        };
+      }
+
       case "skill_list": {
         const latestAgent = ws.getAgent(grant.agentId) ?? grant.agent;
         const selfSkills = new Set(latestAgent.skillIds);
@@ -1461,4 +1811,132 @@ export async function handleToolsAndSkillsMcpTool(
     default:
       return UNHANDLED_MCP_TOOL;
   }
+}
+
+function resolveMcpPluginSource(
+  grant: McpRunGrant,
+  args: Record<string, unknown>,
+): { source: KeylinePluginImportSource; displayPath?: string } {
+  if (typeof args.directoryPath === "string" && args.directoryPath.trim()) {
+    const resolvedDir = resolveGrantPath(grant, args.directoryPath);
+    return { source: { directoryPath: resolvedDir }, displayPath: resolvedDir };
+  }
+  if (typeof args.archivePath === "string" && args.archivePath.trim()) {
+    const resolvedFile = resolveGrantPath(grant, args.archivePath);
+    return { source: { archivePath: resolvedFile }, displayPath: resolvedFile };
+  }
+  if (typeof args.archiveBase64 === "string" && args.archiveBase64.trim()) {
+    return { source: { archiveBase64: args.archiveBase64.trim() } };
+  }
+  throw new Error("请提供 archivePath（.kplugin 文件路径）、directoryPath（本地插件目录）或 archiveBase64。");
+}
+
+function resolveMcpPackSource(
+  grant: McpRunGrant,
+  args: Record<string, unknown>,
+): { source: { archivePath?: string; archiveBase64?: string; slug?: string }; displayPath?: string } {
+  if (typeof args.archivePath === "string" && args.archivePath.trim()) {
+    const resolvedFile = resolveGrantPath(grant, args.archivePath);
+    return { source: { archivePath: resolvedFile }, displayPath: resolvedFile };
+  }
+  if (typeof args.archiveBase64 === "string" && args.archiveBase64.trim()) {
+    return { source: { archiveBase64: args.archiveBase64.trim() } };
+  }
+  if (typeof args.slug === "string" && args.slug.trim()) {
+    return { source: { slug: args.slug.trim() } };
+  }
+  throw new Error("请提供 archivePath（.kpack 文件路径）、archiveBase64 或云端模板 slug。");
+}
+
+function formatMcpPluginSummary(record: KeylinePluginRecord) {
+  const c = record.manifest.contributes;
+  return {
+    slug: record.slug,
+    name: record.manifest.name,
+    version: record.manifest.version,
+    category: record.manifest.category,
+    tagline: record.manifest.tagline,
+    enabled: record.enabled,
+    running: record.running,
+    riskLevel: record.manifest.riskLevel,
+    permissions: record.manifest.runtime.permissions,
+    checksumVerified: record.checksumVerified,
+    packageDir: record.packageDir,
+    dataDir: record.dataDir,
+    contributionSummary: {
+      connectors: c.connectors?.length ?? 0,
+      workspaceHooks: c.workspaceHooks?.length ?? 0,
+      workspaceDiff: c.workspaceDiff?.length ?? 0,
+      projectSettings: c.projectSettings?.length ?? 0,
+      statusBadges: c.statusBadges?.length ?? 0,
+      workspacePanels: c.workspacePanels?.length ?? 0,
+      contextActions: c.contextActions?.length ?? 0,
+      executionBackends: c.executionBackends?.length ?? 0,
+      agentTools: c.agentTools?.length ?? 0,
+      microTools: c.microTools?.length ?? 0,
+    },
+    ...(record.sidecar ? {
+      sidecar: {
+        configured: record.sidecar.configured,
+        installed: record.sidecar.installed,
+        running: record.sidecar.running,
+        ...(record.sidecar.command ? { command: record.sidecar.command } : {}),
+        ...(record.sidecar.lastError ? { lastError: record.sidecar.lastError } : {}),
+      },
+    } : {}),
+    ...(record.lastError ? { lastError: record.lastError } : {}),
+  };
+}
+
+function formatMcpPluginPreview(preview: KeylinePluginImportPreview) {
+  return {
+    format: preview.format,
+    slug: preview.slug,
+    name: preview.name,
+    version: preview.version,
+    ...(preview.author ? { author: preview.author } : {}),
+    category: preview.category,
+    tagline: preview.tagline,
+    runtimeMode: preview.runtimeMode,
+    riskLevel: preview.riskLevel,
+    ...(preview.riskNotice ? { riskNotice: preview.riskNotice } : {}),
+    permissions: preview.permissions,
+    elevatedPermissions: preview.elevatedPermissions,
+    contributionSummary: preview.contributionSummary,
+    supportsSidecar: preview.supportsSidecar,
+    ...(preview.sidecarCommand ? { sidecarCommand: preview.sidecarCommand } : {}),
+    fileCount: preview.fileCount,
+    totalBytes: preview.totalBytes,
+    hasChecksums: preview.hasChecksums,
+    checksumVerified: preview.checksumVerified,
+    isUpgrade: preview.isUpgrade,
+    ...(preview.existingVersion ? { existingVersion: preview.existingVersion } : {}),
+  };
+}
+
+function formatMcpPackPreview(preview: KpackInstallPreview) {
+  return {
+    slug: preview.manifest.slug,
+    title: preview.manifest.title,
+    kind: preview.manifest.kind,
+    version: preview.manifest.version,
+    summary: preview.manifest.summary,
+    counts: preview.manifest.counts,
+    securitySummary: preview.manifest.securitySummary,
+    conflicts: preview.conflicts,
+    checksumVerified: preview.checksumVerified,
+    sizeBytes: preview.sizeBytes,
+    ...(preview.isNativeKplugin ? { isNativeKplugin: true } : {}),
+    plugins: Object.values(preview.pluginPreviews).map((p) => formatMcpPluginPreview(p)),
+    tools: Object.values(preview.toolPreviews).map((t) => ({
+      slug: t.slug,
+      title: t.title,
+      version: t.version,
+      riskLevel: t.riskLevel,
+      permissions: t.permissions,
+      isUpgrade: t.isUpgrade,
+      checksumVerified: t.checksumVerified,
+    })),
+    warnings: preview.warnings,
+  };
 }

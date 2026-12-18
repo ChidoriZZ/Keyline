@@ -9,8 +9,10 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
 import {
   CLI_INSTALL_MAX_LOG_LINES,
@@ -26,6 +28,7 @@ import {
   sidecarManagedToolsDir,
 } from "../connectors/external-connector-adapter.ts";
 import { buildExternalPlatformMeta } from "../connectors/platform-catalog.ts";
+import { assertAppVersionCompatible } from "../version-compat.ts";
 import type { ConnectorManager } from "../connectors/connector-manager.ts";
 import type {
   ConnectorDefaultPolicies,
@@ -49,8 +52,9 @@ import {
   type ZipReadEntry,
   type ZipWriteEntry,
 } from "../ktool-zip.ts";
-import type { WorkspaceDiffSummary } from "../workspace-diff.ts";
+import type { ApplyWorkspaceChangesResult, WorkspaceDiffSummary } from "../workspace-diff.ts";
 import { LOCAL_EXECUTION_BACKEND_ID, LocalExecutionBackend } from "./local-execution-backend.ts";
+import { localizePluginManifest, normalizePluginLocale, sanitizePluginManifestI18n } from "./plugin-i18n.ts";
 import { PluginProcessHost } from "./plugin-process.ts";
 import {
   KEYLINE_PLUGIN_BINDINGS_FILE,
@@ -59,7 +63,9 @@ import {
   KEYLINE_PLUGIN_REGISTRY_FILE,
   KEYLINE_PLUGINS_DATA_DIR_NAME,
   KEYLINE_PLUGINS_DIR_NAME,
+  type AggregatedWorkspaceContextResult,
   type AggregatedWorkspacePrepareResult,
+  type AggregatedWorkspaceResolveResult,
   type ExecutionBackendDescriptor,
   type ExecutionBackendFsEntry,
   type ExecutionBackendHostTunnelResult,
@@ -71,6 +77,18 @@ import {
   type ExecutionBackendSpawnResult,
   type ExecutionBackendSpawnSpec,
   type ExecutionIsolationStrength,
+  type IslandActionButton,
+  type IslandActionDescriptor,
+  type IslandCompactKind,
+  type IslandCompactState,
+  type IslandExpandedState,
+  type IslandExpandedTemplatePayload,
+  type IslandExpandedUiMode,
+  type IslandPluginAlert,
+  type IslandTone,
+  type IslandWidgetHeight,
+  type IslandWidgetRuntimeState,
+  type IslandWidgetSpan,
   type KeylinePluginContributes,
   type KeylinePluginImportPreview,
   type KeylinePluginManifest,
@@ -84,24 +102,40 @@ import {
   type PluginContextActionContribution,
   type PluginContextActionSlot,
   type PluginExecutionBackendContribution,
+  type PluginIslandSnapshotResponse,
+  type PluginIslandWidgetContribution,
+  type PluginLocale,
   type PluginMicroToolContribution,
   type PluginProjectSettingsContribution,
   type PluginRuntimeEvent,
   type PluginStatusBadgeContribution,
+  type PluginWorkspaceDiffContribution,
   type PluginWorkspaceHookContribution,
+  type PluginWorkspaceHookEvent,
   type PluginWorkspacePanelContribution,
   type PluginWorkspacePanelSlot,
   type ProjectExecutionBinding,
   type ResolvedContextActionContribution,
+  type ResolvedIslandWidgetDescriptor,
+  type ResolvedPluginMicroTool,
   type ResolvedProjectSettingsSection,
   type ResolvedWorkspacePanelContribution,
   type WorkspaceContextSnapshot,
+  type WorkspaceDiffApplyProviderInput,
+  type WorkspaceDiffProviderInput,
+  type WorkspaceDiffProviderResponse,
+  type WorkspaceHookContextInput,
+  type WorkspaceHookContextResult,
   type WorkspaceHookPrepareInput,
   type WorkspaceHookPrepareResult,
+  type WorkspaceHookResolveInput,
+  type WorkspaceHookResolveResult,
   type WorkspaceHookTeardownInput,
   type WorkspacePluginContributionsResponse,
   type WorkspaceStatusBadge,
 } from "./types.ts";
+import { MICRO_TOOL_TRIGGER_INTENTS, type MicroToolTriggerIntent } from "../protocol.ts";
+import { MICRO_TOOL_ALLOWED_PERMISSIONS } from "../micro-tool-host-api.ts";
 import { evaluateWhenClause } from "./when-clause.ts";
 
 const MAX_PACKAGE_FILES = 1_024;
@@ -143,6 +177,228 @@ const ALLOWED_ACTION_SLOTS = new Set<PluginContextActionSlot>([
 ]);
 const ALLOWED_ISOLATION = new Set<ExecutionIsolationStrength>(["process", "container", "remote_vm"]);
 const ALLOWED_CONNECTOR_ROLES = new Set<ConnectorPlatformRole>(["im_chat", "account_bridge", "feed"]);
+const ALLOWED_ISLAND_COMPACT_KINDS = new Set<IslandCompactKind>(["dot", "ring", "metric", "progress", "ticker"]);
+const ALLOWED_ISLAND_EXPANDED_UI = new Set<IslandExpandedUiMode>(["template", "a2ui", "webview"]);
+const ALLOWED_ISLAND_SPANS = new Set<IslandWidgetSpan>(["half", "full"]);
+const ALLOWED_ISLAND_HEIGHTS = new Set<IslandWidgetHeight>(["sm", "md"]);
+const ALLOWED_ISLAND_TONES = new Set<IslandTone>(["neutral", "accent", "ok", "warn", "danger"]);
+const MAX_ISLAND_ALERTS = 32;
+const MAX_ISLAND_EXPANDED_BYTES = 128 * 1024;
+
+function normalizeIslandTone(raw: unknown, fallback: IslandTone = "neutral"): IslandTone {
+  return typeof raw === "string" && ALLOWED_ISLAND_TONES.has(raw as IslandTone)
+    ? (raw as IslandTone)
+    : fallback;
+}
+
+function sanitizeIslandAction(raw: unknown): IslandActionDescriptor | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const kind = typeof raw.kind === "string" ? raw.kind.trim() : "";
+  if (kind === "rpc") {
+    const method = typeof raw.method === "string" ? raw.method.trim().slice(0, 80) : "";
+    if (!method) return undefined;
+    const params = isPlainObject(raw.params) ? raw.params : undefined;
+    return { kind: "rpc", method, ...(params ? { params } : {}) };
+  }
+  if (kind === "open_workspace") {
+    const target = isPlainObject(raw.target) ? raw.target : undefined;
+    return { kind: "open_workspace", ...(target ? { target } : {}) };
+  }
+  if (kind === "open_panel") {
+    const panelId = typeof raw.panelId === "string" && SAFE_ID_RE.test(raw.panelId.trim()) ? raw.panelId.trim() : "";
+    if (!panelId) return undefined;
+    const pluginSlug = typeof raw.pluginSlug === "string" && SLUG_RE.test(raw.pluginSlug.trim().toLowerCase())
+      ? raw.pluginSlug.trim().toLowerCase()
+      : undefined;
+    const payload = isPlainObject(raw.payload) ? raw.payload : undefined;
+    return { kind: "open_panel", ...(pluginSlug ? { pluginSlug } : {}), panelId, ...(payload ? { payload } : {}) };
+  }
+  if (kind === "open_url") {
+    const url = typeof raw.url === "string" ? raw.url.trim().slice(0, 1024) : "";
+    if (!/^https?:\/\//i.test(url)) return undefined;
+    const title = typeof raw.title === "string" && raw.title.trim() ? raw.title.trim().slice(0, 80) : undefined;
+    return { kind: "open_url", url, ...(title ? { title } : {}) };
+  }
+  if (kind === "copy") {
+    const text = typeof raw.text === "string" ? raw.text.slice(0, 4096) : "";
+    if (!text) return undefined;
+    return { kind: "copy", text };
+  }
+  if (kind === "reveal_path") {
+    const path = typeof raw.path === "string" ? raw.path.trim().slice(0, 1024) : "";
+    if (!path) return undefined;
+    return { kind: "reveal_path", path };
+  }
+  return undefined;
+}
+
+function sanitizeIslandActionButtons(raw: unknown, maxLen = 4): IslandActionButton[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: IslandActionButton[] = [];
+  for (const item of raw) {
+    if (out.length >= maxLen || !isPlainObject(item)) continue;
+    const action = sanitizeIslandAction(item.action);
+    const label = typeof item.label === "string" ? item.label.trim().slice(0, 32) : "";
+    if (!action || !label) continue;
+    const id = typeof item.id === "string" && SAFE_ID_RE.test(item.id.trim())
+      ? item.id.trim()
+      : `act_${out.length + 1}`;
+    const icon = typeof item.icon === "string" && item.icon.trim() ? item.icon.trim().slice(0, 32) : undefined;
+    out.push({
+      id,
+      label,
+      ...(icon ? { icon } : {}),
+      tone: normalizeIslandTone(item.tone, "neutral"),
+      action,
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function sanitizeIslandCompactState(raw: unknown): IslandCompactState | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const kind = typeof raw.kind === "string" && ALLOWED_ISLAND_COMPACT_KINDS.has(raw.kind as IslandCompactKind)
+    ? (raw.kind as IslandCompactKind)
+    : undefined;
+  const icon = typeof raw.icon === "string" && raw.icon.trim() ? raw.icon.trim().slice(0, 32) : undefined;
+  const label = typeof raw.label === "string" && raw.label.trim() ? raw.label.trim().slice(0, 28) : undefined;
+  const value = typeof raw.value === "string" && raw.value.trim() ? raw.value.trim().slice(0, 20) : undefined;
+  const percent = typeof raw.percent === "number" && Number.isFinite(raw.percent)
+    ? Math.max(0, Math.min(100, Math.round(raw.percent)))
+    : undefined;
+  const tone = raw.tone !== undefined ? normalizeIslandTone(raw.tone, "neutral") : undefined;
+  const pulse = typeof raw.pulse === "boolean" ? raw.pulse : undefined;
+  const tooltip = typeof raw.tooltip === "string" && raw.tooltip.trim() ? raw.tooltip.trim().slice(0, 140) : undefined;
+  if (!kind && !icon && !label && !value && percent === undefined) return undefined;
+  return {
+    ...(kind ? { kind } : {}),
+    ...(icon ? { icon } : {}),
+    ...(label ? { label } : {}),
+    ...(value ? { value } : {}),
+    ...(percent !== undefined ? { percent } : {}),
+    ...(tone ? { tone } : {}),
+    ...(pulse !== undefined ? { pulse } : {}),
+    ...(tooltip ? { tooltip } : {}),
+  };
+}
+
+function sanitizeIslandExpandedTemplate(raw: unknown): IslandExpandedTemplatePayload | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const template = typeof raw.template === "string" ? raw.template.trim() : "";
+  if (template === "ring-grid" && Array.isArray(raw.rings)) {
+    const rings = raw.rings
+      .filter((r): r is Record<string, unknown> => isPlainObject(r))
+      .slice(0, 12)
+      .map((r, idx) => {
+        const label = typeof r.label === "string" && r.label.trim() ? r.label.trim().slice(0, 24) : `#${idx + 1}`;
+        const valueText = typeof r.valueText === "string" ? r.valueText.trim().slice(0, 20) : "";
+        const percent = typeof r.percent === "number" && Number.isFinite(r.percent)
+          ? Math.max(0, Math.min(100, Math.round(r.percent)))
+          : undefined;
+        const icon = typeof r.icon === "string" && r.icon.trim() ? r.icon.trim().slice(0, 32) : undefined;
+        const detail = typeof r.detail === "string" && r.detail.trim() ? r.detail.trim().slice(0, 120) : undefined;
+        const action = sanitizeIslandAction(r.action);
+        return {
+          id: typeof r.id === "string" && r.id.trim() ? r.id.trim().slice(0, 48) : `ring_${idx + 1}`,
+          label,
+          valueText,
+          ...(percent !== undefined ? { percent } : {}),
+          tone: normalizeIslandTone(r.tone, "neutral"),
+          ...(icon ? { icon } : {}),
+          ...(detail ? { detail } : {}),
+          ...(action ? { action } : {}),
+        };
+      });
+    return { template: "ring-grid", rings };
+  }
+  if (template === "metric-tiles" && Array.isArray(raw.tiles)) {
+    const tiles = raw.tiles
+      .filter((t): t is Record<string, unknown> => isPlainObject(t))
+      .slice(0, 8)
+      .map((t, idx) => {
+        const action = sanitizeIslandAction(t.action);
+        return {
+          id: typeof t.id === "string" && t.id.trim() ? t.id.trim().slice(0, 48) : `tile_${idx + 1}`,
+          label: typeof t.label === "string" ? t.label.trim().slice(0, 32) : "",
+          value: typeof t.value === "string" ? t.value.trim().slice(0, 32) : "",
+          ...(typeof t.sublabel === "string" && t.sublabel.trim() ? { sublabel: t.sublabel.trim().slice(0, 48) } : {}),
+          tone: normalizeIslandTone(t.tone, "neutral"),
+          ...(action ? { action } : {}),
+        };
+      })
+      .filter((t) => t.label || t.value);
+    return { template: "metric-tiles", tiles };
+  }
+  if (template === "status-list" && Array.isArray(raw.items)) {
+    const items = raw.items
+      .filter((item): item is Record<string, unknown> => isPlainObject(item))
+      .slice(0, 12)
+      .map((item, idx) => {
+        const action = sanitizeIslandAction(item.action);
+        return {
+          id: typeof item.id === "string" && item.id.trim() ? item.id.trim().slice(0, 48) : `item_${idx + 1}`,
+          title: typeof item.title === "string" ? item.title.trim().slice(0, 72) : "",
+          ...(typeof item.subtitle === "string" && item.subtitle.trim() ? { subtitle: item.subtitle.trim().slice(0, 100) } : {}),
+          ...(typeof item.badge === "string" && item.badge.trim() ? { badge: item.badge.trim().slice(0, 24) } : {}),
+          tone: normalizeIslandTone(item.tone, "neutral"),
+          ...(typeof item.actionLabel === "string" && item.actionLabel.trim() ? { actionLabel: item.actionLabel.trim().slice(0, 24) } : {}),
+          ...(action ? { action } : {}),
+        };
+      })
+      .filter((item) => item.title);
+    const emptyText = typeof raw.emptyText === "string" && raw.emptyText.trim() ? raw.emptyText.trim().slice(0, 120) : undefined;
+    return { template: "status-list", items, ...(emptyText ? { emptyText } : {}) };
+  }
+  if (template === "media-bar") {
+    const title = typeof raw.title === "string" ? raw.title.trim().slice(0, 72) : "";
+    if (!title) return undefined;
+    const subtitle = typeof raw.subtitle === "string" && raw.subtitle.trim() ? raw.subtitle.trim().slice(0, 96) : undefined;
+    const progress = typeof raw.progress === "number" && Number.isFinite(raw.progress)
+      ? Math.max(0, Math.min(100, Math.round(raw.progress)))
+      : undefined;
+    const actions = sanitizeIslandActionButtons(raw.actions, 4);
+    return {
+      template: "media-bar",
+      title,
+      ...(subtitle ? { subtitle } : {}),
+      ...(progress !== undefined ? { progress } : {}),
+      tone: normalizeIslandTone(raw.tone, "accent"),
+      ...(actions ? { actions } : {}),
+    };
+  }
+  return undefined;
+}
+
+function sanitizeIslandExpandedState(
+  raw: unknown,
+  allowedUi: IslandExpandedUiMode | undefined,
+): IslandExpandedState | undefined {
+  if (!isPlainObject(raw) || !allowedUi) return undefined;
+  const ui = typeof raw.ui === "string" ? raw.ui.trim() : allowedUi;
+  if (ui !== allowedUi) return undefined;
+  try {
+    if (Buffer.byteLength(JSON.stringify(raw), "utf8") > MAX_ISLAND_EXPANDED_BYTES) {
+      return undefined;
+    }
+  } catch {
+    return undefined;
+  }
+  if (ui === "template") {
+    const payload = sanitizeIslandExpandedTemplate(raw.payload);
+    if (!payload) return undefined;
+    const footerActions = sanitizeIslandActionButtons(raw.footerActions, 4);
+    return { ui: "template", payload, ...(footerActions ? { footerActions } : {}) };
+  }
+  if (ui === "a2ui") {
+    if (!isPlainObject(raw.surface)) return undefined;
+    return { ui: "a2ui", surface: raw.surface as unknown as IslandExpandedState extends { ui: "a2ui"; surface: infer S } ? S : never };
+  }
+  if (ui === "webview") {
+    const data = isPlainObject(raw.data) ? raw.data : undefined;
+    return { ui: "webview", ...(data ? { data } : {}) };
+  }
+  return undefined;
+}
 
 function currentOsTag(): KeylinePluginOs {
   if (process.platform === "darwin") return "macos";
@@ -390,6 +646,11 @@ export function validateKeylinePluginManifest(raw: unknown): KeylinePluginManife
     throw new Error("manifest.json 必须是合法的 JSON 对象。");
   }
 
+  if (typeof raw.schemaVersion === "number" && raw.schemaVersion > 1) {
+    throw new Error(
+      `该插件需要更新版本的 Keyline（插件格式 v${raw.schemaVersion}，当前最高支持 v1），请先升级 Keyline 后再安装。`,
+    );
+  }
   if (raw.schemaVersion !== 1) {
     throw new Error("不支持的 Keyline Plugin schemaVersion（当前仅支持 1）。");
   }
@@ -473,12 +734,13 @@ export function validateKeylinePluginManifest(raw: unknown): KeylinePluginManife
     if (!permissions.includes("workspace:hooks")) {
       throw new Error("声明 contributes.workspaceHooks 需要申请 \"workspace:hooks\" 权限。");
     }
+    const allowedEvents = new Set<PluginWorkspaceHookEvent>(["onResolve", "onContext", "onPrepare", "onTeardown"]);
     const hooks: PluginWorkspaceHookContribution[] = rawC.workspaceHooks.map((item) => {
       if (!isPlainObject(item)) throw new Error("workspaceHooks 条目非法。");
       const events = Array.isArray(item.events)
-        ? item.events.filter((e): e is "onPrepare" | "onTeardown" => e === "onPrepare" || e === "onTeardown")
+        ? item.events.filter((e): e is PluginWorkspaceHookEvent => typeof e === "string" && allowedEvents.has(e as PluginWorkspaceHookEvent))
         : [];
-      if (events.length === 0) throw new Error("workspaceHooks.events 至少需包含 onPrepare 或 onTeardown。");
+      if (events.length === 0) throw new Error("workspaceHooks.events 至少需包含 onResolve、onContext、onPrepare 或 onTeardown 之一。");
       return {
         events,
         ...(typeof item.label === "string" && item.label.trim() ? { label: item.label.trim().slice(0, 64) } : {}),
@@ -486,6 +748,23 @@ export function validateKeylinePluginManifest(raw: unknown): KeylinePluginManife
       };
     });
     contributes.workspaceHooks = hooks;
+  }
+
+  if (Array.isArray(rawC.workspaceDiff) && rawC.workspaceDiff.length > 0) {
+    if (!permissions.includes("fs:project")) {
+      throw new Error("声明 contributes.workspaceDiff 需要申请 \"fs:project\" 权限。");
+    }
+    const diffs: PluginWorkspaceDiffContribution[] = rawC.workspaceDiff.map((item) => {
+      if (!isPlainObject(item)) throw new Error("workspaceDiff 条目非法。");
+      const id = typeof item.id === "string" ? item.id.trim() : "";
+      if (!SAFE_ID_RE.test(id)) throw new Error(`workspaceDiff.id 非法：${id}`);
+      return {
+        id,
+        ...(typeof item.label === "string" && item.label.trim() ? { label: item.label.trim().slice(0, 64) } : {}),
+        ...(typeof item.priority === "number" && Number.isFinite(item.priority) ? { priority: Math.round(item.priority) } : {}),
+      };
+    });
+    contributes.workspaceDiff = diffs;
   }
 
   if (Array.isArray(rawC.projectSettings) && rawC.projectSettings.length > 0) {
@@ -511,11 +790,17 @@ export function validateKeylinePluginManifest(raw: unknown): KeylinePluginManife
       const id = typeof item.id === "string" ? item.id.trim() : "";
       if (!SAFE_ID_RE.test(id)) throw new Error(`statusBadges.id 非法：${id}`);
       const slot = item.slot === "matter.header" ? "matter.header" : "desk.header";
+      const targetPanelId = typeof item.targetPanelId === "string" && SAFE_ID_RE.test(item.targetPanelId.trim())
+        ? item.targetPanelId.trim()
+        : undefined;
+      const tone = item.tone === "ok" || item.tone === "warn" || item.tone === "accent" ? item.tone : undefined;
       return {
         id,
         slot,
         ...(typeof item.label === "string" && item.label.trim() ? { label: item.label.trim().slice(0, 48) } : {}),
         ...(typeof item.when === "string" && item.when.trim() ? { when: item.when.trim().slice(0, 256) } : {}),
+        ...(targetPanelId ? { targetPanelId } : {}),
+        ...(tone ? { tone } : {}),
       };
     });
     contributes.statusBadges = badges;
@@ -637,22 +922,155 @@ export function validateKeylinePluginManifest(raw: unknown): KeylinePluginManife
   }
 
   if (Array.isArray(rawC.microTools) && rawC.microTools.length > 0) {
+    const allowedTriggers = new Set<string>(MICRO_TOOL_TRIGGER_INTENTS);
     const microTools: PluginMicroToolContribution[] = rawC.microTools.map((item) => {
       if (!isPlainObject(item)) throw new Error("microTools 条目非法。");
       const tSlug = typeof item.slug === "string" ? item.slug.trim().toLowerCase() : "";
       if (!SLUG_RE.test(tSlug)) throw new Error(`microTools.slug 非法：${tSlug}`);
       const tEntry = typeof item.entry === "string" ? item.entry.trim() : "";
       if (!safeRelativePath(tEntry)) throw new Error(`microTools.entry 路径非法：${tEntry}`);
+      const ui: "a2ui" | "schema" | "webview" =
+        item.ui === "webview" ? "webview" : item.ui === "schema" ? "schema" : "a2ui";
+      if (ui === "webview") {
+        if (!permissions.includes("ui:webview")) {
+          throw new Error("声明 webview 类型 microTools 需要申请 \"ui:webview\" 权限。");
+        }
+        if (!/\.html$/i.test(tEntry)) {
+          throw new Error(`webview 类型 microTools.entry 必须指向 .html 文件：${tEntry}`);
+        }
+      }
+      const keywords = Array.isArray(item.keywords)
+        ? [...new Set(item.keywords.filter((k): k is string => typeof k === "string" && k.trim().length > 0).map((k) => k.trim().slice(0, 40)))].slice(0, 16)
+        : undefined;
+      const triggers = Array.isArray(item.triggers)
+        ? [...new Set(
+            item.triggers
+              .filter((t): t is string => typeof t === "string" && allowedTriggers.has(t.trim().toLowerCase()))
+              .map((t) => t.trim().toLowerCase() as MicroToolTriggerIntent),
+          )].slice(0, 10)
+        : undefined;
+      const toolPermissions = Array.isArray(item.permissions)
+        ? [...new Set(item.permissions.filter((p): p is string => typeof p === "string" && MICRO_TOOL_ALLOWED_PERMISSIONS.has(p.trim())).map((p) => p.trim()))]
+        : undefined;
+      const inputSchema = isPlainObject(item.inputSchema) ? item.inputSchema : undefined;
+      let defaultWindowSize: { width: number; height: number } | undefined;
+      if (isPlainObject(item.defaultWindowSize)) {
+        const w = Number(item.defaultWindowSize.width);
+        const h = Number(item.defaultWindowSize.height);
+        if (Number.isFinite(w) && Number.isFinite(h)) {
+          defaultWindowSize = {
+            width: Math.max(480, Math.min(1600, Math.round(w))),
+            height: Math.max(360, Math.min(1200, Math.round(h))),
+          };
+        }
+      }
       return {
         slug: tSlug,
         title: typeof item.title === "string" && item.title.trim() ? item.title.trim().slice(0, 48) : tSlug,
         description: typeof item.description === "string" ? item.description.trim().slice(0, 200) : "",
         entry: tEntry,
-        ui: item.ui === "schema" ? "schema" : "a2ui",
+        ui,
         scopeMode: item.scopeMode === "project_bound" ? "project_bound" : "global",
+        ...(keywords && keywords.length > 0 ? { keywords } : {}),
+        ...(triggers && triggers.length > 0 ? { triggers } : {}),
+        ...(toolPermissions && toolPermissions.length > 0 ? { permissions: toolPermissions } : {}),
+        ...(inputSchema ? { inputSchema } : {}),
+        ...(defaultWindowSize ? { defaultWindowSize } : {}),
       };
     });
     contributes.microTools = microTools;
+  }
+
+  if (Array.isArray(rawC.islandWidgets) && rawC.islandWidgets.length > 0) {
+    if (rawC.islandWidgets.length > 8) {
+      throw new Error("contributes.islandWidgets 数量超过上限（8）。");
+    }
+    const seenWidgetIds = new Set<string>();
+    const islandWidgets: PluginIslandWidgetContribution[] = rawC.islandWidgets.map((item) => {
+      if (!isPlainObject(item)) throw new Error("islandWidgets 条目格式非法。");
+      const id = typeof item.id === "string" ? item.id.trim() : "";
+      if (!SAFE_ID_RE.test(id)) throw new Error(`islandWidgets.id 非法：${id}`);
+      if (seenWidgetIds.has(id)) throw new Error(`islandWidgets.id 重复：${id}`);
+      seenWidgetIds.add(id);
+      const title = typeof item.title === "string" && item.title.trim() ? item.title.trim().slice(0, 48) : id;
+      const description = typeof item.description === "string" && item.description.trim()
+        ? item.description.trim().slice(0, 200)
+        : undefined;
+      const icon = typeof item.icon === "string" && item.icon.trim() ? item.icon.trim().slice(0, 32) : undefined;
+
+      let compact: PluginIslandWidgetContribution["compact"];
+      if (item.compact !== undefined) {
+        if (!isPlainObject(item.compact)) throw new Error(`islandWidgets[${id}].compact 必须是对象。`);
+        const kind = typeof item.compact.kind === "string" && ALLOWED_ISLAND_COMPACT_KINDS.has(item.compact.kind as IslandCompactKind)
+          ? (item.compact.kind as IslandCompactKind)
+          : null;
+        if (!kind) {
+          throw new Error(`不支持的 islandWidgets[${id}].compact.kind：${String(item.compact.kind)}`);
+        }
+        const preferredSide = item.compact.preferredSide === "left" ? "left" : "right";
+        compact = { preferredSide, kind };
+      }
+
+      let expanded: PluginIslandWidgetContribution["expanded"];
+      if (item.expanded !== undefined) {
+        if (!isPlainObject(item.expanded)) throw new Error(`islandWidgets[${id}].expanded 必须是对象。`);
+        const ui = typeof item.expanded.ui === "string" && ALLOWED_ISLAND_EXPANDED_UI.has(item.expanded.ui as IslandExpandedUiMode)
+          ? (item.expanded.ui as IslandExpandedUiMode)
+          : null;
+        if (!ui) {
+          throw new Error(`不支持的 islandWidgets[${id}].expanded.ui：${String(item.expanded.ui)}`);
+        }
+        let widgetEntry: string | undefined;
+        if (ui === "webview") {
+          if (!permissions.includes("ui:webview")) {
+            throw new Error("声明 webview 类型 islandWidgets 需要申请 \"ui:webview\" 权限。");
+          }
+          widgetEntry = typeof item.expanded.entry === "string" ? item.expanded.entry.trim() : "";
+          if (!safeRelativePath(widgetEntry) || !/\.html$/i.test(widgetEntry)) {
+            throw new Error(`webview 类型 islandWidgets[${id}].expanded.entry 必须是包内 .html 文件：${widgetEntry}`);
+          }
+        }
+        const rawSupported = Array.isArray(item.expanded.supportedSpans)
+          ? [...new Set(item.expanded.supportedSpans.filter((s): s is IslandWidgetSpan => typeof s === "string" && ALLOWED_ISLAND_SPANS.has(s as IslandWidgetSpan)))]
+          : [];
+        const defaultSpan: IslandWidgetSpan = item.expanded.defaultSpan === "full" ? "full" : "half";
+        const supportedSpans: IslandWidgetSpan[] = rawSupported.length > 0
+          ? (rawSupported.includes(defaultSpan) ? rawSupported : [defaultSpan, ...rawSupported])
+          : [defaultSpan, defaultSpan === "full" ? "half" : "full"];
+        const height: IslandWidgetHeight = typeof item.expanded.height === "string" && ALLOWED_ISLAND_HEIGHTS.has(item.expanded.height as IslandWidgetHeight)
+          ? (item.expanded.height as IslandWidgetHeight)
+          : "sm";
+        expanded = {
+          ui,
+          ...(widgetEntry ? { entry: widgetEntry } : {}),
+          defaultSpan,
+          supportedSpans,
+          height,
+        };
+      }
+
+      const supportsAlerts = Boolean(item.supportsAlerts);
+      if (!compact && !expanded && !supportsAlerts) {
+        throw new Error(`islandWidgets[${id}] 至少需声明 compact、expanded 或 supportsAlerts 之一。`);
+      }
+      const when = item.when === "when_active" ? "when_active" : "always";
+      const priority = typeof item.priority === "number" && Number.isFinite(item.priority)
+        ? Math.max(-100, Math.min(1000, Math.round(item.priority)))
+        : undefined;
+
+      return {
+        id,
+        title,
+        ...(description ? { description } : {}),
+        ...(icon ? { icon } : {}),
+        ...(compact ? { compact } : {}),
+        ...(expanded ? { expanded } : {}),
+        ...(supportsAlerts ? { supportsAlerts: true } : {}),
+        when,
+        ...(priority !== undefined ? { priority } : {}),
+      };
+    });
+    contributes.islandWidgets = islandWidgets;
   }
 
   const hasElevated = Boolean(sidecar) || permissions.some((p) => ELEVATED_PERM_SET.has(p));
@@ -660,6 +1078,19 @@ export function validateKeylinePluginManifest(raw: unknown): KeylinePluginManife
   const riskNotice = typeof raw.riskNotice === "string" && raw.riskNotice.trim()
     ? raw.riskNotice.trim().slice(0, 500)
     : undefined;
+  const i18n = sanitizePluginManifestI18n(raw.i18n);
+
+  const enginesKeyline = isPlainObject(raw.engines) && typeof raw.engines.keyline === "string"
+    ? raw.engines.keyline.trim()
+    : undefined;
+  const minAppVersion = typeof raw.minAppVersion === "string" && raw.minAppVersion.trim()
+    ? raw.minAppVersion.trim()
+    : undefined;
+  assertAppVersionCompatible({
+    minAppVersion,
+    enginesKeyline,
+    itemLabel: name,
+  });
 
   return {
     schemaVersion: 1,
@@ -673,9 +1104,7 @@ export function validateKeylinePluginManifest(raw: unknown): KeylinePluginManife
     tagline,
     ...(icon ? { icon } : {}),
     ...(osList ? { os: osList } : {}),
-    ...(isPlainObject(raw.engines) && typeof raw.engines.keyline === "string"
-      ? { engines: { keyline: raw.engines.keyline.trim() } }
-      : {}),
+    ...(enginesKeyline ? { engines: { keyline: enginesKeyline } } : {}),
     riskLevel,
     ...(riskNotice ? { riskNotice } : {}),
     runtime: {
@@ -686,6 +1115,7 @@ export function validateKeylinePluginManifest(raw: unknown): KeylinePluginManife
       ...(sidecar ? { sidecar } : {}),
     },
     contributes,
+    ...(i18n ? { i18n } : {}),
   };
 }
 
@@ -701,6 +1131,7 @@ function collectPluginDirectoryEntries(dirPath: string): ZipReadEntry[] {
       if (
         item.name === ".DS_Store"
         || item.name === ".git"
+        || item.name === ".gitignore"
         || item.name === "node_modules"
         || item.name === "target"
         || item.name === "dist"
@@ -806,8 +1237,18 @@ interface PersistedProjectBindingsFile {
 export interface KeylinePluginImportSource {
   archiveBase64?: string;
   archiveBuffer?: Buffer;
+  archivePath?: string;
   directoryPath?: string;
   enable?: boolean;
+}
+
+function resolveLocalPluginPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === "~") return homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return resolve(homedir(), trimmed.slice(2));
+  }
+  return resolve(trimmed);
 }
 
 export interface KeylinePluginRegistryOptions {
@@ -960,8 +1401,29 @@ function buildWebviewBridgeScript(pluginSlug: string, panelId: string): string {
   var seq = 1;
   var pending = new Map();
   var contextListeners = new Set();
+  var localeListeners = new Set();
   var eventListeners = new Set();
+  var shownListeners = new Set();
+  var inputListeners = new Set();
   var currentContext = null;
+  var currentLocale = "zh-CN";
+  var currentInitialInput = null;
+
+  function normalizeLocale(raw) {
+    if (typeof raw !== "string") return "zh-CN";
+    var lower = raw.trim().toLowerCase();
+    return (lower === "en" || lower.indexOf("en-") === 0 || lower.indexOf("en_") === 0) ? "en-US" : "zh-CN";
+  }
+
+  function applyLocale(raw) {
+    var next = normalizeLocale(raw);
+    document.documentElement.lang = next;
+    document.documentElement.setAttribute("data-keyline-locale", next);
+    if (next !== currentLocale) {
+      currentLocale = next;
+      localeListeners.forEach(function(fn){ try { fn(currentLocale); } catch (e) {} });
+    }
+  }
 
   function postHost(payload) {
     try { window.parent.postMessage(Object.assign({ __keylinePluginBridge: 1, pluginSlug: PLUGIN_SLUG, panelId: PANEL_ID }, payload), "*"); } catch (e) {}
@@ -978,12 +1440,41 @@ function buildWebviewBridgeScript(pluginSlug: string, panelId: string): string {
       else item.resolve(msg.result);
     } else if (msg.type === "context_update") {
       currentContext = msg.context || null;
+      if (currentContext && currentContext.locale) {
+        applyLocale(currentContext.locale);
+      }
       if (currentContext && currentContext.appearance) {
         document.documentElement.setAttribute("data-keyline-appearance", currentContext.appearance);
       }
+      if (currentContext && currentContext.themeId) {
+        document.documentElement.setAttribute("data-keyline-theme", currentContext.themeId);
+      }
+      if (currentContext && currentContext.themeCssVars && typeof currentContext.themeCssVars === "object") {
+        var appliedKeys = window.__keylineThemeVarKeys || [];
+        var nextVars = currentContext.themeCssVars;
+        var nextKeys = Object.keys(nextVars);
+        for (var i = 0; i < appliedKeys.length; i++) {
+          var prevKey = appliedKeys[i];
+          if (!(prevKey in nextVars)) {
+            document.documentElement.style.removeProperty(prevKey);
+          }
+        }
+        for (var j = 0; j < nextKeys.length; j++) {
+          var k = nextKeys[j];
+          if (k.indexOf("--keyline-") === 0 && typeof nextVars[k] === "string") {
+            document.documentElement.style.setProperty(k, nextVars[k]);
+          }
+        }
+        window.__keylineThemeVarKeys = nextKeys;
+      }
       contextListeners.forEach(function(fn){ try { fn(currentContext); } catch (e) {} });
+    } else if (msg.type === "initial_input") {
+      currentInitialInput = msg.input || {};
+      inputListeners.forEach(function(fn){ try { fn(currentInitialInput); } catch (e) {} });
     } else if (msg.type === "plugin_event") {
       eventListeners.forEach(function(fn){ try { fn(msg.event, msg.payload); } catch (e) {} });
+    } else if (msg.type === "panel_shown") {
+      shownListeners.forEach(function(fn){ try { fn(); } catch (e) {} });
     }
   });
 
@@ -991,14 +1482,30 @@ function buildWebviewBridgeScript(pluginSlug: string, panelId: string): string {
     slug: PLUGIN_SLUG,
     panelId: PANEL_ID,
     getContext: function() { return currentContext; },
+    getLocale: function() { return currentLocale; },
     onContext: function(fn) {
       contextListeners.add(fn);
       if (currentContext) { try { fn(currentContext); } catch (e) {} }
       return function() { contextListeners.delete(fn); };
     },
+    onLocale: function(fn) {
+      localeListeners.add(fn);
+      if (currentContext && currentContext.locale) { try { fn(currentLocale); } catch (e) {} }
+      return function() { localeListeners.delete(fn); };
+    },
+    getInitialInput: function() { return currentInitialInput || {}; },
+    onInitialInput: function(fn) {
+      inputListeners.add(fn);
+      if (currentInitialInput !== null) { try { fn(currentInitialInput); } catch (e) {} }
+      return function() { inputListeners.delete(fn); };
+    },
     onEvent: function(fn) {
       eventListeners.add(fn);
       return function() { eventListeners.delete(fn); };
+    },
+    onShown: function(fn) {
+      shownListeners.add(fn);
+      return function() { shownListeners.delete(fn); };
     },
     rpc: function(method, params) {
       var id = seq++;
@@ -1016,12 +1523,79 @@ function buildWebviewBridgeScript(pluginSlug: string, panelId: string): string {
     copyText: function(text) {
       postHost({ type: "host_action", action: "copy_text", text: String(text || "") });
     },
+    copyImage: function(base64) {
+      postHost({ type: "host_action", action: "copy_image", base64: String(base64 || "") });
+    },
+    saveFile: function(filename, opts) {
+      var o = opts && typeof opts === "object" ? opts : {};
+      postHost({
+        type: "host_action",
+        action: "save_file",
+        filename: String(filename || "output.bin"),
+        text: typeof o.text === "string" ? o.text : undefined,
+        base64: typeof o.base64 === "string" ? o.base64 : undefined
+      });
+    },
+    toast: function(text, tone) {
+      postHost({ type: "host_action", action: "toast", text: String(text || ""), tone: tone || "info" });
+    },
+    openTool: function(toolId, initialInput, pinned) {
+      postHost({ type: "host_action", action: "open_tool", toolId: String(toolId || ""), initialInput: initialInput || {}, pinned: Boolean(pinned) });
+    },
+    sendToPartner: function(opts) {
+      var o = opts && typeof opts === "object" ? opts : {};
+      postHost({
+        type: "host_action",
+        action: "send_to_partner",
+        text: typeof o.text === "string" ? o.text : "",
+        imageBase64: typeof o.imageBase64 === "string" ? o.imageBase64 : undefined,
+        imageName: typeof o.imageName === "string" ? o.imageName : undefined
+      });
+    },
     closeDrawer: function() {
       postHost({ type: "host_action", action: "close_drawer" });
+    },
+    openPanel: function(targetSlug, targetPanelId) {
+      postHost({
+        type: "host_action",
+        action: "open_panel",
+        targetSlug: String(targetSlug || PLUGIN_SLUG),
+        targetPanelId: String(targetPanelId || "")
+      });
+    },
+    revealPath: function(targetPath) {
+      postHost({ type: "host_action", action: "reveal_path", path: String(targetPath || "") });
+    },
+    refreshWorkspace: function() {
+      postHost({ type: "host_action", action: "refresh_workspace" });
+    },
+    bindMatterWorkspace: function(workspacePath) {
+      var id = seq++;
+      return new Promise(function(resolve, reject) {
+        pending.set(id, { resolve: resolve, reject: reject });
+        postHost({
+          type: "host_request",
+          id: id,
+          action: "bind_matter_workspace",
+          workspacePath: workspacePath === null || workspacePath === undefined ? null : String(workspacePath)
+        });
+      });
     }
   };
 
-  postHost({ type: "ready" });
+  function signalReady() {
+    if (!currentContext) {
+      postHost({ type: "ready" });
+    }
+  }
+
+  signalReady();
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", signalReady, { once: true });
+  }
+  window.addEventListener("load", signalReady, { once: true });
+  setTimeout(signalReady, 120);
+  setTimeout(signalReady, 450);
 })();
 </script>`;
 }
@@ -1030,6 +1604,7 @@ export class KeylinePluginRegistry {
   private readonly pluginsRoot: string;
   private readonly pluginDataRoot: string;
   private readonly registryPath: string;
+  private readonly workspaceContextCache = new Map<string, { at: number; value: AggregatedWorkspaceContextResult }>();
   private readonly bindingsPath: string;
   private readonly connectorManager?: ConnectorManager;
   private readonly nodePath: string;
@@ -1045,6 +1620,9 @@ export class KeylinePluginRegistry {
   private readonly manifests = new Map<string, KeylinePluginManifest>();
   private readonly sidecarInstallJobs = new Map<string, CliInstallProcessHandle<PluginSidecarInstallJob>>();
   private readonly eventListeners = new Set<(event: PluginRuntimeEvent) => void>();
+  private readonly islandStates = new Map<string, IslandWidgetRuntimeState>();
+  private islandAlerts: IslandPluginAlert[] = [];
+  private currentLocale: PluginLocale = normalizePluginLocale(process.env.KEYLINE_LOCALE);
   private bindings: PersistedProjectBindingsFile = {
     version: 1,
     projectPluginSettings: {},
@@ -1176,6 +1754,9 @@ export class KeylinePluginRegistry {
   }
 
   private emitPluginEvent(ev: PluginRuntimeEvent): void {
+    if (ev.pluginSlug !== "__host__" && (ev.event === "island.state" || ev.event === "island.alert" || ev.event === "island.clearAlert")) {
+      this.handlePluginIslandEvent(ev.pluginSlug, ev.event, ev.payload);
+    }
     this.onEvent?.(ev);
     for (const listener of this.eventListeners) {
       try {
@@ -1189,6 +1770,61 @@ export class KeylinePluginRegistry {
     return () => {
       this.eventListeners.delete(listener);
     };
+  }
+
+  getLocale(): PluginLocale {
+    return this.currentLocale;
+  }
+
+  setLocale(rawLocale: unknown): PluginLocale {
+    const next = normalizePluginLocale(rawLocale);
+    const changed = this.currentLocale !== next;
+    this.currentLocale = next;
+
+    for (const host of this.hosts.values()) {
+      host.setLocale(next);
+    }
+
+    for (const [slug, adapters] of this.connectorAdapters.entries()) {
+      const rawManifest = this.manifests.get(slug);
+      if (!rawManifest) continue;
+      const localized = localizePluginManifest(rawManifest, next);
+      const connectors = localized.contributes.connectors ?? [];
+      const pkgDir = this.packageDirFor(slug);
+      const dataDir = this.dataDirFor(slug);
+      const iconDataUrl = this.readInstalledIconDataUrl(slug, localized);
+      const sidecarProbe = localized.runtime.sidecar
+        ? resolveSidecarExecutable(pkgDir, dataDir, localized.runtime.sidecar.command, this.nodePath)
+        : undefined;
+
+      adapters.forEach((adapter, idx) => {
+        adapter.setLocale(next);
+        adapter.setLocalizedLabel(localized.name);
+        const connector = connectors[idx];
+        if (this.connectorManager && connector) {
+          const meta = buildExternalPlatformMeta(
+            localized,
+            connector,
+            adapter.platform,
+            iconDataUrl,
+            sidecarProbe?.found,
+            sidecarProbe?.source,
+          );
+          this.connectorManager.registerPlugin(adapter, meta);
+        }
+      });
+    }
+
+    if (changed) {
+      this.emitPluginEvent({
+        pluginSlug: "__host__",
+        event: "workspace.contextChanged",
+        payload: { locale: next },
+        timestamp: Date.now(),
+      });
+    }
+
+    return next;
   }
 
   private async handlePluginHostRequest(
@@ -1231,6 +1867,22 @@ export class KeylinePluginRegistry {
       return this.getProjectPluginSettings(projectId, pluginSlug);
     }
 
+    if (method === "host.islandUpdate") {
+      const accepted = this.ingestIslandState(_slug, params);
+      return { ok: accepted };
+    }
+
+    if (method === "host.islandAlert") {
+      const alert = this.ingestIslandAlert(_slug, params);
+      return { ok: Boolean(alert), ...(alert ? { id: alert.id } : {}) };
+    }
+
+    if (method === "host.islandClearAlert") {
+      const alertId = typeof params.id === "string" ? params.id.trim() : "";
+      const cleared = this.clearIslandAlert(_slug, alertId || undefined);
+      return { ok: cleared };
+    }
+
     throw new Error(`未知宿主回调方法：${method}`);
   }
 
@@ -1262,7 +1914,8 @@ export class KeylinePluginRegistry {
       || c.executionBackends?.length
       || c.agentTools?.length
       || c.microTools?.length
-      || c.statusBadges?.length,
+      || c.statusBadges?.length
+      || c.islandWidgets?.length,
     );
     return hasOther || !hasConnectors;
   }
@@ -1272,21 +1925,22 @@ export class KeylinePluginRegistry {
     manifest: KeylinePluginManifest,
     options?: { restartEndpoints?: boolean },
   ): void {
-    const connectors = manifest.contributes.connectors ?? [];
+    const localized = localizePluginManifest(manifest, this.currentLocale);
+    const connectors = localized.contributes.connectors ?? [];
     if (!this.connectorManager || connectors.length === 0) return;
     const pkgDir = this.packageDirFor(slug);
     const dataDir = this.dataDirFor(slug);
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
-    const iconDataUrl = this.readInstalledIconDataUrl(slug, manifest);
-    const sidecarProbe = manifest.runtime.sidecar
-      ? resolveSidecarExecutable(pkgDir, dataDir, manifest.runtime.sidecar.command, this.nodePath)
+    const iconDataUrl = this.readInstalledIconDataUrl(slug, localized);
+    const sidecarProbe = localized.runtime.sidecar
+      ? resolveSidecarExecutable(pkgDir, dataDir, localized.runtime.sidecar.command, this.nodePath)
       : undefined;
 
     const adapters: ExternalConnectorPluginAdapter[] = [];
     for (const connector of connectors) {
       const platform = this.resolveConnectorPlatform(slug, connector, connectors.length);
       const meta = buildExternalPlatformMeta(
-        manifest,
+        localized,
         connector,
         platform,
         iconDataUrl,
@@ -1294,13 +1948,14 @@ export class KeylinePluginRegistry {
         sidecarProbe?.source,
       );
       const adapter = new ExternalConnectorPluginAdapter({
-        manifest,
+        manifest: localized,
         connector,
         platform,
         packageDir: pkgDir,
         dataDir,
         nodePath: this.nodePath,
         disableSandbox: this.disableSandbox,
+        locale: this.currentLocale,
         onLog: this.onLog,
       });
       adapters.push(adapter);
@@ -1336,6 +1991,7 @@ export class KeylinePluginRegistry {
       dataDir: this.dataDirFor(slug),
       nodePath: this.nodePath,
       disableSandbox: this.disableSandbox,
+      locale: this.currentLocale,
       onEvent: (ev) => this.emitPluginEvent(ev),
       onLog: this.onLog,
       onHostRequest: (reqSlug, method, params) => this.handlePluginHostRequest(reqSlug, method, params),
@@ -1374,9 +2030,26 @@ export class KeylinePluginRegistry {
     let format: "kplugin-zip-v1" | "directory";
     let entries: ZipReadEntry[];
 
-    if (source.archiveBuffer || source.archiveBase64) {
-      const buf = source.archiveBuffer
-        ?? Buffer.from(source.archiveBase64!.replace(/^data:[^;]+;base64,/, "").trim(), "base64");
+    if (source.archiveBuffer || source.archiveBase64 || source.archivePath?.trim()) {
+      let buf: Buffer;
+      if (source.archiveBuffer) {
+        buf = source.archiveBuffer;
+      } else if (source.archiveBase64) {
+        buf = Buffer.from(source.archiveBase64.replace(/^data:[^;]+;base64,/, "").trim(), "base64");
+      } else {
+        const targetFile = resolveLocalPluginPath(source.archivePath!);
+        if (!existsSync(targetFile)) {
+          throw new Error(`找不到指定的 .kplugin 插件包文件：${targetFile}`);
+        }
+        const stat = statSync(targetFile);
+        if (!stat.isFile()) {
+          throw new Error(`指定路径不是有效的 .kplugin 文件：${targetFile}`);
+        }
+        if (stat.size <= 0 || stat.size > MAX_PACKAGE_BYTES) {
+          throw new Error(`.kplugin 文件为空或超出 ${Math.round(MAX_PACKAGE_BYTES / (1024 * 1024))} MiB 大小限制。`);
+        }
+        buf = readFileSync(targetFile);
+      }
       if (!isZipBuffer(buf)) {
         throw new Error("导入的文件不是有效的 .kplugin (ZIP) 插件包。");
       }
@@ -1387,14 +2060,14 @@ export class KeylinePluginRegistry {
         maxSingleFileBytes: MAX_SINGLE_FILE_BYTES,
       });
     } else if (source.directoryPath?.trim()) {
-      const targetDir = resolve(source.directoryPath.trim());
-      if (!existsSync(targetDir) || !lstatSync(targetDir).isDirectory()) {
+      const targetDir = resolveLocalPluginPath(source.directoryPath);
+      if (!existsSync(targetDir) || !statSync(targetDir).isDirectory()) {
         throw new Error(`指定的插件目录不存在：${targetDir}`);
       }
       format = "directory";
       entries = collectPluginDirectoryEntries(targetDir);
     } else {
-      throw new Error("请提供 .kplugin 压缩包或本地插件目录路径。");
+      throw new Error("请提供 .kplugin 压缩包路径/内容或本地插件目录路径。");
     }
 
     for (const entry of entries) {
@@ -1432,6 +2105,16 @@ export class KeylinePluginRegistry {
         throw new Error(`插件包缺少 WebView 面板文件：${panel.entry}`);
       }
     }
+    for (const mt of manifest.contributes.microTools ?? []) {
+      if (mt.entry && !entries.some((e) => e.name === mt.entry)) {
+        throw new Error(`插件包缺少小工具入口文件：${mt.entry}`);
+      }
+    }
+    for (const widget of manifest.contributes.islandWidgets ?? []) {
+      if (widget.expanded?.ui === "webview" && widget.expanded.entry && !entries.some((e) => e.name === widget.expanded!.entry)) {
+        throw new Error(`插件包缺少灵动岛 WebView 文件：${widget.expanded.entry}`);
+      }
+    }
 
     const hasChecksums = entries.some((e) => e.name === KTOOL_CHECKSUMS_FILE);
     let checksumVerified = false;
@@ -1463,7 +2146,7 @@ export class KeylinePluginRegistry {
 
   inspectImport(source: KeylinePluginImportSource): KeylinePluginImportPreview {
     const parsed = this.readSourceEntries(source);
-    const { manifest } = parsed;
+    const manifest = localizePluginManifest(parsed.manifest, this.currentLocale);
     const existing = this.readInstalledManifest(manifest.slug);
     const elevatedPermissions = manifest.runtime.permissions.filter((p) => ELEVATED_PERM_SET.has(p));
     const c = manifest.contributes;
@@ -1485,6 +2168,7 @@ export class KeylinePluginRegistry {
       contributionSummary: {
         connectors: c.connectors?.length ?? 0,
         workspaceHooks: c.workspaceHooks?.length ?? 0,
+        workspaceDiff: c.workspaceDiff?.length ?? 0,
         projectSettings: c.projectSettings?.length ?? 0,
         statusBadges: c.statusBadges?.length ?? 0,
         workspacePanels: c.workspacePanels?.length ?? 0,
@@ -1492,6 +2176,7 @@ export class KeylinePluginRegistry {
         executionBackends: c.executionBackends?.length ?? 0,
         agentTools: c.agentTools?.length ?? 0,
         microTools: c.microTools?.length ?? 0,
+        islandWidgets: c.islandWidgets?.length ?? 0,
       },
       supportsSidecar: Boolean(manifest.runtime.sidecar),
       ...(manifest.runtime.sidecar ? {
@@ -1568,6 +2253,9 @@ export class KeylinePluginRegistry {
         this.registerPluginConnectors(manifest.slug, manifest, { restartEndpoints: true });
       }
     }
+    if (manifest.contributes.islandWidgets?.length) {
+      this.notifyIslandSnapshotChanged(manifest.slug, undefined, "plugin_installed");
+    }
 
     const record = this.getPlugin(manifest.slug);
     if (!record) throw new Error(`插件「${manifest.slug}」导入后读取失败。`);
@@ -1598,6 +2286,10 @@ export class KeylinePluginRegistry {
         this.hosts.delete(slug);
       }
       await this.unregisterPluginConnectors(slug);
+      this.purgePluginIslandState(slug);
+    }
+    if (manifest.contributes.islandWidgets?.length) {
+      this.notifyIslandSnapshotChanged(slug, undefined, enabled ? "plugin_enabled" : "plugin_disabled");
     }
     return this.getPlugin(slug)!;
   }
@@ -1617,12 +2309,17 @@ export class KeylinePluginRegistry {
       this.hosts.delete(slug);
     }
     await this.unregisterPluginConnectors(slug);
+    this.purgePluginIslandState(slug);
+    const hadIsland = Boolean(this.manifests.get(slug)?.contributes.islandWidgets?.length);
     this.manifests.delete(slug);
     const existed = this.state.delete(slug);
     this.saveRegistryFile();
     rmSync(this.packageDirFor(slug), { recursive: true, force: true });
     if (options?.purgeData) {
       rmSync(this.dataDirFor(slug), { recursive: true, force: true });
+    }
+    if (hadIsland) {
+      this.notifyIslandSnapshotChanged(slug, undefined, "plugin_uninstalled");
     }
     return { removed: existed };
   }
@@ -1655,15 +2352,18 @@ export class KeylinePluginRegistry {
         installPackage: spec.install.packageName,
         ...(spec.install.description ? { installDescription: spec.install.description } : {}),
       } : {}),
-      ...(connectorSidecar?.lastError ? { lastError: connectorSidecar.lastError } : {}),
+      ...(connectorSidecar?.lastError || host?.getLastError()
+        ? { lastError: connectorSidecar?.lastError ?? host?.getLastError() }
+        : {}),
       ...(jobHandle ? { job: jobHandle.snapshot() } : {}),
     };
   }
 
   getPlugin(slug: string): KeylinePluginRecord | null {
     const entry = this.state.get(slug);
-    const manifest = this.manifests.get(slug) ?? this.readInstalledManifest(slug);
-    if (!entry || !manifest) return null;
+    const rawManifest = this.manifests.get(slug) ?? this.readInstalledManifest(slug);
+    if (!entry || !rawManifest) return null;
+    const manifest = localizePluginManifest(rawManifest, this.currentLocale);
     const host = this.hosts.get(slug);
     const connectorPlatforms = this.connectorPlatformsForManifest(slug, manifest);
     const connectorEndpointCount = this.connectorManager && connectorPlatforms.length > 0
@@ -1830,7 +2530,11 @@ export class KeylinePluginRegistry {
     timeoutMs?: number,
   ): Promise<T> {
     const host = this.getEnabledHost(slug);
-    return host.request<T>(method, params, timeoutMs);
+    const projectId = typeof params.projectId === "string" && params.projectId.trim() ? params.projectId.trim() : "";
+    const enrichedParams = projectId && params.projectConfig === undefined
+      ? { ...params, projectConfig: this.getProjectPluginSettings(projectId, slug) }
+      : params;
+    return host.request<T>(method, enrichedParams, timeoutMs);
   }
 
   // ── Per-project plugin settings & execution backend bindings ──
@@ -1866,9 +2570,10 @@ export class KeylinePluginRegistry {
     const sections: ResolvedProjectSettingsSection[] = [];
     for (const [slug, entry] of this.state.entries()) {
       if (!entry.enabled) continue;
-      const manifest = this.manifests.get(slug);
-      if (!manifest?.contributes.projectSettings?.length) continue;
-      for (const sec of manifest.contributes.projectSettings) {
+      const rawManifest = this.manifests.get(slug);
+      if (!rawManifest?.contributes.projectSettings?.length) continue;
+      const manifest = localizePluginManifest(rawManifest, this.currentLocale);
+      for (const sec of manifest.contributes.projectSettings ?? []) {
         const stored = projectId
           ? (this.bindings.projectPluginSettings[projectId]?.[slug]?.[sec.id] ?? {})
           : {};
@@ -1943,7 +2648,267 @@ export class KeylinePluginRegistry {
     return next;
   }
 
-  // ── Workspace Lifecycle Hooks (Stage 1) ──
+  // ── Workspace Lifecycle & Diff SPI Hooks ──
+
+  invalidateWorkspaceContextCache(): void {
+    this.workspaceContextCache.clear();
+  }
+
+  private sanitizeContextVars(raw: unknown): Record<string, string | number | boolean> {
+    const out: Record<string, string | number | boolean> = {};
+    if (!isPlainObject(raw)) return out;
+    for (const [k, v] of Object.entries(raw)) {
+      if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(k)) continue;
+      if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+        out[k] = typeof v === "string" ? v.slice(0, 128) : v;
+      }
+    }
+    return out;
+  }
+
+  private listPluginsWithHookEvent(event: PluginWorkspaceHookEvent): Array<{ slug: string; priority: number }> {
+    const hookPlugins: Array<{ slug: string; priority: number }> = [];
+    for (const [slug, entry] of this.state.entries()) {
+      if (!entry.enabled) continue;
+      const manifest = this.manifests.get(slug);
+      const hooks = manifest?.contributes.workspaceHooks;
+      if (!hooks?.length) continue;
+      const matched = hooks.filter((h) => h.events.includes(event));
+      if (matched.length === 0) continue;
+      const priority = Math.max(...matched.map((h) => h.priority ?? 0));
+      hookPlugins.push({ slug, priority });
+    }
+    hookPlugins.sort((a, b) => b.priority - a.priority);
+    return hookPlugins;
+  }
+
+  private listPluginsWithWorkspaceDiff(): Array<{ slug: string; priority: number }> {
+    const providers: Array<{ slug: string; priority: number }> = [];
+    for (const [slug, entry] of this.state.entries()) {
+      if (!entry.enabled) continue;
+      const manifest = this.manifests.get(slug);
+      const diffs = manifest?.contributes.workspaceDiff;
+      if (!diffs?.length) continue;
+      const priority = Math.max(...diffs.map((d) => d.priority ?? 0));
+      providers.push({ slug, priority });
+    }
+    providers.sort((a, b) => b.priority - a.priority);
+    return providers;
+  }
+
+  hasWorkspaceDiffProviders(): boolean {
+    return this.listPluginsWithWorkspaceDiff().length > 0;
+  }
+
+  async runWorkspaceResolveHooks(input: WorkspaceHookResolveInput): Promise<AggregatedWorkspaceResolveResult> {
+    const aggregated: AggregatedWorkspaceResolveResult = {
+      handled: false,
+      contextVars: {},
+      statusBadges: [],
+      warnings: [],
+    };
+    const hookPlugins = this.listPluginsWithHookEvent("onResolve");
+    for (const item of hookPlugins) {
+      try {
+        const host = this.getEnabledHost(item.slug);
+        const projectConfig = input.projectId
+          ? this.getProjectPluginSettings(input.projectId, item.slug)
+          : {};
+        const res = await host.request<WorkspaceHookResolveResult>(
+          "workspace.onResolve",
+          { ...input, projectConfig },
+          4_000,
+        );
+        if (!res || typeof res !== "object") continue;
+        Object.assign(aggregated.contextVars, this.sanitizeContextVars(res.contextVars));
+        if (Array.isArray(res.statusBadges)) {
+          for (const badge of res.statusBadges) {
+            if (badge && typeof badge.label === "string" && badge.label.trim()) {
+              aggregated.statusBadges.push({ ...badge, pluginSlug: item.slug });
+            }
+          }
+        }
+        if (Array.isArray(res.warnings)) {
+          for (const w of res.warnings) {
+            if (typeof w === "string" && w.trim()) aggregated.warnings.push(w.trim());
+          }
+        }
+        if (res.skipSnapshot === true) {
+          aggregated.skipSnapshot = true;
+        }
+        if (res.handled && !aggregated.handled) {
+          const candidateCwd = typeof res.cwd === "string" && res.cwd.trim() ? resolve(res.cwd.trim()) : undefined;
+          if (!candidateCwd || (existsSync(candidateCwd) && lstatSync(candidateCwd).isDirectory())) {
+            aggregated.handled = true;
+            aggregated.pluginSlug = item.slug;
+            if (candidateCwd) aggregated.cwd = candidateCwd;
+            if (typeof res.baseCwd === "string" && res.baseCwd.trim() && existsSync(res.baseCwd.trim())) {
+              aggregated.baseCwd = resolve(res.baseCwd.trim());
+            }
+            if (typeof res.usedWorktree === "boolean") aggregated.usedWorktree = res.usedWorktree;
+            if (typeof res.persistent === "boolean") aggregated.persistent = res.persistent;
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.onLog?.(item.slug, "warn", `workspace.onResolve failed: ${msg}`);
+      }
+    }
+    return aggregated;
+  }
+
+  async runWorkspaceContextHooks(
+    input: WorkspaceHookContextInput,
+    opts?: { bypassCache?: boolean },
+  ): Promise<AggregatedWorkspaceContextResult> {
+    const hookPlugins = this.listPluginsWithHookEvent("onContext");
+    if (hookPlugins.length === 0) {
+      return { contextVars: {}, statusBadges: [] };
+    }
+    const cacheKey = `${this.currentLocale}|${input.projectId ?? ""}|${input.rootTaskId ?? input.taskId ?? ""}|${input.baseCwd ?? ""}|${input.cwd ?? ""}|${input.activity?.signature ?? ""}`;
+    const cached = this.workspaceContextCache.get(cacheKey);
+    if (!opts?.bypassCache && cached && Date.now() - cached.at < 10_000) {
+      return {
+        ...(cached.value.usedWorktree !== undefined ? { usedWorktree: cached.value.usedWorktree } : {}),
+        contextVars: { ...cached.value.contextVars },
+        statusBadges: [...cached.value.statusBadges],
+      };
+    }
+
+    const aggregated: AggregatedWorkspaceContextResult = {
+      contextVars: {},
+      statusBadges: [],
+    };
+    for (const item of hookPlugins) {
+      try {
+        const host = this.getEnabledHost(item.slug);
+        const projectConfig = input.projectId
+          ? this.getProjectPluginSettings(input.projectId, item.slug)
+          : {};
+        const res = await host.request<WorkspaceHookContextResult>(
+          "workspace.onContext",
+          { ...input, projectConfig },
+          1_500,
+        );
+        if (!res || typeof res !== "object") continue;
+        if (typeof res.usedWorktree === "boolean" && aggregated.usedWorktree === undefined) {
+          aggregated.usedWorktree = res.usedWorktree;
+        }
+        Object.assign(aggregated.contextVars, this.sanitizeContextVars(res.contextVars));
+        if (Array.isArray(res.statusBadges)) {
+          for (const badge of res.statusBadges) {
+            if (badge && typeof badge.label === "string" && badge.label.trim()) {
+              aggregated.statusBadges.push({ ...badge, pluginSlug: item.slug });
+            }
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.onLog?.(item.slug, "warn", `workspace.onContext failed: ${msg}`);
+      }
+    }
+    if (this.workspaceContextCache.size > 128) {
+      this.workspaceContextCache.clear();
+    }
+    this.workspaceContextCache.set(cacheKey, { at: Date.now(), value: aggregated });
+    return {
+      ...(aggregated.usedWorktree !== undefined ? { usedWorktree: aggregated.usedWorktree } : {}),
+      contextVars: { ...aggregated.contextVars },
+      statusBadges: [...aggregated.statusBadges],
+    };
+  }
+
+  async runWorkspaceDiffProvider(input: WorkspaceDiffProviderInput): Promise<WorkspaceDiffSummary | null> {
+    for (const item of this.listPluginsWithWorkspaceDiff()) {
+      try {
+        const host = this.getEnabledHost(item.slug);
+        const projectConfig = input.projectId
+          ? this.getProjectPluginSettings(input.projectId, item.slug)
+          : {};
+        const res = await host.request<WorkspaceDiffProviderResponse>(
+          "workspace.diff",
+          { ...input, projectConfig },
+          15_000,
+        );
+        if (res?.handled && res.summary && Array.isArray(res.summary.files)) {
+          return res.summary;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.onLog?.(item.slug, "warn", `workspace.diff failed: ${msg}`);
+      }
+    }
+    return null;
+  }
+
+  async runWorkspaceDiffHasChangesProvider(input: WorkspaceDiffProviderInput): Promise<boolean | null> {
+    for (const item of this.listPluginsWithWorkspaceDiff()) {
+      try {
+        const host = this.getEnabledHost(item.slug);
+        const projectConfig = input.projectId
+          ? this.getProjectPluginSettings(input.projectId, item.slug)
+          : {};
+        const res = await host.request<WorkspaceDiffProviderResponse>(
+          "workspace.diffHasChanges",
+          { ...input, projectConfig },
+          6_000,
+        );
+        if (res?.handled && typeof res.hasChanges === "boolean") {
+          return res.hasChanges;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.onLog?.(item.slug, "warn", `workspace.diffHasChanges failed: ${msg}`);
+      }
+    }
+    return null;
+  }
+
+  async runWorkspaceDiffApplyProvider(input: WorkspaceDiffApplyProviderInput): Promise<ApplyWorkspaceChangesResult | null> {
+    for (const item of this.listPluginsWithWorkspaceDiff()) {
+      try {
+        const host = this.getEnabledHost(item.slug);
+        const projectConfig = input.projectId
+          ? this.getProjectPluginSettings(input.projectId, item.slug)
+          : {};
+        const res = await host.request<WorkspaceDiffProviderResponse>(
+          "workspace.diffApply",
+          { ...input, projectConfig },
+          30_000,
+        );
+        if (res?.handled && res.result && "appliedFiles" in res.result) {
+          return res.result;
+        }
+      } catch (err) {
+        // Explicit apply errors (like branch conflict) should propagate clearly to the user
+        throw err;
+      }
+    }
+    return null;
+  }
+
+  async runWorkspaceDiffDiscardProvider(input: WorkspaceDiffProviderInput): Promise<{ discarded: boolean; removedWorktree: boolean } | null> {
+    for (const item of this.listPluginsWithWorkspaceDiff()) {
+      try {
+        const host = this.getEnabledHost(item.slug);
+        const projectConfig = input.projectId
+          ? this.getProjectPluginSettings(input.projectId, item.slug)
+          : {};
+        const res = await host.request<WorkspaceDiffProviderResponse>(
+          "workspace.diffDiscard",
+          { ...input, projectConfig },
+          20_000,
+        );
+        if (res?.handled && res.result && "discarded" in res.result) {
+          return res.result;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.onLog?.(item.slug, "warn", `workspace.diffDiscard failed: ${msg}`);
+      }
+    }
+    return null;
+  }
 
   async runWorkspacePrepareHooks(input: WorkspaceHookPrepareInput): Promise<AggregatedWorkspacePrepareResult> {
     const aggregated: AggregatedWorkspacePrepareResult = {
@@ -1955,18 +2920,7 @@ export class KeylinePluginRegistry {
       warnings: [],
     };
 
-    const hookPlugins: Array<{ slug: string; priority: number }> = [];
-    for (const [slug, entry] of this.state.entries()) {
-      if (!entry.enabled) continue;
-      const manifest = this.manifests.get(slug);
-      const hooks = manifest?.contributes.workspaceHooks;
-      if (!hooks?.length) continue;
-      const matched = hooks.filter((h) => h.events.includes("onPrepare"));
-      if (matched.length === 0) continue;
-      const priority = Math.max(...matched.map((h) => h.priority ?? 0));
-      hookPlugins.push({ slug, priority });
-    }
-    hookPlugins.sort((a, b) => b.priority - a.priority);
+    const hookPlugins = this.listPluginsWithHookEvent("onPrepare");
 
     for (const item of hookPlugins) {
       try {
@@ -1981,7 +2935,7 @@ export class KeylinePluginRegistry {
             projectConfig,
             accumulatedEnv: { ...aggregated.env },
           },
-          45_000,
+          90_000,
         );
         if (!res || typeof res !== "object") continue;
         if (res.env && isPlainObject(res.env)) {
@@ -2072,8 +3026,9 @@ export class KeylinePluginRegistry {
 
     for (const [slug, entry] of this.state.entries()) {
       if (!entry.enabled) continue;
-      const manifest = this.manifests.get(slug);
-      if (!manifest) continue;
+      const rawManifest = this.manifests.get(slug);
+      if (!rawManifest) continue;
+      const manifest = localizePluginManifest(rawManifest, this.currentLocale);
 
       for (const panel of manifest.contributes.workspacePanels ?? []) {
         if (!evaluateWhenClause(panel.when, snapshot)) continue;
@@ -2106,6 +3061,42 @@ export class KeylinePluginRegistry {
           tone: act.tone ?? "default",
         });
       }
+
+      for (const badge of manifest.contributes.statusBadges ?? []) {
+        if (!badge.targetPanelId) continue;
+        if (!evaluateWhenClause(badge.when, snapshot)) continue;
+        const alreadyDynamic = badges.some(
+          (existing) => existing.pluginSlug === slug && (
+            existing.id === badge.id
+            || existing.id.startsWith(`${badge.id}:`)
+            || (existing.action?.kind === "open_panel"
+              && existing.action.pluginSlug === slug
+              && existing.action.panelId === badge.targetPanelId)
+          ),
+        );
+        if (alreadyDynamic) continue;
+        const rawLabel = badge.label || manifest.shortName || manifest.name;
+        const pluginCtx = snapshot.pluginContext ?? {};
+        const label = rawLabel
+          .replace(/\{([a-zA-Z0-9_.-]+)\}/g, (_match, key: string) => {
+            const val = pluginCtx[key];
+            return val !== undefined && val !== null ? String(val) : "";
+          })
+          .replace(/\s+·\s*$/, "")
+          .trim();
+        if (!label) continue;
+        badges.push({
+          id: badge.id,
+          pluginSlug: slug,
+          label,
+          tone: badge.tone ?? (snapshot.usedWorktree ? "accent" : "neutral"),
+          action: {
+            kind: "open_panel",
+            pluginSlug: slug,
+            panelId: badge.targetPanelId,
+          },
+        });
+      }
     }
 
     panels.sort((a, b) => b.priority - a.priority || a.title.localeCompare(b.title));
@@ -2125,10 +3116,11 @@ export class KeylinePluginRegistry {
    */
   buildPluginPanelHtml(slug: string, panelId: string): { html: string; title: string; slot: PluginWorkspacePanelSlot } {
     const entry = this.state.get(slug);
-    const manifest = this.manifests.get(slug) ?? this.readInstalledManifest(slug);
-    if (!entry?.enabled || !manifest) {
+    const rawManifest = this.manifests.get(slug) ?? this.readInstalledManifest(slug);
+    if (!entry?.enabled || !rawManifest) {
       throw new Error(`插件「${slug}」未安装或未启用。`);
     }
+    const manifest = localizePluginManifest(rawManifest, this.currentLocale);
     const panel = manifest.contributes.workspacePanels?.find((p) => p.id === panelId);
     if (!panel || panel.ui !== "webview" || !panel.entry) {
       throw new Error(`插件「${slug}」不存在 WebView 面板：${panelId}`);
@@ -2154,11 +3146,11 @@ export class KeylinePluginRegistry {
 
     html = html.replace(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*\/?>/gi, (match, href: string) => {
       const css = readSafeLocalAsset(href);
-      return css !== null ? `<style>\n${css}\n</style>` : match;
+      return css !== null ? `<style>\n${css.replace(/<\/style/gi, "<\\/style")}\n</style>` : match;
     });
     html = html.replace(/<script\b[^>]*src=["']([^"']+)["'][^>]*>\s*<\/script>/gi, (match, src: string) => {
       const js = readSafeLocalAsset(src);
-      return js !== null ? `<script>\n${js}\n</script>` : match;
+      return js !== null ? `<script>\n${js.replace(/<\/script/gi, "<\\/script")}\n</script>` : match;
     });
 
     const bridgeTag = buildWebviewBridgeScript(slug, panelId);
@@ -2173,6 +3165,387 @@ export class KeylinePluginRegistry {
       title: panel.title,
       slot: panel.slot,
     };
+  }
+
+  // ── Dynamic Island Plugin SPI ──
+
+  private notifyIslandSnapshotChanged(
+    sourceSlug: string,
+    widgetId: string | undefined,
+    kind: string,
+  ): void {
+    this.emitPluginEvent({
+      pluginSlug: "__host__",
+      event: "island.snapshot_changed",
+      payload: {
+        sourceSlug,
+        ...(widgetId ? { widgetId } : {}),
+        kind,
+      },
+      timestamp: Date.now(),
+    });
+  }
+
+  private purgePluginIslandState(slug: string): void {
+    const prefix = `${slug}:`;
+    for (const key of this.islandStates.keys()) {
+      if (key.startsWith(prefix)) {
+        this.islandStates.delete(key);
+      }
+    }
+    this.islandAlerts = this.islandAlerts.filter((item) => item.pluginSlug !== slug);
+  }
+
+  private pruneExpiredIslandEntries(now = Date.now()): void {
+    for (const [key, state] of this.islandStates.entries()) {
+      if (state.expiresAt !== undefined && state.expiresAt <= now) {
+        this.islandStates.delete(key);
+      }
+    }
+    this.islandAlerts = this.islandAlerts.filter((alert) => {
+      const ttl = alert.durationMs ?? 12_000;
+      // Keep alert in store slightly longer than auto-dismiss so freshly opened windows can reconcile
+      return alert.createdAt + Math.max(ttl, 60_000) > now;
+    });
+  }
+
+  private handlePluginIslandEvent(slug: string, eventName: string, payload: unknown): void {
+    if (!isPlainObject(payload)) return;
+    if (eventName === "island.state") {
+      this.ingestIslandState(slug, payload);
+      return;
+    }
+    if (eventName === "island.alert") {
+      this.ingestIslandAlert(slug, payload);
+      return;
+    }
+    if (eventName === "island.clearAlert") {
+      const id = typeof payload.id === "string" ? payload.id.trim() : undefined;
+      this.clearIslandAlert(slug, id || undefined);
+    }
+  }
+
+  ingestIslandState(slug: string, raw: Record<string, unknown>): boolean {
+    const entry = this.state.get(slug);
+    const manifest = this.manifests.get(slug) ?? this.readInstalledManifest(slug);
+    if (!entry?.enabled || !manifest?.contributes.islandWidgets?.length) return false;
+    const rawWidgetId = typeof raw.widgetId === "string" ? raw.widgetId.trim() : "";
+    const widget = rawWidgetId
+      ? manifest.contributes.islandWidgets.find((w) => w.id === rawWidgetId)
+      : (manifest.contributes.islandWidgets.length === 1 ? manifest.contributes.islandWidgets[0] : undefined);
+    if (!widget) return false;
+
+    const now = Date.now();
+    const compact = widget.compact ? sanitizeIslandCompactState(raw.compact) : undefined;
+    const expanded = widget.expanded ? sanitizeIslandExpandedState(raw.expanded, widget.expanded.ui) : undefined;
+    const active = typeof raw.active === "boolean" ? raw.active : Boolean(compact || expanded);
+    const ttlMs = typeof raw.ttlMs === "number" && Number.isFinite(raw.ttlMs)
+      ? Math.max(3_000, Math.min(24 * 60 * 60 * 1_000, Math.round(raw.ttlMs)))
+      : undefined;
+    const priority = typeof raw.priority === "number" && Number.isFinite(raw.priority)
+      ? Math.max(-100, Math.min(1000, Math.round(raw.priority)))
+      : widget.priority;
+
+    const nextState: IslandWidgetRuntimeState = {
+      pluginSlug: slug,
+      widgetId: widget.id,
+      active,
+      updatedAt: now,
+      ...(ttlMs !== undefined ? { expiresAt: now + ttlMs } : {}),
+      ...(priority !== undefined ? { priority } : {}),
+      ...(compact ? { compact } : {}),
+      ...(expanded ? { expanded } : {}),
+    };
+    this.islandStates.set(`${slug}:${widget.id}`, nextState);
+    this.notifyIslandSnapshotChanged(slug, widget.id, "state");
+    return true;
+  }
+
+  ingestIslandAlert(slug: string, raw: Record<string, unknown>): IslandPluginAlert | null {
+    const entry = this.state.get(slug);
+    const manifest = this.manifests.get(slug) ?? this.readInstalledManifest(slug);
+    if (!entry?.enabled || !manifest?.contributes.islandWidgets?.length) return null;
+    const rawWidgetId = typeof raw.widgetId === "string" ? raw.widgetId.trim() : "";
+    const widget = rawWidgetId
+      ? manifest.contributes.islandWidgets.find((w) => w.id === rawWidgetId && w.supportsAlerts)
+      : manifest.contributes.islandWidgets.find((w) => w.supportsAlerts);
+    if (!widget) return null;
+
+    const title = typeof raw.title === "string" ? raw.title.trim().slice(0, 80) : "";
+    if (!title) return null;
+    const id = typeof raw.id === "string" && raw.id.trim()
+      ? `${slug}:${raw.id.trim().slice(0, 64)}`
+      : `${slug}:${widget.id}:${Date.now()}`;
+    const subtitle = typeof raw.subtitle === "string" && raw.subtitle.trim() ? raw.subtitle.trim().slice(0, 80) : undefined;
+    const body = typeof raw.body === "string" && raw.body.trim() ? raw.body.trim().slice(0, 180) : undefined;
+    const icon = typeof raw.icon === "string" && raw.icon.trim() ? raw.icon.trim().slice(0, 32) : widget.icon;
+    const tone = normalizeIslandTone(raw.tone, "accent");
+    const priority = typeof raw.priority === "number" && Number.isFinite(raw.priority)
+      ? Math.max(0, Math.min(1000, Math.round(raw.priority)))
+      : (widget.priority ?? 50);
+    const durationMs = typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs)
+      ? Math.max(2_000, Math.min(60_000, Math.round(raw.durationMs)))
+      : 8_000;
+    const actions = sanitizeIslandActionButtons(raw.actions, 3);
+
+    const alert: IslandPluginAlert = {
+      id,
+      pluginSlug: slug,
+      widgetId: widget.id,
+      title,
+      ...(subtitle ? { subtitle } : {}),
+      ...(body ? { body } : {}),
+      ...(icon ? { icon } : {}),
+      tone,
+      priority,
+      durationMs,
+      ...(actions ? { actions } : {}),
+      createdAt: Date.now(),
+    };
+    this.islandAlerts = [
+      alert,
+      ...this.islandAlerts.filter((item) => item.id !== alert.id),
+    ].slice(0, MAX_ISLAND_ALERTS);
+    this.notifyIslandSnapshotChanged(slug, widget.id, "alert");
+    return alert;
+  }
+
+  clearIslandAlert(slug: string, alertId?: string): boolean {
+    const before = this.islandAlerts.length;
+    if (alertId) {
+      const qualified = alertId.startsWith(`${slug}:`) ? alertId : `${slug}:${alertId}`;
+      this.islandAlerts = this.islandAlerts.filter(
+        (item) => !(item.pluginSlug === slug && (item.id === alertId || item.id === qualified)),
+      );
+    } else {
+      this.islandAlerts = this.islandAlerts.filter((item) => item.pluginSlug !== slug);
+    }
+    const changed = this.islandAlerts.length !== before;
+    if (changed) {
+      this.notifyIslandSnapshotChanged(slug, undefined, "clearAlert");
+    }
+    return changed;
+  }
+
+  listIslandWidgetsSnapshot(): PluginIslandSnapshotResponse {
+    const now = Date.now();
+    this.pruneExpiredIslandEntries(now);
+    const widgets: ResolvedIslandWidgetDescriptor[] = [];
+
+    for (const [slug, entry] of this.state.entries()) {
+      if (!entry.enabled) continue;
+      const rawManifest = this.manifests.get(slug) ?? this.readInstalledManifest(slug);
+      if (!rawManifest?.contributes.islandWidgets?.length) continue;
+      if (rawManifest.os && !rawManifest.os.includes(currentOsTag())) continue;
+      const manifest = localizePluginManifest(rawManifest, this.currentLocale);
+      const iconDataUrl = this.readInstalledIconDataUrl(slug, manifest);
+      const running = Boolean(this.hosts.get(slug)?.isRunning());
+
+      for (const spec of manifest.contributes.islandWidgets ?? []) {
+        const key = `plugin:${slug}:${spec.id}`;
+        const state = this.islandStates.get(`${slug}:${spec.id}`);
+        widgets.push({
+          key,
+          pluginSlug: slug,
+          pluginName: manifest.shortName?.trim() || manifest.name,
+          ...(iconDataUrl ? { pluginIconDataUrl: iconDataUrl } : {}),
+          widgetId: spec.id,
+          title: spec.title,
+          ...(spec.description ? { description: spec.description } : {}),
+          ...(spec.icon ? { icon: spec.icon } : {}),
+          ...(spec.compact ? {
+            compact: {
+              preferredSide: spec.compact.preferredSide ?? "right",
+              kind: spec.compact.kind,
+            },
+          } : {}),
+          ...(spec.expanded ? {
+            expanded: {
+              ui: spec.expanded.ui,
+              ...(spec.expanded.entry ? { entry: spec.expanded.entry } : {}),
+              defaultSpan: spec.expanded.defaultSpan ?? "half",
+              supportedSpans: [...(spec.expanded.supportedSpans ?? [spec.expanded.defaultSpan ?? "half"])],
+              height: spec.expanded.height ?? "sm",
+            },
+          } : {}),
+          supportsAlerts: Boolean(spec.supportsAlerts),
+          when: spec.when ?? "always",
+          priority: spec.priority ?? 0,
+          running,
+          ...(state ? { state } : {}),
+        });
+      }
+    }
+
+    widgets.sort((a, b) => b.priority - a.priority || a.key.localeCompare(b.key));
+    return {
+      widgets,
+      alerts: [...this.islandAlerts].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || b.createdAt - a.createdAt),
+      updatedAt: now,
+    };
+  }
+
+  async refreshIslandWidgets(target?: { pluginSlug?: string; widgetId?: string }): Promise<PluginIslandSnapshotResponse> {
+    const targets: Array<{ slug: string; widgetIds: string[] }> = [];
+    for (const [slug, entry] of this.state.entries()) {
+      if (!entry.enabled) continue;
+      if (target?.pluginSlug && slug !== target.pluginSlug) continue;
+      const manifest = this.manifests.get(slug) ?? this.readInstalledManifest(slug);
+      if (!manifest?.contributes.islandWidgets?.length) continue;
+      if (manifest.os && !manifest.os.includes(currentOsTag())) continue;
+      const widgetIds = manifest.contributes.islandWidgets
+        .map((w) => w.id)
+        .filter((id) => !target?.widgetId || id === target.widgetId);
+      if (widgetIds.length > 0) {
+        targets.push({ slug, widgetIds });
+      }
+    }
+
+    await Promise.allSettled(
+      targets.map(async ({ slug, widgetIds }) => {
+        try {
+          const res = await this.invokePluginRpc(slug, "island.refresh", { widgetIds, locale: this.currentLocale }, 5_000);
+          if (!isPlainObject(res)) return;
+          if (Array.isArray(res.states)) {
+            for (const item of res.states) {
+              if (isPlainObject(item)) this.ingestIslandState(slug, item);
+            }
+          } else if (isPlainObject(res.state)) {
+            this.ingestIslandState(slug, res.state);
+          } else if (typeof res.widgetId === "string" || res.compact !== undefined || res.expanded !== undefined) {
+            this.ingestIslandState(slug, res);
+          }
+          if (Array.isArray(res.alerts)) {
+            for (const alert of res.alerts) {
+              if (isPlainObject(alert)) this.ingestIslandAlert(slug, alert);
+            }
+          }
+        } catch (err) {
+          this.onLog?.(slug, "debug", `island.refresh 跳过或失败：${err instanceof Error ? err.message : String(err)}`);
+        }
+      }),
+    );
+
+    return this.listIslandWidgetsSnapshot();
+  }
+
+  async invokeIslandWidgetAction(
+    slug: string,
+    widgetId: string,
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<{ result: unknown; snapshot: PluginIslandSnapshotResponse }> {
+    const entry = this.state.get(slug);
+    const manifest = this.manifests.get(slug) ?? this.readInstalledManifest(slug);
+    if (!entry?.enabled || !manifest) {
+      throw new Error(`插件「${slug}」未安装或未启用。`);
+    }
+    const widget = manifest.contributes.islandWidgets?.find((w) => w.id === widgetId);
+    if (!widget) {
+      throw new Error(`插件「${slug}」未注册灵动岛组件：${widgetId}`);
+    }
+    const rpcMethod = method.trim() || "island.action";
+    const result = await this.invokePluginRpc(slug, rpcMethod, { widgetId, ...params }, 12_000);
+    if (isPlainObject(result)) {
+      if (isPlainObject(result.state)) {
+        this.ingestIslandState(slug, { widgetId, ...result.state });
+      }
+      if (isPlainObject(result.alert)) {
+        this.ingestIslandAlert(slug, { widgetId, ...result.alert });
+      }
+    }
+    return {
+      result,
+      snapshot: this.listIslandWidgetsSnapshot(),
+    };
+  }
+
+  buildPluginIslandWidgetHtml(
+    slug: string,
+    widgetId: string,
+  ): { html: string; title: string; height: IslandWidgetHeight } {
+    const entry = this.state.get(slug);
+    const rawManifest = this.manifests.get(slug) ?? this.readInstalledManifest(slug);
+    if (!entry?.enabled || !rawManifest) {
+      throw new Error(`插件「${slug}」未安装或未启用。`);
+    }
+    const manifest = localizePluginManifest(rawManifest, this.currentLocale);
+    const widget = manifest.contributes.islandWidgets?.find((w) => w.id === widgetId);
+    if (!widget || widget.expanded?.ui !== "webview" || !widget.expanded.entry) {
+      throw new Error(`插件「${slug}」不存在 WebView 类型灵动岛组件：${widgetId}`);
+    }
+
+    const pkgRoot = realpathSync(this.packageDirFor(slug));
+    const entryFull = realpathSync(join(pkgRoot, widget.expanded.entry));
+    if (!entryFull.startsWith(pkgRoot + "/") && entryFull !== pkgRoot) {
+      throw new Error("灵动岛 WebView 入口路径越界。");
+    }
+    const entryDir = dirname(entryFull);
+    let html = readFileSync(entryFull, "utf8");
+
+    const readSafeLocalAsset = (href: string): string | null => {
+      if (!href || /^https?:|^data:|^\/\//i.test(href)) return null;
+      const clean = href.split(/[?#]/)[0]!.trim();
+      const target = resolve(entryDir, clean);
+      if (!existsSync(target)) return null;
+      const real = realpathSync(target);
+      if (!real.startsWith(pkgRoot + "/")) return null;
+      return readFileSync(real, "utf8");
+    };
+
+    html = html.replace(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*\/?>/gi, (match, href: string) => {
+      const css = readSafeLocalAsset(href);
+      return css !== null ? `<style>\n${css.replace(/<\/style/gi, "<\\/style")}\n</style>` : match;
+    });
+    html = html.replace(/<script\b[^>]*src=["']([^"']+)["'][^>]*>\s*<\/script>/gi, (match, src: string) => {
+      const js = readSafeLocalAsset(src);
+      return js !== null ? `<script>\n${js.replace(/<\/script/gi, "<\\/script")}\n</script>` : match;
+    });
+
+    const bridgeTag = buildWebviewBridgeScript(slug, `island:${widgetId}`);
+    if (/<head[^>]*>/i.test(html)) {
+      html = html.replace(/<head[^>]*>/i, (m) => `${m}\n${bridgeTag}`);
+    } else {
+      html = `${bridgeTag}\n${html}`;
+    }
+
+    return {
+      html,
+      title: widget.title,
+      height: widget.expanded.height ?? "sm",
+    };
+  }
+
+  readPluginReadme(slug: string, localeOverride?: unknown): { slug: string; markdown: string | null; filename?: string } {
+    const entry = this.state.get(slug);
+    if (!entry) {
+      throw new Error(`插件「${slug}」未安装。`);
+    }
+    const pkgDir = this.packageDirFor(slug);
+    if (!existsSync(pkgDir)) {
+      return { slug, markdown: null };
+    }
+    const pkgRoot = realpathSync(pkgDir);
+    const effectiveLocale = localeOverride !== undefined ? normalizePluginLocale(localeOverride) : this.currentLocale;
+    const candidates = effectiveLocale === "en-US"
+      ? ["README.en-US.md", "README.en.md", "README.md", "readme.md", "DOCS.md"]
+      : ["README.zh-CN.md", "README.zh.md", "README.md", "readme.md", "DOCS.md"];
+    const MAX_README_BYTES = 96 * 1024;
+    for (const filename of candidates) {
+      const candidatePath = join(pkgRoot, filename);
+      if (!existsSync(candidatePath)) continue;
+      const stat = lstatSync(candidatePath);
+      if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      const real = realpathSync(candidatePath);
+      if (!real.startsWith(pkgRoot + "/")) continue;
+      const raw = readFileSync(real);
+      const sliced = raw.byteLength > MAX_README_BYTES ? raw.subarray(0, MAX_README_BYTES) : raw;
+      const markdown = sliced.toString("utf8").replace(/^\uFEFF/, "").trim();
+      if (markdown) {
+        return { slug, markdown, filename };
+      }
+    }
+    return { slug, markdown: null };
   }
 
   async invokeContextAction(
@@ -2192,16 +3565,17 @@ export class KeylinePluginRegistry {
     const list: ExecutionBackendDescriptor[] = [this.localBackend.descriptor];
     for (const [slug, entry] of this.state.entries()) {
       if (!entry.enabled) continue;
-      const manifest = this.manifests.get(slug);
-      if (!manifest?.contributes.executionBackends?.length) continue;
-      for (const spec of manifest.contributes.executionBackends) {
+      const rawManifest = this.manifests.get(slug);
+      if (!rawManifest?.contributes.executionBackends?.length) continue;
+      const manifest = localizePluginManifest(rawManifest, this.currentLocale);
+      for (const spec of manifest.contributes.executionBackends ?? []) {
         list.push({
           id: `ext:${slug}:${spec.id}`,
           pluginSlug: slug,
           pluginName: manifest.name,
           backendSubId: spec.id,
           label: spec.label,
-          description: spec.description ?? `${manifest.name} 提供的执行后端`,
+          description: spec.description ?? (this.currentLocale === "en-US" ? `Execution backend provided by ${manifest.name}` : `${manifest.name} 提供的执行后端`),
           isolationStrength: spec.isolationStrength,
           supportsPty: spec.supportsPty !== false,
           supportsPortForward: Boolean(spec.supportsPortForward),
@@ -2243,15 +3617,136 @@ export class KeylinePluginRegistry {
     return provider.probe(config);
   }
 
+  // ── Plugin Micro-Tools (Standalone A2UI / Schema / WebView Tools) ──
+
+  listPluginMicroTools(): ResolvedPluginMicroTool[] {
+    const out: ResolvedPluginMicroTool[] = [];
+    for (const [slug, entry] of this.state.entries()) {
+      if (!entry.enabled) continue;
+      const rawManifest = this.manifests.get(slug) ?? this.readInstalledManifest(slug);
+      if (!rawManifest?.contributes.microTools?.length) continue;
+      const manifest = localizePluginManifest(rawManifest, this.currentLocale);
+      const packageDir = this.packageDirFor(slug);
+      for (const spec of manifest.contributes.microTools ?? []) {
+        const ui: "a2ui" | "schema" | "webview" = spec.ui ?? "a2ui";
+        const id = `plugin:${slug}:${spec.slug}`;
+        out.push({
+          pluginSlug: slug,
+          pluginName: manifest.name,
+          toolSlug: spec.slug,
+          packageDir,
+          entry: spec.entry,
+          ui,
+          record: {
+            id,
+            slug: spec.slug,
+            title: spec.title,
+            description: spec.description || manifest.tagline,
+            sourceKind: "plugin",
+            version: manifest.version,
+            scopeMode: spec.scopeMode ?? "global",
+            packageDir,
+            hasCustomView: ui === "a2ui" || ui === "webview",
+            uiKind: ui,
+            pluginSlug: slug,
+            pluginToolSlug: spec.slug,
+            ...(spec.keywords?.length ? { keywords: [...spec.keywords] } : {}),
+            ...(spec.triggers?.length ? { triggers: [...spec.triggers] } : {}),
+            ...(spec.defaultWindowSize ? { defaultWindowSize: { ...spec.defaultWindowSize } } : {}),
+            inputSchema: spec.inputSchema ?? { type: "object", properties: {} },
+            outputSchema: {},
+            permissions: spec.permissions ? [...spec.permissions] : [...manifest.runtime.permissions],
+            showInLauncher: true,
+            enabled: true,
+            humanRunCount: 0,
+            agentRunCount: 0,
+            createdAt: entry.installedAt,
+            updatedAt: entry.updatedAt,
+          },
+        });
+      }
+    }
+    return out;
+  }
+
+  findPluginMicroTool(idOrSlug: string): ResolvedPluginMicroTool | undefined {
+    const key = idOrSlug.trim().toLowerCase();
+    if (!key) return undefined;
+    const all = this.listPluginMicroTools();
+    return all.find((item) =>
+      item.record.id.toLowerCase() === key
+      || item.toolSlug.toLowerCase() === key
+      || `${item.pluginSlug}:${item.toolSlug}`.toLowerCase() === key
+      || `tool:${item.toolSlug}`.toLowerCase() === key,
+    );
+  }
+
+  buildPluginMicroToolHtml(
+    pluginSlug: string,
+    toolSlug: string,
+  ): { html: string; title: string; pluginSlug: string; toolSlug: string } {
+    const entry = this.state.get(pluginSlug);
+    const rawManifest = this.manifests.get(pluginSlug) ?? this.readInstalledManifest(pluginSlug);
+    if (!entry?.enabled || !rawManifest) {
+      throw new Error(`插件「${pluginSlug}」未安装或未启用。`);
+    }
+    const manifest = localizePluginManifest(rawManifest, this.currentLocale);
+    const spec = manifest.contributes.microTools?.find((t) => t.slug === toolSlug);
+    if (!spec || spec.ui !== "webview" || !spec.entry) {
+      throw new Error(`插件「${pluginSlug}」不存在 WebView 小工具：${toolSlug}`);
+    }
+    const pkgRoot = realpathSync(this.packageDirFor(pluginSlug));
+    const entryFull = realpathSync(join(pkgRoot, spec.entry));
+    if (!entryFull.startsWith(pkgRoot + "/") && entryFull !== pkgRoot) {
+      throw new Error("小工具 WebView 入口路径越界。");
+    }
+    const entryDir = dirname(entryFull);
+    let html = readFileSync(entryFull, "utf8");
+
+    const readSafeLocalAsset = (href: string): string | null => {
+      if (!href || /^https?:|^data:|^\/\//i.test(href)) return null;
+      const clean = href.split(/[?#]/)[0]!.trim();
+      const target = resolve(entryDir, clean);
+      if (!existsSync(target)) return null;
+      const real = realpathSync(target);
+      if (!real.startsWith(pkgRoot + "/")) return null;
+      return readFileSync(real, "utf8");
+    };
+
+    html = html.replace(/<link\b[^>]*rel=["']stylesheet["'][^>]*href=["']([^"']+)["'][^>]*\/?>/gi, (match, href: string) => {
+      const css = readSafeLocalAsset(href);
+      return css !== null ? `<style>\n${css}\n</style>` : match;
+    });
+    html = html.replace(/<script\b[^>]*src=["']([^"']+)["'][^>]*>\s*<\/script>/gi, (match, src: string) => {
+      const js = readSafeLocalAsset(src);
+      return js !== null ? `<script>\n${js}\n</script>` : match;
+    });
+
+    const bridgeTag = buildWebviewBridgeScript(pluginSlug, `microtool:${toolSlug}`);
+    if (/<head[^>]*>/i.test(html)) {
+      html = html.replace(/<head[^>]*>/i, (m) => `${m}\n${bridgeTag}`);
+    } else {
+      html = `${bridgeTag}\n${html}`;
+    }
+
+    return {
+      html,
+      title: spec.title,
+      pluginSlug,
+      toolSlug,
+    };
+  }
+
   // ── Plugin Agent Tools ──
 
   listPluginAgentTools(): Array<{ pluginSlug: string; pluginName: string; tool: PluginAgentToolContribution }> {
     const tools: Array<{ pluginSlug: string; pluginName: string; tool: PluginAgentToolContribution }> = [];
     for (const [slug, entry] of this.state.entries()) {
       if (!entry.enabled) continue;
-      const manifest = this.manifests.get(slug);
-      if (!manifest?.contributes.agentTools?.length) continue;
-      for (const tool of manifest.contributes.agentTools) {
+      const rawManifest = this.manifests.get(slug);
+      if (!rawManifest?.contributes.agentTools?.length) continue;
+      const manifest = localizePluginManifest(rawManifest, this.currentLocale);
+      for (const tool of manifest.contributes.agentTools ?? []) {
         tools.push({ pluginSlug: slug, pluginName: manifest.name, tool });
       }
     }

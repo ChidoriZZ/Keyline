@@ -804,7 +804,10 @@ function probeGenericRuntimePlan(
         note: "当前通过 Gemini API Key 计费，可在 Google AI Studio 查看详细用量",
       };
     }
-    const settings = readJsonFileSafe(join(homeDir, ".gemini", "settings.json"));
+    const geminiBaseDir = env.GEMINI_CLI_HOME?.trim()
+      ? join(env.GEMINI_CLI_HOME.trim(), ".gemini")
+      : join(homeDir, ".gemini");
+    const settings = readJsonFileSafe(join(geminiBaseDir, "settings.json"));
     const securityAuth = asRecord(asRecord(settings?.security)?.auth);
     const authType = String(securityAuth?.selectedType ?? settings?.selectedAuthType ?? "").toLowerCase();
     if (authType.includes("vertex")) {
@@ -813,7 +816,7 @@ function probeGenericRuntimePlan(
     if (authType.includes("api-key") || authType.includes("apikey")) {
       return { coverage: "official_plan", source: "本机配置检测", billingMode: "api_key", planLabel: "Gemini API 按量" };
     }
-    if (authType.includes("oauth") || existsSync(join(homeDir, ".gemini", "oauth_creds.json"))) {
+    if (authType.includes("oauth") || existsSync(join(geminiBaseDir, "oauth_creds.json")) || existsSync(join(geminiBaseDir, "google_accounts.json"))) {
       return {
         coverage: "official_plan",
         source: "本机配置检测",
@@ -825,6 +828,14 @@ function probeGenericRuntimePlan(
   }
 
   if (preset === "qwen") {
+    if (env.DASHSCOPE_API_KEY?.trim() || env.OPENAI_API_KEY?.trim()) {
+      return {
+        coverage: "official_plan",
+        source: "环境变量检测",
+        billingMode: "api_key",
+        planLabel: "阿里云百炼 / API 按量",
+      };
+    }
     const settings = readJsonFileSafe(join(homeDir, ".qwen", "settings.json"));
     const authType = String(settings?.authType ?? asRecord(settings?.security)?.authType ?? "").toLowerCase();
     if (authType.includes("qwen-oauth") || authType.includes("oauth") || existsSync(join(homeDir, ".qwen", "oauth_creds.json"))) {
@@ -835,7 +846,7 @@ function probeGenericRuntimePlan(
         planLabel: "Qwen OAuth 免费额度",
       };
     }
-    if (env.DASHSCOPE_API_KEY?.trim() || env.OPENAI_API_KEY?.trim() || authType.includes("openai")) {
+    if (authType.includes("openai")) {
       return {
         coverage: "official_plan",
         source: "本机配置检测",
@@ -846,6 +857,14 @@ function probeGenericRuntimePlan(
   }
 
   if (preset === "copilot") {
+    if (env.COPILOT_GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim()) {
+      return {
+        coverage: "official_plan",
+        source: "环境变量检测",
+        billingMode: "subscription",
+        planLabel: "GitHub Token",
+      };
+    }
     if (authInfo?.status === "authenticated" || existsSync(join(homeDir, ".config", "github-copilot"))) {
       return {
         coverage: "official_plan",
@@ -898,9 +917,18 @@ function probeGenericRuntimePlan(
     if (env.MOONSHOT_API_KEY?.trim() || env.KIMI_API_KEY?.trim()) {
       return { coverage: "official_plan", source: "环境变量检测", billingMode: "api_key", planLabel: "Moonshot API 按量" };
     }
-    if (existsSync(join(homeDir, ".kimi"))) {
+    const kimiHome = env.KIMI_CODE_HOME?.trim() || join(homeDir, ".kimi");
+    if (existsSync(kimiHome)) {
       return { coverage: "official_plan", source: "本机配置检测", billingMode: "subscription", planLabel: "Kimi 账号 / API" };
     }
+  }
+
+  if (preset === "droid" && env.FACTORY_API_KEY?.trim()) {
+    return { coverage: "official_plan", source: "环境变量检测", billingMode: "api_key", planLabel: "Factory API Key" };
+  }
+
+  if (preset === "amp" && env.AMP_API_KEY?.trim()) {
+    return { coverage: "official_plan", source: "环境变量检测", billingMode: "api_key", planLabel: "Amp API Key" };
   }
 
   if (preset === "codebuddy" && provider.available) {
@@ -1194,11 +1222,18 @@ export class RuntimeQuotaService {
     this.persistStreamState();
   }
 
-  recordRateLimitAlert(providerId: string, alert: RuntimeRateLimitAlert): void {
+  recordRateLimitAlert(
+    providerId: string,
+    alert: RuntimeRateLimitAlert,
+    fallbackCooldownMs?: number,
+  ): void {
     const existing = this.streamStateByProvider.get(providerId) ?? {};
+    const normalizedAlert: RuntimeRateLimitAlert = !alert.resetsAt && typeof fallbackCooldownMs === "number" && fallbackCooldownMs > 0
+      ? { ...alert, resetsAt: alert.detectedAt + fallbackCooldownMs }
+      : alert;
     this.streamStateByProvider.set(providerId, {
       ...existing,
-      rateLimitAlert: alert,
+      rateLimitAlert: normalizedAlert,
     });
     this.snapshotCache.delete(providerId);
     this.persistStreamState();
@@ -1206,9 +1241,15 @@ export class RuntimeQuotaService {
 
   clearRateLimitAlert(providerId: string): void {
     const existing = this.streamStateByProvider.get(providerId);
-    if (!existing?.rateLimitAlert) return;
-    const { rateLimitAlert: _removed, ...rest } = existing;
+    if (!existing?.rateLimitAlert && !existing?.limitReached) return;
+    const { rateLimitAlert: _removed, limitReached: _limit, ...rest } = existing;
     this.streamStateByProvider.set(providerId, rest);
+    this.snapshotCache.delete(providerId);
+    this.persistStreamState();
+  }
+
+  purgeProviderState(providerId: string): void {
+    this.streamStateByProvider.delete(providerId);
     this.snapshotCache.delete(providerId);
     this.persistStreamState();
   }
@@ -1397,7 +1438,8 @@ export class RuntimeQuotaService {
 
       // Graceful fallback when `codex app-server` is unavailable or offline
       const hasOpenAiKey = Boolean(providerEnv.OPENAI_API_KEY?.trim());
-      const codexConfigText = readTextFileSafe(join(this.homeDir, ".codex", "config.toml")) ?? "";
+      const codexHomeDir = providerEnv.CODEX_HOME?.trim() || join(this.homeDir, ".codex");
+      const codexConfigText = readTextFileSafe(join(codexHomeDir, "config.toml")) ?? "";
       const hasCustomBaseUrl = /\bmodel_provider\s*=|\bbase_url\s*=/i.test(codexConfigText);
       const authInfo = await this.getAuthState?.(provider);
       const fallbackPlan = hasOpenAiKey
@@ -1546,14 +1588,58 @@ export class RuntimeQuotaService {
   ): Promise<RuntimeQuotaSnapshot[]> {
     const now = this.nowFn();
     const localUsageMap = this.getLocalUsageByProvider(now);
+    const explicitTarget = Boolean(options.providerId);
     const targetProviders = options.providerId
       ? providers.filter((p) => p.id === options.providerId)
       : providers.filter((p) => p.available);
 
-    return Promise.all(
-      targetProviders.map((provider) =>
-        this.getQuotaStatus(provider, { force: options.force, localUsageMap }),
-      ),
+    // Strict compliance:
+    // 1. Serialize probes per vendor preset so multiple slots of the same vendor never probe concurrently.
+    // 2. Skip passive background remote probes on isolated OAuth slots during bulk refreshes unless
+    //    explicitly targeted via `options.providerId` (still returning cached/stream/local usage).
+    const groups = new Map<string, Array<{ index: number; provider: RuntimeProviderRecord }>>();
+    targetProviders.forEach((provider, index) => {
+      const preset = (provider.preset ?? findRuntimeCatalogEntry(provider)?.preset ?? provider.id).toLowerCase();
+      const bucket = groups.get(preset) ?? [];
+      bucket.push({ index, provider });
+      groups.set(preset, bucket);
+    });
+
+    const results = new Array<RuntimeQuotaSnapshot>(targetProviders.length);
+    await Promise.all(
+      [...groups.values()].map(async (bucket) => {
+        for (const { index, provider } of bucket) {
+          const cfg = asRecord(provider.config);
+          const isIsolatedOAuth = cfg?.authMode === "oauth_isolated";
+          if (!explicitTarget && isIsolatedOAuth) {
+            const cached = this.snapshotCache.get(provider.id);
+            if (cached) {
+              results[index] = this.hydrateSnapshot(cached, localUsageMap, now);
+              continue;
+            }
+            const entry = findRuntimeCatalogEntry(provider);
+            const preset = provider.preset ?? entry?.preset;
+            const usagePageUrl = entry?.usagePageUrl;
+            const localUsage = localUsageMap[provider.id] ?? emptyLocalUsageSummary(provider.id);
+            results[index] = this.hydrateSnapshot({
+              providerId: provider.id,
+              ...(preset ? { preset } : {}),
+              coverage: "local_only",
+              source: "Keyline 本地用量统计",
+              billingMode: "subscription",
+              windows: [],
+              ...(usagePageUrl ? { usagePageUrl } : {}),
+              note: "独立 OAuth 槽位已关闭后台自动探活以降低风控风险，点击「刷新额度」可按需手动查询",
+              localUsage,
+              checkedAt: now,
+            }, localUsageMap, now);
+            continue;
+          }
+          results[index] = await this.getQuotaStatus(provider, { force: options.force, localUsageMap });
+        }
+      }),
     );
+
+    return results;
   }
 }

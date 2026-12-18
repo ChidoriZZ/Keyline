@@ -3,12 +3,13 @@ import {
   memo, useCallback, useEffect, useMemo, useRef, useState,
   type CSSProperties, type ReactNode,
 } from "react";
-import { Button, CapsuleSelect, Modal, Tooltip } from "../../packages/ui/index.js";
+import { Button, Modal, Tooltip } from "../../packages/ui/index.js";
 import type {
   AgentProfile, ApprovalRequest, Artifact, BackgroundTask, BrowserWorkspaceSnapshot, ExecutionSafetyMode,
   MatterDisposition, MatterDocument, MatterInstructionDeliveryMode, MatterLedgerDeliverable, MatterLedgerItem,
   MatterLedgerPatchInput, MatterRunSummary, MatterScopeDriftSuggestion, MatterSummary, MatterWaitingMeta, MatterXray,
-  QuickAction, Run, RuntimeProviderRecord, TaskProject, ToolRegistryRecord, WorkspaceFileEntry, WorkspaceFileSearchResult,
+  QuickAction, Run, RuntimeProviderRecord, StagedActionRecord, TaskProject, ToolRegistryRecord,
+  WikiRevisionRecord, WorkspaceFileEntry, WorkspaceFileSearchResult,
 } from "../../packages/agent/protocol.ts";
 import {
   canMarkMatterComplete,
@@ -96,8 +97,24 @@ import {
   WorkspacePluginBadges,
 } from "./WorkspaceBottomDrawer";
 import { StagedActionsPanel } from "./StagedActionsPanel";
+import { MatterThreadReceiptRow } from "./MatterThreadReceiptRow";
+import {
+  buildMatterThreadReceipts,
+  interleaveThreadEntriesAndReceipts,
+} from "../shared/matter-thread-receipts";
+import type { WikiHistoryRpcResponse } from "./ProjectWikiHistoryDrawer";
 import { dispatchComposerTextInsert } from "../shared/review-queue";
 import { DeskHeader } from "./DeskHeader";
+import {
+  DeskHeaderActionBar,
+  ProjectWikiHeaderButton,
+  type DeskHeaderActionItem,
+} from "./DeskHeaderActionBar";
+import {
+  buildPluginDeskHeaderActionDescriptors,
+  resolveMatterHeaderLayout,
+  resolveSidebarTransitionOnMatterSwitch,
+} from "./desk-header-actions";
 import { useConversationStreamScroll } from "./conversation-stream-scroll";
 import { ScrollToBottomButton } from "./ScrollToBottomButton";
 import { CONVERSATION_STREAM_MIN_WIDTH, solveSplitPaneWidths, useContainerWidth } from "./pane-layout";
@@ -118,18 +135,17 @@ import { TaskProjectPickerPopover } from "./TaskProjectPickerPopover";
 import { TaskActionConfirmPopover } from "./TaskActionConfirmPopover";
 import type { TaskConfirmActionKind } from "../shared/task-action-confirm";
 import { selectMoveTargetProjects } from "./task-project-move-model";
-import { selectMatterPendingApprovals, type ApprovalResolveExtra } from "../shared/approval-presentation";
+import { selectMatterPendingApprovals, type ApprovalResolveExtra, type ApprovalResolveOutcome } from "../shared/approval-presentation";
 import type { PartnerCompanionScene } from "./mofli-partner";
 import { PartnerAvatar } from "./PartnerAvatar";
 import {
-  MatterLedgerContextStrip,
   MatterLedgerOverviewBoard,
 } from "./MatterLedgerPanel";
 import {
-  resolveDefaultOverviewTab,
   summarizeLedgerPresentation,
-  type MatterOverviewTabId,
+  type MatterOverviewSectionId,
 } from "../shared/matter-ledger-presentation";
+import { useI18n, tr, getIntlLocale } from "../shared/i18n";
 
 const RUN_SUMMARY_CACHE = new WeakMap<
   MatterRunSummary,
@@ -220,31 +236,51 @@ function matterRunSummaryToRun(
   return built;
 }
 
-const exactClockFormatter = new Intl.DateTimeFormat("zh-CN", {
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-  hour12: false,
-});
+const exactClockFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getExactClockFormatter(intlLocale: string): Intl.DateTimeFormat {
+  let formatter = exactClockFormatters.get(intlLocale);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(intlLocale, {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
+    exactClockFormatters.set(intlLocale, formatter);
+  }
+  return formatter;
+}
 
 function formatThreadTime(ts: number): string {
   const diff = Date.now() - ts;
-  if (diff < 60_000) return "刚刚";
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
-  return exactClockFormatter.format(ts);
+  if (diff < 60_000) return tr("刚刚", "Just now");
+  if (diff < 3_600_000) return tr("{n} 分钟前", "{n}m ago", { n: Math.floor(diff / 60_000) });
+  if (diff < 86_400_000) return tr("{n} 小时前", "{n}h ago", { n: Math.floor(diff / 3_600_000) });
+  return getExactClockFormatter(getIntlLocale()).format(ts);
 }
 
-const SUBTASK_STATUS_META: Record<BackgroundTask["status"], { label: string; tone: "done" | "busy" | "warn" | "error" | "muted" }> = {
-  completed: { label: "已完成", tone: "done" },
-  running: { label: "执行中", tone: "busy" },
-  queued: { label: "排队中", tone: "muted" },
-  failed: { label: "受阻", tone: "error" },
-  interrupted: { label: "已中断", tone: "warn" },
-  stopped: { label: "已停止", tone: "muted" },
-};
+function getSubtaskStatusMeta(
+  status: BackgroundTask["status"],
+): { label: string; tone: "done" | "busy" | "warn" | "error" | "muted" } {
+  switch (status) {
+    case "completed":
+      return { label: tr("已完成", "Completed"), tone: "done" };
+    case "running":
+      return { label: tr("执行中", "Running"), tone: "busy" };
+    case "failed":
+      return { label: tr("受阻", "Blocked"), tone: "error" };
+    case "interrupted":
+      return { label: tr("已中断", "Interrupted"), tone: "warn" };
+    case "stopped":
+      return { label: tr("已停止", "Stopped"), tone: "muted" };
+    case "queued":
+    default:
+      return { label: tr("排队中", "Queued"), tone: "muted" };
+  }
+}
 
 function SubtaskStatusGlyph({ status }: { status: BackgroundTask["status"] }) {
   if (status === "completed") return <MatterStatusGlyph kind="closed" />;
@@ -352,6 +388,7 @@ function SystemNoticeGlyph({ icon }: { icon: SystemNoticeIcon }) {
 type SystemNoticePresentation = Extract<MatterTimelinePresentation, { kind: "system_notice" }>;
 
 function ThreadSystemEventRow({ notice }: { notice: SystemNoticePresentation }) {
+  useI18n();
   const [expanded, setExpanded] = useState(false);
   const detailText = notice.detail?.trim() ?? "";
   const canExpand = Boolean(detailText);
@@ -427,6 +464,12 @@ export const MatterXrayView = memo(function MatterXrayView({
   onCreateProject,
   headerLeading,
   headerExtraActions,
+  onToggleProjectWiki,
+  projectWikiActive = false,
+  sidebarOpen,
+  onSidebarOpenChange,
+  sidebarExtensionId,
+  onSidebarExtensionChange,
   onBack,
   onOpenFullPage,
   onRefresh,
@@ -497,6 +540,12 @@ export const MatterXrayView = memo(function MatterXrayView({
   onCreateProject?: () => void;
   headerLeading?: ReactNode;
   headerExtraActions?: ReactNode;
+  onToggleProjectWiki?: (project: TaskProject) => void;
+  projectWikiActive?: boolean;
+  sidebarOpen?: boolean;
+  onSidebarOpenChange?: (open: boolean) => void;
+  sidebarExtensionId?: string;
+  onSidebarExtensionChange?: (extensionId: string) => void;
   onBack?: () => void;
   onOpenFullPage?: (rootTaskId: string) => void;
   onRefresh: (rootTaskId: string) => void;
@@ -506,7 +555,7 @@ export const MatterXrayView = memo(function MatterXrayView({
     chosenOptionId?: string,
     note?: string,
     extra?: ApprovalResolveExtra,
-  ) => Promise<void> | void;
+  ) => Promise<ApprovalResolveOutcome | void> | void;
   onInstructMatter: (
     rootTaskId: string,
     instruction: string,
@@ -572,6 +621,7 @@ export const MatterXrayView = memo(function MatterXrayView({
   onOpenGlobalTools?: (toolId: string) => void;
   onToolsChanged?: () => void;
 }) {
+  const { tr, locale, isEn } = useI18n();
   const matter = xray?.matter ?? fallbackMatter;
   const matterId = matter?.task.id;
   const matterDraftPersistenceKey = matterId ? matterDraftKey(matterId) : null;
@@ -583,10 +633,13 @@ export const MatterXrayView = memo(function MatterXrayView({
   } = useIsolatedAgentDraft(undefined, undefined, matterDraftPersistenceKey);
   const [infoBusyKey, setInfoBusyKey] = useState<string | null>(null);
   const [headerProjectPickerOpen, setHeaderProjectPickerOpen] = useState(false);
+  const [headerProjectPickerAnchor, setHeaderProjectPickerAnchor] = useState<{
+    el: HTMLElement | null;
+    align: "start" | "end";
+  }>({ el: null, align: "start" });
   const headerProjectBtnRef = useRef<HTMLButtonElement | null>(null);
   const closeHeaderProjectPicker = useCallback(() => setHeaderProjectPickerOpen(false), []);
   const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
-  const headerMoreRef = useRef<HTMLDivElement | null>(null);
   const headerMoreBtnRef = useRef<HTMLButtonElement | null>(null);
   const [actionConfirm, setActionConfirm] = useState<{
     kind: TaskConfirmActionKind;
@@ -607,7 +660,6 @@ export const MatterXrayView = memo(function MatterXrayView({
   const titleInputRef = useRef<HTMLInputElement | null>(null);
   const titleCommitLockRef = useRef(false);
   const titleImeGuardRef = useRef(createImeCompositionGuard());
-  const [retryEnginePickerOpen, setRetryEnginePickerOpen] = useState(false);
   const lastMarkedViewedKeyRef = useRef<string>("");
   const allMattersById = useMemo(
     () => new Map(allMatters.map((m) => [m.task.id, m])),
@@ -622,7 +674,6 @@ export const MatterXrayView = memo(function MatterXrayView({
   const currentMatterUnseen = currentMatterForViewHook ? isMatterUnseen(currentMatterForViewHook) : false;
 
   useEffect(() => {
-    setRetryEnginePickerOpen(false);
     setHeaderMoreOpen(false);
     setEditingTitle(false);
   }, [currentMatterIdForViewHook]);
@@ -664,27 +715,6 @@ export const MatterXrayView = memo(function MatterXrayView({
       setSavingTitle(false);
     }
   }, [currentMatterForViewHook, onRenameMatter]);
-
-  useEffect(() => {
-    if (!headerMoreOpen) return;
-    const onPointerDown = (event: MouseEvent) => {
-      if (headerMoreRef.current && !headerMoreRef.current.contains(event.target as Node)) {
-        setHeaderMoreOpen(false);
-      }
-    };
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        setHeaderMoreOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [headerMoreOpen]);
 
   const [windowFocused, setWindowFocused] = useState<boolean>(
     () => (typeof document !== "undefined" ? !document.hidden && document.hasFocus() : true),
@@ -736,8 +766,13 @@ export const MatterXrayView = memo(function MatterXrayView({
   const [switcherRoleFilter, setSwitcherRoleFilter] = useState<"all" | "owner" | "participant">("all");
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const taskSwitcherRef = useRef<HTMLDivElement>(null);
-  const [overviewTab, setOverviewTab] = useState<MatterOverviewTabId | null>(null);
+  const [overviewFocus, setOverviewFocus] = useState<{ section: MatterOverviewSectionId; seq: number } | null>(null);
   const [workspaceRefreshSeq, setWorkspaceRefreshSeq] = useState(0);
+  const [threadReceiptsData, setThreadReceiptsData] = useState<{
+    matterId: string;
+    revisions: WikiRevisionRecord[];
+    executedActions: StagedActionRecord[];
+  }>({ matterId: "", revisions: [], executedActions: [] });
   const [ledgerBusy, setLedgerBusy] = useState(false);
   const [ledgerError, setLedgerError] = useState<string | null>(null);
   const [highlightedTurnTaskId, setHighlightedTurnTaskId] = useState<string | null>(null);
@@ -751,6 +786,10 @@ export const MatterXrayView = memo(function MatterXrayView({
     defaultWidth: 360,
     minWidth: 280,
     defaultExtensionId: "overview",
+    open: sidebarOpen,
+    onOpenChange: onSidebarOpenChange,
+    activeExtensionId: sidebarExtensionId,
+    onActiveExtensionChange: onSidebarExtensionChange,
   });
   const [threadLayoutRef, threadLayoutWidth] = useContainerWidth<HTMLDivElement>();
   const [mainHeadRef, mainHeadWidth] = useContainerWidth<HTMLDivElement>();
@@ -768,14 +807,9 @@ export const MatterXrayView = memo(function MatterXrayView({
     [threadLayoutWidth, embedded, taskSidebar.open, taskSidebar.fullscreen, taskSidebar.width],
   );
   const isCompactThread = !embedded && threadLayoutWidth > 0 && taskPaneLayout.centerWidth <= 420;
-  const compactHeaderActions = !embedded && mainHeadWidth > 0 && mainHeadWidth < 500;
-
-  useEffect(() => {
-    if (!compactHeaderActions) setHeaderMoreOpen(false);
-  }, [compactHeaderActions]);
 
   const workingLedger = matter?.workingLedger;
-  const ledgerStats = useMemo(() => summarizeLedgerPresentation(workingLedger), [workingLedger]);
+  const ledgerStats = useMemo(() => summarizeLedgerPresentation(workingLedger), [workingLedger, locale]);
   const matterProjectId = matter?.task.projectId ?? null;
   const matterProject = useMemo(
     () => (matterProjectId ? projects.find((p) => p.id === matterProjectId) ?? null : null),
@@ -808,20 +842,27 @@ export const MatterXrayView = memo(function MatterXrayView({
     setStoppingTaskId(null);
     setBusyFollowupId(null);
     setActionConfirm(null);
-    taskSidebar.setFullscreen(false);
-    const keepProjectCompanionTool = Boolean(
-      taskSidebarOpenRef.current
-      && taskSidebarExtRef.current === "tools"
-      && prevProjId
-      && prevProjId === matterProjectId,
-    );
-    if (!browserRevealRequest && !initialDocumentId && !companionToolRequest && !keepProjectCompanionTool) {
+    setHeaderMoreOpen(false);
+    setHeaderProjectPickerOpen(false);
+    const transition = resolveSidebarTransitionOnMatterSwitch({
+      prevProjectId: prevProjId,
+      nextProjectId: matterProjectId,
+      sidebarOpen: taskSidebarOpenRef.current,
+      activeExtensionId: taskSidebarExtRef.current,
+      explicitOpenExtension: browserRevealRequest
+        ? "browser"
+        : initialDocumentId
+          ? "files"
+          : companionToolRequest
+            ? "tools"
+            : null,
+    });
+    taskSidebar.setFullscreen(transition.nextFullscreen);
+    if (transition.resetCompanionTool) {
       setCompanionToolId(null);
       setCompanionToolHandoff(null);
-      taskSidebar.setOpen(false);
-      taskSidebar.setActiveExtensionId("overview");
     }
-  }, [matterId, matterProjectId, browserRevealRequest, initialDocumentId, companionToolRequest, taskSidebar.setFullscreen, taskSidebar.setOpen, taskSidebar.setActiveExtensionId]);
+  }, [matterId, matterProjectId, browserRevealRequest, initialDocumentId, companionToolRequest, taskSidebar.setFullscreen]);
 
   useEffect(() => {
     if (!taskSwitcherOpen) return;
@@ -939,7 +980,7 @@ export const MatterXrayView = memo(function MatterXrayView({
       if (!metaById.has(artId)) {
         metaById.set(artId, {
           origin: "user",
-          senderName: "我",
+          senderName: tr("我", "Me"),
           timestamp: matter?.task.createdAt,
         });
       }
@@ -952,7 +993,7 @@ export const MatterXrayView = memo(function MatterXrayView({
         if (!metaById.has(artId)) {
           metaById.set(artId, {
             origin: isBoss ? "user" : "agent",
-            senderName: isBoss ? "我" : (fromAgent?.name ?? ownerAgent?.name),
+            senderName: isBoss ? tr("我", "Me") : (fromAgent?.name ?? ownerAgent?.name),
             timestamp: ev.at,
           });
         }
@@ -975,7 +1016,7 @@ export const MatterXrayView = memo(function MatterXrayView({
     for (const art of inputArtifacts) {
       if (!mergedById.has(art.id)) mergedById.set(art.id, art);
       if (!metaById.has(art.id)) {
-        metaById.set(art.id, { origin: "user", senderName: "我", timestamp: art.createdAt });
+        metaById.set(art.id, { origin: "user", senderName: tr("我", "Me"), timestamp: art.createdAt });
       }
     }
     return [...mergedById.values()]
@@ -989,7 +1030,7 @@ export const MatterXrayView = memo(function MatterXrayView({
         };
       })
       .sort((a, b) => (b.timestamp ?? b.artifact.createdAt) - (a.timestamp ?? a.artifact.createdAt));
-  }, [artifacts, inputArtifacts, timeline, subtasks, agentsById, matter?.ownerAgentId, matter?.task.attachmentIds, matter?.task.createdAt, matter?.task.updatedAt]);
+  }, [artifacts, inputArtifacts, timeline, subtasks, agentsById, matter?.ownerAgentId, matter?.task.attachmentIds, matter?.task.createdAt, matter?.task.updatedAt, tr]);
   const runsByTask = xray?.runsByTask ?? {};
   const providersById = useMemo(
     () => new Map(runtimeProviders.map((p) => [p.id, p])),
@@ -1230,13 +1271,50 @@ export const MatterXrayView = memo(function MatterXrayView({
     onOpenSettings: onOpenBrowserSettings,
   });
 
+  const handleOpenPluginSidebarPanel = useCallback((pluginSlug: string, panelId: string) => {
+    taskSidebar.openExtension(`plugin:${pluginSlug}:${panelId}`);
+  }, [taskSidebar]);
+
   const workspacePlugins = useWorkspacePluginContributions({
     taskId: matterId ?? undefined,
     rootTaskId: matterId ?? undefined,
     projectId: matter?.task.projectId ?? undefined,
     channelId: matter?.task.channelId,
     refreshSeq: workspaceRefreshSeq + (((xray?.activeAsyncCommands ?? matter?.activeAsyncCommands)?.length ?? 0) > 0 ? 1000 : 0),
+    onOpenSidebarPanel: handleOpenPluginSidebarPanel,
   });
+
+  useEffect(() => {
+    if (!taskSidebar.activeExtensionId.startsWith("plugin:")) return;
+    if (!workspacePlugins.isSettled) return;
+    const panelExists = workspacePlugins.sidebarPanels.some(
+      (p) => `plugin:${p.pluginSlug}:${p.panelId}` === taskSidebar.activeExtensionId,
+    );
+    if (!panelExists) {
+      taskSidebar.setActiveExtensionId("overview");
+    }
+  }, [
+    taskSidebar.activeExtensionId,
+    taskSidebar.setActiveExtensionId,
+    workspacePlugins.isSettled,
+    workspacePlugins.sidebarPanels,
+  ]);
+
+  const handleRefreshWorkspaceFromPlugin = useCallback(() => {
+    setWorkspaceRefreshSeq((seq) => seq + 1);
+    void workspacePlugins.reload();
+  }, [workspacePlugins.reload]);
+
+  const handleBindMatterWorkspace = useCallback(async (workspacePath: string | null) => {
+    if (!matterId) throw new Error(tr("当前没有可绑定的事项。", "No active matter to bind."));
+    const res = await invoke("agent_workspace_rpc", {
+      method: "matter_set_workspace_path",
+      args: { taskId: matterId, workspacePath },
+    });
+    setWorkspaceRefreshSeq((seq) => seq + 1);
+    void workspacePlugins.reload();
+    return res;
+  }, [matterId, tr, workspacePlugins.reload]);
 
   const openPluginPreviewUrl = useCallback((url: string, _title?: string) => {
     if (!url) return;
@@ -1261,7 +1339,7 @@ export const MatterXrayView = memo(function MatterXrayView({
       inputArtifactsById,
       artifactsById,
     }),
-    [timeline, xray?.runsByTask, inputArtifactsById, artifactsById],
+    [timeline, xray?.runsByTask, inputArtifactsById, artifactsById, locale],
   );
   const visibleTimeline = queueDock.visibleTimeline;
 
@@ -1358,6 +1436,48 @@ export const MatterXrayView = memo(function MatterXrayView({
     ],
   );
 
+  useEffect(() => {
+    if (!matterId) {
+      setThreadReceiptsData({ matterId: "", revisions: [], executedActions: [] });
+      return;
+    }
+    let cancelled = false;
+    const wikiPromise = matterProjectId
+      ? invoke<WikiHistoryRpcResponse>("agent_workspace_rpc", {
+          method: "project_wiki_history",
+          args: { projectId: matterProjectId, matterId, limit: 40 },
+        }).then((res) => (Array.isArray(res?.revisions) ? res.revisions : [])).catch(() => [] as WikiRevisionRecord[])
+      : Promise.resolve([] as WikiRevisionRecord[]);
+    const actionsPromise = invoke<StagedActionRecord[]>("agent_workspace_rpc", {
+      method: "staged_actions_list",
+      args: { matterId, status: "executed", limit: 50 },
+    }).then((list) => (Array.isArray(list) ? list : [])).catch(() => [] as StagedActionRecord[]);
+
+    void Promise.all([wikiPromise, actionsPromise]).then(([revisions, executedActions]) => {
+      if (cancelled) return;
+      setThreadReceiptsData({ matterId, revisions, executedActions });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [matterId, matterProjectId, matter?.task.updatedAt, workspaceRefreshSeq]);
+
+  const threadReceipts = useMemo(() => {
+    if (!matterId || threadReceiptsData.matterId !== matterId) return [];
+    const turnTimes = (threadModel?.entries ?? []).map((e) => e.at);
+    return buildMatterThreadReceipts({
+      projectId: matterProjectId ?? undefined,
+      revisions: threadReceiptsData.revisions,
+      executedActions: threadReceiptsData.executedActions,
+      threadEntryTimes: turnTimes,
+    });
+  }, [matterId, matterProjectId, threadReceiptsData, threadModel]);
+
+  const interleavedThreadItems = useMemo(
+    () => interleaveThreadEntriesAndReceipts(threadModel?.entries ?? [], threadReceipts),
+    [threadModel, threadReceipts],
+  );
+
   const threadEntryCount = threadModel?.entries.length ?? 0;
   const lastTimelineItem = visibleTimeline.length > 0 ? visibleTimeline[visibleTimeline.length - 1] : undefined;
   const activeRunScrollSignature = Object.values(runsByTask)
@@ -1367,6 +1487,7 @@ export const MatterXrayView = memo(function MatterXrayView({
   const threadContentVersion = [
     xray ? "xray" : "fallback",
     threadEntryCount,
+    threadReceipts.length,
     matter?.task.updatedAt ?? 0,
     matter?.bossSummary?.length ?? 0,
     matter?.task.result?.text?.length ?? 0,
@@ -1383,7 +1504,7 @@ export const MatterXrayView = memo(function MatterXrayView({
 
   const matterSlashCommands = useMemo(
     () => BUILTIN_SLASH_COMMANDS.filter((cmd) => cmd.kind === "mode" && cmd.id !== "review"),
-    [],
+    [locale],
   );
 
   const activeMentionAgents = useMemo(
@@ -1503,8 +1624,7 @@ export const MatterXrayView = memo(function MatterXrayView({
   }, []);
 
   useEffect(() => {
-    setRetryEnginePickerOpen(false);
-    setOverviewTab(null);
+    setOverviewFocus(null);
     setLedgerError(null);
   }, [matterId, matter?.disposition, matter?.matterPhase]);
 
@@ -1534,12 +1654,12 @@ export const MatterXrayView = memo(function MatterXrayView({
       });
       onRefresh(matterId);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err ?? "整理概览失败");
-      setLedgerError(msg || "整理概览失败");
+      const msg = err instanceof Error ? err.message : String(err ?? tr("整理概览失败", "Failed to organize overview"));
+      setLedgerError(msg || tr("整理概览失败", "Failed to organize overview"));
     } finally {
       setLedgerBusy(false);
     }
-  }, [matterId, ledgerBusy, onRefresh]);
+  }, [matterId, ledgerBusy, onRefresh, tr]);
 
   const setThreadStreamRef = useCallback((el: HTMLDivElement | null) => {
     threadStreamElRef.current = el;
@@ -1637,7 +1757,7 @@ export const MatterXrayView = memo(function MatterXrayView({
           agents,
         })
       : { members: [], invitablePeers: [], activeMembers: [], activePeerMembers: [] }),
-    [matter, subtasks, timeline, runsByTask, agents],
+    [matter, subtasks, timeline, runsByTask, agents, locale],
   );
 
   const dagLayout = useMemo(
@@ -1658,28 +1778,62 @@ export const MatterXrayView = memo(function MatterXrayView({
     return { totalTokens: input + output, costUsd: cost };
   }, [runsByTask]);
 
+  const headerLayout = useMemo(
+    () => resolveMatterHeaderLayout({
+      mainHeadWidth,
+      sideOpen: taskSidebar.open && !taskSidebar.fullscreen,
+      embedded,
+      hasLeadingControl: Boolean(headerLeading || onBack),
+      hasProjectCrumb: Boolean(matterProject),
+      hasStatusPill: true,
+      memberCount: groupRoster.members.length,
+      hasLedgerChip: Boolean(ledgerStats.headerChipLabel),
+      pluginBadgeCount: workspacePlugins.statusBadges.length,
+      pluginActionCount: workspacePlugins.headerActions.length,
+      hasWikiButton: Boolean(matterProject && onToggleProjectWiki),
+    }),
+    [
+      mainHeadWidth,
+      taskSidebar.open,
+      taskSidebar.fullscreen,
+      embedded,
+      headerLeading,
+      onBack,
+      matterProject,
+      groupRoster.members.length,
+      ledgerStats.headerChipLabel,
+      workspacePlugins.statusBadges.length,
+      workspacePlugins.headerActions.length,
+      onToggleProjectWiki,
+    ],
+  );
+
+  useEffect(() => {
+    if (!headerLayout.compact) setHeaderMoreOpen(false);
+  }, [headerLayout.compact]);
+
   if (!matter || !threadModel) {
     if (embedded) {
       return (
         <div className="pp-xray-embedded">
           {onBack && (
             <header className="pp-xray-embedded-head">
-              <Tooltip content="返回任务列表" placement="down" renderAnchor={(props) => (
+              <Tooltip content={tr("返回任务列表", "Back to tasks")} placement="down" renderAnchor={(props) => (
                 <button
                   {...props}
                   type="button"
                   className="pp-ws-preview-back"
-                  aria-label="返回任务列表"
+                  aria-label={tr("返回任务列表", "Back to tasks")}
                   onClick={onBack}
                 >
                   ←
                 </button>
               )} />
-              <span className="pp-xray-embedded-title">任务详情</span>
+              <span className="pp-xray-embedded-title">{tr("任务详情", "Task details")}</span>
             </header>
           )}
           <div className="pp-ws-empty">
-            <p className="pp-ws-empty-desc">正在读取任务详情…</p>
+            <p className="pp-ws-empty-desc">{tr("正在读取任务详情…", "Loading task details…")}</p>
           </div>
         </div>
       );
@@ -1687,13 +1841,13 @@ export const MatterXrayView = memo(function MatterXrayView({
     return (
       <div className="pp-view-shell">
         <DeskHeader
-          leading={headerLeading ?? (onBack ? <Button variant="glass" onClick={onBack}>← 返回任务</Button> : undefined)}
-          title="任务详情"
-          subtitle="正在读取任务进展…"
+          leading={headerLeading ?? (onBack ? <Button variant="glass" onClick={onBack}>{tr("← 返回任务", "← Back to tasks")}</Button> : undefined)}
+          title={tr("任务详情", "Task details")}
+          subtitle={tr("正在读取任务进展…", "Loading task progress…")}
           actions={headerExtraActions}
         />
         <section className="pp-xray-shell">
-          <div className="pp-empty-note">正在读取任务详情…</div>
+          <div className="pp-empty-note">{tr("正在读取任务详情…", "Loading task details…")}</div>
         </section>
       </div>
     );
@@ -1701,12 +1855,6 @@ export const MatterXrayView = memo(function MatterXrayView({
 
   const owner = agentsById.get(matter.ownerAgentId);
   const phaseMeta = MATTER_PHASE_META[matter.matterPhase] ?? MATTER_PHASE_META.running;
-  const pct = matter.progressTotal > 0
-    ? Math.round((matter.progressDone / matter.progressTotal) * 100)
-    : (matter.matterPhase === "completed" ? 100 : 0);
-  const collaborators = matter.collaboratorIds
-    .map((id) => agentsById.get(id))
-    .filter((a): a is AgentProfile => Boolean(a));
   const rootRun = rootRunSummary ? matterRunSummaryToRun(rootRunSummary) : undefined;
   const rootLogs = rootRunSummary ? logsByRun[rootRunSummary.runId] : undefined;
   const rootDurationLabel = rootRun ? formatRunElapsedDuration(rootRun) : undefined;
@@ -1746,7 +1894,6 @@ export const MatterXrayView = memo(function MatterXrayView({
     hasActiveLeadTurn,
   };
   const interactionState = resolveMatterInteractionState(matter, interactionCtx);
-  const matterSidebarStatus = resolveMatterSidebarStatus(matter, phaseMeta.label, interactionCtx);
   const isMac = typeof navigator !== "undefined" && navigator.platform.toLowerCase().includes("mac");
 
   const handleInstructionSubmit = async (
@@ -1852,7 +1999,7 @@ export const MatterXrayView = memo(function MatterXrayView({
   const renderInlineMatterDocs = (docs: readonly MatterDocument[] | undefined) => {
     if (!docs?.length) return null;
     return (
-      <div className="pp-inline-doc-stack" aria-label="本轮产出的计划与文档">
+      <div className="pp-inline-doc-stack" aria-label={tr("本轮产出的计划与文档", "Plans and documents from this turn")}>
         {docs.map((doc) => {
           const isDocActive = (embedded ? docSidebarOpen : (taskSidebar.open && taskSidebar.activeExtensionId === "files")) && activeDocId === doc.id;
           return doc.kind === "plan" ? (
@@ -1952,15 +2099,15 @@ export const MatterXrayView = memo(function MatterXrayView({
   const rootResultPill = isRootCompleted
     ? (threadModel.hasCollabBeforeRoot
       ? (threadModel.hasFollowupAfterRoot
-        ? { label: "阶段汇报", tone: "ready" as const }
-        : { label: "最终汇报", tone: "ready" as const })
+        ? { label: tr("阶段汇报", "Stage update"), tone: "ready" as const }
+        : { label: tr("最终汇报", "Final report"), tone: "ready" as const })
       : null)
     : isRootInterrupted
-      ? { label: "中断前进展", tone: "warn" as const }
+      ? { label: tr("中断前进展", "Before interruption"), tone: "warn" as const }
       : isRootStopped
-        ? { label: "停止前输出", tone: "muted" as const }
+        ? { label: tr("停止前输出", "Before stop"), tone: "muted" as const }
         : isRootFailed
-          ? { label: "失败前输出", tone: "error" as const }
+          ? { label: tr("失败前输出", "Before failure"), tone: "error" as const }
           : null;
 
   const rootReportArtifacts = dedupeTurnArtifacts(
@@ -1969,28 +2116,13 @@ export const MatterXrayView = memo(function MatterXrayView({
   );
   const subtaskProgress = summarizeMatterSubtasks(subtasks);
   const hasRunningSubtask = subtaskProgress.running > 0;
-  const defaultOverviewTab = resolveDefaultOverviewTab({
-    itemCount: ledgerStats.totalItems,
-    unfinishedItemCount: ledgerStats.unfinishedCount,
-    deliverableCount: ledgerStats.totalDeliverables,
-    openDeliverableCount: ledgerStats.openDeliverableCount,
-    subtaskCount: subtasks.length,
-    decisionCount: ledgerStats.decisionCount,
-  });
-  const effectiveOverviewTab: MatterOverviewTabId = overviewTab ?? defaultOverviewTab;
-  const openOverviewOnTab = (tab?: MatterOverviewTabId) => {
-    if (tab) setOverviewTab(tab);
+  const openOverviewOnSection = (section?: MatterOverviewSectionId) => {
+    if (section) {
+      setOverviewFocus((prev) => ({ section, seq: (prev?.seq ?? 0) + 1 }));
+    }
     if (!embedded) {
       taskSidebar.openExtension("overview");
     }
-  };
-  const handleToggleSubtasksOverview = () => {
-    const isOverviewOpen = taskSidebar.open && taskSidebar.activeExtensionId === "overview";
-    if (isOverviewOpen && effectiveOverviewTab === "subtasks") {
-      taskSidebar.setOpen(false);
-      return;
-    }
-    openOverviewOnTab("subtasks");
   };
   const hasRunningTurn = Object.values(runsByTask).some((r) => r.status === "running");
   const isStoppingRoot = stoppingTaskId === matter.task.id;
@@ -2017,7 +2149,7 @@ export const MatterXrayView = memo(function MatterXrayView({
       });
       onRefresh(matter.task.id);
     } catch (failure) {
-      setSubtaskError(typeof failure === "string" ? failure : "改派伙伴失败。");
+      setSubtaskError(typeof failure === "string" ? failure : tr("改派伙伴失败。", "Failed to reassign partner."));
     } finally {
       setSubtaskActionBusy(null);
     }
@@ -2034,7 +2166,7 @@ export const MatterXrayView = memo(function MatterXrayView({
       });
       onRefresh(matter.task.id);
     } catch (failure) {
-      setSubtaskError(typeof failure === "string" ? failure : "跳过步骤失败。");
+      setSubtaskError(typeof failure === "string" ? failure : tr("跳过步骤失败。", "Failed to skip step."));
     } finally {
       setSubtaskActionBusy(null);
     }
@@ -2059,7 +2191,7 @@ export const MatterXrayView = memo(function MatterXrayView({
       setAddingSubtask(false);
       onRefresh(matter.task.id);
     } catch (failure) {
-      setSubtaskError(typeof failure === "string" ? failure : "追加步骤失败。");
+      setSubtaskError(typeof failure === "string" ? failure : tr("追加步骤失败。", "Failed to add step."));
     } finally {
       setSubtaskActionBusy(null);
     }
@@ -2072,7 +2204,7 @@ export const MatterXrayView = memo(function MatterXrayView({
     <div className="pp-subtask-side-list">
       {(matterUsageTotals.totalTokens > 0 || matterUsageTotals.costUsd > 0) && (
         <div style={{ fontSize: 11.5, color: "var(--muted)", padding: "2px 4px 6px", display: "flex", gap: 8, alignItems: "center" }}>
-          <span>累计消耗：</span>
+          <span>{tr("累计消耗：", "Total usage:")}</span>
           {matterUsageTotals.totalTokens > 0 && (
             <span className="pp-mono">{formatCompactTokens(matterUsageTotals.totalTokens)} tok</span>
           )}
@@ -2094,7 +2226,7 @@ export const MatterXrayView = memo(function MatterXrayView({
             border: "1px solid var(--border-subtle, rgba(127,127,127,0.16))",
             background: "var(--surface-soft, rgba(127,127,127,0.04))",
           }}
-          aria-label="协作依赖 DAG 图"
+          aria-label={tr("协作依赖 DAG 图", "Collaboration dependency DAG")}
         >
           <div style={{ position: "relative", width: dagLayout.width, height: dagLayout.height }}>
             <svg
@@ -2116,7 +2248,7 @@ export const MatterXrayView = memo(function MatterXrayView({
               ))}
             </svg>
             {dagLayout.nodes.map((node) => {
-              const stMeta = SUBTASK_STATUS_META[node.task.status] ?? SUBTASK_STATUS_META.queued;
+              const stMeta = getSubtaskStatusMeta(node.task.status);
               const nodeAssignee = node.task.assigneeAgentId ? agentsById.get(node.task.assigneeAgentId) : undefined;
               const nodeReviews = reviewsByTask[node.id] ?? [];
               const selected = expandedSubtaskId === node.id;
@@ -2153,7 +2285,13 @@ export const MatterXrayView = memo(function MatterXrayView({
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11, color: "var(--muted)" }}>
                     <span>{nodeAssignee?.name ?? stMeta.label}</span>
                     {nodeReviews.length > 0 ? (
-                      <span>审校 {nodeReviews.length} 轮</span>
+                      <span>
+                        {tr(
+                          "审校 {count} 轮",
+                          nodeReviews.length === 1 ? "{count} review" : "{count} reviews",
+                          { count: nodeReviews.length },
+                        )}
+                      </span>
                     ) : (
                       <span>{stMeta.label}</span>
                     )}
@@ -2168,7 +2306,7 @@ export const MatterXrayView = memo(function MatterXrayView({
       {subtaskError && <p className="pp-subtask-side-err" role="alert">{subtaskError}</p>}
 
       {subtasks.map((sub) => {
-        const stMeta = SUBTASK_STATUS_META[sub.status] ?? SUBTASK_STATUS_META.queued;
+        const stMeta = getSubtaskStatusMeta(sub.status);
         const assignee = sub.assigneeAgentId ? agentsById.get(sub.assigneeAgentId) : undefined;
         const subRunSummary = runsByTask[sub.id];
         const subRun = subRunSummary ? matterRunSummaryToRun(subRunSummary) : undefined;
@@ -2186,7 +2324,13 @@ export const MatterXrayView = memo(function MatterXrayView({
               <SubtaskStatusGlyph status={sub.status} />
               <span className="pp-subtask-side-title">{sub.title}</span>
               <span className="pp-subtask-side-meta">
-                {subReviews.length > 0 ? `${assignee?.name ?? stMeta.label} · 审校 ${subReviews.length}` : (assignee?.name ?? stMeta.label)}
+                {subReviews.length > 0
+                  ? tr(
+                      "{actor} · 审校 {count}",
+                      subReviews.length === 1 ? "{actor} · {count} review" : "{actor} · {count} reviews",
+                      { actor: assignee?.name ?? stMeta.label, count: subReviews.length },
+                    )
+                  : (assignee?.name ?? stMeta.label)}
               </span>
             </button>
             {expanded && (
@@ -2206,12 +2350,12 @@ export const MatterXrayView = memo(function MatterXrayView({
                     {subReviews.map((rev) => {
                       const reviewer = agentsById.get(rev.reviewerAgentId);
                       const vLabel = rev.verdict === "approved"
-                        ? "通过"
+                        ? tr("通过", "Approved")
                         : rev.verdict === "changes_requested"
-                          ? "打回修改"
+                          ? tr("打回修改", "Changes requested")
                           : rev.verdict === "escalated"
-                            ? "升级拍板"
-                            : "审校中";
+                            ? tr("升级拍板", "Escalated")
+                            : tr("审校中", "In review");
                       return (
                         <div
                           key={rev.id}
@@ -2221,11 +2365,20 @@ export const MatterXrayView = memo(function MatterXrayView({
                             background: "var(--surface-soft, rgba(127,127,127,0.08))",
                           }}
                         >
-                          <strong>第 {rev.round} 轮审校 · {vLabel}</strong>
+                          <strong>
+                            {tr("第 {round} 轮审校 · {verdict}", "Review Round {round} · {verdict}", {
+                              round: rev.round,
+                              verdict: vLabel,
+                            })}
+                          </strong>
                           {reviewer && <span style={{ color: "var(--muted)" }}> ({reviewer.name})</span>}
                           {rev.summary && <div style={{ color: "var(--muted)", marginTop: 2 }}>{rev.summary}</div>}
                           {rev.issues?.length > 0 && (
-                            <div style={{ color: "var(--muted)", marginTop: 2 }}>问题：{rev.issues.join("；")}</div>
+                            <div style={{ color: "var(--muted)", marginTop: 2 }}>
+                              {tr("问题：{issues}", "Issues: {issues}", {
+                                issues: rev.issues.join(isEn ? "; " : "；"),
+                              })}
+                            </div>
                           )}
                         </div>
                       );
@@ -2262,17 +2415,17 @@ export const MatterXrayView = memo(function MatterXrayView({
                         disabled={stoppingTaskId === sub.id}
                         onClick={() => { void handleStopTask(sub.id); }}
                       >
-                        {stoppingTaskId === sub.id ? "停止中…" : "停止"}
+                        {stoppingTaskId === sub.id ? tr("停止中…", "Stopping…") : tr("停止", "Stop")}
                       </Button>
                     )}
                     {(sub.status === "failed" || sub.status === "stopped" || sub.status === "interrupted") && (
                       <Button variant="glass" size="small" onClick={() => onRetryTask(sub.id)}>
-                        重试
+                        {tr("重试", "Retry")}
                       </Button>
                     )}
                     {sub.status !== "running" && activePartnerChoices.length > 1 && (
                       <select
-                        aria-label="改派伙伴"
+                        aria-label={tr("改派伙伴", "Reassign partner")}
                         disabled={subtaskActionBusy === sub.id}
                         value={sub.assigneeAgentId ?? ""}
                         style={{ fontSize: 11.5, padding: "2px 6px", borderRadius: 6 }}
@@ -2283,7 +2436,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                         }}
                       >
                         {activePartnerChoices.map((ag) => (
-                          <option key={ag.id} value={ag.id}>改派：{ag.name}</option>
+                          <option key={ag.id} value={ag.id}>{tr("改派：{name}", "Reassign: {name}", { name: ag.name })}</option>
                         ))}
                       </select>
                     )}
@@ -2294,7 +2447,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                         disabled={subtaskActionBusy === sub.id}
                         onClick={() => { void handleSkipSubtask(sub.id); }}
                       >
-                        跳过步骤
+                        {tr("跳过步骤", "Skip step")}
                       </Button>
                     )}
                   </div>
@@ -2313,37 +2466,37 @@ export const MatterXrayView = memo(function MatterXrayView({
               className="pp-set-input"
               style={{ fontSize: 12, padding: "4px 8px" }}
               value={newSubtaskTitle}
-              placeholder="输入追加子步骤目标…"
+              placeholder={tr("输入追加子步骤目标…", "Describe the subtask to add…")}
               onChange={(e) => setNewSubtaskTitle(e.target.value)}
             />
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
               <select
-                aria-label="指派伙伴"
+                aria-label={tr("指派伙伴", "Assign partner")}
                 value={newSubtaskAgentId}
                 style={{ fontSize: 11.5, padding: "2px 6px", borderRadius: 6 }}
                 onChange={(e) => setNewSubtaskAgentId(e.target.value)}
               >
-                <option value="">默认由负责人承接</option>
+                <option value="">{tr("默认由负责人承接", "Default to lead partner")}</option>
                 {activePartnerChoices.map((ag) => (
                   <option key={ag.id} value={ag.id}>{ag.name}</option>
                 ))}
               </select>
               <div style={{ display: "inline-flex", gap: 6 }}>
-                <Button variant="text" size="small" onClick={() => setAddingSubtask(false)}>取消</Button>
+                <Button variant="text" size="small" onClick={() => setAddingSubtask(false)}>{tr("取消", "Cancel")}</Button>
                 <Button
                   variant="filled"
                   size="small"
                   disabled={!newSubtaskTitle.trim() || subtaskActionBusy === "add"}
                   onClick={() => { void handleAddSubtask(); }}
                 >
-                  添加
+                  {tr("添加", "Add")}
                 </Button>
               </div>
             </div>
           </div>
         ) : (
           <Button variant="text" size="small" onClick={() => setAddingSubtask(true)}>
-            + 追加子步骤
+            {tr("+ 追加子步骤", "+ Add subtask")}
           </Button>
         )}
       </div>
@@ -2386,13 +2539,8 @@ export const MatterXrayView = memo(function MatterXrayView({
     }
   };
 
-  const handleOpenLedgerOverview = () => {
-    const preferredTab: MatterOverviewTabId = ledgerStats.totalItems > 0
-      ? "items"
-      : ledgerStats.totalDeliverables > 0
-        ? "deliverables"
-        : defaultOverviewTab;
-    openOverviewOnTab(preferredTab);
+  const handleOpenLedgerOverview = (targetSection?: MatterOverviewSectionId) => {
+    openOverviewOnSection(targetSection ?? ledgerStats.headerChipSection);
   };
 
   const handleOpenNewTaskFromMatter = useCallback((prefill: MatterNewTaskPrefill) => {
@@ -2420,14 +2568,16 @@ export const MatterXrayView = memo(function MatterXrayView({
     const turnAtts = item.sourceTaskId ? turnInputAttachmentsByTaskId.get(item.sourceTaskId) : undefined;
     const parts = [item.title];
     if (item.summary?.trim()) parts.push(item.summary.trim());
-    if (matter?.task.title) parts.push(`（拆自原任务「${matter.task.title}」）`);
+    if (matter?.task.title) {
+      parts.push(tr("（拆自原任务「{title}」）", "(Split from task \"{title}\")", { title: matter.task.title }));
+    }
     handleOpenNewTaskFromMatter({
       title: item.title,
       text: parts.join("\n\n"),
       ...(matter?.task.projectId ? { projectId: matter.task.projectId } : {}),
       ...(turnAtts?.length ? { attachments: turnAtts } : {}),
     });
-  }, [handleOpenNewTaskFromMatter, matter?.task.projectId, matter?.task.title, turnInputAttachmentsByTaskId]);
+  }, [handleOpenNewTaskFromMatter, matter?.task.projectId, matter?.task.title, turnInputAttachmentsByTaskId, tr]);
 
   const hasMultiTurnHistory = Boolean(
     matter.task.result?.text?.trim()
@@ -2460,27 +2610,12 @@ export const MatterXrayView = memo(function MatterXrayView({
         : undefined}
     >
     <div className="pp-task-thread-col" data-compact-stream={isCompactThread || undefined}>
-      <MatterLedgerContextStrip
-        ledger={workingLedger}
-        overviewOpen={!embedded && taskSidebar.open && taskSidebar.activeExtensionId === "overview"}
-        onOpenDeliverable={handleOpenLedgerDeliverable}
-        onOpenOverviewTab={embedded
-          ? (onOpenFullPage ? () => onOpenFullPage(matter.task.id) : undefined)
-          : (tab) => {
-              const isOverviewOpen = taskSidebar.open && taskSidebar.activeExtensionId === "overview";
-              if (isOverviewOpen && effectiveOverviewTab === tab) {
-                taskSidebar.setOpen(false);
-              } else {
-                openOverviewOnTab(tab);
-              }
-            }}
-      />
       <div className="pp-task-thread-viewport">
         <div
           ref={setThreadStreamRef}
           className="pp-task-thread-stream"
           role="region"
-          aria-label="任务对话与进展记录"
+          aria-label={tr("任务对话与进展记录", "Task conversation and progress")}
           onScroll={threadScroll.handleScroll}
         >
           <div ref={threadScroll.contentRef} className="pp-task-thread-inner">
@@ -2489,9 +2624,9 @@ export const MatterXrayView = memo(function MatterXrayView({
             const initialAttachments = (matter.task.attachmentIds ?? [])
               .map((id) => inputArtifactsById.get(id) ?? artifactsById.get(id))
               .filter((a): a is Artifact => Boolean(a));
-            const initialText = stripLegacyAttachmentDisplayText(matter.task.text, initialAttachments.length > 0);
+            const initialText = stripLegacyAttachmentDisplayText(matter.task.text ?? "", initialAttachments.length > 0);
             return (
-              <article className="pp-user-msg-wrap" aria-label="任务要求">
+              <article className="pp-user-msg-wrap" aria-label={tr("任务要求", "Task brief")}>
                 {initialAttachments.length > 0 && (
                   <UserMessageAttachments
                     attachments={initialAttachments}
@@ -2514,13 +2649,13 @@ export const MatterXrayView = memo(function MatterXrayView({
                 <div className="pp-user-foot">
                   {initialText.trim() && (
                     <div className="pp-user-actions">
-                      <Tooltip content={copiedId === "task-brief" ? "已复制" : "复制"} placement="up" renderAnchor={(props) => (
+                      <Tooltip content={copiedId === "task-brief" ? tr("已复制", "Copied") : tr("复制", "Copy")} placement="up" renderAnchor={(props) => (
                         <button
                           {...props}
                           type="button"
                           className="pp-msg-action-btn pp-msg-icon-btn"
                           data-copied={copiedId === "task-brief" || undefined}
-                          aria-label={copiedId === "task-brief" ? "已复制" : "复制"}
+                          aria-label={copiedId === "task-brief" ? tr("已复制", "Copied") : tr("复制", "Copy")}
                           onClick={() => { void handleCopyText("task-brief", initialText); }}
                         >
                           <CopyActionIcon copied={copiedId === "task-brief"} />
@@ -2534,8 +2669,23 @@ export const MatterXrayView = memo(function MatterXrayView({
             );
           })()}
 
-          {/* Unified Chronological Thread Stream (Collaboration + Root Turn + User Follow-ups + Follow-up Replies) */}
-          {threadModel.entries.map((entry, entryIndex) => {
+          {/* Unified Chronological Thread Stream (Collaboration + Root Turn + User Follow-ups + Follow-up Replies + Receipts) */}
+          {interleavedThreadItems.map((threadItem) => {
+            if (threadItem.kind === "receipt") {
+              return (
+                <MatterThreadReceiptRow
+                  key={threadItem.receipt.id}
+                  receipt={threadItem.receipt}
+                  matterId={matter.task.id}
+                  onOpenLink={onOpenLink}
+                  onChanged={() => {
+                    setWorkspaceRefreshSeq((n) => n + 1);
+                    onRefresh(matter.task.id);
+                  }}
+                />
+              );
+            }
+            const { entry, entryIndex } = threadItem;
             if (entry.kind === "run_segment") {
               const segAgent = entry.agentId ? agentsById.get(entry.agentId) : owner;
               const segRun = matterRunSummaryToRun(entry.runSummary, entry.segment, true);
@@ -2551,7 +2701,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                   key={entry.id}
                   data-turn-segment="true"
                   className="pp-assistant-msg"
-                  aria-label={`${segAgent?.name ?? "负责人"}阶段执行过程`}
+                  aria-label={tr("{name}阶段执行过程", "{name} execution steps", { name: segAgent?.name ?? tr("负责人", "Lead") })}
                 >
                   <RunExecutionTrace
                     run={segRun}
@@ -2583,7 +2733,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                   key={entry.id}
                   data-turn-kind="owner"
                   className="pp-assistant-msg"
-                  aria-label={owner?.name ?? "负责人"}
+                  aria-label={owner?.name ?? tr("负责人", "Lead")}
                 >
                   {segmentedRootRun ? (
                     <RunExecutionTrace
@@ -2639,7 +2789,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                               disabled={isStoppingRoot}
                               onClick={() => { void handleStopTask(matter.task.id); }}
                             >
-                              {isStoppingRoot ? "停止中…" : "停止"}
+                              {isStoppingRoot ? tr("停止中…", "Stopping…") : tr("停止", "Stop")}
                             </button>
                           )}
                         </div>
@@ -2648,7 +2798,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                         <div className="pp-msg-meta">
                           <time className="pp-msg-rel-time">{formatThreadTime(matter.task.updatedAt)}</time>
                           {rootDurationLabel && (
-                            <span className="pp-msg-duration">· 耗时 {rootDurationLabel}</span>
+                            <span className="pp-msg-duration">{tr("· 耗时 {duration}", "· Took {duration}", { duration: rootDurationLabel })}</span>
                           )}
                         </div>
                       )}
@@ -2672,7 +2822,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                   key={entry.id}
                   data-turn-kind="owner"
                   className="pp-assistant-msg"
-                  aria-label={owner?.name ?? "负责人"}
+                  aria-label={owner?.name ?? tr("负责人", "Lead")}
                 >
                   {segmentedRootRun ? (
                     <RunExecutionTrace
@@ -2705,10 +2855,10 @@ export const MatterXrayView = memo(function MatterXrayView({
                     <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
                       {matter.task.error?.trim() || (
                         isRootStopped
-                          ? (matter.matterPhase === "cancelled" ? "任务已终止" : "已停止本轮回复")
+                          ? (matter.matterPhase === "cancelled" ? tr("任务已终止", "Task terminated") : tr("已停止本轮回复", "Stopped this reply"))
                           : isRootFailed
-                            ? "任务未能完成"
-                            : "运行已中断"
+                            ? tr("任务未能完成", "Task could not be completed")
+                            : tr("运行已中断", "Run interrupted")
                       )}
                     </div>
                   )}
@@ -2728,14 +2878,14 @@ export const MatterXrayView = memo(function MatterXrayView({
                           className="pp-xray-mini-btn"
                           onClick={() => onRetryTask(matter.task.id)}
                         >
-                          重试
+                          {tr("重试", "Retry")}
                         </button>
                       )}
                     </div>
                     <div className="pp-msg-meta">
                       <time className="pp-msg-rel-time">{formatThreadTime(threadModel.rootReportAt)}</time>
                       {rootDurationLabel && (
-                        <span className="pp-msg-duration">· 耗时 {rootDurationLabel}</span>
+                        <span className="pp-msg-duration">{tr("· 耗时 {duration}", "· Took {duration}", { duration: rootDurationLabel })}</span>
                       )}
                     </div>
                   </div>
@@ -2759,7 +2909,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                   data-turn-kind="owner"
                   data-ledger-highlighted={highlightedTurnTaskId === matter.task.id || undefined}
                   className={threadModel.prevBeforeRootIsCollab ? "pp-assistant-msg pp-thread-final-report" : "pp-assistant-msg"}
-                  aria-label={`${owner?.name ?? "负责人"}回复`}
+                  aria-label={tr("{name}回复", "{name} reply", { name: owner?.name ?? tr("负责人", "Lead") })}
                 >
                   {segmentedRootRun ? (
                     <RunExecutionTrace
@@ -2802,12 +2952,12 @@ export const MatterXrayView = memo(function MatterXrayView({
                       <p className="pp-assistant-terminal-note" role="status">
                         {matter.task.error?.trim() || (
                           isRootInterrupted
-                            ? "任务因应用关闭或重启而中断，以上为中断前的阶段进展。"
+                            ? tr("任务因应用关闭或重启而中断，以上为中断前的阶段进展。", "Task was interrupted by an app close or restart. Above is the progress before the interruption.")
                             : isRootStopped
                               ? (matter.matterPhase === "cancelled"
-                                ? "任务已终止，未完成最终交付。"
-                                : "已停止本轮回复，可继续补充指示或重试。")
-                              : "任务未能完成，以上为失败前的阶段输出。"
+                                ? tr("任务已终止，未完成最终交付。", "Task was terminated before final delivery.")
+                                : tr("已停止本轮回复，可继续补充指示或重试。", "Stopped this reply. You can add instructions or retry."))
+                              : tr("任务未能完成，以上为失败前的阶段输出。", "Task could not be completed. Above is the output before it failed.")
                         )}
                       </p>
                     )}
@@ -2839,13 +2989,13 @@ export const MatterXrayView = memo(function MatterXrayView({
                   {renderInlineMatterDocs(entryDocsById.get(entry.id))}
                   <div className="pp-assistant-foot">
                     <div className="pp-assistant-actions">
-                      <Tooltip content={copiedId === "final-report" ? "已复制" : "复制正文"} placement="up" renderAnchor={(props) => (
+                      <Tooltip content={copiedId === "final-report" ? tr("已复制", "Copied") : tr("复制正文", "Copy text")} placement="up" renderAnchor={(props) => (
                         <button
                           {...props}
                           type="button"
                           className="pp-msg-action-btn pp-msg-icon-btn"
                           data-copied={copiedId === "final-report" || undefined}
-                          aria-label={copiedId === "final-report" ? "已复制" : "复制正文"}
+                          aria-label={copiedId === "final-report" ? tr("已复制", "Copied") : tr("复制正文", "Copy text")}
                           onClick={() => { void handleCopyText("final-report", matter.task.result?.text ?? ""); }}
                         >
                           <CopyActionIcon copied={copiedId === "final-report"} />
@@ -2864,14 +3014,14 @@ export const MatterXrayView = memo(function MatterXrayView({
                           className="pp-xray-mini-btn"
                           onClick={() => onRetryTask(matter.task.id)}
                         >
-                          重试
+                          {tr("重试", "Retry")}
                         </button>
                       )}
                     </div>
                     <div className="pp-msg-meta">
                       <time className="pp-msg-rel-time">{formatThreadTime(threadModel.rootReportAt)}</time>
                       {rootDurationLabel && (
-                        <span className="pp-msg-duration">· 耗时 {rootDurationLabel}</span>
+                        <span className="pp-msg-duration">{tr("· 耗时 {duration}", "· Took {duration}", { duration: rootDurationLabel })}</span>
                       )}
                     </div>
                   </div>
@@ -2911,7 +3061,7 @@ export const MatterXrayView = memo(function MatterXrayView({
               const deliveryMode = typeof ev.metadata?.deliveryMode === "string" ? ev.metadata.deliveryMode : undefined;
               const bossDisplayAt = typeof ev.metadata?.displayAt === "number" ? ev.metadata.displayAt : ev.at;
               return (
-                <article key={ev.id} className="pp-user-msg-wrap" aria-label="补充说明">
+                <article key={ev.id} className="pp-user-msg-wrap" aria-label={tr("补充说明", "Follow-up message")}>
                   {bossAttachments.length > 0 && (
                     <UserMessageAttachments
                       attachments={bossAttachments}
@@ -2934,12 +3084,12 @@ export const MatterXrayView = memo(function MatterXrayView({
                   <div className="pp-user-foot">
                     {bossText.trim() && (
                       <div className="pp-user-actions">
-                        <Tooltip content="填入输入框修改重问" placement="up" renderAnchor={(props) => (
+                        <Tooltip content={tr("填入输入框修改重问", "Edit in composer and resend")} placement="up" renderAnchor={(props) => (
                           <button
                             {...props}
                             type="button"
                             className="pp-msg-action-btn pp-msg-icon-btn"
-                            aria-label="填入输入框修改重问"
+                            aria-label={tr("填入输入框修改重问", "Edit in composer and resend")}
                             onClick={() => { dispatchComposerTextInsert(bossText); }}
                           >
                             <svg width="12.5" height="12.5" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -2947,13 +3097,13 @@ export const MatterXrayView = memo(function MatterXrayView({
                             </svg>
                           </button>
                         )} />
-                        <Tooltip content={copiedId === ev.id ? "已复制" : "复制"} placement="up" renderAnchor={(props) => (
+                        <Tooltip content={copiedId === ev.id ? tr("已复制", "Copied") : tr("复制", "Copy")} placement="up" renderAnchor={(props) => (
                           <button
                             {...props}
                             type="button"
                             className="pp-msg-action-btn pp-msg-icon-btn"
                             data-copied={copiedId === ev.id || undefined}
-                            aria-label={copiedId === ev.id ? "已复制" : "复制"}
+                            aria-label={copiedId === ev.id ? tr("已复制", "Copied") : tr("复制", "Copy")}
                             onClick={() => { void handleCopyText(ev.id, bossText); }}
                           >
                             <CopyActionIcon copied={copiedId === ev.id} />
@@ -2962,10 +3112,10 @@ export const MatterXrayView = memo(function MatterXrayView({
                       </div>
                     )}
                     {deliveryMode === "steer" && (
-                      <span className="pp-delivery-tag" data-tone="accent">已实时插话</span>
+                      <span className="pp-delivery-tag" data-tone="accent">{tr("已实时插话", "Steered live")}</span>
                     )}
                     {deliveryMode === "interrupt" && (
-                      <span className="pp-delivery-tag" data-tone="accent">已立即插入</span>
+                      <span className="pp-delivery-tag" data-tone="accent">{tr("已立即插入", "Inserted now")}</span>
                     )}
                     <time className="pp-msg-rel-time">{formatThreadTime(bossDisplayAt)}</time>
                   </div>
@@ -3018,17 +3168,17 @@ export const MatterXrayView = memo(function MatterXrayView({
                       ? "interrupted"
                       : "idle";
               const followupPill = isFollowupSwitching
-                ? { label: "切换中", tone: "accent" as const }
+                ? { label: tr("切换中", "Switching"), tone: "accent" as const }
                 : followupStatus === "queued"
-                  ? { label: "排队中", tone: "muted" as const }
+                  ? { label: tr("排队中", "Queued"), tone: "muted" as const }
                   : followupStatus === "running" && !followupRun
-                    ? { label: "执行中", tone: "accent" as const }
+                    ? { label: tr("执行中", "Running"), tone: "accent" as const }
                     : isFollowupInterrupted && followupBody
-                      ? { label: "中断前进展", tone: "warn" as const }
+                      ? { label: tr("中断前进展", "Before interruption"), tone: "warn" as const }
                       : isFollowupStopped && followupBody
-                        ? { label: "停止前输出", tone: "muted" as const }
+                        ? { label: tr("停止前输出", "Before stop"), tone: "muted" as const }
                         : isFollowupFailed && followupBody
-                          ? { label: "失败前输出", tone: "error" as const }
+                          ? { label: tr("失败前输出", "Before failure"), tone: "error" as const }
                           : null;
               const followupArtifacts = dedupeTurnArtifacts(
                 (ev.artifactIds ?? [])
@@ -3062,7 +3212,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                   data-turn-kind={isInterveningFollowupAgent ? "peer" : "owner"}
                   data-ledger-highlighted={Boolean(ev.taskId && highlightedTurnTaskId === ev.taskId) || undefined}
                   className="pp-assistant-msg"
-                  aria-label={`${followupAgent?.name ?? "负责人"}跟进回复`}
+                  aria-label={tr("{name}跟进回复", "{name} follow-up reply", { name: followupAgent?.name ?? tr("负责人", "Lead") })}
                 >
                   {followupRun ? (
                     <RunExecutionTrace
@@ -3102,10 +3252,10 @@ export const MatterXrayView = memo(function MatterXrayView({
                               <p className="pp-assistant-terminal-note" role="status">
                                 {followupError?.trim() || (
                                   isFollowupInterrupted
-                                    ? "因应用关闭或重启而中断，以上为中断前的进展。"
+                                    ? tr("因应用关闭或重启而中断，以上为中断前的进展。", "Interrupted by an app close or restart. Above is the progress before the interruption.")
                                     : isFollowupStopped
-                                      ? "已停止。"
-                                      : "未能完成，以上为失败前的输出。"
+                                      ? tr("已停止。", "Stopped.")
+                                      : tr("未能完成，以上为失败前的输出。", "Could not be completed. Above is the output before it failed.")
                                 )}
                               </p>
                             )}
@@ -3113,25 +3263,25 @@ export const MatterXrayView = memo(function MatterXrayView({
                         ) : isFollowupActive && !followupRun ? (
                           isFollowupSwitching ? (
                             <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
-                              正在切入你的最新消息…
+                              {tr("正在切入你的最新消息…", "Switching to your latest message…")}
                             </div>
                           ) : followupStatus === "queued" ? (
                             <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
-                              排队等待开始处理…
+                              {tr("排队等待开始处理…", "Queued to start…")}
                             </div>
                           ) : (
                             <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
-                              正在处理中…
+                              {tr("正在处理中…", "Processing…")}
                             </div>
                           )
                         ) : isFollowupIncompleteTerminal && !showFollowupRecoveryCard ? (
                           <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
                             {followupError?.trim() || (
                               isFollowupStopped
-                                ? "已停止"
+                                ? tr("已停止", "Stopped")
                                 : isFollowupFailed
-                                  ? "未能顺利完成"
-                                  : "运行已中断"
+                                  ? tr("未能顺利完成", "Could not complete")
+                                  : tr("运行已中断", "Run interrupted")
                             )}
                           </div>
                         ) : null}
@@ -3167,13 +3317,13 @@ export const MatterXrayView = memo(function MatterXrayView({
                     <div className="pp-assistant-foot">
                       <div className="pp-assistant-actions">
                         {!isFollowupActive && followupBody && (
-                          <Tooltip content={copiedId === ev.id ? "已复制" : "复制正文"} placement="up" renderAnchor={(props) => (
+                          <Tooltip content={copiedId === ev.id ? tr("已复制", "Copied") : tr("复制正文", "Copy text")} placement="up" renderAnchor={(props) => (
                             <button
                               {...props}
                               type="button"
                               className="pp-msg-action-btn pp-msg-icon-btn"
                               data-copied={copiedId === ev.id || undefined}
-                              aria-label={copiedId === ev.id ? "已复制" : "复制正文"}
+                              aria-label={copiedId === ev.id ? tr("已复制", "Copied") : tr("复制正文", "Copy text")}
                               onClick={() => { void handleCopyText(ev.id, ev.body); }}
                             >
                               <CopyActionIcon copied={copiedId === ev.id} />
@@ -3194,7 +3344,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                             disabled={stoppingTaskId === ev.taskId}
                             onClick={() => { void handleStopTask(ev.taskId!); }}
                           >
-                            {stoppingTaskId === ev.taskId ? "停止中…" : "停止"}
+                            {stoppingTaskId === ev.taskId ? tr("停止中…", "Stopping…") : tr("停止", "Stop")}
                           </button>
                         )}
                         {!isFollowupActive && isFollowupStopped && ev.taskId && !hasSubsequentConversation && interactionState === "needs_review" && (
@@ -3203,7 +3353,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                             className="pp-xray-mini-btn"
                             onClick={() => onRetryTask(ev.taskId!)}
                           >
-                            重试
+                            {tr("重试", "Retry")}
                           </button>
                         )}
                       </div>
@@ -3211,7 +3361,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                         <div className="pp-msg-meta">
                           <time className="pp-msg-rel-time">{formatThreadTime(followupDisplayAt)}</time>
                           {followupDurationLabel && (
-                            <span className="pp-msg-duration">· 耗时 {followupDurationLabel}</span>
+                            <span className="pp-msg-duration">{tr("· 耗时 {duration}", "· Took {duration}", { duration: followupDurationLabel })}</span>
                           )}
                         </div>
                       )}
@@ -3292,7 +3442,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                   scene={turnScene}
                   fallbackLabel="AI"
                 />
-                <strong className="pp-assistant-name">{fromAgent?.name ?? ev.fromAgentId ?? "伙伴"}</strong>
+                <strong className="pp-assistant-name">{fromAgent?.name ?? ev.fromAgentId ?? tr("伙伴", "Partner")}</strong>
                 {toAgent && (
                   <span className="pp-thread-to-chip">→ {toAgent.name}</span>
                 )}
@@ -3310,7 +3460,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                 data-turn-kind={isReviewTurn ? "review" : isSubtaskOrReviewTurn ? "subtask" : "peer"}
                 data-ledger-highlighted={Boolean(ev.taskId && highlightedTurnTaskId === ev.taskId) || undefined}
                 className="pp-assistant-msg"
-                aria-label={fromAgent?.name ?? "伙伴"}
+                aria-label={fromAgent?.name ?? tr("伙伴", "Partner")}
               >
                 {showTrace && linkedRun ? (
                   <RunExecutionTrace
@@ -3343,26 +3493,26 @@ export const MatterXrayView = memo(function MatterXrayView({
                       <p className="pp-assistant-terminal-note" role="status">
                         {turnError?.trim() || (
                           isTurnInterrupted
-                            ? "因应用关闭或重启而中断，以上为中断前的进展。"
+                            ? tr("因应用关闭或重启而中断，以上为中断前的进展。", "Interrupted by an app close or restart. Above is the progress before the interruption.")
                             : isTurnStopped
-                              ? "已停止。"
-                              : "未能完成，以上为失败前的输出。"
+                              ? tr("已停止。", "Stopped.")
+                              : tr("未能完成，以上为失败前的输出。", "Could not be completed. Above is the output before it failed.")
                         )}
                       </p>
                     )}
                   </div>
                 ) : isTurnActive && !showTrace ? (
                   <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
-                    {turnStatus === "queued" ? "排队等待开始处理…" : "正在处理中…"}
+                    {turnStatus === "queued" ? tr("排队等待开始处理…", "Queued to start…") : tr("正在处理中…", "Processing…")}
                   </div>
                 ) : isTurnIncompleteTerminal ? (
                   <div className="pp-assistant-body pp-assistant-terminal-note" role="status">
                     {turnError?.trim() || (
                       isTurnStopped
-                        ? "已停止"
+                        ? tr("已停止", "Stopped")
                         : isTurnFailed
-                          ? "未能顺利完成"
-                          : "运行已中断"
+                          ? tr("未能顺利完成", "Could not complete")
+                          : tr("运行已中断", "Run interrupted")
                     )}
                   </div>
                 ) : null}
@@ -3398,13 +3548,13 @@ export const MatterXrayView = memo(function MatterXrayView({
                   <div className="pp-assistant-foot">
                     <div className="pp-assistant-actions">
                       {!isTurnActive && bodyText && (
-                        <Tooltip content={copiedId === ev.id ? "已复制" : "复制"} placement="up" renderAnchor={(props) => (
+                        <Tooltip content={copiedId === ev.id ? tr("已复制", "Copied") : tr("复制", "Copy")} placement="up" renderAnchor={(props) => (
                           <button
                             {...props}
                             type="button"
                             className="pp-msg-action-btn pp-msg-icon-btn"
                             data-copied={copiedId === ev.id || undefined}
-                            aria-label={copiedId === ev.id ? "已复制" : "复制"}
+                            aria-label={copiedId === ev.id ? tr("已复制", "Copied") : tr("复制", "Copy")}
                             onClick={() => { void handleCopyText(ev.id, bodyText); }}
                           >
                             <CopyActionIcon copied={copiedId === ev.id} />
@@ -3425,7 +3575,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                           disabled={isStoppingThisTurn}
                           onClick={() => { void handleStopTask(ev.taskId!); }}
                         >
-                          {isStoppingThisTurn ? "停止中…" : "停止"}
+                          {isStoppingThisTurn ? tr("停止中…", "Stopping…") : tr("停止", "Stop")}
                         </button>
                       )}
                       {!isTurnActive && isTurnIncompleteTerminal && ev.taskId && (
@@ -3434,7 +3584,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                           className="pp-xray-mini-btn"
                           onClick={() => onRetryTask(ev.taskId!)}
                         >
-                          重试
+                          {tr("重试", "Retry")}
                         </button>
                       )}
                     </div>
@@ -3442,7 +3592,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                       <div className="pp-msg-meta">
                         <time className="pp-msg-rel-time">{formatThreadTime(turnDisplayAt)}</time>
                         {linkedDurationLabel && (
-                          <span className="pp-msg-duration">· 耗时 {linkedDurationLabel}</span>
+                          <span className="pp-msg-duration">{tr("· 耗时 {duration}", "· Took {duration}", { duration: linkedDurationLabel })}</span>
                         )}
                       </div>
                     )}
@@ -3587,23 +3737,36 @@ export const MatterXrayView = memo(function MatterXrayView({
             : interactionState === "closed"
               ? (matter.matterPhase === "cancelled" ? "cancelled" : "closed")
               : undefined;
-          const waitingSummaryText = interactionState === "waiting"
-            ? formatWaitingSummary(matter.waitingMeta, allMattersById)
-            : "";
-          const composerHintText = composerStateTone === "waiting"
-            ? (waitingSummaryText && waitingSummaryText !== "已搁置，等待后续继续"
-                ? `${waitingSummaryText} · 直接发送将自动解除搁置并推进`
-                : "直接发送消息将自动解除搁置并继续推进")
-            : composerStateTone === "cancelled"
-              ? "直接发送消息将自动重新打开并继续推进"
-              : composerStateTone === "closed"
-                ? "直接发送消息将自动重新打开并继续推进"
-                : "";
           const hasCustomWaitingCondition = Boolean(
             matter.waitingMeta?.wakeAt
             || (matter.waitingMeta?.waitForMatterIds && matter.waitingMeta.waitForMatterIds.length > 0)
             || matter.waitingMeta?.reason?.trim(),
           );
+          const waitingSummaryText = interactionState === "waiting"
+            ? formatWaitingSummary(matter.waitingMeta, allMattersById)
+            : "";
+          const composerHintText = composerStateTone === "waiting"
+            ? (hasCustomWaitingCondition && waitingSummaryText && waitingSummaryText !== "已搁置，等待后续继续"
+                ? tr(
+                    "{summary} · 直接发送将自动解除搁置并推进",
+                    "{summary} · Sending a message will automatically unshelve and resume",
+                    { summary: waitingSummaryText },
+                  )
+                : tr(
+                    "直接发送消息将自动解除搁置并继续推进",
+                    "Sending a message will automatically unshelve and resume",
+                  ))
+            : composerStateTone === "cancelled"
+              ? tr(
+                  "直接发送消息将自动重新打开并继续推进",
+                  "Sending a message will automatically reopen and resume",
+                )
+              : composerStateTone === "closed"
+                ? tr(
+                    "直接发送消息将自动重新打开并继续推进",
+                    "Sending a message will automatically reopen and resume",
+                  )
+                : "";
           const composerStatusBanner = composerStateTone ? (
             <div
               className="pp-composer-state-strip"
@@ -3629,7 +3792,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                     </svg>
                   )}
                   <span>
-                    {composerStateTone === "waiting" ? "已搁置" : composerStateTone === "cancelled" ? "已终止" : "已完成"}
+                    {composerStateTone === "waiting" ? tr("已搁置", "Shelved") : composerStateTone === "cancelled" ? tr("已终止", "Terminated") : tr("已完成", "Completed")}
                   </span>
                 </span>
                 <span className="pp-composer-state-hint" title={composerHintText}>
@@ -3644,7 +3807,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                     disabled={instructing}
                     onClick={() => onRequestWait(matter)}
                   >
-                    {hasCustomWaitingCondition ? "修改条件" : "设置条件"}
+                    {hasCustomWaitingCondition ? tr("修改条件", "Edit conditions") : tr("设置条件", "Set conditions")}
                   </button>
                 )}
                 {onSetDisposition && (
@@ -3657,7 +3820,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                       openActionConfirm(composerStateTone === "waiting" ? "resume" : "reopen", e.currentTarget);
                     }}
                   >
-                    {composerStateTone === "waiting" ? "恢复" : "重新打开"}
+                    {composerStateTone === "waiting" ? tr("恢复", "Resume") : tr("重新打开", "Reopen")}
                   </button>
                 )}
               </div>
@@ -3666,20 +3829,82 @@ export const MatterXrayView = memo(function MatterXrayView({
           const activePeerNames = groupRoster.activePeerMembers
             .slice(0, 2)
             .map((m) => m.agent.name)
-            .join("、");
+            .join(isEn ? ", " : "、");
+          const ownerLabel = owner?.name ?? tr("负责人", "Lead");
           const idlePlaceholder = activePeerNames
-            ? `${activePeerNames} 工作中 · 可随时补充说明，或 @ 其他伙伴…`
+            ? tr(
+                "{names} 工作中 · 可随时补充说明，或 @ 其他伙伴…",
+                "{names} working · Add instructions anytime, or @ another partner…",
+                { names: activePeerNames },
+              )
             : groupRoster.members.length > 1
-              ? `发消息给 ${owner?.name ?? "负责人"}，或 @ 指定伙伴发言…`
-              : `发消息给 ${owner?.name ?? "负责人"}，或 @ 拉其他伙伴加入…`;
+              ? tr(
+                  "发消息给 {owner}，或 @ 指定伙伴发言…",
+                  "Message {owner}, or @ a partner to reply…",
+                  { owner: ownerLabel },
+                )
+              : tr(
+                  "发消息给 {owner}，或 @ 拉其他伙伴加入…",
+                  "Message {owner}, or @ to invite another partner…",
+                  { owner: ownerLabel },
+                );
+          const showComposerShelve = !embedded && !composerStateTone && canShelveMatter(interactionState) && Boolean(onSetDisposition);
+          const showComposerComplete = !embedded && !composerStateTone && canMarkMatterComplete(interactionState) && Boolean(onSetDisposition);
+          const hasComposerLifecycleActions = showComposerShelve || showComposerComplete;
+          const routingStripNode = (
+            <MatterComposerRoutingStrip
+              draftStore={instructionDraftStore}
+              agents={activeMentionAgents}
+              ownerId={owner?.id ?? matter.ownerAgentId}
+              ownerName={ownerLabel}
+            />
+          );
           return (
         <>
-          <MatterComposerRoutingStrip
-            draftStore={instructionDraftStore}
-            agents={activeMentionAgents}
-            ownerId={owner?.id ?? matter.ownerAgentId}
-            ownerName={owner?.name ?? "负责人"}
-          />
+          {hasComposerLifecycleActions ? (
+            <div className="pp-composer-top-rail">
+              <div className="pp-composer-top-rail-leading">
+                {routingStripNode}
+              </div>
+              <div className="pp-composer-lifecycle-actions" role="group" aria-label={tr("任务状态操作", "Task status actions")}>
+                {showComposerShelve && (
+                  <button
+                    type="button"
+                    className="pp-composer-lifecycle-btn"
+                    data-action="shelve"
+                    data-open={actionConfirm?.kind === "shelve" || undefined}
+                    aria-haspopup="dialog"
+                    aria-expanded={actionConfirm?.kind === "shelve"}
+                    disabled={instructing}
+                    onClick={(e) => { openActionConfirm("shelve", e.currentTarget); }}
+                  >
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <circle cx="8" cy="8" r="5.6" />
+                      <path d="M8 5v3.1l2.1 1.2" />
+                    </svg>
+                    <span>{tr("搁置", "Shelve")}</span>
+                  </button>
+                )}
+                {showComposerComplete && (
+                  <button
+                    type="button"
+                    className="pp-composer-lifecycle-btn"
+                    data-action="complete"
+                    data-open={actionConfirm?.kind === "complete" || undefined}
+                    aria-haspopup="dialog"
+                    aria-expanded={actionConfirm?.kind === "complete"}
+                    disabled={instructing}
+                    onClick={(e) => { openActionConfirm("complete", e.currentTarget); }}
+                  >
+                    <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                      <path d="m3.5 8.5 3 3 6-6.5" />
+                    </svg>
+                    <span>{tr("标记完成", "Mark complete")}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : routingStripNode}
         <IsolatedAgentComposer
           className="pp-matter-composer"
           composer={composerRef}
@@ -3692,7 +3917,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                 partnerName={owner?.name}
                 partnerDefaultMode={owner?.executionSafetyMode}
                 sessionOverrideMode={safetyOverrideMode}
-                scopeLabel="当前任务"
+                scopeLabel={tr("当前任务", "Current task")}
                 provider={ownerProvider}
                 disabled={instructing}
                 savingDefault={savingPartnerSafetyMode}
@@ -3732,24 +3957,40 @@ export const MatterXrayView = memo(function MatterXrayView({
             requestAnimationFrame(() => composerRef.current?.focus({ preventScroll: true }));
           }}
           showCommandButtons
-          label="任务补充指示"
+          label={tr("任务补充指示", "Task follow-up instructions")}
           placeholder={hasActiveLeadTurn
             ? formatRunningSendPlaceholder(defaultRunningSendMode, isMac)
             : hasWakeAsyncCommands
-              ? `后台命令执行中，完成后自动续跑；也可随时补充指示给 ${owner?.name ?? "负责人"}…`
+              ? tr(
+                  "后台命令执行中，完成后自动续跑；也可随时补充指示给 {owner}…",
+                  "Background command running; will resume automatically when done. Or message {owner} anytime…",
+                  { owner: ownerLabel },
+                )
               : interactionState === "waiting"
-                ? `任务已搁置 — 直接输入并发送，将自动解除搁置并交给 ${owner?.name ?? "负责人"} 继续推进…`
+                ? tr(
+                    "任务已搁置 — 直接输入并发送，将自动解除搁置并交给 {owner} 继续推进…",
+                    "Task is shelved — type and send to unshelve and continue with {owner}…",
+                    { owner: ownerLabel },
+                  )
                 : interactionState === "closed"
                   ? (matter.matterPhase === "cancelled"
-                      ? `任务已终止 — 直接输入并发送，将自动重新打开并交给 ${owner?.name ?? "负责人"} 继续推进…`
-                      : `任务已完成 — 直接输入并发送，将自动重新打开并交给 ${owner?.name ?? "负责人"} 继续推进…`)
+                      ? tr(
+                          "任务已终止 — 直接输入并发送，将自动重新打开并交给 {owner} 继续推进…",
+                          "Task is terminated — type and send to reopen and continue with {owner}…",
+                          { owner: ownerLabel },
+                        )
+                      : tr(
+                          "任务已完成 — 直接输入并发送，将自动重新打开并交给 {owner} 继续推进…",
+                          "Task is completed — type and send to reopen and continue with {owner}…",
+                          { owner: ownerLabel },
+                        ))
                   : idlePlaceholder}
           submitTooltip={hasActiveLeadTurn
             ? formatRunningSendSubmitTooltip(defaultRunningSendMode, isMac)
             : interactionState === "waiting"
-              ? "发送并自动解除搁置"
+              ? tr("发送并自动解除搁置", "Send and unshelve")
               : interactionState === "closed"
-                ? "发送并自动重新打开任务"
+                ? tr("发送并自动重新打开任务", "Send and reopen task")
                 : undefined}
           submitKeyShortcuts={hasActiveLeadTurn
             ? (isMac ? "Enter Meta+Enter" : "Enter Control+Enter")
@@ -3759,7 +4000,7 @@ export const MatterXrayView = memo(function MatterXrayView({
           showStop={canStopCurrentTurn && !instructionHasText && !instructionHasAttachments}
           runActions={canStopCurrentTurn && !instructionHasText && !instructionHasAttachments ? (
             <Tooltip
-              content={isStoppingTurn ? "正在停止回复" : "停止当前回复"}
+              content={isStoppingTurn ? tr("正在停止回复", "Stopping reply") : tr("停止当前回复", "Stop current reply")}
               placement="up"
               renderAnchor={(props) => (
                 <Button
@@ -3767,7 +4008,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                   variant="filled"
                   iconOnly
                   disabled={isStoppingTurn}
-                  aria-label={isStoppingTurn ? "正在停止回复" : "停止当前回复"}
+                  aria-label={isStoppingTurn ? tr("正在停止回复", "Stopping reply") : tr("停止当前回复", "Stop current reply")}
                   onClick={() => { void handleStopTurn(); }}
                 >
                   <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
@@ -3855,16 +4096,16 @@ export const MatterXrayView = memo(function MatterXrayView({
   if (embedded) {
     const hasTaskSwitcher = Boolean(onSelectSwitcherTask);
     return (
-      <div className="pp-xray-embedded" aria-label={`任务详情：${matter.task.title}`}>
+      <div className="pp-xray-embedded" aria-label={tr("任务详情：{title}", "Task details: {title}", { title: matter.task.title })}>
         <header className="pp-xray-embedded-head">
           <div className="pp-xray-embedded-head-main">
             {onBack && (
-              <Tooltip content="返回任务列表" placement="down" renderAnchor={(props) => (
+              <Tooltip content={tr("返回任务列表", "Back to tasks")} placement="down" renderAnchor={(props) => (
                 <button
                   {...props}
                   type="button"
                   className="pp-ws-preview-back"
-                  aria-label="返回任务列表"
+                  aria-label={tr("返回任务列表", "Back to tasks")}
                   onClick={onBack}
                 >
                   <svg aria-hidden="true" width="13.5" height="13.5" viewBox="0 0 16 16" fill="none"
@@ -3886,7 +4127,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                   aria-haspopup="menu"
                   aria-expanded={taskSwitcherOpen}
                   data-open={taskSwitcherOpen || undefined}
-                  title={`${matter.task.title}\n点击切换任务`}
+                  title={tr("{title}\n点击切换任务", "{title}\nClick to switch task", { title: matter.task.title })}
                   onClick={() => setTaskSwitcherOpen((v) => !v)}
                 >
                   <MatterStatusGlyph kind={resolveMatterSidebarStatus(matter, phaseMeta.label).iconKind} />
@@ -3908,16 +4149,16 @@ export const MatterXrayView = memo(function MatterXrayView({
                   </svg>
                 </button>
                 {taskSwitcherOpen && (
-                  <div className="pp-xray-switcher-menu" role="menu" aria-label="切换任务">
+                  <div className="pp-xray-switcher-menu" role="menu" aria-label={tr("切换任务", "Switch task")}>
                     {switcherOwnerCount > 0 && switcherParticipantCount > 0 ? (
-                      <div className="pp-xray-switcher-filters" role="group" aria-label="按参与角色筛选">
+                      <div className="pp-xray-switcher-filters" role="group" aria-label={tr("按参与角色筛选", "Filter by role")}>
                         <button
                           type="button"
                           className="pp-ws-task-filter-btn"
                           data-active={switcherRoleFilter === "all" || undefined}
                           onClick={() => setSwitcherRoleFilter("all")}
                         >
-                          全部 {switcherList.length}
+                          {tr("全部 {count}", "All {count}", { count: switcherList.length })}
                         </button>
                         <button
                           type="button"
@@ -3925,7 +4166,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                           data-active={switcherRoleFilter === "owner" || undefined}
                           onClick={() => setSwitcherRoleFilter("owner")}
                         >
-                          负责 {switcherOwnerCount}
+                          {tr("负责 {count}", "Lead {count}", { count: switcherOwnerCount })}
                         </button>
                         <button
                           type="button"
@@ -3933,17 +4174,17 @@ export const MatterXrayView = memo(function MatterXrayView({
                           data-active={switcherRoleFilter === "participant" || undefined}
                           onClick={() => setSwitcherRoleFilter("participant")}
                         >
-                          参与 {switcherParticipantCount}
+                          {tr("参与 {count}", "Joined {count}", { count: switcherParticipantCount })}
                         </button>
                       </div>
                     ) : (
                       <div className="pp-xray-switcher-caption">
-                        参与的任务 ({switcherList.length})
+                        {tr("参与的任务 ({count})", "Involved tasks ({count})", { count: switcherList.length })}
                       </div>
                     )}
                     <div className="pp-xray-switcher-list">
                       {filteredSwitcherList.length === 0 ? (
-                        <div className="pp-xray-switcher-empty">暂无其他关联任务</div>
+                        <div className="pp-xray-switcher-empty">{tr("暂无其他关联任务", "No other related tasks")}</div>
                       ) : (
                         filteredSwitcherList.map((item) => {
                           const itemPhase = MATTER_PHASE_META[item.matter.matterPhase] ?? MATTER_PHASE_META.running;
@@ -3952,10 +4193,13 @@ export const MatterXrayView = memo(function MatterXrayView({
                           const isCurrent = item.matter.task.id === matter.task.id;
                           const metaParts: string[] = [itemSidebarStatus.statusLabel];
                           if (item.matter.progressTotal > 1) {
-                            metaParts.push(`${item.matter.progressDone}/${item.matter.progressTotal}`);
+                            metaParts.push(tr("子任务 {done}/{total}", "Subtasks {done}/{total}", {
+                              done: item.matter.progressDone,
+                              total: item.matter.progressTotal,
+                            }));
                           }
                           if (item.role === "participant" && itemOwner) {
-                            metaParts.push(`由 ${itemOwner.name} 负责`);
+                            metaParts.push(tr("由 {name} 负责", "Led by {name}", { name: itemOwner.name }));
                           }
                           metaParts.push(formatRelativeDay(item.matter.task.updatedAt));
                           return (
@@ -3978,7 +4222,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                                 <span className="pp-xray-switcher-item-top">
                                   <span className="pp-xray-switcher-item-title">{item.matter.task.title}</span>
                                   <span className="pp-ws-role-badge" data-role={item.role}>
-                                    {item.role === "owner" ? "负责人" : "参与"}
+                                    {item.role === "owner" ? tr("负责人", "Lead") : tr("参与", "Participant")}
                                   </span>
                                 </span>
                                 <span className="pp-xray-switcher-item-meta">{metaParts.join(" · ")}</span>
@@ -4002,7 +4246,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                               onCreateTask();
                             }}
                           >
-                            + 新建任务
+                            {tr("+ 新建任务", "+ New task")}
                           </button>
                         )}
                         {onBack && (
@@ -4014,7 +4258,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                               onBack();
                             }}
                           >
-                            返回任务列表
+                            {tr("返回任务列表", "Back to tasks")}
                           </button>
                         )}
                       </div>
@@ -4030,7 +4274,7 @@ export const MatterXrayView = memo(function MatterXrayView({
             )}
             {viewerRole && (
               <span className="pp-ws-role-badge" data-role={viewerRole}>
-                {viewerRole === "owner" ? "负责人" : "参与"}
+                {viewerRole === "owner" ? tr("负责人", "Lead") : tr("参与", "Participant")}
               </span>
             )}
           </div>
@@ -4048,11 +4292,13 @@ export const MatterXrayView = memo(function MatterXrayView({
                   }
                 }}
               >
-                {docSidebarOpen || embeddedPreviewArtifact ? "返回进展" : `文档 (${matterDocs.length})`}
+                {docSidebarOpen || embeddedPreviewArtifact
+                  ? tr("返回进展", "Back to thread")
+                  : tr("文档 ({count})", "Docs ({count})", { count: matterDocs.length })}
               </button>
             )}
             {isActiveMatter && (
-              <Tooltip content="终止任务" placement="down" renderAnchor={(props) => (
+              <Tooltip content={tr("终止任务", "Terminate task")} placement="down" renderAnchor={(props) => (
                 <button
                   {...props}
                   type="button"
@@ -4060,10 +4306,10 @@ export const MatterXrayView = memo(function MatterXrayView({
                   data-destructive=""
                   disabled={isStoppingRoot}
                   aria-haspopup="dialog"
-                  aria-label={isStoppingRoot ? "正在终止任务" : "终止任务"}
+                  aria-label={isStoppingRoot ? tr("正在终止任务", "Terminating task") : tr("终止任务", "Terminate task")}
                   onClick={(e) => { openActionConfirm("stop", e.currentTarget); }}
                 >
-                  {isStoppingRoot ? "终止中…" : "终止"}
+                  {isStoppingRoot ? tr("终止中…", "Terminating…") : tr("终止", "Terminate")}
                 </button>
               )} />
             )}
@@ -4073,16 +4319,16 @@ export const MatterXrayView = memo(function MatterXrayView({
                 className="pp-xray-mini-btn"
                 onClick={() => onRetryTask(matter.task.id)}
               >
-                重启
+                {tr("重启", "Restart")}
               </button>
             )}
             {onDeleteTask && (
-              <Tooltip content="删除任务" placement="down" renderAnchor={(props) => (
+              <Tooltip content={tr("删除任务", "Delete task")} placement="down" renderAnchor={(props) => (
                 <button
                   {...props}
                   type="button"
                   className="pp-ws-icon-btn pp-ws-icon-btn-destructive"
-                  aria-label="删除任务"
+                  aria-label={tr("删除任务", "Delete task")}
                   onClick={() => onDeleteTask(matter)}
                 >
                   <svg aria-hidden="true" width="13.5" height="13.5" viewBox="0 0 16 16" fill="none"
@@ -4093,12 +4339,12 @@ export const MatterXrayView = memo(function MatterXrayView({
               )} />
             )}
             {onOpenFullPage && (
-              <Tooltip content="在任务页打开" placement="down" renderAnchor={(props) => (
+              <Tooltip content={tr("在任务页打开", "Open in Tasks")} placement="down" renderAnchor={(props) => (
                 <button
                   {...props}
                   type="button"
                   className="pp-ws-icon-btn"
-                  aria-label="在任务页打开"
+                  aria-label={tr("在任务页打开", "Open in Tasks")}
                   onClick={() => onOpenFullPage(matter.task.id)}
                 >
                   <svg aria-hidden="true" width="13.5" height="13.5" viewBox="0 0 16 16" fill="none"
@@ -4159,7 +4405,7 @@ export const MatterXrayView = memo(function MatterXrayView({
               artifact={embeddedPreviewArtifact}
               leadingAction={(
                 <SidebarInlineBackButton
-                  label="返回进展"
+                  label={tr("返回进展", "Back to thread")}
                   onClick={() => setEmbeddedPreviewArtifact(null)}
                 />
               )}
@@ -4197,15 +4443,15 @@ export const MatterXrayView = memo(function MatterXrayView({
 
   const taskOverviewExtension: ConversationSidebarExtension = {
     id: "overview",
-    label: "概览",
-    badge: subtaskProgress.overviewBadgeCount ?? (ledgerStats.unfinishedCount > 0 ? ledgerStats.unfinishedCount : undefined),
+    label: tr("概览", "Overview"),
+    badge: subtaskProgress.overviewBadgeCount ?? ledgerStats.overviewBadgeCount,
     renderHeaderActions: ({ usesExternalHeader }) => (
-      <Tooltip content="刷新任务信息" placement="down" renderAnchor={(props) => (
+      <Tooltip content={tr("刷新概览", "Refresh overview")} placement="down" renderAnchor={(props) => (
         <button
           {...props}
           type="button"
           className={usesExternalHeader ? "pp-topbar-icon-btn" : "pp-ws-icon-btn"}
-          aria-label="刷新任务信息"
+          aria-label={tr("刷新概览", "Refresh overview")}
           onClick={() => {
             setWorkspaceRefreshSeq((n) => n + 1);
             onRefresh(matter.task.id);
@@ -4221,14 +4467,10 @@ export const MatterXrayView = memo(function MatterXrayView({
           <MatterLedgerOverviewBoard
             matterKey={matter.task.id}
             ledger={workingLedger}
-            activeTab={effectiveOverviewTab}
-            onSelectTab={setOverviewTab}
+            focusSection={overviewFocus}
             subtaskCount={subtasks.length}
             subtaskCountLabel={subtaskProgress.overviewCountLabel}
             hasRunningSubtask={hasRunningSubtask}
-            matterProgressLabel={matter.progressTotal > 1 ? `${matter.progressDone}/${matter.progressTotal} (${pct}%)` : undefined}
-            matterProgressPct={matter.progressTotal > 1 ? pct : undefined}
-            matterProgressTone={phaseMeta.tone === "ready" ? "done" : phaseMeta.tone === "warn" || phaseMeta.tone === "muted" ? phaseMeta.tone : "busy"}
             busy={ledgerBusy || instructing}
             curating={Boolean(xray?.overviewCurating || matter?.overviewCurating || ledgerBusy)}
             curateError={ledgerError}
@@ -4243,195 +4485,6 @@ export const MatterXrayView = memo(function MatterXrayView({
             onSendLedgerPrompt={handleSendLedgerPrompt}
             onOpenDeliverable={handleOpenLedgerDeliverable}
             renderSubtasks={() => renderSubtaskAccordionList()}
-            renderTaskInfo={() => (
-              <div className="pp-xray-card">
-                <div className="pp-kv-row">
-                  <span className="pp-kv-key">状态</span>
-                  <span className="pp-kv-val">{matterSidebarStatus.statusLabel}</span>
-                </div>
-                <div className="pp-kv-row">
-                  <span className="pp-kv-key">负责人</span>
-                  <span className="pp-kv-val">{owner?.name ?? matter.ownerAgentId}</span>
-                </div>
-                {(projects.length > 0 || matter.task.projectId) && (() => {
-                  const currentProj = matter.task.projectId
-                    ? projects.find((p) => p.id === matter.task.projectId)
-                    : undefined;
-                  const selectableProjects = projects.filter((p) => !p.archived || p.id === currentProj?.id);
-                  return (
-                    <div className="pp-kv-row pp-kv-row-select">
-                      <span className="pp-kv-key">项目</span>
-                      {onChangeProject ? (
-                        <CapsuleSelect
-                          variant="compact"
-                          className="pp-xray-project-select"
-                          aria-label="所属项目"
-                          selectedLabel={currentProj ? currentProj.name : "未分类"}
-                          value={currentProj ? currentProj.id : ""}
-                          onChange={(e) => {
-                            const nextId = e.target.value || null;
-                            void onChangeProject(matter.task.id, nextId);
-                          }}
-                        >
-                          <option value="">未分类</option>
-                          {selectableProjects.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.archived ? `${p.name}（已归档）` : p.name}
-                            </option>
-                          ))}
-                        </CapsuleSelect>
-                      ) : (
-                        <span className="pp-kv-val pp-xray-project-val">
-                          {currentProj ? (
-                            <>
-                              <span className="pp-project-dot-xs" style={{ background: currentProj.color }} aria-hidden="true" />
-                              <span>{currentProj.name}</span>
-                            </>
-                          ) : "未分类"}
-                        </span>
-                      )}
-                    </div>
-                  );
-                })()}
-                {collaborators.length > 0 && (
-                  <div className="pp-kv-row">
-                    <span className="pp-kv-key">协助伙伴</span>
-                    <span className="pp-kv-val">
-                      {collaborators.map((ag) => ag.name).join("、")}
-                    </span>
-                  </div>
-                )}
-                {interactionState === "waiting" && (
-                  <div className="pp-kv-row">
-                    <span className="pp-kv-key">搁置条件</span>
-                    <span className="pp-kv-val">{formatWaitingSummary(matter.waitingMeta, allMattersById)}</span>
-                  </div>
-                )}
-                {rootRunSummary && (
-                  <div className="pp-kv-row">
-                    <span className="pp-kv-key">耗时</span>
-                    <span className="pp-kv-val pp-mono">{formatDurationMs(rootRunSummary.durationMs)}</span>
-                  </div>
-                )}
-                {(() => {
-                  const availableRetryProviders = runtimeProviders.filter((p) => p.available);
-                  const canSwitchEngine = Boolean(onRetryWithRuntime)
-                    && availableRetryProviders.length >= 2
-                    && interactionState === "needs_review";
-                  const canShelveFromInfo = canShelveMatter(interactionState) && Boolean(onSetDisposition);
-                  const canEditWaitingFromInfo = interactionState === "waiting" && Boolean(onRequestWait);
-                  const canResumeFromInfo = interactionState === "waiting" && Boolean(onSetDisposition);
-                  const hasCustomWaiting = Boolean(
-                    matter.waitingMeta?.wakeAt
-                    || (matter.waitingMeta?.waitForMatterIds && matter.waitingMeta.waitForMatterIds.length > 0)
-                    || matter.waitingMeta?.reason?.trim(),
-                  );
-                  const runInfoAction = async (key: string, fn: () => Promise<void> | void) => {
-                    if (infoBusyKey) return;
-                    setInfoBusyKey(key);
-                    try {
-                      await fn();
-                    } finally {
-                      setInfoBusyKey((curr) => (curr === key ? null : curr));
-                    }
-                  };
-                  const canTerminateFromInfo = interactionState !== "closed";
-                  const hasAnyAction = canTerminateFromInfo || canRetryMatter || canResumeFromInfo || canShelveFromInfo || canEditWaitingFromInfo || canSwitchEngine || Boolean(onDeleteTask);
-                  if (!hasAnyAction) return null;
-                  return (
-                    <>
-                      <div className="pp-insp-actions" style={{ marginTop: 12, marginBottom: 0 }}>
-                        {canTerminateFromInfo && (
-                          <Button
-                            variant="glass"
-                            data-destructive=""
-                            disabled={isStoppingRoot}
-                            aria-haspopup="dialog"
-                            onClick={(e) => { openActionConfirm("stop", e.currentTarget); }}
-                          >
-                            {isStoppingRoot ? "终止中…" : "终止任务"}
-                          </Button>
-                        )}
-                        {canRetryMatter && (
-                          <button type="button" className="pp-btn-primary" onClick={() => onRetryTask(matter.task.id)}>
-                            重启任务
-                          </button>
-                        )}
-                        {canSwitchEngine && (
-                          <Button
-                            variant="glass"
-                            disabled={Boolean(infoBusyKey)}
-                            onClick={() => setRetryEnginePickerOpen((v) => !v)}
-                          >
-                            换引擎重做
-                          </Button>
-                        )}
-                        {canResumeFromInfo && onSetDisposition && (
-                          <Button
-                            variant="glass"
-                            disabled={Boolean(infoBusyKey)}
-                            aria-haspopup="dialog"
-                            onClick={(e) => { openActionConfirm("resume", e.currentTarget); }}
-                          >
-                            {infoBusyKey === "resume" ? "恢复中…" : "恢复处理"}
-                          </Button>
-                        )}
-                        {canShelveFromInfo && onSetDisposition && (
-                          <Button
-                            variant="glass"
-                            disabled={Boolean(infoBusyKey)}
-                            aria-haspopup="dialog"
-                            onClick={(e) => { openActionConfirm("shelve", e.currentTarget); }}
-                          >
-                            {infoBusyKey === "shelve" ? "搁置中…" : "搁置任务"}
-                          </Button>
-                        )}
-                        {canEditWaitingFromInfo && onRequestWait && (
-                          <Button
-                            variant="glass"
-                            disabled={Boolean(infoBusyKey)}
-                            onClick={() => onRequestWait(matter)}
-                          >
-                            {hasCustomWaiting ? "修改搁置条件" : "设置搁置条件"}
-                          </Button>
-                        )}
-                        {onDeleteTask && (
-                          <Button
-                            variant="glass"
-                            data-destructive=""
-                            onClick={() => onDeleteTask(matter)}
-                          >
-                            删除任务
-                          </Button>
-                        )}
-                      </div>
-                      {retryEnginePickerOpen && canSwitchEngine && onRetryWithRuntime && (
-                        <div className="pp-handoff-engine-drawer" style={{ marginTop: 10 }}>
-                          <span className="pp-handoff-engine-label">选择引擎重跑：</span>
-                          {availableRetryProviders.map((p) => {
-                            const isCurrent = ownerProvider?.id === p.id;
-                            return (
-                              <Button
-                                key={p.id}
-                                variant="glass"
-                                size="small"
-                                disabled={Boolean(infoBusyKey)}
-                                onClick={() => {
-                                  setRetryEnginePickerOpen(false);
-                                  void runInfoAction(`retry:${p.id}`, () => onRetryWithRuntime(matter.task.id, p.id));
-                                }}
-                              >
-                                {infoBusyKey === `retry:${p.id}` ? "派发中…" : `${p.name}${isCurrent ? "（当前）" : ""}`}
-                              </Button>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </>
-                  );
-                })()}
-              </div>
-            )}
           />
         </div>
       </div>
@@ -4453,60 +4506,137 @@ export const MatterXrayView = memo(function MatterXrayView({
             panelId={panel.panelId}
             title={panel.title}
             context={workspacePlugins.context}
+            visible={open && active}
             onOpenBrowserUrl={openPluginPreviewUrl}
+            onOpenPanel={workspacePlugins.openPanel}
+            onBindMatterWorkspace={handleBindMatterWorkspace}
+            onRefreshWorkspace={handleRefreshWorkspaceFromPlugin}
           />
         ) : null
       ),
     })),
   ];
 
+  const sidebarStatus = resolveMatterSidebarStatus(matter, phaseMeta.label, interactionCtx);
+  const statusPill = (
+    <span className="pp-phase-pill" data-tone={sidebarStatus.statusTone}>
+      {sidebarStatus.statusTone === "done" ? (
+        <svg className="pp-phase-pill-check" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M3.4 8.3 6.5 11.4 12.6 4.8" />
+        </svg>
+      ) : (
+        <span className="pp-dot" data-state={sidebarStatus.statusTone === "muted" ? "offline" : sidebarStatus.statusTone} />
+      )}
+      <span>{sidebarStatus.statusLabel}</span>
+    </span>
+  );
+  const isOverviewOpen = taskSidebar.open && taskSidebar.activeExtensionId === "overview";
+
   return (
     <div className="pp-view-shell">
       <DeskHeader
         mainHeadRef={mainHeadRef}
-        compact={compactHeaderActions}
-        leading={headerLeading ?? (onBack ? (
-          <div className="pp-xray-header-leading-group">
-            <Tooltip content="返回任务列表 (Esc)" placement="down" delay="slow" renderAnchor={(props) => (
-              <Button {...props} variant="glass" onClick={onBack}>
-                ← 任务
-              </Button>
-            )} />
-            {queueContext && queueContext.total > 1 && (
-              <div className="pp-queue-stepper" aria-label="待处理队列切换">
-                <button
-                  type="button"
-                  className="pp-queue-stepper-btn"
-                  disabled={!queueContext.onPrev}
-                  title="上一条待处理任务"
-                  aria-label="上一条待处理任务"
-                  onClick={queueContext.onPrev}
-                >
-                  ↑
-                </button>
-                <span className="pp-queue-stepper-count pp-mono">
-                  {queueContext.currentIndex + 1}/{queueContext.total}
+        compact={headerLayout.compact}
+        leading={(() => {
+          const baseLeading = headerLeading ?? (onBack ? (
+            <div className="pp-xray-header-leading-group">
+              <Tooltip content={tr("返回任务列表 (Esc)", "Back to tasks (Esc)")} placement="down" delay="slow" renderAnchor={(props) => (
+                <Button {...props} variant="glass" onClick={onBack}>
+                  {tr("← 任务", "← Tasks")}
+                </Button>
+              )} />
+              {queueContext && queueContext.total > 1 && (
+                <div className="pp-queue-stepper" aria-label={tr("待处理队列切换", "Pending queue navigation")}>
+                  <button
+                    type="button"
+                    className="pp-queue-stepper-btn"
+                    disabled={!queueContext.onPrev}
+                    title={tr("上一条待处理任务", "Previous pending task")}
+                    aria-label={tr("上一条待处理任务", "Previous pending task")}
+                    onClick={queueContext.onPrev}
+                  >
+                    ↑
+                  </button>
+                  <span className="pp-queue-stepper-count pp-mono">
+                    {queueContext.currentIndex + 1}/{queueContext.total}
+                  </span>
+                  <button
+                    type="button"
+                    className="pp-queue-stepper-btn"
+                    disabled={!queueContext.onNext}
+                    title={tr("下一条待处理任务", "Next pending task")}
+                    aria-label={tr("下一条待处理任务", "Next pending task")}
+                    onClick={queueContext.onNext}
+                  >
+                    ↓
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : null);
+          const selectableLeadingProjects = selectMoveTargetProjects(projects, matter.task.projectId ?? null);
+          const canSwitchLeadingProject = Boolean(
+            onChangeProject && (selectableLeadingProjects.length > 0 || matterProject || onCreateProject),
+          );
+          const projectCrumb = (matterProject && headerLayout.showProjectCrumb) ? (
+            <div className="pp-header-project-crumb">
+              {canSwitchLeadingProject ? (
+                <Tooltip
+                  content={tr("所属项目：{name}（点击切换）", "Project: {name} (click to switch)", { name: matterProject.name })}
+                  placement="down"
+                  renderAnchor={(props) => (
+                    <button
+                      {...props}
+                      ref={headerProjectBtnRef}
+                      type="button"
+                      className="pp-header-project-btn"
+                      data-assigned="true"
+                      data-open={headerProjectPickerOpen || undefined}
+                      aria-haspopup="menu"
+                      aria-expanded={headerProjectPickerOpen}
+                      aria-label={tr("当前所属项目 {name}，切换项目", "Current project {name}, switch project", { name: matterProject.name })}
+                      onClick={(e) => {
+                        setActionConfirm(null);
+                        setHeaderProjectPickerAnchor({ el: e.currentTarget, align: "start" });
+                        setHeaderProjectPickerOpen((v) => !v);
+                      }}
+                    >
+                      <span
+                        className="pp-project-dot-xs"
+                        style={{ background: matterProject.color }}
+                        aria-hidden="true"
+                      />
+                      <span className="pp-header-project-label">{matterProject.name}</span>
+                    </button>
+                  )}
+                />
+              ) : (
+                <span className="pp-header-project-btn" data-assigned="true" data-readonly="true">
+                  <span
+                    className="pp-project-dot-xs"
+                    style={{ background: matterProject.color }}
+                    aria-hidden="true"
+                  />
+                  <span className="pp-header-project-label">{matterProject.name}</span>
                 </span>
-                <button
-                  type="button"
-                  className="pp-queue-stepper-btn"
-                  disabled={!queueContext.onNext}
-                  title="下一条待处理任务"
-                  aria-label="下一条待处理任务"
-                  onClick={queueContext.onNext}
-                >
-                  ↓
-                </button>
-              </div>
-            )}
-          </div>
-        ) : undefined)}
+              )}
+              <span className="pp-header-project-sep" aria-hidden="true">/</span>
+            </div>
+          ) : null;
+          if (!baseLeading && !projectCrumb) return undefined;
+          return (
+            <>
+              {baseLeading}
+              {projectCrumb}
+            </>
+          );
+        })()}
         title={editingTitle ? (
           <input
             ref={titleInputRef}
             type="text"
             className="pp-shell-title-input"
-            aria-label="编辑任务标题"
+            aria-label={tr("编辑任务标题", "Edit task title")}
             maxLength={240}
             disabled={savingTitle}
             value={titleDraft}
@@ -4532,7 +4662,7 @@ export const MatterXrayView = memo(function MatterXrayView({
         ) : onRenameMatter ? (
           <span
             className="pp-shell-title-editable"
-            title={`${matter.task.title}\n双击重命名`}
+            title={tr("{title}\n双击重命名", "{title}\nDouble-click to rename", { title: matter.task.title })}
             onDoubleClick={(e) => {
               e.stopPropagation();
               startTitleEdit();
@@ -4544,75 +4674,68 @@ export const MatterXrayView = memo(function MatterXrayView({
           matter.task.title
         )}
         badge={(() => {
-          const sidebarStatus = resolveMatterSidebarStatus(matter, phaseMeta.label, interactionCtx);
-          const statusPill = (
-            <span className="pp-phase-pill" data-tone={sidebarStatus.statusTone}>
-              {sidebarStatus.statusTone === "done" ? (
-                <svg className="pp-phase-pill-check" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M3.4 8.3 6.5 11.4 12.6 4.8" />
-                </svg>
-              ) : (
-                <span className="pp-dot" data-state={sidebarStatus.statusTone === "muted" ? "offline" : sidebarStatus.statusTone} />
-              )}
-              <span>{sidebarStatus.statusLabel}</span>
-            </span>
+          const hasAnyInlineBadge = Boolean(
+            headerLayout.showStatusPill
+            || (headerLayout.showMembers && groupRoster.members.length > 0)
+            || (headerLayout.showLedgerChip && ledgerStats.headerChipLabel),
           );
-          const isOverviewOpen = taskSidebar.open && taskSidebar.activeExtensionId === "overview";
+          if (!hasAnyInlineBadge) return undefined;
           return (
             <>
-              {statusPill}
-              <MatterGroupMembersButton
-                roster={groupRoster}
-                compact={compactHeaderActions}
-                disabled={instructing}
-                onMentionPartner={(partner) => handleSummonPartner(partner)}
-                onStopTask={(taskId) => { void handleStopTask(taskId); }}
-              />
-              {subtasks.length > 0 && (
-                <Tooltip
-                  content={isOverviewOpen ? "收起右侧概览与子任务" : "查看子任务（展开右侧概览）"}
-                  placement="down"
-                  renderAnchor={(props) => (
-                    <button
-                      {...props}
-                      type="button"
-                      className="pp-header-subtasks-btn"
-                      data-active={isOverviewOpen || undefined}
-                      data-running={hasRunningSubtask || undefined}
-                      aria-expanded={isOverviewOpen}
-                      onClick={handleToggleSubtasksOverview}
-                    >
-                      <span>{subtaskProgress.headerChipLabel}</span>
-                      <span className="pp-header-subtasks-chev" data-open={isOverviewOpen || undefined} aria-hidden="true">›</span>
-                    </button>
-                  )}
+              {headerLayout.showStatusPill && statusPill}
+              {headerLayout.showMembers && (
+                <MatterGroupMembersButton
+                  roster={groupRoster}
+                  compact={headerLayout.compactMembers}
+                  disabled={instructing}
+                  onMentionPartner={(partner) => handleSummonPartner(partner)}
+                  onStopTask={(taskId) => { void handleStopTask(taskId); }}
                 />
               )}
-              {ledgerStats.headerChipLabel && (
-                <Tooltip
-                  content={isOverviewOpen ? "收起右侧任务概览" : "展开右侧任务概览"}
-                  placement="down"
-                  renderAnchor={(props) => (
-                    <button
-                      {...props}
-                      type="button"
-                      className="pp-header-subtasks-btn"
-                      data-active={isOverviewOpen || undefined}
-                      aria-expanded={isOverviewOpen}
-                      onClick={() => {
-                        if (isOverviewOpen && effectiveOverviewTab !== "subtasks") {
-                          taskSidebar.setOpen(false);
-                        } else {
-                          handleOpenLedgerOverview();
-                        }
-                      }}
-                    >
-                      <span>{ledgerStats.headerChipLabel}</span>
-                      <span className="pp-header-subtasks-chev" data-open={isOverviewOpen || undefined} aria-hidden="true">›</span>
-                    </button>
-                  )}
-                />
-              )}
+              {headerLayout.showLedgerChip && ledgerStats.headerChipLabel && (() => {
+                const chipTargetSection = ledgerStats.headerChipSection;
+                const chipTooltip = workingLedger?.scopeDrift
+                  ? tr(
+                      "检测到「{title}」偏离当前主线：{reason}\n点击在右侧概览查看拆分建议",
+                      "Detected scope drift for \"{title}\": {reason}\nClick to view split suggestion in Overview",
+                      { title: workingLedger.scopeDrift.suggestedTitle, reason: workingLedger.scopeDrift.reason },
+                    )
+                  : [
+                      ...(ledgerStats.openLoopWarning ? [ledgerStats.openLoopWarning] : []),
+                      isOverviewOpen
+                        ? tr("点击收起右侧任务概览", "Click to collapse task overview")
+                        : tr("点击展开右侧任务概览", "Click to open task overview"),
+                    ].join("\n");
+                return (
+                  <Tooltip
+                    content={chipTooltip}
+                    placement="down"
+                    renderAnchor={(props) => (
+                      <button
+                        {...props}
+                        type="button"
+                        className="pp-header-subtasks-btn"
+                        data-active={isOverviewOpen || undefined}
+                        data-tone={ledgerStats.headerChipTone ?? undefined}
+                        aria-expanded={isOverviewOpen}
+                        onClick={() => {
+                          if (isOverviewOpen) {
+                            taskSidebar.setOpen(false);
+                          } else {
+                            handleOpenLedgerOverview(chipTargetSection);
+                          }
+                        }}
+                      >
+                        {(ledgerStats.headerChipTone === "warn" || ledgerStats.headerChipTone === "error" || ledgerStats.headerChipTone === "busy") && (
+                          <span className="pp-ledger-dot" data-tone={ledgerStats.headerChipTone} aria-hidden="true" />
+                        )}
+                        <span className="pp-header-subtasks-label">{ledgerStats.headerChipLabel}</span>
+                        <span className="pp-header-subtasks-chev" data-open={isOverviewOpen || undefined} aria-hidden="true">›</span>
+                      </button>
+                    )}
+                  />
+                );
+              })()}
             </>
           );
         })()}
@@ -4627,313 +4750,309 @@ export const MatterXrayView = memo(function MatterXrayView({
           );
           const showReopenClosedAction = interactionState === "closed" && Boolean(onSetDisposition);
           const showMarkCompleteAction = canMarkMatterComplete(interactionState) && Boolean(onSetDisposition);
-          const currentHeaderProj = matter.task.projectId
-            ? projects.find((p) => p.id === matter.task.projectId)
-            : undefined;
+          const currentHeaderProj = matterProject ?? undefined;
           const selectableHeaderProjects = selectMoveTargetProjects(projects, matter.task.projectId ?? null);
           const showHeaderProjectBtn = Boolean(
             onChangeProject && (selectableHeaderProjects.length > 0 || currentHeaderProj || onCreateProject),
           );
-          const hasOverflowTaskActions = showHeaderProjectBtn
-            || showShelveAction
-            || showResumeWaitingAction
-            || showEditWaitingAction
-            || showReopenClosedAction
-            || showMarkCompleteAction
-            || matterDocs.length > 0;
-          if (compactHeaderActions) {
-            return (
-              <>
-                {hasOverflowTaskActions && (
-                  <div className="pp-header-more" ref={headerMoreRef}>
-                    <Tooltip content="更多任务操作" placement="down" renderAnchor={(props) => (
-                      <button
-                        {...props}
-                        ref={headerMoreBtnRef}
-                        type="button"
-                        className="pp-topbar-icon-btn"
-                        data-active={headerMoreOpen || undefined}
-                        aria-label="更多任务操作"
-                        aria-haspopup="menu"
-                        aria-expanded={headerMoreOpen}
-                        onClick={() => {
-                          setActionConfirm(null);
-                          setHeaderMoreOpen((open) => !open);
-                        }}
-                      >
-                        <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                          <circle cx="8" cy="4.25" r="1.05" />
-                          <circle cx="8" cy="8" r="1.05" />
-                          <circle cx="8" cy="11.75" r="1.05" />
-                        </svg>
-                      </button>
-                    )} />
-                    {headerMoreOpen && (
-                      <div className="pp-header-menu" role="menu" aria-label="任务操作">
-                        {onRenameMatter && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="pp-header-menu-item"
-                            onClick={() => {
-                              setHeaderMoreOpen(false);
-                              startTitleEdit();
-                            }}
-                          >
-                            <span className="pp-header-menu-copy">
-                              <span className="pp-header-menu-title">重命名任务</span>
-                            </span>
-                          </button>
-                        )}
-                        {showHeaderProjectBtn && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="pp-header-menu-item"
-                            onClick={() => {
-                              setHeaderMoreOpen(false);
-                              setHeaderProjectPickerOpen(true);
-                            }}
-                          >
-                            <span className="pp-header-menu-copy">
-                              <span className="pp-header-menu-title">
-                                {currentHeaderProj ? `所属项目：${currentHeaderProj.name}` : "移入项目"}
-                              </span>
-                            </span>
-                          </button>
-                        )}
-                        {showShelveAction && onSetDisposition && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="pp-header-menu-item"
-                            onClick={() => {
-                              openActionConfirm("shelve", headerMoreBtnRef.current);
-                            }}
-                          >
-                            <span className="pp-header-menu-copy">
-                              <span className="pp-header-menu-title">搁置任务</span>
-                            </span>
-                          </button>
-                        )}
-                        {showResumeWaitingAction && onSetDisposition && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="pp-header-menu-item"
-                            onClick={() => {
-                              openActionConfirm("resume", headerMoreBtnRef.current);
-                            }}
-                          >
-                            <span className="pp-header-menu-copy">
-                              <span className="pp-header-menu-title">恢复任务</span>
-                            </span>
-                          </button>
-                        )}
-                        {showEditWaitingAction && onRequestWait && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="pp-header-menu-item"
-                            onClick={() => {
-                              setHeaderMoreOpen(false);
-                              onRequestWait(matter);
-                            }}
-                          >
-                            <span className="pp-header-menu-copy">
-                              <span className="pp-header-menu-title">
-                                {hasHeaderWaitingCondition ? "修改搁置条件" : "设置搁置条件"}
-                              </span>
-                            </span>
-                          </button>
-                        )}
-                        {showReopenClosedAction && onSetDisposition && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="pp-header-menu-item"
-                            onClick={() => {
-                              openActionConfirm("reopen", headerMoreBtnRef.current);
-                            }}
-                          >
-                            <span className="pp-header-menu-copy">
-                              <span className="pp-header-menu-title">重新打开</span>
-                            </span>
-                          </button>
-                        )}
-                        {showMarkCompleteAction && onSetDisposition && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="pp-header-menu-item"
-                            onClick={() => {
-                              openActionConfirm("complete", headerMoreBtnRef.current);
-                            }}
-                          >
-                            <span className="pp-header-menu-copy">
-                              <span className="pp-header-menu-title">标记完成</span>
-                            </span>
-                          </button>
-                        )}
-                        {matterDocs.length > 0 && (
-                          <button
-                            type="button"
-                            role="menuitem"
-                            className="pp-header-menu-item"
-                            onClick={() => {
-                              setHeaderMoreOpen(false);
-                              const target = matterDocs.find((d) => d.id === activeDocId) ?? matterDocs[0];
-                              if (target) openMatterDoc(target);
-                            }}
-                          >
-                            <span className="pp-header-menu-copy">
-                              <span className="pp-header-menu-title">文档 ({matterDocs.length})</span>
-                            </span>
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-                {workspacePlugins.statusBadges.length > 0 && (
-                <WorkspacePluginBadges
-                  badges={workspacePlugins.statusBadges}
-                  onOpenBrowserUrl={openPluginPreviewUrl}
-                  onOpenPanel={workspacePlugins.openPanel}
-                />
-              )}
-              {headerExtraActions}
-              </>
+
+          const headerActionItems: DeskHeaderActionItem[] = [];
+
+          if (onRenameMatter) {
+            headerActionItems.push({
+              id: "matter.rename",
+              group: "primary",
+              priority: 10,
+              collapsible: true,
+              visibility: "menu_only",
+              label: tr("重命名任务", "Rename task"),
+              onSelect: () => { startTitleEdit(); },
+            });
+          }
+
+          if (showHeaderProjectBtn) {
+            headerActionItems.push({
+              id: "matter.project",
+              group: "primary",
+              priority: 20,
+              collapsible: true,
+              visibility: "menu_only",
+              label: currentHeaderProj ? currentHeaderProj.name : tr("移入项目", "Move to project"),
+              menuLabel: currentHeaderProj
+                ? tr("所属项目：{name}", "Project: {name}", { name: currentHeaderProj.name })
+                : tr("移入项目", "Move to project"),
+              onSelect: (anchorEl) => {
+                setActionConfirm(null);
+                setHeaderProjectPickerAnchor({ el: anchorEl ?? headerMoreBtnRef.current, align: "end" });
+                setHeaderProjectPickerOpen(true);
+              },
+            });
+          }
+
+          if (showShelveAction && onSetDisposition) {
+            headerActionItems.push({
+              id: "matter.shelve",
+              group: "primary",
+              priority: 30,
+              collapsible: true,
+              visibility: "menu_only",
+              label: tr("搁置", "Shelve"),
+              menuLabel: tr("搁置任务", "Shelve task"),
+              ariaHaspopup: "dialog",
+              ariaExpanded: actionConfirm?.kind === "shelve",
+              onSelect: (anchorEl) => { openActionConfirm("shelve", anchorEl ?? headerMoreBtnRef.current); },
+            });
+          }
+
+          if (showResumeWaitingAction && onSetDisposition) {
+            headerActionItems.push({
+              id: "matter.resume",
+              group: "primary",
+              priority: 35,
+              collapsible: true,
+              visibility: "menu_only",
+              label: tr("恢复", "Resume"),
+              menuLabel: tr("恢复任务", "Resume task"),
+              ariaHaspopup: "dialog",
+              ariaExpanded: actionConfirm?.kind === "resume",
+              onSelect: (anchorEl) => { openActionConfirm("resume", anchorEl ?? headerMoreBtnRef.current); },
+            });
+          }
+
+          if (showEditWaitingAction && onRequestWait) {
+            headerActionItems.push({
+              id: "matter.edit_waiting",
+              group: "primary",
+              priority: 38,
+              collapsible: true,
+              visibility: "menu_only",
+              label: hasHeaderWaitingCondition
+                ? tr("修改搁置条件", "Edit shelve conditions")
+                : tr("设置搁置条件", "Set shelve conditions"),
+              onSelect: () => { onRequestWait(matter); },
+            });
+          }
+
+          if (showReopenClosedAction && onSetDisposition) {
+            headerActionItems.push({
+              id: "matter.reopen",
+              group: "primary",
+              priority: 40,
+              collapsible: true,
+              visibility: "menu_only",
+              label: tr("重新打开", "Reopen"),
+              ariaHaspopup: "dialog",
+              ariaExpanded: actionConfirm?.kind === "reopen",
+              onSelect: (anchorEl) => { openActionConfirm("reopen", anchorEl ?? headerMoreBtnRef.current); },
+            });
+          }
+
+          if (showMarkCompleteAction && onSetDisposition) {
+            headerActionItems.push({
+              id: "matter.complete",
+              group: "primary",
+              priority: 50,
+              collapsible: true,
+              visibility: "menu_only",
+              label: tr("标记完成", "Mark complete"),
+              ariaHaspopup: "dialog",
+              ariaExpanded: actionConfirm?.kind === "complete",
+              onSelect: (anchorEl) => { openActionConfirm("complete", anchorEl ?? headerMoreBtnRef.current); },
+            });
+          }
+
+          if (canRetryMatter) {
+            headerActionItems.push({
+              id: "matter.restart",
+              group: "primary",
+              priority: 70,
+              collapsible: true,
+              visibility: "menu_only",
+              label: tr("重启任务", "Restart task"),
+              onSelect: () => { onRetryTask(matter.task.id); },
+            });
+          }
+
+          const availableRetryProviders = runtimeProviders.filter((p) => p.available);
+          const canSwitchEngine = Boolean(onRetryWithRuntime)
+            && availableRetryProviders.length >= 2
+            && interactionState === "needs_review";
+          if (canSwitchEngine && onRetryWithRuntime) {
+            const runRetryWithRuntime = async (providerId: string) => {
+              if (infoBusyKey) return;
+              setInfoBusyKey(`retry:${providerId}`);
+              try {
+                await onRetryWithRuntime(matter.task.id, providerId);
+              } finally {
+                setInfoBusyKey((curr) => (curr === `retry:${providerId}` ? null : curr));
+              }
+            };
+            availableRetryProviders.forEach((p, idx) => {
+              const isCurrent = ownerProvider?.id === p.id;
+              headerActionItems.push({
+                id: `matter.retry_runtime.${p.id}`,
+                group: "primary",
+                priority: 80 + idx,
+                collapsible: true,
+                visibility: "menu_only",
+                dividerBefore: idx === 0,
+                disabled: Boolean(infoBusyKey),
+                label: infoBusyKey === `retry:${p.id}`
+                  ? tr("派发中…", "Dispatching…")
+                  : (isCurrent
+                    ? tr("重跑 · {name}（当前）", "Retry · {name} (Current)", { name: p.name })
+                    : tr("换引擎重做 · {name}", "Retry with {name}", { name: p.name })),
+                onSelect: () => { void runRetryWithRuntime(p.id); },
+              });
+            });
+          }
+
+          const canTerminateTask = interactionState !== "closed";
+          if (canTerminateTask) {
+            headerActionItems.push({
+              id: "matter.terminate",
+              group: "primary",
+              priority: 90,
+              collapsible: true,
+              visibility: "menu_only",
+              tone: "danger",
+              dividerBefore: true,
+              disabled: isStoppingRoot,
+              label: isStoppingRoot ? tr("终止中…", "Terminating…") : tr("终止任务", "Terminate task"),
+              onSelect: (anchor) => { openActionConfirm("stop", anchor ?? headerMoreBtnRef.current); },
+            });
+          }
+
+          if (onDeleteTask) {
+            headerActionItems.push({
+              id: "matter.delete",
+              group: "primary",
+              priority: 95,
+              collapsible: true,
+              visibility: "menu_only",
+              tone: "danger",
+              dividerBefore: !canTerminateTask,
+              label: tr("删除任务", "Delete task"),
+              onSelect: () => { onDeleteTask(matter); },
+            });
+          }
+
+          if (workspacePlugins.headerActions.length > 0) {
+            headerActionItems.push(
+              ...buildPluginDeskHeaderActionDescriptors(
+                workspacePlugins.headerActions,
+                (act) => { void workspacePlugins.triggerContextAction(act); },
+              ),
             );
           }
-          return (
-            <>
-              {showHeaderProjectBtn && (
-                <Tooltip
-                  content={currentHeaderProj ? `所属项目：${currentHeaderProj.name}（点击切换）` : "将任务移入项目"}
-                  placement="down"
-                  renderAnchor={(props) => (
+
+          if (currentHeaderProj && onToggleProjectWiki) {
+            headerActionItems.push({
+              id: "context.project_wiki",
+              group: "context",
+              priority: 10,
+              collapsible: false,
+              label: tr("资料库", "Wiki"),
+              active: projectWikiActive,
+              pressed: projectWikiActive,
+              onSelect: () => { onToggleProjectWiki(currentHeaderProj); },
+              renderInline: () => (
+                <ProjectWikiHeaderButton
+                  project={currentHeaderProj}
+                  active={projectWikiActive}
+                  onToggle={() => { onToggleProjectWiki(currentHeaderProj); }}
+                />
+              ),
+            });
+          }
+
+          const inlinePluginBadges = workspacePlugins.statusBadges.slice(0, headerLayout.maxInlinePluginBadges);
+          const hiddenPluginBadges = workspacePlugins.statusBadges.slice(headerLayout.maxInlinePluginBadges);
+          const hasFoldedChips = Boolean(
+            !headerLayout.showStatusPill
+            || (!headerLayout.showProjectCrumb && matterProject)
+            || (!headerLayout.showMembers && groupRoster.members.length > 0)
+            || (!headerLayout.showLedgerChip && ledgerStats.headerChipLabel),
+          );
+          const overflowHeaderNode = (hasFoldedChips || hiddenPluginBadges.length > 0) ? (
+            <div className="pp-header-overflow-summary" aria-label={tr("已收起的任务状态", "Collapsed task status")}>
+              {hasFoldedChips && (
+                <div className="pp-header-overflow-chips">
+                  {!headerLayout.showStatusPill && statusPill}
+                  {!headerLayout.showProjectCrumb && matterProject && (
+                    <span className="pp-phase-pill" title={tr("所属项目：{name}", "Project: {name}", { name: matterProject.name })}>
+                      <span className="pp-project-dot-xs" style={{ background: matterProject.color }} aria-hidden="true" />
+                      <span className="pp-header-overflow-chip-text">{matterProject.name}</span>
+                    </span>
+                  )}
+                  {!headerLayout.showMembers && groupRoster.members.length > 0 && (
                     <button
-                      {...props}
-                      ref={headerProjectBtnRef}
                       type="button"
-                      className="pp-header-project-btn"
-                      data-assigned={Boolean(currentHeaderProj) || undefined}
-                      data-open={headerProjectPickerOpen || undefined}
-                      aria-haspopup="menu"
-                      aria-expanded={headerProjectPickerOpen}
-                      aria-label={currentHeaderProj ? `当前所属项目 ${currentHeaderProj.name}，切换项目` : "将任务移入项目"}
+                      className="pp-header-subtasks-btn"
                       onClick={() => {
-                        setActionConfirm(null);
-                        setHeaderProjectPickerOpen((v) => !v);
+                        setHeaderMoreOpen(false);
+                        handleOpenLedgerOverview();
                       }}
                     >
-                      {currentHeaderProj ? (
-                        <>
-                          <span
-                            className="pp-project-dot-xs"
-                            style={{ background: currentHeaderProj.color }}
-                            aria-hidden="true"
-                          />
-                          <span className="pp-header-project-label">{currentHeaderProj.name}</span>
-                          <svg
-                            className="pp-header-project-caret"
-                            width="10"
-                            height="10"
-                            viewBox="0 0 12 12"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="1.5"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            aria-hidden="true"
-                          >
-                            <path d="m3 4.5 3 3 3-3" />
-                          </svg>
-                        </>
-                      ) : (
-                        <>
-                          <svg
-                            width="12"
-                            height="12"
-                            viewBox="0 0 16 16"
-                            fill="none"
-                            stroke="currentColor"
-                            strokeWidth="1.45"
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            aria-hidden="true"
-                          >
-                            <path d="M2.2 4.4c0-.66.54-1.2 1.2-1.2h2.7l1.35 1.4h5.15c.66 0 1.2.54 1.2 1.2v5.8c0 .66-.54 1.2-1.2 1.2H3.4c-.66 0-1.2-.54-1.2-1.2V4.4Z" />
-                            <path d="M6.3 8.7h3.8m0 0-1.35-1.35M10.1 8.7l-1.35 1.35" />
-                          </svg>
-                          <span className="pp-header-project-label">移入项目</span>
-                        </>
-                      )}
+                      <span className="pp-header-subtasks-label">
+                        {tr("{count} 位成员", "{count} members", { count: groupRoster.members.length })}
+                      </span>
+                      <span className="pp-header-subtasks-chev" aria-hidden="true">›</span>
                     </button>
                   )}
+                  {!headerLayout.showLedgerChip && ledgerStats.headerChipLabel && (
+                    <button
+                      type="button"
+                      className="pp-header-subtasks-btn"
+                      data-tone={ledgerStats.headerChipTone ?? undefined}
+                      onClick={() => {
+                        setHeaderMoreOpen(false);
+                        handleOpenLedgerOverview(ledgerStats.headerChipSection);
+                      }}
+                    >
+                      {(ledgerStats.headerChipTone === "warn" || ledgerStats.headerChipTone === "error" || ledgerStats.headerChipTone === "busy") && (
+                        <span className="pp-ledger-dot" data-tone={ledgerStats.headerChipTone} aria-hidden="true" />
+                      )}
+                      <span className="pp-header-subtasks-label">{ledgerStats.headerChipLabel}</span>
+                      <span className="pp-header-subtasks-chev" aria-hidden="true">›</span>
+                    </button>
+                  )}
+                </div>
+              )}
+              {hiddenPluginBadges.length > 0 && (
+                <WorkspacePluginBadges
+                  badges={hiddenPluginBadges}
+                  onOpenBrowserUrl={openPluginPreviewUrl}
+                  onOpenPanel={workspacePlugins.openPanel}
+                  onAfterAction={() => setHeaderMoreOpen(false)}
                 />
               )}
-              {showShelveAction && onSetDisposition && (
-                <Button
-                  variant="glass"
-                  aria-haspopup="dialog"
-                  aria-expanded={actionConfirm?.kind === "shelve"}
-                  onClick={(e) => { openActionConfirm("shelve", e.currentTarget); }}
-                >
-                  搁置
-                </Button>
-              )}
-              {showResumeWaitingAction && onSetDisposition && (
-                <Button
-                  variant="glass"
-                  aria-haspopup="dialog"
-                  aria-expanded={actionConfirm?.kind === "resume"}
-                  onClick={(e) => { openActionConfirm("resume", e.currentTarget); }}
-                >
-                  恢复
-                </Button>
-              )}
-              {showReopenClosedAction && onSetDisposition && (
-                <Button
-                  variant="glass"
-                  aria-haspopup="dialog"
-                  aria-expanded={actionConfirm?.kind === "reopen"}
-                  onClick={(e) => { openActionConfirm("reopen", e.currentTarget); }}
-                >
-                  重新打开
-                </Button>
-              )}
-              {showMarkCompleteAction && onSetDisposition && (
-                <Button
-                  variant="glass"
-                  aria-haspopup="dialog"
-                  aria-expanded={actionConfirm?.kind === "complete"}
-                  onClick={(e) => { openActionConfirm("complete", e.currentTarget); }}
-                >
-                  标记完成
-                </Button>
-              )}
-              {matterDocs.length > 0 && (
-                <Button
-                  variant="glass"
-                  onClick={() => {
-                    const target = matterDocs.find((d) => d.id === activeDocId) ?? matterDocs[0];
-                    if (target) openMatterDoc(target);
-                  }}
-                >
-                  文档 ({matterDocs.length})
-                </Button>
-              )}
-              {workspacePlugins.statusBadges.length > 0 && (
+            </div>
+          ) : null;
+          const overflowAttentionTone = (
+            !headerLayout.showLedgerChip
+            && (ledgerStats.headerChipTone === "error" || ledgerStats.headerChipTone === "warn")
+          ) ? ledgerStats.headerChipTone : null;
+
+          return (
+            <DeskHeaderActionBar
+              actions={headerActionItems}
+              compact={headerLayout.compact}
+              overflowOpen={headerMoreOpen}
+              onOverflowOpenChange={setHeaderMoreOpen}
+              overflowTriggerRef={headerMoreBtnRef}
+              onBeforeOverflowToggle={() => setActionConfirm(null)}
+              overflowHeader={overflowHeaderNode}
+              overflowAttentionTone={overflowAttentionTone}
+              badges={inlinePluginBadges.length > 0 ? (
                 <WorkspacePluginBadges
-                  badges={workspacePlugins.statusBadges}
+                  badges={inlinePluginBadges}
                   onOpenBrowserUrl={openPluginPreviewUrl}
                   onOpenPanel={workspacePlugins.openPanel}
                 />
-              )}
-              {headerExtraActions}
-            </>
+              ) : null}
+              extraActions={headerExtraActions}
+            />
           );
         })()}
         sidePane={{
@@ -4947,15 +5066,15 @@ export const MatterXrayView = memo(function MatterXrayView({
           <ConversationSidebarToggle
             open={taskSidebar.open}
             attentionDot={taskBrowserExt.hasAwaitingTakeover}
-            ariaLabelOpen="展开右侧栏"
-            ariaLabelClose="收起右侧栏"
+            ariaLabelOpen={tr("展开右侧栏", "Open right sidebar")}
+            ariaLabelClose={tr("收起右侧栏", "Close right sidebar")}
             onToggle={() => taskSidebar.setOpen(!taskSidebar.open)}
           />
         )}
       />
 
       <div className="pp-xray-split-wrap">
-        <section className="pp-xray-shell" aria-label={`任务详情：${matter.task.title}`}>
+        <section className="pp-xray-shell" aria-label={tr("任务详情：{title}", "Task details: {title}", { title: matter.task.title })}>
           <div
             ref={threadLayoutRef}
             className="pp-xray-thread-layout"
@@ -4997,6 +5116,9 @@ export const MatterXrayView = memo(function MatterXrayView({
             onToggleOpen={workspacePlugins.setDrawerOpen}
             onSelectPanelKey={workspacePlugins.setActiveBottomPanelKey}
             onOpenBrowserUrl={openPluginPreviewUrl}
+            onOpenPanel={workspacePlugins.openPanel}
+            onBindMatterWorkspace={handleBindMatterWorkspace}
+            onRefreshWorkspace={handleRefreshWorkspaceFromPlugin}
           />
         </section>
       </div>
@@ -5006,10 +5128,10 @@ export const MatterXrayView = memo(function MatterXrayView({
       {onChangeProject && (
         <TaskProjectPickerPopover
           open={headerProjectPickerOpen}
-          anchorEl={headerProjectBtnRef.current ?? headerMoreBtnRef.current}
-          align="end"
-          ariaLabel={`选择「${matter.task.title}」所属项目`}
-          sectionTitle="移动到项目"
+          anchorEl={headerProjectPickerAnchor.el ?? headerProjectBtnRef.current ?? headerMoreBtnRef.current}
+          align={headerProjectPickerAnchor.align}
+          ariaLabel={tr("选择「{title}」所属项目", "Choose project for \"{title}\"", { title: matter.task.title })}
+          sectionTitle={tr("移动到项目", "Move to project")}
           currentProjectId={matter.task.projectId ?? null}
           projects={projects}
           onSelectProject={(projectId) => {

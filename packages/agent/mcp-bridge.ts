@@ -57,10 +57,24 @@ export class LocalMcpBridge {
   private server?: Server;
   private port?: number;
   private starting?: Promise<string>;
+  private externalProxyUrl: string | null = null;
 
   constructor(store: AgentStore, callbacks: McpBridgeCallbacks) {
     this.store = store;
     this.callbacks = callbacks;
+  }
+
+  /**
+   * Configures a persistent external HTTP proxy URL (hosted by `RuntimeBrokerServer`).
+   * Issued tokens will hand this stable proxy URL to external CLI/ACP processes so MCP
+   * calls survive full `AgentEngine` daemon restarts seamlessly.
+   */
+  setExternalProxyUrl(url: string | null) {
+    this.externalProxyUrl = url && url.trim() ? url.trim() : null;
+  }
+
+  getUpstreamUrl(): string | null {
+    return this.port ? `http://127.0.0.1:${this.port}/mcp` : null;
   }
 
   private createToolContext(): McpToolContext {
@@ -97,7 +111,7 @@ export class LocalMcpBridge {
   }
 
   async issueToken(input: Omit<McpRunGrant, "token">) {
-    const url = await this.ensureStarted();
+    const upstreamUrl = await this.ensureStarted();
     const token = randomBytes(24).toString("hex");
     const unlockedToolsets = new Set<McpToolsetId>([
       ...(input.hotContext?.unlockedToolsets ?? []),
@@ -106,11 +120,21 @@ export class LocalMcpBridge {
     this.grants.set(token, { ...input, unlockedToolsets, token });
     const bridgeScript = resolveBridgeScript();
     return {
-      url,
+      url: this.externalProxyUrl ?? upstreamUrl,
       token,
       stdioBridgeCommand: process.execPath,
       stdioBridgeArgs: [bridgeScript],
     };
+  }
+
+  /** Restores a previously issued run grant token after a broker-backed engine restart. */
+  async restoreRunGrant(grant: McpRunGrant): Promise<string> {
+    const upstreamUrl = await this.ensureStarted();
+    this.grants.set(grant.token, {
+      ...grant,
+      unlockedToolsets: new Set<McpToolsetId>(grant.unlockedToolsets ?? []),
+    });
+    return upstreamUrl;
   }
 
   revokeToken(token: string) {
@@ -225,8 +249,54 @@ export class LocalMcpBridge {
     return buildMcpCatalogForGrant(grant, this.createToolContext());
   }
 
+  private pluginToolsForGrant(
+    grant: McpRunGrant,
+    builtInNames: ReadonlySet<string>,
+  ): Array<{
+    pluginSlug: string;
+    pluginName: string;
+    descriptor: McpToolDescriptor;
+    riskLevel: "read" | "write";
+  }> {
+    if ((grant.externalTrustScope ?? "owner") !== "owner") return [];
+    const listed = this.callbacks.listPluginAgentTools?.() ?? [];
+    if (listed.length === 0) return [];
+    const readonlyMode = grant.agent.executionSafetyMode === "readonly";
+    const seen = new Set<string>(builtInNames);
+    const out: Array<{
+      pluginSlug: string;
+      pluginName: string;
+      descriptor: McpToolDescriptor;
+      riskLevel: "read" | "write";
+    }> = [];
+    for (const item of listed) {
+      const toolName = item.tool.name?.trim();
+      if (!toolName || seen.has(toolName)) continue;
+      const riskLevel = item.tool.riskLevel === "write" ? "write" : "read";
+      if (readonlyMode && riskLevel === "write") continue;
+      seen.add(toolName);
+      out.push({
+        pluginSlug: item.pluginSlug,
+        pluginName: item.pluginName,
+        riskLevel,
+        descriptor: {
+          name: toolName,
+          description: `[插件：${item.pluginName}] ${item.tool.description}`,
+          inputSchema: (item.tool.inputSchema && typeof item.tool.inputSchema === "object"
+            ? item.tool.inputSchema
+            : { type: "object", properties: {} }),
+        },
+      });
+    }
+    return out;
+  }
+
   private toolsForGrant(grant: McpRunGrant): McpToolDescriptor[] {
-    return this.catalogForGrant(grant).exposedTools;
+    const catalog = this.catalogForGrant(grant);
+    const builtInNames = new Set<string>(catalog.authorizedTools.keys());
+    const pluginTools = this.pluginToolsForGrant(grant, builtInNames);
+    if (pluginTools.length === 0) return catalog.exposedTools;
+    return [...catalog.exposedTools, ...pluginTools.map((p) => p.descriptor)];
   }
 
   private handleToolsetHelp(
@@ -387,6 +457,23 @@ export class LocalMcpBridge {
           // Authorize direct canonical OR legacy-alias invocation against the full authorized catalog
           const canonicalName = resolveCanonicalToolName(name);
           if (!catalog.authorizedTools.has(canonicalName)) {
+            const pluginMatch = this.pluginToolsForGrant(grant, new Set<string>(catalog.authorizedTools.keys()))
+              .find((p) => p.descriptor.name === name);
+            if (pluginMatch && this.callbacks.callPluginAgentTool) {
+              const payload = await this.callbacks.callPluginAgentTool(
+                pluginMatch.pluginSlug,
+                pluginMatch.descriptor.name,
+                args,
+                {
+                  runId: grant.runId,
+                  channelId: grant.channelId,
+                  agentId: grant.agentId,
+                  ...(grant.taskId ? { taskId: grant.taskId } : {}),
+                  ...(grant.rootTaskId ? { rootTaskId: grant.rootTaskId } : {}),
+                },
+              );
+              return { content: [{ type: "text", text: JSON.stringify(payload) }] };
+            }
             throw new Error(`当前伙伴无权调用 MCP 工具：${name}`);
           }
           const { handlerToolName, handlerArgs } = normalizeCanonicalToolInvocation(grant, name, args);

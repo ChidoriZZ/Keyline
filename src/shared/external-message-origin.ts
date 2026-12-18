@@ -5,6 +5,7 @@ import type {
   ExternalChannelLink,
   MessageExternalOrigin,
 } from "../../packages/agent/protocol";
+import { tr } from "./i18n.ts";
 
 export type ExternalOriginScopeKind = "group" | "dm" | "relay" | "forum";
 
@@ -37,6 +38,9 @@ const KNOWN_PLATFORMS: Record<string, ConnectorPlatform> = {
   dingtalk: "dingtalk",
   "微信": "wechat",
   "个人微信": "wechat",
+  "微信插件": "ext:agent-wechat",
+  "wechat plugin": "ext:agent-wechat",
+  "agent-wechat": "ext:agent-wechat",
   wechat: "wechat",
   weixin: "wechat",
   "企业微信": "wecom",
@@ -44,7 +48,9 @@ const KNOWN_PLATFORMS: Record<string, ConnectorPlatform> = {
   wecom: "wecom",
   wework: "wecom",
   github: "github",
-  reddit: "reddit",
+  slack: "ext:slack",
+  telegram: "ext:telegram",
+  reddit: "ext:reddit",
   webhook: "webhook",
   "通用 webhook": "webhook",
 };
@@ -60,13 +66,32 @@ export function isOpaqueExternalId(value?: string | null): boolean {
 export function cleanExternalChannelTitle(rawTitle?: string | null, platformLabel?: string): string {
   const trimmed = (rawTitle ?? "").trim();
   if (!trimmed) return "";
-  const stripped = trimmed
-    .replace(/^\[(?:飞书|钉钉|微信|企业微信|企微|Reddit|Lark|Feishu|DingTalk|WeChat|WeCom)\]\s*/i, "")
+  let stripped = trimmed
+    .replace(/^\[(?:飞书|钉钉|微信(?:插件)?|企业微信|企微|Reddit|Lark|Feishu|DingTalk|WeChat(?:\s+Plugin)?|WeCom)\]\s*/i, "")
     .trim();
-  if (platformLabel && stripped.startsWith(`${platformLabel} · `)) {
-    return stripped.slice(platformLabel.length + 3).trim();
+  const cleanPlat = platformLabel?.trim();
+  if (cleanPlat) {
+    if (stripped.startsWith(`[${cleanPlat}]`)) {
+      stripped = stripped.slice(cleanPlat.length + 2).trim();
+    }
+    if (stripped.startsWith(`${cleanPlat} · `)) {
+      stripped = stripped.slice(cleanPlat.length + 3).trim();
+    }
   }
   return stripped;
+}
+
+function formatExtPlatformLabel(extKey: string): string {
+  const clean = extKey.replace(/^ext:/, "").replace(/^keyline-connector-/, "");
+  if (clean === "agent-wechat") return tr("微信插件", "WeChat Plugin");
+  if (clean === "slack") return "Slack";
+  if (clean === "telegram") return "Telegram";
+  if (clean === "reddit") return "Reddit";
+  if (clean === "email") return "Email";
+  if (clean === "caldav") return "CalDAV";
+  if (clean === "notion") return "Notion";
+  if (clean === "linear") return "Linear";
+  return clean || tr("外部", "External");
 }
 
 function resolvePlatformKey(platform?: string, platformLabel?: string): ConnectorPlatform | "external" {
@@ -75,26 +100,58 @@ function resolvePlatformKey(platform?: string, platformLabel?: string): Connecto
     || platform === "dingtalk"
     || platform === "wechat"
     || platform === "wecom"
-    || platform === "slack"
-    || platform === "telegram"
-    || platform === "reddit"
+    || platform === "github"
     || platform === "webhook"
     || (typeof platform === "string" && platform.startsWith("ext:"))
   ) {
     return platform as ConnectorPlatform;
   }
+  if (platform === "slack" || platform === "telegram" || platform === "reddit" || platform === "email" || platform === "caldav" || platform === "notion" || platform === "linear") {
+    return `ext:${platform}` as ConnectorPlatform;
+  }
   const key = (platformLabel ?? platform ?? "").trim().toLowerCase();
   return KNOWN_PLATFORMS[key] ?? KNOWN_PLATFORMS[(platformLabel ?? "").trim()] ?? "external";
 }
 
+function localizePlatformLabel(
+  platformKey: ConnectorPlatform | "external",
+  rawLabel?: string,
+): string {
+  const canonical = platformKey === "feishu" ? tr("飞书", "Feishu")
+    : platformKey === "dingtalk" ? tr("钉钉", "DingTalk")
+      : platformKey === "wechat" ? tr("微信", "WeChat")
+        : platformKey === "wecom" ? tr("企业微信", "WeCom")
+          : platformKey === "webhook" ? "Webhook"
+            : typeof platformKey === "string" && platformKey.startsWith("ext:")
+              ? formatExtPlatformLabel(platformKey)
+              : tr("外部", "External");
+  const trimmed = rawLabel?.trim();
+  if (!trimmed) return canonical;
+  if (
+    trimmed === "飞书"
+    || trimmed === "钉钉"
+    || trimmed === "微信"
+    || trimmed === "个人微信"
+    || trimmed === "微信插件"
+    || trimmed === "企业微信"
+    || trimmed === "企微"
+    || trimmed === "外部"
+    || trimmed.toLowerCase() === "通用 webhook"
+    || trimmed.toLowerCase() === "wechat plugin"
+  ) {
+    return canonical;
+  }
+  return trimmed;
+}
+
 function platformLabelFromId(channelId?: string): { platformKey: ConnectorPlatform | "external"; platformLabel: string } {
-  if (channelId?.startsWith("ext:feishu:")) return { platformKey: "feishu", platformLabel: "飞书" };
-  if (channelId?.startsWith("ext:dingtalk:")) return { platformKey: "dingtalk", platformLabel: "钉钉" };
-  if (channelId?.startsWith("ext:wechat:")) return { platformKey: "wechat", platformLabel: "微信" };
-  if (channelId?.startsWith("ext:wecom:")) return { platformKey: "wecom", platformLabel: "企业微信" };
-  if (channelId?.startsWith("ext:slack:")) return { platformKey: "slack", platformLabel: "Slack" };
-  if (channelId?.startsWith("ext:telegram:")) return { platformKey: "telegram", platformLabel: "Telegram" };
-  if (channelId?.startsWith("ext:reddit:")) return { platformKey: "reddit", platformLabel: "Reddit" };
+  if (channelId?.startsWith("ext:feishu:")) return { platformKey: "feishu", platformLabel: tr("飞书", "Feishu") };
+  if (channelId?.startsWith("ext:dingtalk:")) return { platformKey: "dingtalk", platformLabel: tr("钉钉", "DingTalk") };
+  if (channelId?.startsWith("ext:wechat:")) return { platformKey: "wechat", platformLabel: tr("微信", "WeChat") };
+  if (channelId?.startsWith("ext:wecom:")) return { platformKey: "wecom", platformLabel: tr("企业微信", "WeCom") };
+  if (channelId?.startsWith("ext:slack:")) return { platformKey: "ext:slack", platformLabel: "Slack" };
+  if (channelId?.startsWith("ext:telegram:")) return { platformKey: "ext:telegram", platformLabel: "Telegram" };
+  if (channelId?.startsWith("ext:reddit:")) return { platformKey: "ext:reddit", platformLabel: "Reddit" };
   if (channelId?.startsWith("ext:webhook:")) return { platformKey: "webhook", platformLabel: "Webhook" };
   if (channelId?.startsWith("ext:ext:")) {
     const rest = channelId.slice("ext:".length);
@@ -102,10 +159,18 @@ function platformLabelFromId(channelId?: string): { platformKey: ConnectorPlatfo
     const extPlatform = secondColon > 4 ? rest.slice(0, secondColon) : rest;
     return {
       platformKey: extPlatform as ConnectorPlatform,
-      platformLabel: extPlatform.slice(4) || "外部",
+      platformLabel: formatExtPlatformLabel(extPlatform),
     };
   }
-  return { platformKey: "external", platformLabel: "外部" };
+  return { platformKey: "external", platformLabel: tr("外部", "External") };
+}
+
+function localizeGenericChatTitle(title: string): string {
+  if (title === "我的单聊") return tr("我的单聊", "My DM");
+  if (title === "私聊") return tr("私聊", "DM");
+  if (title === "单聊") return tr("单聊", "DM");
+  if (title === "群聊") return tr("群聊", "Group Chat");
+  return title;
 }
 
 function isGenericChatTitle(title: string, sourceKind: ConnectorSourceKind): boolean {
@@ -120,60 +185,61 @@ function isGenericChatTitle(title: string, sourceKind: ConnectorSourceKind): boo
 
 function buildBadgeFromOrigin(origin: MessageExternalOrigin): ExternalOriginBadge {
   const platformKey = resolvePlatformKey(origin.platform, origin.platformLabel);
-  const platformLabel = origin.platformLabel || (
-    platformKey === "feishu" ? "飞书"
-      : platformKey === "dingtalk" ? "钉钉"
-        : platformKey === "wechat" ? "微信"
-          : platformKey === "wecom" ? "企业微信"
-            : platformKey === "slack" ? "Slack"
-              : platformKey === "telegram" ? "Telegram"
-                : platformKey === "reddit" ? "Reddit"
-                  : platformKey === "webhook" ? "Webhook"
-                    : typeof platformKey === "string" && platformKey.startsWith("ext:")
-                      ? platformKey.slice(4)
-                      : "外部"
+  const platformLabel = localizePlatformLabel(platformKey, origin.platformLabel);
+  const cleanTitle = cleanExternalChannelTitle(
+    cleanExternalChannelTitle(origin.chatTitle, origin.platformLabel),
+    platformLabel,
   );
-  const cleanTitle = cleanExternalChannelTitle(origin.chatTitle, platformLabel);
 
   if (origin.relayFromAgentName) {
-    const hopNote = origin.relayHop && origin.relayMaxHops ? `（第 ${origin.relayHop}/${origin.relayMaxHops} 跳）` : "";
-    const chatName = cleanTitle && !isGenericChatTitle(cleanTitle, "group") ? cleanTitle : undefined;
-    const tooltipParts = [`来自 ${platformLabel} 群内接力`, `交接伙伴：${origin.relayFromAgentName}${hopNote}`];
-    if (cleanTitle) tooltipParts.push(`群聊：${cleanTitle}`);
+    const hopNote = origin.relayHop && origin.relayMaxHops
+      ? tr("（第 {hop}/{max} 跳）", " (hop {hop}/{max})", { hop: origin.relayHop, max: origin.relayMaxHops })
+      : "";
+    const displayTitle = localizeGenericChatTitle(cleanTitle);
+    const chatName = cleanTitle && !isGenericChatTitle(cleanTitle, "group") ? displayTitle : undefined;
+    const tooltipParts = [
+      tr("来自 {platform} 群内接力", "From {platform} group relay", { platform: platformLabel }),
+      tr("交接伙伴：{partner}{hopNote}", "Handoff partner: {partner}{hopNote}", {
+        partner: origin.relayFromAgentName,
+        hopNote,
+      }),
+    ];
+    if (displayTitle) tooltipParts.push(tr("群聊：{title}", "Group: {title}", { title: displayTitle }));
     return {
       platformKey,
       platformLabel,
       scopeKind: "relay",
-      scopeLabel: `${platformLabel}群接力`,
+      scopeLabel: tr("{platform}群接力", "{platform} Relay", { platform: platformLabel }),
       ...(chatName ? { chatName } : {}),
-      senderLabel: `来自 ${origin.relayFromAgentName}`,
+      senderLabel: tr("来自 {name}", "From {name}", { name: origin.relayFromAgentName }),
       ...(origin.handoffSummary ? { handoffSummary: origin.handoffSummary } : {}),
       tooltip: tooltipParts.join(" · "),
     };
   }
 
   let scopeKind: ExternalOriginScopeKind = "dm";
-  let scopeLabel = `${platformLabel}私聊`;
+  let scopeLabel = tr("{platform}私聊", "{platform} DM", { platform: platformLabel });
   if (origin.sourceKind === "group") {
     scopeKind = "group";
-    scopeLabel = `${platformLabel}群聊`;
+    scopeLabel = tr("{platform}群聊", "{platform} Group", { platform: platformLabel });
   } else if (origin.sourceKind === "forum_thread" || origin.sourceKind === "feed") {
     scopeKind = "forum";
-    scopeLabel = `${platformLabel}帖子`;
+    scopeLabel = tr("{platform}帖子", "{platform} Post", { platform: platformLabel });
   }
 
-  const chatName = cleanTitle && !isGenericChatTitle(cleanTitle, origin.sourceKind) ? cleanTitle : undefined;
+  const displayTitle = localizeGenericChatTitle(cleanTitle);
+  const chatName = cleanTitle && !isGenericChatTitle(cleanTitle, origin.sourceKind) ? displayTitle : undefined;
   const rawSender = origin.senderName?.trim() || "";
   const showSender = !origin.isOwner && origin.sourceKind !== "owner_dm" && Boolean(rawSender) && !isOpaqueExternalId(rawSender);
 
   const tooltipParts = [scopeLabel];
-  if (cleanTitle) tooltipParts.push(cleanTitle);
+  if (displayTitle) tooltipParts.push(displayTitle);
   if (origin.isOwner || origin.sourceKind === "owner_dm") {
-    tooltipParts.push("本人发送");
+    tooltipParts.push(tr("本人发送", "Sent by you"));
   } else if (rawSender) {
-    tooltipParts.push(`发送者：${rawSender}`);
+    tooltipParts.push(tr("发送者：{sender}", "Sender: {sender}", { sender: rawSender }));
   } else if (origin.senderId) {
-    tooltipParts.push(`发送者：${origin.senderId}`);
+    tooltipParts.push(tr("发送者：{sender}", "Sender: {sender}", { sender: origin.senderId }));
   }
 
   return {
@@ -291,6 +357,7 @@ export function resolveExternalMessageDisplay(
 export function formatExternalChannelBadge(
   channel: { id: string; title: string },
   channelLink?: ExternalChannelLink,
+  platformMeta?: { shortName?: string; name?: string },
 ): {
   platformKey: ConnectorPlatform | "external";
   platformLabel: string;
@@ -304,41 +371,46 @@ export function formatExternalChannelBadge(
 } {
   const fromId = platformLabelFromId(channel.id);
   const platformKey = channelLink?.platform ?? fromId.platformKey;
+  const dynamicExtLabel = typeof platformKey === "string" && platformKey.startsWith("ext:")
+    ? (platformMeta?.shortName?.trim() || platformMeta?.name?.trim())
+    : undefined;
   const platformLabel = platformKey === "feishu"
-    ? "飞书"
+    ? tr("飞书", "Feishu")
     : platformKey === "dingtalk"
-      ? "钉钉"
+      ? tr("钉钉", "DingTalk")
       : platformKey === "wechat"
-        ? "微信"
+        ? tr("微信", "WeChat")
         : platformKey === "wecom"
-          ? "企业微信"
-          : platformKey === "reddit"
-            ? "Reddit"
-            : platformKey === "webhook"
-              ? "Webhook"
+          ? tr("企业微信", "WeCom")
+          : platformKey === "webhook"
+            ? "Webhook"
+            : typeof platformKey === "string" && platformKey.startsWith("ext:")
+              ? localizePlatformLabel(platformKey, dynamicExtLabel)
               : fromId.platformLabel;
-  const cleanTitle = cleanExternalChannelTitle(channelLink?.externalTitle || channel.title, platformLabel)
+  const rawCleanTitle = cleanExternalChannelTitle(channelLink?.externalTitle || channel.title, platformLabel)
     || channel.title;
-  const sourceKind = channelLink?.sourceKind ?? inferSourceKindFromLegacyTitle(cleanTitle);
-  const isPlaceholderTitle = sourceKind === "group" && isGenericChatTitle(cleanTitle, "group");
+  const sourceKind = channelLink?.sourceKind ?? inferSourceKindFromLegacyTitle(rawCleanTitle);
+  const isPlaceholderTitle = sourceKind === "group" && isGenericChatTitle(rawCleanTitle, "group");
+  const cleanTitle = localizeGenericChatTitle(rawCleanTitle);
 
   let scopeKind: ExternalOriginScopeKind = "dm";
-  let scopeTag = "私聊";
+  let scopeTag = tr("私聊", "DM");
   if (sourceKind === "group") {
     scopeKind = "group";
-    scopeTag = "群聊";
+    scopeTag = tr("群聊", "Group");
   } else if (sourceKind === "forum_thread" || sourceKind === "feed") {
     scopeKind = "forum";
-    scopeTag = "帖子";
+    scopeTag = tr("帖子", "Post");
   }
 
-  const channelScopeLabel = platformKey === "reddit"
+  const isAsciiPlatform = /^[A-Za-z0-9]/.test(platformLabel);
+  const channelScopeLabel = isAsciiPlatform
     ? `${platformLabel} ${scopeTag}`
-    : `${platformLabel}${scopeTag}`;
+    : tr("{platform}{scope}", "{platform} {scope}", { platform: platformLabel, scope: scopeTag });
 
   const tooltipParts = [channelScopeLabel, cleanTitle];
   if (channelLink?.externalChatId && isPlaceholderTitle) {
-    tooltipParts.push(`群 ID：${channelLink.externalChatId}`);
+    tooltipParts.push(tr("群 ID：{id}", "Group ID: {id}", { id: channelLink.externalChatId }));
   }
 
   return {

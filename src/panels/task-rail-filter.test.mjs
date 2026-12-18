@@ -123,18 +123,21 @@ test("project wiki entry lives in DeskHeader right actions and rail groups share
   const viewsSrc = fs.readFileSync(path.join(repoRoot, "src/panels/PaperclipViews.tsx"), "utf8");
   const toolsSrc = fs.readFileSync(path.join(repoRoot, "src/panels/ProjectToolsView.tsx"), "utf8");
   const xraySrc = fs.readFileSync(path.join(repoRoot, "src/panels/MatterXrayView.tsx"), "utf8");
+  const headerBarSrc = fs.readFileSync(path.join(repoRoot, "src/panels/DeskHeaderActionBar.tsx"), "utf8");
   const workspaceSrc = fs.readFileSync(path.join(repoRoot, "src/panels/AgentWorkspaceWindow.tsx"), "utf8");
   const cssSrc = readDeskCss(path.join(repoRoot, "src/panels/paperclip-desk.css"));
 
-  // Wiki entry removed from task rail and placed in DeskHeader right actions across all project stages
+  // Wiki entry removed from task rail and placed in unified DeskHeader right actions across all project & task stages
   assert.doesNotMatch(viewsSrc, /pp-task-rail-project-nav/);
   assert.doesNotMatch(viewsSrc, /pp-task-rail-proj-entry/);
-  assert.match(viewsSrc, /pp-topbar-wiki-btn/);
+  assert.match(headerBarSrc, /pp-topbar-wiki-btn/);
+  assert.match(viewsSrc, /<ProjectWikiHeaderButton/);
   assert.match(viewsSrc, /headerExtraActions=\{projectWikiHeaderButton\}/);
-  assert.match(viewsSrc, /renderMatterDetail\(activeStage\.matterId,\s*\{\s*sidebarToggle,\s*headerActions:\s*projectWikiHeaderButton\s*\}\)/);
+  assert.match(viewsSrc, /renderMatterDetail\(activeStage\.matterId,\s*\{[\s\S]*?onToggleProjectWiki:\s*toggleProjectWiki/);
   assert.match(toolsSrc, /headerExtraActions\?: ReactNode/);
-  assert.match(xraySrc, /headerExtraActions\?: ReactNode/);
-  assert.match(workspaceSrc, /headerExtraActions=\{headerActions\}/);
+  assert.match(xraySrc, /onToggleProjectWiki\?: \(project: TaskProject\) => void/);
+  assert.match(xraySrc, /<DeskHeaderActionBar/);
+  assert.match(workspaceSrc, /onToggleProjectWiki=\{onToggleProjectWiki\}/);
 
   // Flat two-pane project rail: Tasks pane directly under search/filter/+ header,
   // followed by draggable horizontal splitter and bottom-docked Tools & Automations (opening add menu upward)
@@ -146,7 +149,7 @@ test("project wiki entry lives in DeskHeader right actions and rail groups share
   );
   assert.match(
     viewsSrc,
-    /className="pp-task-rail-tools-label"[\s\S]*?<span className="pp-task-rail-group-title">工具与自动化<\/span>[\s\S]*?placement="up"[\s\S]*?pp-task-rail-tools-add-btn/,
+    /className="pp-task-rail-tools-label"[\s\S]*?<span className="pp-task-rail-group-title">(?:工具与自动化|\{tr\("工具与自动化",[^}]*\})<\/span>[\s\S]*?placement="up"[\s\S]*?pp-task-rail-tools-add-btn/,
   );
   assert.doesNotMatch(viewsSrc, /pp-task-rail-tools-toggle/);
   assert.doesNotMatch(viewsSrc, /pp-task-rail-tasks-section/);
@@ -190,26 +193,26 @@ test("project wiki entry lives in DeskHeader right actions and rail groups share
   assert.match(viewsSrc, /railPartition\.activeOrdered\.map\(renderSidebarMatterItem\)/);
   assert.match(viewsSrc, /pp-task-rail-waiting-group/);
   assert.match(viewsSrc, /pp-task-rail-waiting-toggle/);
-  assert.match(viewsSrc, /<DeskRailSectionHeader[\s\S]*?title="已搁置"/);
-  assert.match(viewsSrc, /<DeskRailSectionHeader[\s\S]*?title="已完成"/);
+  assert.match(viewsSrc, /<DeskRailSectionHeader[\s\S]*?title=(?:"已搁置"|\{tr\("已搁置",)/);
+  assert.match(viewsSrc, /<DeskRailSectionHeader[\s\S]*?title=(?:"已完成"|\{tr\("已完成",)/);
   assert.match(viewsSrc, /waitingMatters\.map\(renderSidebarMatterItem\)/);
-  assert.match(viewsSrc, /aria-label=\{`搁置任务 \$\{matter\.task\.title\}`\}/);
-  assert.match(viewsSrc, /aria-label=\{`恢复处理 \$\{matter\.task\.title\}`\}/);
-  assert.match(viewsSrc, /<span className="pp-task-filter-label">修改搁置条件<\/span>/);
+  assert.match(viewsSrc, /aria-label=\{(?:`搁置任务 \$\{matter\.task\.title\}`|tr\("搁置任务 \{title\}",[^)]*\))\}/);
+  assert.match(viewsSrc, /aria-label=\{(?:`恢复处理 \$\{matter\.task\.title\}`|tr\("恢复处理 \{title\}",[^)]*\))\}/);
+  assert.match(viewsSrc, /<span className="pp-task-filter-label">(?:修改搁置条件|\{tr\("修改搁置条件",[^}]*\})<\/span>/);
 
   // Task topbar, Info tab status label, two-step confirmation for task state mutations, WaitMatterModal dropdown/input polish, and distinct shelved/completed composer borders
   const waitModalSrc = fs.readFileSync(path.join(repoRoot, "src/panels/WaitMatterModal.tsx"), "utf8");
-  assert.match(xraySrc, /\{showShelveAction && onSetDisposition && \(/);
+  assert.match(xraySrc, /if \(showShelveAction && onSetDisposition\)/);
   assert.match(xraySrc, /onSetDisposition\(matter\.task\.id,\s*"waiting"\)/);
   assert.match(viewsSrc, /runQuickDisposition\(confirmMatter\.task\.id,\s*"waiting"\)/);
   assert.match(viewsSrc, /toggleRailActionConfirm\(matter\.task\.id,\s*"shelve"/);
-  assert.match(xraySrc, /openActionConfirm\("shelve",\s*e\.currentTarget\)/);
-  assert.match(viewsSrc, /<span className="pp-task-filter-label">设置搁置条件…<\/span>/);
+  assert.match(xraySrc, /openActionConfirm\("shelve",\s*(?:e\.currentTarget|anchorEl \?\? headerMoreBtnRef\.current)\)/);
+  assert.match(viewsSrc, /<span className="pp-task-filter-label">(?:设置搁置条件…|\{tr\("设置搁置条件…",[^}]*\})<\/span>/);
   assert.match(waitModalSrc, /className="pp-wait-dep-trigger"/);
   assert.match(waitModalSrc, /role="listbox"/);
   assert.doesNotMatch(waitModalSrc, /pp-wait-dep-list/);
   assert.match(cssSrc, /\.pp-wait-datetime-input,\s*\.pp-wait-note-input\s*\{[\s\S]*?height:\s*34px;[\s\S]*?padding:\s*0 11px;/);
-  assert.match(xraySrc, /<span className="pp-kv-key">状态<\/span>\s*<span className="pp-kv-val">\{matterSidebarStatus\.statusLabel\}<\/span>/);
+  assert.match(xraySrc, /const sidebarStatus = resolveMatterSidebarStatus\(matter, phaseMeta\.label, interactionCtx\);[\s\S]*?<span>\{sidebarStatus\.statusLabel\}<\/span>/);
   assert.match(xraySrc, /stateTone=\{composerStateTone\}/);
   assert.match(xraySrc, /statusBanner=\{composerStatusBanner\}/);
   assert.match(xraySrc, /pp-composer-state-strip/);

@@ -29,11 +29,13 @@ import type {
 } from "../../packages/agent/protocol.ts";
 import type {
   ConnectorPlatform,
+  ConnectorPlatformMeta,
   ExternalChannelLink,
   PartnerConnectorRecord,
 } from "../../packages/agent/connectors/types.ts";
 import type { ExternalOriginScopeKind } from "../shared/external-message-origin";
 import { makeExtensionMonogramSvg } from "../shared/connector-extension-ui";
+import { tr, getIntlLocale } from "../shared/i18n";
 import type { DraftUpdate } from "./AgentComposer";
 import type { AgentDraft, AgentDraftAttachment } from "./agent-draft";
 import type { SettingsPageId } from "./PaperclipViews";
@@ -75,6 +77,7 @@ export interface WorkspaceBundle {
   githubWatchers?: GitHubWatcher[];
   signalFlows?: SignalFlowRule[];
   connectors?: PartnerConnectorRecord[];
+  connectorPlatforms?: ConnectorPlatformMeta[];
   endpoints?: PlatformEndpoint[];
   externalChannelLinks?: ExternalChannelLink[];
   tools?: ToolRegistryRecord[];
@@ -111,14 +114,18 @@ export const DEFAULT_CHANNEL = "channel:general";
 export const DEFAULT_SECRETARY_CHANNEL_ID = DEFAULT_CHANNEL;
 export const LAST_CHANNEL_KEY = "keyline.agent.v2.lastTopicId";
 export const LAST_SECTION_KEY = "keyline.paperclip.section";
-export const clockFormatter = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+export const clockFormatter = {
+  format(value?: number | Date): string {
+    return new Intl.DateTimeFormat(getIntlLocale(), { hour: "2-digit", minute: "2-digit", hour12: false }).format(value);
+  },
+};
 
 export function workspaceRpc<T>(method: string, args: Record<string, unknown> = {}) {
   return invoke<T>("agent_workspace_rpc", { method, args });
 }
 
 export function errorText(error: unknown) {
-  return typeof error === "string" ? error : error instanceof Error ? error.message : "操作失败，请重试。";
+  return typeof error === "string" ? error : error instanceof Error ? error.message : tr("操作失败，请重试。", "Operation failed. Please try again.");
 }
 
 export function toBase64(buffer: ArrayBuffer) {
@@ -139,7 +146,7 @@ export async function stageFileViaTauriChunks(file: File): Promise<{
   type: string;
   size: number;
 }> {
-  if (file.size <= 0) throw new Error("不能添加空文件。");
+  if (file.size <= 0) throw new Error(tr("不能添加空文件。", "Cannot attach an empty file."));
   const name = file.name || "attachment";
   const mime = file.type || "application/octet-stream";
   const uploadId = await invoke<string>("agent_upload_begin", { name, mime });
@@ -176,7 +183,7 @@ export async function encodeDraftAttachments(attachments: AgentDraftAttachment[]
     } else if (item.contextId) {
       encoded.push({ contextId: item.contextId, id: item.id });
     } else if (item.file) {
-      if (item.file.size <= 0) throw new Error("不能添加空文件。");
+      if (item.file.size <= 0) throw new Error(tr("不能添加空文件。", "Cannot attach an empty file."));
       if (isTauri()) {
         const staged = await stageFileViaTauriChunks(item.file);
         encoded.push({ contextId: staged.contextId, id: staged.id });
@@ -202,7 +209,7 @@ export function deriveTaskTitleFromText(raw: string): string {
     .split(/\r?\n/)
     .map((line) => line.replace(/^([#>*\-+]+|\d+[.)、])\s*/, "").trim())
     .find(Boolean);
-  if (!firstLine) return "新任务";
+  if (!firstLine) return tr("新任务", "New Task");
   const normalized = firstLine.replace(/\s+/g, " ").trim();
   const sentence = normalized.split(/[。！？!?；;]/)[0]?.trim() ?? "";
   const candidate = sentence.length >= 4 && sentence.length <= 36 ? sentence : normalized;
@@ -232,39 +239,39 @@ export function starterPromptsFor(agent?: AgentProfile): string[] {
   switch (agent?.slug.toLowerCase()) {
     case "coder":
       return [
-        "帮我排查一段报错日志的根本原因",
-        "重构这段代码并补充关键边界测试",
-        "对比两个实现方案的优缺点与取舍",
+        tr("帮我排查一段报错日志的根本原因", "Help me diagnose the root cause of an error log"),
+        tr("重构这段代码并补充关键边界测试", "Refactor this code and add key edge-case tests"),
+        tr("对比两个实现方案的优缺点与取舍", "Compare the trade-offs of two implementation approaches"),
       ];
     case "ppt":
       return [
-        "把这份内容整理成 10 页演示文稿大纲",
-        "提炼一页高管汇报的核心结论与视觉建议",
-        "为产品发布策划结构化幻灯片脚本",
+        tr("把这份内容整理成 10 页演示文稿大纲", "Turn this content into a 10-slide presentation outline"),
+        tr("提炼一页高管汇报的核心结论与视觉建议", "Distill an executive summary slide with visual recommendations"),
+        tr("为产品发布策划结构化幻灯片脚本", "Plan a structured slide deck script for a product launch"),
       ];
     case "video":
       return [
-        "写一份 60 秒产品亮点口播脚本",
-        "把这段文字拆成镜头分镜与画面说明",
-        "润色并整理这批视频字幕文案",
+        tr("写一份 60 秒产品亮点口播脚本", "Write a 60-second voiceover script highlighting product features"),
+        tr("把这段文字拆成镜头分镜与画面说明", "Break this text into a storyboard with visual shot descriptions"),
+        tr("润色并整理这批视频字幕文案", "Polish and organize these video subtitle captions"),
       ];
     case "reviewer":
       return [
-        "对这份方案做一次严格的质量审校",
-        "检查这段实现是否存在遗漏和边界隐患",
-        "列出按优先级排序的修改建议清单",
+        tr("对这份方案做一次严格的质量审校", "Conduct a rigorous quality review of this proposal"),
+        tr("检查这段实现是否存在遗漏和边界隐患", "Check this implementation for gaps and edge-case risks"),
+        tr("列出按优先级排序的修改建议清单", "List prioritized revision recommendations"),
       ];
     case "coordinator":
       return [
-        "把这个复杂目标拆解成可落地的推进计划",
-        "梳理本周关键里程碑与角色分工",
-        "识别项目里的依赖阻塞并给出应对方案",
+        tr("把这个复杂目标拆解成可落地的推进计划", "Break this complex goal into an actionable execution plan"),
+        tr("梳理本周关键里程碑与角色分工", "Map out this week's key milestones and role assignments"),
+        tr("识别项目里的依赖阻塞并给出应对方案", "Identify project dependency blockers and propose mitigations"),
       ];
     default:
       return [
-        "帮我整理今天的工作重点与待办事项",
-        "把一段零散笔记提炼成清晰的结构化总结",
-        "介绍一下你可以帮我处理哪些日常任务",
+        tr("帮我整理今天的工作重点与待办事项", "Organize today's key priorities and to-dos"),
+        tr("把一段零散笔记提炼成清晰的结构化总结", "Distill scattered notes into a clear structured summary"),
+        tr("介绍一下你可以帮我处理哪些日常任务", "Tell me what daily tasks you can help me handle"),
       ];
   }
 }
@@ -286,33 +293,44 @@ export const CALDAV_LOGO_DATA_URL = makeMonogramSvg("#059669", "C");
 export const NOTION_LOGO_DATA_URL = makeMonogramSvg("#111827", "N");
 export const LINEAR_LOGO_DATA_URL = makeMonogramSvg("#5E6AD2", "L");
 
-export const CONNECTOR_PLATFORM_LOGO_URLS: Record<ConnectorPlatform, string> = {
+export const CONNECTOR_PLATFORM_LOGO_URLS: Record<string, string> = {
   feishu: feishuLogoUrl,
   dingtalk: dingtalkLogoUrl,
   wechat: wechatLogoUrl,
+  "ext:agent-wechat": wechatLogoUrl,
+  "ext:keyline-connector-agent-wechat": wechatLogoUrl,
   wecom: wecomLogoUrl,
-  slack: SLACK_LOGO_DATA_URL,
-  telegram: TELEGRAM_LOGO_DATA_URL,
-  email: EMAIL_LOGO_DATA_URL,
-  caldav: CALDAV_LOGO_DATA_URL,
-  notion: NOTION_LOGO_DATA_URL,
-  linear: LINEAR_LOGO_DATA_URL,
   github: githubLogoUrl,
-  reddit: redditLogoUrl,
   webhook: WEBHOOK_LOGO_DATA_URL,
+  "ext:slack": SLACK_LOGO_DATA_URL,
+  "ext:keyline-connector-slack": SLACK_LOGO_DATA_URL,
+  "ext:telegram": TELEGRAM_LOGO_DATA_URL,
+  "ext:keyline-connector-telegram": TELEGRAM_LOGO_DATA_URL,
+  "ext:email": EMAIL_LOGO_DATA_URL,
+  "ext:keyline-connector-email": EMAIL_LOGO_DATA_URL,
+  "ext:caldav": CALDAV_LOGO_DATA_URL,
+  "ext:keyline-connector-caldav": CALDAV_LOGO_DATA_URL,
+  "ext:notion": NOTION_LOGO_DATA_URL,
+  "ext:keyline-connector-notion": NOTION_LOGO_DATA_URL,
+  "ext:linear": LINEAR_LOGO_DATA_URL,
+  "ext:keyline-connector-linear": LINEAR_LOGO_DATA_URL,
+  "ext:reddit": redditLogoUrl,
+  "ext:keyline-connector-reddit": redditLogoUrl,
 };
 
 export function ExternalPlatformIcon({
   platformKey,
   scopeKind,
   size = 14,
+  iconUrl,
 }: {
   platformKey: ConnectorPlatform | "external";
   scopeKind: ExternalOriginScopeKind;
   size?: number;
+  iconUrl?: string;
 }) {
   if (platformKey !== "external") {
-    const logoSrc = CONNECTOR_PLATFORM_LOGO_URLS[platformKey] ?? makeExtensionMonogramSvg(platformKey);
+    const logoSrc = iconUrl || CONNECTOR_PLATFORM_LOGO_URLS[platformKey] || makeExtensionMonogramSvg(platformKey);
     return (
       <img
         src={logoSrc}

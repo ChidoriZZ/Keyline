@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BackgroundStore, type BackgroundTaskInput, type ScheduleInput } from "./background-store.ts";
@@ -7,8 +8,11 @@ import { SecurityAuditStore } from "./audit-store.ts";
 import { AsyncWakeupStore } from "./async-wakeup-manager.ts";
 import { SignalFlowStore } from "./signal-flow-store.ts";
 import { StagedActionStore } from "./staged-action-store.ts";
+import { ProjectWikiVersionStore } from "./project-wiki-versions.ts";
 import { WebWatcherStore } from "./web-watcher.ts";
 import { BUILTIN_TOOL_SYNC_ITEMS } from "./builtin-tools.ts";
+import { KEYLINE_APP_VERSION } from "./diagnostics-updater.ts";
+import { runLocalMigrations, type MigrationRunReport } from "./migrations/index.ts";
 import { ConnectorStore } from "./connectors/connector-store.ts";
 import { WorkspaceFtsIndex } from "./fts-search.ts";
 import { collectProjectWikiIndexEntries, searchProjectWikiDirect } from "./project-wiki.ts";
@@ -22,7 +26,7 @@ import {
   MAX_ARTIFACT_READ_BYTES, MAX_UPLOAD_BYTES, boundText, hasFilteredReply,
   type AbnormalExitReason, type AbnormalExitRecoveryItem, type AbnormalExitRecoveryRecord,
   type ActiveAsyncCommandSummary, type ActiveWakeupWatchSummary, type Artifact, type AutomationRuleKind, type BackgroundTask, type BackgroundTaskDetail, type Checkpoint, type ConnectorPlatform, type ConversationMessage,
-  type ExecutionSafetyMode, type ExtensionHandoff, type InboxItem,
+  type DetachedBrokerRunState, type ExecutionSafetyMode, type ExtensionHandoff, type InboxItem, type InterruptedRunResumeBrief,
   type MatterDisposition, type MatterInteractionState, type MatterLedgerPatchInput, type MatterPhase, type MatterRunSummary, type MatterSummary, type MatterTimelineItem, type MatterWaitingMeta, type MatterWorkingLedger, type MatterXray,
   type Memory, type MessageExternalOrigin, type MessageReference, type PlannedRestartCheckpoint, type PlannedRestartReason, type Run,
   type RunStatus, type RuntimeKind, type RunUsage, type Send, type SendReceipt, type Snapshot, type TaskKind, type TaskProject, type TaskReview,
@@ -32,6 +36,7 @@ import { mergeUsage } from "./execution-trace.ts";
 import { applyMatterLedgerPatch } from "./matter-ledger.ts";
 import { formatSecretGuidanceMarkdown } from "./approval-links.ts";
 import { extractReadableSummary } from "./text-sanitize.ts";
+import type { WorkspaceTaskActivity } from "./plugins/types.ts";
 
 const FILE_COMPARE_CHUNK_BYTES = 256 * 1024;
 const MAX_IN_MEMORY_ARTIFACT_READ_BYTES = 64 * 1024 * 1024;
@@ -366,7 +371,18 @@ export class AgentStore {
   readonly asyncWakeups: AsyncWakeupStore;
   readonly signalFlows: SignalFlowStore;
   readonly stagedActions: StagedActionStore;
+  readonly wikiVersions: ProjectWikiVersionStore;
+  readonly migrationReport: MigrationRunReport;
   private readonly completedRunCache = new Map<string, { sig: string; run: Run; messages: ConversationMessage[] }>();
+  private readonly completedMatterRunCache = new Map<string, {
+    sig: string;
+    tools: ToolExecution[];
+    cliLogCount: number;
+    thinking: ThinkingStep[];
+    runtimeProviderId?: string;
+    runtimeModel?: string;
+    usage?: RunUsage;
+  }>();
   private activeAsyncCommandsResolver?: (rootTaskId: string) => ActiveAsyncCommandSummary[];
   private activeWakeupWatchesResolver?: (rootTaskId: string) => ActiveWakeupWatchSummary[];
 
@@ -381,10 +397,12 @@ export class AgentStore {
   private invalidateRunCache(runId?: string) {
     if (!runId) {
       this.completedRunCache.clear();
+      this.completedMatterRunCache.clear();
       return;
     }
     this.completedRunCache.delete(`${runId}|0`);
     this.completedRunCache.delete(`${runId}|1`);
+    this.completedMatterRunCache.delete(runId);
   }
 
   constructor(directory: string, options: AgentStoreOptions = {}) {
@@ -392,7 +410,8 @@ export class AgentStore {
     this.blobs = join(directory, "artifacts");
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     mkdirSync(this.blobs, { recursive: true, mode: 0o700 });
-    this.db = new DatabaseSync(join(directory, "agent.sqlite"));
+    const dbPath = join(directory, "agent.sqlite");
+    this.db = new DatabaseSync(dbPath);
     this.db.function("history_safe", { deterministic: true }, (text) => Number(!CREDENTIAL_IN_MEMORY.test(String(text ?? ""))));
     this.memory = new MemoryStore(this.db);
     this.skills = new SkillStore(this.db, join(directory, "skills"));
@@ -406,6 +425,7 @@ export class AgentStore {
     this.asyncWakeups = new AsyncWakeupStore(this.db);
     this.signalFlows = new SignalFlowStore(this.db);
     this.stagedActions = new StagedActionStore(this.db);
+    this.wikiVersions = new ProjectWikiVersionStore(this.db);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -414,35 +434,64 @@ export class AgentStore {
       PRAGMA cache_size = -32000;
       PRAGMA mmap_size = 134217728;
     `);
-    // Node.js `node:sqlite` enables `PRAGMA foreign_keys = 1` by default.
-    // Table-rebuild migrations (`DROP TABLE` + `ALTER TABLE ... RENAME TO`) must run
-    // with foreign keys explicitly disabled outside a transaction so referencing tables
-    // neither fail with FOREIGN KEY constraint errors nor trigger ON DELETE CASCADE wipes.
-    this.db.exec("PRAGMA foreign_keys = OFF;");
     try {
-      this.workspace.ensurePerOrgAgentSlugSchema();
-      this.workspace.ensureApprovalActionKindsSchema();
-      this.workspace.ensureExternalOnlyRuntimeSchema();
-    } finally {
-      this.db.exec("PRAGMA foreign_keys = ON;");
+      this.migrationReport = runLocalMigrations({
+        db: this.db,
+        dbPath,
+        dataDir: directory,
+        currentAppVersion: KEYLINE_APP_VERSION,
+        ensureLatestBaseSchema: () => this.ensureLatestBaseSchema(),
+        stores: {
+          workspace: this.workspace,
+          memory: this.memory,
+          skills: this.skills,
+          wikiVersions: this.wikiVersions,
+        },
+      });
+    } catch (error) {
+      try {
+        this.db.close();
+      } catch {
+        // Ignore close error on startup failure
+      }
+      throw error;
     }
+    this.transaction(() => {
+      // Idempotent runtime catalog sync (not schema migrations): keeps built-in 0-Token A2UI tools,
+      // unified quick actions, and built-in read-only skills in sync on every boot.
+      const now = Date.now();
+      this.workspace.syncBuiltinTools(BUILTIN_TOOL_SYNC_ITEMS, now);
+      this.workspace.seedQuickActions(now);
+      this.skills.syncBuiltinSkills();
+    });
+    this.recover(options);
+    this.cleanupStaleStagedUploads();
+  }
+
+  private ensureLatestBaseSchema(): void {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS runs (
         id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, user_id TEXT NOT NULL, assistant_id TEXT NOT NULL,
         status TEXT NOT NULL, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
         reinject INTEGER NOT NULL DEFAULT 1, background_task_id TEXT, background_only INTEGER NOT NULL DEFAULT 0,
-        foreground_task_id TEXT, topic_id TEXT REFERENCES background_tasks(id)
+        foreground_task_id TEXT, topic_id TEXT REFERENCES background_tasks(id),
+        channel_id TEXT REFERENCES channels(id), agent_id TEXT REFERENCES agents(id),
+        runtime_kind TEXT, external_session_id TEXT, workspace_path TEXT,
+        parent_run_id TEXT REFERENCES runs(id), rewound_at INTEGER
       ) STRICT;
       CREATE TABLE IF NOT EXISTS messages (
         id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), role TEXT NOT NULL,
-        text TEXT NOT NULL, attachments TEXT NOT NULL, created_at INTEGER NOT NULL, reply_to TEXT
+        text TEXT NOT NULL, attachments TEXT NOT NULL, created_at INTEGER NOT NULL, reply_to TEXT,
+        channel_id TEXT REFERENCES channels(id), sender_type TEXT NOT NULL DEFAULT 'user',
+        sender_agent_id TEXT REFERENCES agents(id), mentions_json TEXT NOT NULL DEFAULT '[]',
+        external_origin_json TEXT
       ) STRICT;
       CREATE TABLE IF NOT EXISTS conversation_restarts (
         after_run_id TEXT PRIMARY KEY REFERENCES runs(id), created_at INTEGER NOT NULL
       ) STRICT;
       CREATE TABLE IF NOT EXISTS artifacts (
         id TEXT PRIMARY KEY, run_id TEXT REFERENCES runs(id), name TEXT NOT NULL,
-        mime_type TEXT NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL
+        mime_type TEXT NOT NULL, size INTEGER NOT NULL, created_at INTEGER NOT NULL, org_id TEXT
       ) STRICT;
       CREATE TABLE IF NOT EXISTS search_result_archives (
         run_id TEXT NOT NULL REFERENCES runs(id), tool_call_id TEXT NOT NULL,
@@ -468,194 +517,41 @@ export class AgentStore {
         run_id TEXT NOT NULL REFERENCES runs(id), version INTEGER NOT NULL,
         PRIMARY KEY (run_id, version)
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS sync_entity_unknown_fields (
+        entity_type TEXT NOT NULL,
+        logical_key TEXT NOT NULL,
+        extra_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (entity_type, logical_key)
+      ) STRICT;
       CREATE INDEX IF NOT EXISTS run_memory_versions_lookup ON run_memory_versions(version);
       CREATE INDEX IF NOT EXISTS runs_created_idx ON runs(created_at);
+      CREATE INDEX IF NOT EXISTS runs_background_task_idx ON runs(background_task_id);
+      CREATE INDEX IF NOT EXISTS runs_foreground_task_idx ON runs(foreground_task_id);
+      CREATE INDEX IF NOT EXISTS runs_topic_idx ON runs(topic_id);
+      CREATE INDEX IF NOT EXISTS runs_channel_idx ON runs(channel_id, created_at);
+      CREATE INDEX IF NOT EXISTS runs_agent_idx ON runs(agent_id, status);
       CREATE INDEX IF NOT EXISTS messages_run_idx ON messages(run_id);
+      CREATE INDEX IF NOT EXISTS messages_channel_idx ON messages(channel_id, created_at);
       CREATE INDEX IF NOT EXISTS artifacts_run_idx ON artifacts(run_id);
+      CREATE INDEX IF NOT EXISTS artifacts_org_idx ON artifacts(org_id);
       CREATE INDEX IF NOT EXISTS events_run_idx ON events(run_id, seq);
       CREATE INDEX IF NOT EXISTS events_run_kind_seq_idx ON events(run_id, kind, seq);
       CREATE INDEX IF NOT EXISTS checkpoints_run_idx ON checkpoints(run_id, kind, seq);
       CREATE INDEX IF NOT EXISTS run_memory_lookup_idx ON run_memory(scope, key);
     `);
-    this.transaction(() => {
-      const columns = this.db.prepare("PRAGMA table_info(tool_executions)").all();
-      this.memory.initialize();
-      this.skills.initialize();
-      if (!columns.some(({ name }) => name === "input")) this.db.exec("ALTER TABLE tool_executions ADD COLUMN input TEXT");
-      if (!columns.some(({ name }) => name === "output")) this.db.exec("ALTER TABLE tool_executions ADD COLUMN output TEXT");
-      const runColumns = this.db.prepare("PRAGMA table_info(runs)").all();
-      if (!runColumns.some(({ name }) => name === "background_task_id")) this.db.exec("ALTER TABLE runs ADD COLUMN background_task_id TEXT");
-      if (!runColumns.some(({ name }) => name === "background_only")) this.db.exec("ALTER TABLE runs ADD COLUMN background_only INTEGER NOT NULL DEFAULT 0");
-      if (!runColumns.some(({ name }) => name === "foreground_task_id")) this.db.exec("ALTER TABLE runs ADD COLUMN foreground_task_id TEXT");
-      const migrateTopics = !runColumns.some(({ name }) => name === "topic_id");
-      if (migrateTopics) this.db.exec("ALTER TABLE runs ADD COLUMN topic_id TEXT REFERENCES background_tasks(id)");
-      const messageColumns = this.db.prepare("PRAGMA table_info(messages)").all();
-      if (!messageColumns.some(({ name }) => name === "reply_to")) this.db.exec("ALTER TABLE messages ADD COLUMN reply_to TEXT");
-      this.db.exec(`
-        CREATE INDEX IF NOT EXISTS runs_background_task_idx ON runs(background_task_id);
-        CREATE INDEX IF NOT EXISTS runs_foreground_task_idx ON runs(foreground_task_id);
-        CREATE INDEX IF NOT EXISTS runs_topic_idx ON runs(topic_id);
-      `);
-      this.background.initialize();
-      this.workspace.initialize();
-      this.connectors.initialize();
-      this.fts.initialize();
-      this.audit.initialize();
-      this.webWatchers.initialize();
-      this.asyncWakeups.initialize();
-      this.signalFlows.initialize();
-      this.stagedActions.initialize();
-      const runsV2Columns: [string, string][] = [
-        ["channel_id", "TEXT REFERENCES channels(id)"],
-        ["agent_id", "TEXT REFERENCES agents(id)"],
-        ["runtime_kind", "TEXT"],
-        ["external_session_id", "TEXT"],
-        ["workspace_path", "TEXT"],
-        ["parent_run_id", "TEXT REFERENCES runs(id)"],
-        ["rewound_at", "INTEGER"],
-      ];
-      for (const [col, def] of runsV2Columns) {
-        if (!runColumns.some(({ name }) => name === col)) this.db.exec(`ALTER TABLE runs ADD COLUMN ${col} ${def}`);
-      }
-      const messagesV2Columns: [string, string][] = [
-        ["channel_id", "TEXT REFERENCES channels(id)"],
-        ["sender_type", "TEXT NOT NULL DEFAULT 'user'"],
-        ["sender_agent_id", "TEXT REFERENCES agents(id)"],
-        ["mentions_json", "TEXT NOT NULL DEFAULT '[]'"],
-        ["external_origin_json", "TEXT"],
-      ];
-      for (const [col, def] of messagesV2Columns) {
-        if (!messageColumns.some(({ name }) => name === col)) this.db.exec(`ALTER TABLE messages ADD COLUMN ${col} ${def}`);
-      }
-      this.db.exec(`
-        CREATE INDEX IF NOT EXISTS runs_channel_idx ON runs(channel_id, created_at);
-        CREATE INDEX IF NOT EXISTS runs_agent_idx ON runs(agent_id, status);
-        CREATE INDEX IF NOT EXISTS messages_channel_idx ON messages(channel_id, created_at);
-      `);
-      if (migrateTopics) this.db.exec(`UPDATE runs AS r SET topic_id = foreground_task_id
-        WHERE foreground_task_id IS NOT NULL AND background_task_id IS NULL AND background_only = 0
-          AND EXISTS (SELECT 1 FROM background_tasks t WHERE t.id = r.foreground_task_id AND t.mode = 'foreground'
-            AND r.id != COALESCE(t.source_run_id, (SELECT run_id FROM messages WHERE id = t.source_message_id), t.run_id))`);
-      const version = Number(this.db.prepare("PRAGMA user_version").get()?.user_version ?? 0);
-      if (version === 0) {
-        // An explicit reply to a completed foreground task advances its run_id and updated_at.
-        // The old automatic matcher could set both links on a later turn without touching that task.
-        this.db.exec(`UPDATE runs AS r SET topic_id = NULL, foreground_task_id = NULL
-          WHERE r.topic_id IS NOT NULL AND r.topic_id = r.foreground_task_id
-            AND r.background_only = 0 AND r.background_task_id IS NULL
-            AND EXISTS (SELECT 1 FROM background_tasks t WHERE t.id = r.topic_id
-              AND t.mode = 'foreground' AND t.request_id = 'foreground:' || t.source_run_id
-              AND t.run_id = t.source_run_id AND t.run_id != r.id AND t.status = 'completed'
-              AND t.finished_at < r.created_at AND t.updated_at < r.created_at);
-          PRAGMA user_version = 1;`);
-      }
-      if (version < 2) {
-        const at = Date.now();
-        this.workspace.seedDefaults(at);
-        this.db.prepare(`UPDATE runs SET channel_id = COALESCE(channel_id, ?),
-          agent_id = COALESCE(agent_id, ?), runtime_kind = COALESCE(runtime_kind, 'cli_process')
-          WHERE channel_id IS NULL OR agent_id IS NULL OR runtime_kind IS NULL`)
-          .run(DEFAULT_CHANNEL_ID, DEFAULT_AGENT_ID);
-        this.db.prepare(`UPDATE messages SET channel_id = COALESCE(channel_id, ?),
-          sender_type = CASE WHEN role = 'assistant' THEN 'agent' ELSE 'user' END,
-          sender_agent_id = CASE WHEN role = 'assistant' THEN COALESCE(sender_agent_id, ?) ELSE sender_agent_id END
-          WHERE channel_id IS NULL`)
-          .run(DEFAULT_CHANNEL_ID, DEFAULT_AGENT_ID);
-        this.db.prepare(`UPDATE background_tasks SET channel_id = COALESCE(channel_id, ?),
-          assignee_agent_id = COALESCE(assignee_agent_id, ?)
-          WHERE channel_id IS NULL`)
-          .run(DEFAULT_CHANNEL_ID, DEFAULT_AGENT_ID);
-        this.db.prepare(`UPDATE task_schedules SET channel_id = COALESCE(channel_id, ?),
-          target_agent_id = COALESCE(target_agent_id, ?)
-          WHERE channel_id IS NULL`)
-          .run(DEFAULT_CHANNEL_ID, DEFAULT_AGENT_ID);
-        const latestActivity = this.db.prepare("SELECT MAX(updated_at) AS latest FROM runs WHERE channel_id = ?")
-          .get(DEFAULT_CHANNEL_ID) as { latest: number | null } | undefined;
-        if (latestActivity?.latest) this.workspace.touchChannel(DEFAULT_CHANNEL_ID, latestActivity.latest);
-        this.db.exec("PRAGMA user_version = 2;");
-      }
-      if (version < 3) {
-        this.workspace.seedQuickActions(Date.now(), true);
-        this.db.exec("PRAGMA user_version = 3;");
-      }
-      if (version < 4) {
-        this.workspace.backfillPaperclipFields();
-        this.db.exec("PRAGMA user_version = 4;");
-      }
-      if (version < 5) {
-        this.workspace.backfillV2SecretaryAndMatters(Date.now());
-        this.db.exec("PRAGMA user_version = 5;");
-      }
-      if (version < 6) {
-        this.db.exec("PRAGMA user_version = 6;");
-      }
-      const artifactColumns = this.db.prepare("PRAGMA table_info(artifacts)").all();
-      if (!artifactColumns.some(({ name }) => name === "org_id")) {
-        this.db.exec("ALTER TABLE artifacts ADD COLUMN org_id TEXT");
-      }
-      this.db.exec("CREATE INDEX IF NOT EXISTS artifacts_org_idx ON artifacts(org_id);");
-      if (version < 7) {
-        this.workspace.migrateLegacyDataToDefaultOrgIfNeeded(Date.now());
-        this.db.exec("PRAGMA user_version = 7;");
-      }
-      if (version < 8) {
-        this.workspace.backfillOrgWorkspaceDirs(Date.now());
-        this.db.exec(`
-          UPDATE artifacts
-          SET org_id = (
-            SELECT COALESCE(c.org_id, a.org_id)
-            FROM runs r
-            LEFT JOIN channels c ON c.id = r.channel_id
-            LEFT JOIN agents a ON a.id = r.agent_id
-            WHERE r.id = artifacts.run_id
-          )
-          WHERE org_id IS NULL AND run_id IS NOT NULL;
-          PRAGMA user_version = 8;
-        `);
-      }
-      if (version < 9) {
-        this.workspace.backfillOrgWorkspaceDirs(Date.now());
-        this.db.exec("PRAGMA user_version = 9;");
-      }
-      if (version < 10) {
-        this.db.exec(`
-          UPDATE background_tasks
-          SET task_kind = 'followup'
-          WHERE substr(request_id, 1, 14) = 'boss-instruct:' AND task_kind != 'followup';
-          UPDATE background_tasks
-          SET matter_phase = 'completed'
-          WHERE task_kind = 'matter'
-            AND matter_phase = 'running'
-            AND status = 'completed'
-            AND EXISTS (
-              SELECT 1 FROM background_tasks f
-              WHERE f.root_task_id = background_tasks.id AND f.id != background_tasks.id
-                AND f.task_kind = 'followup' AND f.status = 'completed'
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM background_tasks c
-              WHERE c.root_task_id = background_tasks.id AND c.id != background_tasks.id
-                AND c.task_kind IN ('subtask', 'review', 'recovery', 'followup')
-                AND c.status IN ('queued', 'running', 'failed', 'interrupted', 'stopped')
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM approval_requests a
-              WHERE (a.root_task_id = background_tasks.id OR a.task_id = background_tasks.id)
-                AND a.status = 'pending'
-            );
-          PRAGMA user_version = 10;
-        `);
-      }
-      // Always keep official built-in 0-Token A2UI tools synced on boot for both
-      // fresh and upgraded databases (preserves user enabled/launcher/run counters
-      // and prunes retired legacy builtin extension entries).
-      this.workspace.syncBuiltinTools(BUILTIN_TOOL_SYNC_ITEMS, Date.now());
-      // Ensure unified quick actions & legacy per-action routing migration run once
-      // on both fresh and upgraded databases (idempotent via quick_actions.unified_v1_migrated).
-      this.workspace.seedQuickActions(Date.now());
-    });
-    this.recover(options);
-    this.cleanupStaleStagedUploads();
+    this.memory.initialize();
+    this.skills.initialize();
+    this.background.initialize();
+    this.workspace.initialize();
+    this.connectors.initialize();
+    this.fts.initialize();
+    this.audit.initialize();
+    this.webWatchers.initialize();
+    this.asyncWakeups.initialize();
+    this.signalFlows.initialize();
+    this.stagedActions.initialize();
+    this.wikiVersions.initialize();
   }
 
   private cleanupStaleStagedUploads(maxAgeMs = 60 * 60 * 1000) {
@@ -744,6 +640,14 @@ export class AgentStore {
   private recover(options: AgentStoreOptions = {}) {
     const activePlannedCheckpoint = this.getPendingPlannedRestartCheckpoint();
     const isPlannedRestart = Boolean(activePlannedCheckpoint);
+    const protectedBrokerRunIds = new Set<string>(
+      (activePlannedCheckpoint?.detachedBrokerRuns ?? []).map((r) => r.runId),
+    );
+    const protectedBrokerTaskIds = new Set<string>(
+      (activePlannedCheckpoint?.detachedBrokerRuns ?? [])
+        .map((r) => r.backgroundTaskId)
+        .filter((id): id is string => Boolean(id)),
+    );
     const interruptedMessage = isPlannedRestart
       ? "Keyline 正在平滑更新重启，即将自动续跑。已有进展已保留。"
       : "上次运行因进程退出而中断。已有内容已保留。";
@@ -786,6 +690,7 @@ export class AgentStore {
       interruptedAt: number;
     }[] = [];
     for (const interrupted of running) {
+      if (protectedBrokerRunIds.has(interrupted.id)) continue;
       this.transaction(() => {
         const { id, text, attachments, assistantText } = interrupted;
         const message = interruptedMessage;
@@ -852,6 +757,8 @@ export class AgentStore {
     `).all() as unknown as { id: string; runId: string | null }[];
     const recoveredOrphanTasks: { taskId: string; runId: string | null; interruptedAt: number }[] = [];
     for (const orphan of orphanRunningTasks) {
+      if (protectedBrokerTaskIds.has(orphan.id)) continue;
+      if (orphan.runId && protectedBrokerRunIds.has(orphan.runId)) continue;
       this.transaction(() => {
         const at = Date.now();
         const message = interruptedMessage;
@@ -1139,14 +1046,230 @@ export class AgentStore {
     });
   }
 
+  collectInterruptedRunResumeBrief(
+    runId: string,
+    reason: "planned_restart" | "abnormal_exit" = "planned_restart",
+  ): InterruptedRunResumeBrief | null {
+    const runRow = this.db.prepare(`
+      SELECT r.id, r.updated_at AS updatedAt, r.workspace_path AS workspacePath,
+             r.external_session_id AS externalSessionId, a.text AS assistantText
+      FROM runs r LEFT JOIN messages a ON a.id = r.assistant_id
+      WHERE r.id = ?
+    `).get(runId) as {
+      id: string;
+      updatedAt: number;
+      workspacePath: string | null;
+      externalSessionId: string | null;
+      assistantText: string | null;
+    } | undefined;
+    if (!runRow) return null;
+
+    const toolRows = this.db.prepare(`
+      SELECT name, label, status, error
+      FROM tool_executions
+      WHERE run_id = ?
+      ORDER BY rowid ASC
+    `).all(runId) as unknown as {
+      name: string;
+      label: string | null;
+      status: string;
+      error: string | null;
+    }[];
+    const completedTools: InterruptedRunResumeBrief["completedTools"] = [];
+    const interruptedTools: InterruptedRunResumeBrief["interruptedTools"] = [];
+    for (const tool of toolRows) {
+      if (tool.status === "running" || tool.error === "执行结果未知。") {
+        interruptedTools.push({
+          name: tool.name,
+          ...(tool.label ? { label: boundText(tool.label, 160) } : {}),
+        });
+      } else {
+        completedTools.push({
+          name: tool.name,
+          ...(tool.label ? { label: boundText(tool.label, 160) } : {}),
+          status: tool.status,
+        });
+      }
+    }
+
+    const approvalRows = this.workspace.listApprovals({ limit: 100 })
+      .filter((ap) => ap.runId === runId && (ap.status === "pending" || ap.status === "expired"));
+    const expiredApprovals: InterruptedRunResumeBrief["expiredApprovals"] = [];
+    for (const ap of approvalRows) {
+      let command: string | undefined;
+      if (ap.detail && typeof ap.detail === "object") {
+        const rawCmd = (ap.detail as Record<string, unknown>).command;
+        if (typeof rawCmd === "string" && rawCmd.trim()) {
+          command = boundText(rawCmd.trim(), 200);
+        }
+      }
+      expiredApprovals.push({
+        title: boundText(ap.title, 200),
+        actionKind: ap.actionKind,
+        ...(command ? { command } : {}),
+      });
+    }
+
+    const thinkingRow = this.db.prepare(`
+      SELECT payload FROM events
+      WHERE run_id = ? AND kind = 'thinking_finished'
+      ORDER BY seq DESC LIMIT 1
+    `).get(runId) as { payload: string } | undefined;
+    let lastThinking: string | undefined;
+    if (thinkingRow?.payload) {
+      try {
+        const parsed = JSON.parse(thinkingRow.payload) as { detail?: unknown };
+        if (typeof parsed.detail === "string" && parsed.detail.trim()) {
+          lastThinking = boundText(parsed.detail.trim(), 600);
+        }
+      } catch { /* ignore */ }
+    }
+
+    const lastPartialText = runRow.assistantText?.trim()
+      ? boundText(runRow.assistantText.trim(), 800)
+      : undefined;
+
+    return {
+      runId: runRow.id,
+      interruptedAt: runRow.updatedAt || Date.now(),
+      reason,
+      completedTools: completedTools.slice(-24),
+      interruptedTools: interruptedTools.slice(-8),
+      expiredApprovals: expiredApprovals.slice(-8),
+      ...(lastThinking ? { lastThinking } : {}),
+      ...(lastPartialText ? { lastPartialText } : {}),
+      ...(runRow.workspacePath ? { workspacePath: runRow.workspacePath } : {}),
+      ...(runRow.externalSessionId ? { externalSessionId: runRow.externalSessionId } : {}),
+    };
+  }
+
+  collectLatestInterruptedResumeBriefForTask(
+    taskId: string,
+    reason: "planned_restart" | "abnormal_exit" = "planned_restart",
+  ): InterruptedRunResumeBrief | null {
+    const row = this.db.prepare(`
+      SELECT id FROM runs
+      WHERE background_task_id = ? AND status IN ('interrupted', 'running')
+      ORDER BY rowid DESC LIMIT 1
+    `).get(taskId) as { id: string } | undefined;
+    if (!row?.id) return null;
+    return this.collectInterruptedRunResumeBrief(row.id, reason);
+  }
+
+  markRunInterruptedForRecovery(runId: string, message = "Keyline 平滑重启后无法重新接管原进程，已自动转为断点续跑。"): void {
+    const row = this.db.prepare(`
+      SELECT r.id, r.background_task_id AS backgroundTaskId, r.topic_id AS topicId,
+             u.id AS userId, r.assistant_id AS assistantId, u.text, u.attachments, a.text AS assistantText
+      FROM runs r JOIN messages u ON u.id = r.user_id LEFT JOIN messages a ON a.id = r.assistant_id
+      WHERE r.id = ? AND r.status = 'running'
+    `).get(runId) as {
+      id: string;
+      backgroundTaskId: string | null;
+      topicId: string | null;
+      userId: string;
+      assistantId: string;
+      text: string;
+      attachments: string;
+      assistantText: string | null;
+    } | undefined;
+    if (!row) return;
+    this.invalidateRunCache(runId);
+    this.transaction(() => {
+      const at = Date.now();
+      this.db.prepare("UPDATE runs SET status = 'interrupted', error = ?, updated_at = ? WHERE id = ? AND status = 'running'")
+        .run(message, at, runId);
+      this.db.prepare("UPDATE tool_executions SET status = 'failed', error = ? WHERE run_id = ? AND status = 'running'")
+        .run("执行结果未知。", runId);
+      const pendingApprovals = this.workspace.listApprovals({ status: "pending", limit: 100 })
+        .filter((ap) => ap.runId === runId);
+      for (const ap of pendingApprovals) {
+        try {
+          this.workspace.resolveApproval(ap.id, "expired", "原运行已中断。", at);
+        } catch { /* ignore */ }
+      }
+      const tools = this.db.prepare("SELECT name, status, error FROM tool_executions WHERE run_id = ? ORDER BY rowid")
+        .all(runId) as unknown as { name: string; status: string; error: string | null }[];
+      const unresolved = [message, ...tools.flatMap(({ name, error }) => error ? [`${name}: ${error}`] : [])];
+      const artifacts = [...unpack<Artifact[]>(row.attachments), ...this.runArtifacts(runId)];
+      this.checkpoint(runId, "run", makeCheckpoint(row, row.text, row.assistantText ?? "", unresolved, artifacts,
+        tools.map(({ name, status }) => `${name}: ${status}`)));
+      this.event(runId, "interrupted", { error: message });
+      this.background.finishRun(runId, "interrupted", at, message);
+      if (row.backgroundTaskId) {
+        const bgTask = this.background.findTask(row.backgroundTaskId);
+        if (bgTask?.taskKind === "matter") {
+          this.background.updateMatterMeta(bgTask.id, {
+            matterPhase: "interrupted",
+            disposition: "needs_action",
+            lastDeliveredAt: at,
+            waitingMeta: null,
+            bossSummary: "正在平滑更新至新版本，即将自动续跑",
+          }, at);
+        }
+      }
+    });
+  }
+
+  getRunSubmissionMeta(runId: string): {
+    id: string;
+    userId: string;
+    assistantId: string;
+    channelId: string;
+    agentId: string;
+    topicId?: string;
+    backgroundTaskId?: string;
+    text: string;
+    artifacts: Artifact[];
+    at: number;
+  } | null {
+    const row = this.db.prepare(`
+      SELECT r.id, r.user_id AS userId, r.assistant_id AS assistantId,
+             r.channel_id AS channelId, r.agent_id AS agentId,
+             r.topic_id AS topicId, r.background_task_id AS backgroundTaskId,
+             r.created_at AS createdAt, u.text, u.attachments
+      FROM runs r JOIN messages u ON u.id = r.user_id
+      WHERE r.id = ?
+    `).get(runId) as {
+      id: string;
+      userId: string;
+      assistantId: string;
+      channelId: string | null;
+      agentId: string | null;
+      topicId: string | null;
+      backgroundTaskId: string | null;
+      createdAt: number;
+      text: string;
+      attachments: string;
+    } | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      userId: row.userId,
+      assistantId: row.assistantId,
+      channelId: row.channelId ?? DEFAULT_CHANNEL_ID,
+      agentId: row.agentId ?? DEFAULT_AGENT_ID,
+      ...(row.topicId ? { topicId: row.topicId } : {}),
+      ...(row.backgroundTaskId ? { backgroundTaskId: row.backgroundTaskId } : {}),
+      text: row.text,
+      artifacts: unpack<Artifact[]>(row.attachments),
+      at: row.createdAt,
+    };
+  }
+
   capturePlannedRestartCheckpoint(opts: {
     reason: PlannedRestartReason;
     autoResume: boolean;
     targetVersion?: string;
     targetRevision?: string;
     preservedAsyncCommandIds?: string[];
+    detachedBrokerRuns?: DetachedBrokerRunState[];
   }): PlannedRestartCheckpoint {
     const now = Date.now();
+    const detachedBrokerRuns = opts.detachedBrokerRuns ?? [];
+    const detachedRunIds = new Set(detachedBrokerRuns.map((r) => r.runId));
+    const detachedTaskIds = new Set(
+      detachedBrokerRuns.map((r) => r.backgroundTaskId).filter((id): id is string => Boolean(id)),
+    );
     const running = this.db.prepare(`
       SELECT r.id, r.channel_id AS channelId, r.agent_id AS agentId,
              r.background_task_id AS backgroundTaskId, r.background_only AS backgroundOnly,
@@ -1170,8 +1293,24 @@ export class AgentStore {
       ORDER BY rowid ASC
     `).all() as unknown as { id: string; runId: string | null }[];
 
+    const nonDetachedRunning = running.filter((r) => !detachedRunIds.has(r.id));
+    const nonDetachedTasks = runningTasks.filter(
+      (t) => !detachedTaskIds.has(t.id) && !(t.runId && detachedRunIds.has(t.runId)),
+    );
+
+    const resumeBriefByTaskId: Record<string, InterruptedRunResumeBrief> = {};
+    const resumeBriefByRunId: Record<string, InterruptedRunResumeBrief> = {};
+    for (const r of nonDetachedRunning) {
+      const brief = this.collectInterruptedRunResumeBrief(r.id, "planned_restart");
+      if (!brief) continue;
+      resumeBriefByRunId[r.id] = brief;
+      if (r.backgroundTaskId) {
+        resumeBriefByTaskId[r.backgroundTaskId] = brief;
+      }
+    }
+
     const items = this.buildAbnormalExitRecoveryItems(
-      running.map((r) => ({
+      nonDetachedRunning.map((r) => ({
         runId: r.id,
         channelId: r.channelId ?? DEFAULT_CHANNEL_ID,
         agentId: r.agentId ?? null,
@@ -1181,7 +1320,7 @@ export class AgentStore {
         userText: r.text,
         interruptedAt: now,
       })),
-      runningTasks.map((t) => ({
+      nonDetachedTasks.map((t) => ({
         taskId: t.id,
         runId: t.runId ?? null,
         interruptedAt: now,
@@ -1197,6 +1336,9 @@ export class AgentStore {
       ...(opts.targetRevision ? { targetRevision: opts.targetRevision } : {}),
       items,
       ...(opts.preservedAsyncCommandIds?.length ? { preservedAsyncCommandIds: [...opts.preservedAsyncCommandIds] } : {}),
+      ...(detachedBrokerRuns.length > 0 ? { detachedBrokerRuns } : {}),
+      ...(Object.keys(resumeBriefByTaskId).length > 0 ? { resumeBriefByTaskId } : {}),
+      ...(Object.keys(resumeBriefByRunId).length > 0 ? { resumeBriefByRunId } : {}),
     };
     this.savePlannedRestartCheckpoint(checkpoint);
     return checkpoint;
@@ -2085,10 +2227,26 @@ export class AgentStore {
         : (enriched.progressDone ?? (enriched.status === "completed" ? progressTotal : 0)));
 
     const artifactIds = new Set<string>((enriched.result?.artifacts ?? []).map((a) => a.id));
-    const childRuns = this.db.prepare(`SELECT run_id AS runId FROM background_tasks
-      WHERE root_task_id = ? AND id != ? AND run_id IS NOT NULL`).all(task.id, task.id) as { runId: string }[];
-    for (const { runId } of childRuns) {
-      for (const art of this.taskResult(runId)?.artifacts ?? []) artifactIds.add(art.id);
+    const childArtRows = this.db.prepare(`SELECT a.id AS artifactId, a.run_id AS runId, u.attachments AS attachments
+      FROM artifacts a
+      JOIN runs r ON r.id = a.run_id
+      JOIN messages u ON u.id = r.user_id
+      WHERE a.run_id IN (
+        SELECT run_id FROM background_tasks
+        WHERE root_task_id = ? AND id != ? AND run_id IS NOT NULL
+      )`).all(task.id, task.id) as { artifactId: string; runId: string; attachments: string }[];
+    if (childArtRows.length > 0) {
+      const inputIdsByRun = new Map<string, Set<string>>();
+      for (const row of childArtRows) {
+        let inputs = inputIdsByRun.get(row.runId);
+        if (!inputs) {
+          inputs = new Set(unpack<Artifact[]>(row.attachments).map(({ id }) => id));
+          inputIdsByRun.set(row.runId, inputs);
+        }
+        if (!inputs.has(row.artifactId)) {
+          artifactIds.add(row.artifactId);
+        }
+      }
     }
 
     const fallbackSummary = (() => {
@@ -2263,6 +2421,23 @@ export class AgentStore {
     return this.buildMatterSummary(updated, true);
   }
 
+  setMatterWorkspacePath(taskOrRootId: string, workspacePath: string | null): MatterSummary {
+    const target = this.background.task(taskOrRootId);
+    const rootId = target.taskKind === "matter" ? target.id : (target.rootTaskId ?? target.id);
+    const cleanPath = workspacePath && workspacePath.trim() ? resolve(workspacePath.trim()) : null;
+    if (cleanPath) {
+      if (!existsSync(cleanPath)) {
+        throw new Error(`目标工作区目录不存在：${cleanPath}`);
+      }
+      if (!statSync(cleanPath).isDirectory()) {
+        throw new Error(`目标路径不是目录：${cleanPath}`);
+      }
+    }
+    const updated = this.background.setMatterWorkspacePath(rootId, cleanPath);
+    if (!updated) throw new Error("找不到这项任务。");
+    return this.buildMatterSummary(updated, true);
+  }
+
   renameMatter(taskOrRootId: string, title: string): MatterSummary {
     const target = this.background.task(taskOrRootId);
     const rootId = target.taskKind === "matter" ? target.id : (target.rootTaskId ?? target.id);
@@ -2288,7 +2463,10 @@ export class AgentStore {
     const rootTask = this.background.task(rootId);
     const matter = this.buildMatterSummary(rootTask, false);
     const subtasks = this.background.listSubtasksForMatter(rootTask.id, false).map((s) => this.withTaskResults(s, false));
-    const followups = this.background.listFollowupsForMatter(rootTask.id).map((f) => this.withTaskResults(f, false));
+    const followups = this.background.listFollowupsForMatter(rootTask.id).map((f) => {
+      const result = f.runId && f.finishedAt !== undefined ? this.taskResult(f.runId) : undefined;
+      return result ? { ...f, result } : f;
+    });
     const allIds = [rootTask.id, ...subtasks.map((s) => s.id)];
     const edges = this.workspace.listDependenciesForTasks(allIds);
     const decisions = this.workspace.listApprovals({ rootTaskId: rootTask.id, limit: 50 });
@@ -2307,81 +2485,151 @@ export class AgentStore {
         id: string; taskId: string | null; agentId: string | null; status: RunStatus;
         runtimeKind: RuntimeKind | null; createdAt: number; updatedAt: number; error: string | null;
       }[];
-      const toolRows = this.db.prepare(`SELECT run_id AS runId, id, name, label, status, error, input, output
-        FROM tool_executions WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY rowid ASC`)
-        .all(JSON.stringify(runIds)) as {
-          runId: string; id: string; name: string; label: string | null; status: ToolExecution["status"];
-          error: string | null; input: string | null; output: string | null;
-        }[];
-      const cliCounts = this.db.prepare(`SELECT run_id AS runId, COUNT(*) AS count
-        FROM events WHERE kind = 'cli_log' AND run_id IN (SELECT value FROM json_each(?)) GROUP BY run_id`)
-        .all(JSON.stringify(runIds)) as { runId: string; count: number }[];
-      const activityRows = this.db.prepare(`SELECT run_id AS runId, seq,
-        CASE WHEN kind = 'answer_finished' THEN 'model_finished' ELSE kind END AS kind,
-        created_at AS createdAt, payload
-        FROM events
-        WHERE run_id IN (SELECT value FROM json_each(?))
-          AND kind IN ('started', 'runtime_failover', 'run_usage', 'model_request', 'model_finished', 'thinking_finished', 'answer_finished', 'tool_started', 'tool_finished')
-        ORDER BY seq ASC`)
-        .all(JSON.stringify(runIds)) as unknown as (ActivityEvent & { runId: string })[];
-      const latestEventRows = this.db.prepare(`SELECT run_id AS runId, MAX(created_at) AS lastEventAt
-        FROM events WHERE run_id IN (SELECT value FROM json_each(?)) GROUP BY run_id`)
-        .all(JSON.stringify(runIds)) as { runId: string; lastEventAt: number | null }[];
 
-      const activityEventsByRun = new Map<string, ActivityEvent[]>();
-      for (const row of activityRows) {
-        const list = activityEventsByRun.get(row.runId) ?? [];
-        list.push({
-          seq: row.seq,
-          kind: row.kind,
-          createdAt: row.createdAt,
-          payload: row.payload,
-        });
-        activityEventsByRun.set(row.runId, list);
-      }
-      const activityByRun = new Map<string, ReturnType<typeof timeline>>();
-      for (const [rid, evs] of activityEventsByRun) {
-        activityByRun.set(rid, timeline(evs));
-      }
-      const lastEventAtByRun = new Map<string, number>();
-      for (const row of latestEventRows) {
-        if (typeof row.lastEventAt === "number" && Number.isFinite(row.lastEventAt)) {
-          lastEventAtByRun.set(row.runId, row.lastEventAt);
+      const cachedMetaByRun = new Map<string, {
+        tools: ToolExecution[];
+        cliLogCount: number;
+        thinking: ThinkingStep[];
+        runtimeProviderId?: string;
+        runtimeModel?: string;
+        usage?: RunUsage;
+      }>();
+      const uncachedRunIds: string[] = [];
+      const runningRunIds: string[] = [];
+      for (const r of runRows) {
+        if (r.status === "running") {
+          uncachedRunIds.push(r.id);
+          runningRunIds.push(r.id);
+          continue;
+        }
+        const sig = `${r.status}|${r.updatedAt}|${r.error ?? ""}`;
+        const hit = this.completedMatterRunCache.get(r.id);
+        if (hit && hit.sig === sig) {
+          // Promote to MRU position
+          this.completedMatterRunCache.delete(r.id);
+          this.completedMatterRunCache.set(r.id, hit);
+          cachedMetaByRun.set(r.id, hit);
+        } else {
+          uncachedRunIds.push(r.id);
         }
       }
 
+      const activityByRun = new Map<string, ReturnType<typeof timeline>>();
       const toolsByRun = new Map<string, ToolExecution[]>();
-      for (const tr of toolRows) {
-        const list = toolsByRun.get(tr.runId) ?? [];
-        const timing = activityByRun.get(tr.runId)?.toolTiming.get(tr.id);
-        list.push({
-          id: tr.id,
-          name: tr.name,
-          ...(timing ?? {}),
-          ...(tr.label ? { label: tr.label } : {}),
-          status: tr.status,
-          ...(tr.error ? { error: tr.error } : {}),
-          ...(tr.input ? { input: boundText(tr.input, 1_600) } : {}),
-          ...(tr.output ? { output: boundText(tr.output, 2_000) } : {}),
-        });
-        toolsByRun.set(tr.runId, list);
+      const cliCountByRun = new Map<string, number>();
+
+      if (uncachedRunIds.length > 0) {
+        const uncachedJson = JSON.stringify(uncachedRunIds);
+        const toolRows = this.db.prepare(`SELECT run_id AS runId, id, name, label, status, error,
+          CASE WHEN input IS NULL THEN NULL ELSE substr(input, 1, 1601) END AS input,
+          CASE WHEN output IS NULL THEN NULL ELSE substr(output, 1, 2001) END AS output
+          FROM tool_executions WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY rowid ASC`)
+          .all(uncachedJson) as {
+            runId: string; id: string; name: string; label: string | null; status: ToolExecution["status"];
+            error: string | null; input: string | null; output: string | null;
+          }[];
+        const cliCounts = this.db.prepare(`SELECT run_id AS runId, COUNT(*) AS count
+          FROM events WHERE kind = 'cli_log' AND run_id IN (SELECT value FROM json_each(?)) GROUP BY run_id`)
+          .all(uncachedJson) as { runId: string; count: number }[];
+        const activityRows = this.db.prepare(`SELECT run_id AS runId, seq,
+          CASE WHEN kind = 'answer_finished' THEN 'model_finished' ELSE kind END AS kind,
+          created_at AS createdAt, payload
+          FROM events
+          WHERE run_id IN (SELECT value FROM json_each(?))
+            AND kind IN ('started', 'runtime_failover', 'run_usage', 'model_request', 'model_finished', 'thinking_finished', 'answer_finished', 'tool_started', 'tool_finished')
+          ORDER BY seq ASC`)
+          .all(uncachedJson) as unknown as (ActivityEvent & { runId: string })[];
+
+        const activityEventsByRun = new Map<string, ActivityEvent[]>();
+        for (const row of activityRows) {
+          const list = activityEventsByRun.get(row.runId) ?? [];
+          list.push({
+            seq: row.seq,
+            kind: row.kind,
+            createdAt: row.createdAt,
+            payload: row.payload,
+          });
+          activityEventsByRun.set(row.runId, list);
+        }
+        for (const [rid, evs] of activityEventsByRun) {
+          activityByRun.set(rid, timeline(evs));
+        }
+
+        for (const tr of toolRows) {
+          const list = toolsByRun.get(tr.runId) ?? [];
+          const timing = activityByRun.get(tr.runId)?.toolTiming.get(tr.id);
+          list.push({
+            id: tr.id,
+            name: tr.name,
+            ...(timing ?? {}),
+            ...(tr.label ? { label: tr.label } : {}),
+            status: tr.status,
+            ...(tr.error ? { error: tr.error } : {}),
+            ...(tr.input ? { input: boundText(tr.input, 1_600) } : {}),
+            ...(tr.output ? { output: boundText(tr.output, 2_000) } : {}),
+          });
+          toolsByRun.set(tr.runId, list);
+        }
+        for (const c of cliCounts) {
+          cliCountByRun.set(c.runId, Number(c.count ?? 0));
+        }
       }
-      const cliCountByRun = new Map(cliCounts.map((c) => [c.runId, Number(c.count ?? 0)]));
+
+      // Only running runs need the latest event timestamp; use O(log N) reverse index seek on (run_id, seq)
+      // instead of scanning every event row for all historical runs in the Matter.
+      const lastEventAtByRun = new Map<string, number>();
+      if (runningRunIds.length > 0) {
+        const latestEventStmt = this.db.prepare(
+          "SELECT created_at AS lastEventAt FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
+        );
+        for (const rid of runningRunIds) {
+          const row = latestEventStmt.get(rid) as { lastEventAt: number | null } | undefined;
+          if (typeof row?.lastEventAt === "number" && Number.isFinite(row.lastEventAt)) {
+            lastEventAtByRun.set(rid, row.lastEventAt);
+          }
+        }
+      }
+
       const runById = new Map(runRows.map((r) => [r.id, r]));
+      for (const r of runRows) {
+        if (r.status === "running" || cachedMetaByRun.has(r.id)) continue;
+        const runActivity = activityByRun.get(r.id);
+        const runUsage = runActivity?.usage;
+        const runtimeProviderId = runActivity?.runtimeProviderId;
+        const runtimeModel = runActivity?.runtimeModel ?? runUsage?.model;
+        const rawThinking = runActivity?.thinking ?? [];
+        const thinking = rawThinking.filter(({ detail }) => detail?.trim() && detail !== r.error);
+        const entry = {
+          sig: `${r.status}|${r.updatedAt}|${r.error ?? ""}`,
+          tools: toolsByRun.get(r.id) ?? [],
+          cliLogCount: cliCountByRun.get(r.id) ?? 0,
+          thinking,
+          ...(runtimeProviderId ? { runtimeProviderId } : {}),
+          ...(runtimeModel ? { runtimeModel } : {}),
+          ...(runUsage ? { usage: runUsage } : {}),
+        };
+        cachedMetaByRun.set(r.id, entry);
+        this.completedMatterRunCache.set(r.id, entry);
+        if (this.completedMatterRunCache.size > 400) {
+          const oldest = this.completedMatterRunCache.keys().next().value;
+          if (oldest !== undefined) this.completedMatterRunCache.delete(oldest);
+        }
+      }
+
       const now = Date.now();
       for (const t of allTasks) {
         if (!t.runId) continue;
         const r = runById.get(t.runId);
         if (!r) continue;
         const finishedAt = r.status === "running" ? undefined : (t.finishedAt ?? r.updatedAt);
-        const runActivity = activityByRun.get(r.id);
-        const runUsage = runActivity?.usage;
-        const runtimeProviderId = runActivity?.runtimeProviderId;
-        const runtimeModel = runActivity?.runtimeModel ?? runUsage?.model;
-        const rawThinking = runActivity?.thinking ?? [];
-        const thinking = r.status === "running"
-          ? rawThinking
-          : rawThinking.filter(({ detail }) => detail?.trim() && detail !== r.error);
+        const cached = cachedMetaByRun.get(r.id);
+        const runActivity = cached ? undefined : activityByRun.get(r.id);
+        const runUsage = cached ? cached.usage : runActivity?.usage;
+        const runtimeProviderId = cached ? cached.runtimeProviderId : runActivity?.runtimeProviderId;
+        const runtimeModel = cached ? cached.runtimeModel : (runActivity?.runtimeModel ?? runUsage?.model);
+        const thinking = cached ? cached.thinking : (runActivity?.thinking ?? []);
+        const tools = cached ? cached.tools : (toolsByRun.get(r.id) ?? []);
+        const cliLogCount = cached ? cached.cliLogCount : (cliCountByRun.get(r.id) ?? 0);
         // While a run is still running, runs.updated_at is not updated per tool/log;
         // reflect the latest recorded event timestamp so chronological placement tracks live progress.
         const effectiveUpdatedAt = r.status === "running"
@@ -2402,8 +2650,8 @@ export class AgentStore {
           durationMs: Math.max(0, (finishedAt ?? now) - r.createdAt),
           ...(r.error ? { error: r.error } : {}),
           ...(thinking.length ? { thinking } : {}),
-          tools: toolsByRun.get(r.id) ?? [],
-          cliLogCount: cliCountByRun.get(r.id) ?? 0,
+          tools,
+          cliLogCount,
         };
       }
     }
@@ -3112,7 +3360,293 @@ export class AgentStore {
     }));
   }
 
-  listInboxItems(includeResolved = false, orgId?: string): InboxItem[] {
+  /**
+   * Collects generic, domain-agnostic execution activity (workspace paths, touched local paths,
+   * executed shell commands, and referenced backtick tokens) for the current Matter or channel.
+   * Consumed by Workspace SPI plugins (e.g. Worktree, build/container inspectors) to highlight
+   * resources created or touched by this task without coupling Keyline core to any VCS/domain.
+   */
+  collectWorkspaceTaskActivity(query: {
+    taskId?: string;
+    rootTaskId?: string;
+    channelId?: string;
+  }): WorkspaceTaskActivity | undefined {
+    const taskRecord = query.taskId
+      ? this.background.findTask(query.taskId)
+      : (query.rootTaskId ? this.background.findTask(query.rootTaskId) : undefined);
+    const resolvedRootId = query.rootTaskId
+      ?? taskRecord?.rootTaskId
+      ?? (taskRecord?.taskKind === "matter" ? taskRecord.id : undefined);
+    const rootTask = resolvedRootId ? this.background.findTask(resolvedRootId) : taskRecord;
+
+    const workspacePaths: string[] = [];
+    const seenWorkspaces = new Set<string>();
+    const addWorkspace = (raw?: string | null) => {
+      if (typeof raw !== "string") return;
+      const trimmed = raw.trim();
+      if (!trimmed || seenWorkspaces.has(trimmed) || workspacePaths.length >= 24) return;
+      seenWorkspaces.add(trimmed);
+      workspacePaths.push(trimmed);
+    };
+
+    const runIdSet = new Set<string>();
+    let startedAt: number | undefined;
+    let latestUpdatedAt = 0;
+
+    if (rootTask) {
+      startedAt = rootTask.createdAt;
+      addWorkspace(rootTask.workspacePath);
+      if (rootTask.runId) runIdSet.add(rootTask.runId);
+      const subtasks = this.background.listSubtasksForMatter(rootTask.id, true);
+      const followups = this.background.listFollowupsForMatter(rootTask.id);
+      const taskIds = new Set<string>([rootTask.id]);
+      for (const t of [...subtasks, ...followups]) {
+        taskIds.add(t.id);
+        addWorkspace(t.workspacePath);
+        if (t.runId) runIdSet.add(t.runId);
+      }
+      if (taskRecord) {
+        taskIds.add(taskRecord.id);
+        addWorkspace(taskRecord.workspacePath);
+        if (taskRecord.runId) runIdSet.add(taskRecord.runId);
+      }
+      const idListJson = JSON.stringify([...taskIds]);
+      const runRows = this.db.prepare(`SELECT id, workspace_path AS workspacePath, updated_at AS updatedAt
+        FROM runs
+        WHERE background_task_id IN (SELECT value FROM json_each(?))
+           OR foreground_task_id IN (SELECT value FROM json_each(?))
+           OR topic_id IN (SELECT value FROM json_each(?))
+        ORDER BY updated_at DESC LIMIT 40`).all(idListJson, idListJson, idListJson) as {
+        id: string;
+        workspacePath: string | null;
+        updatedAt: number;
+      }[];
+      for (const row of runRows) {
+        runIdSet.add(row.id);
+        addWorkspace(row.workspacePath);
+        if (row.updatedAt > latestUpdatedAt) latestUpdatedAt = row.updatedAt;
+      }
+    } else if (query.channelId) {
+      const runRows = this.db.prepare(`SELECT id, workspace_path AS workspacePath, created_at AS createdAt, updated_at AS updatedAt
+        FROM runs
+        WHERE channel_id = ?
+        ORDER BY updated_at DESC LIMIT 12`).all(query.channelId) as {
+        id: string;
+        workspacePath: string | null;
+        createdAt: number;
+        updatedAt: number;
+      }[];
+      for (const row of runRows) {
+        runIdSet.add(row.id);
+        addWorkspace(row.workspacePath);
+        if (startedAt === undefined || row.createdAt < startedAt) startedAt = row.createdAt;
+        if (row.updatedAt > latestUpdatedAt) latestUpdatedAt = row.updatedAt;
+      }
+    }
+
+    const runIds = [...runIdSet].slice(0, 48);
+    if (runIds.length === 0 && workspacePaths.length === 0) {
+      return undefined;
+    }
+
+    const home = homedir();
+    const touchedPaths: string[] = [];
+    const seenPaths = new Set<string>();
+    const addPath = (raw: string) => {
+      if (touchedPaths.length >= 160) return;
+      let clean = raw.trim().replace(/^['"`(\[{<]+|['"`)\]}>.,;:!?]+$/g, "");
+      if (!clean || clean.length < 3 || clean.length > 400) return;
+      if (clean.startsWith("~/")) clean = join(home, clean.slice(2));
+      if (
+        clean.startsWith("/usr/")
+        || clean.startsWith("/bin/")
+        || clean.startsWith("/sbin/")
+        || clean.startsWith("/dev/")
+        || clean.startsWith("/System/")
+        || clean.startsWith("/Library/")
+      ) {
+        return;
+      }
+      if (!seenPaths.has(clean)) {
+        seenPaths.add(clean);
+        touchedPaths.push(clean);
+      }
+    };
+
+    const commands: string[] = [];
+    const seenCommands = new Set<string>();
+    const addCommand = (raw: string) => {
+      if (commands.length >= 80) return;
+      const clean = raw.replace(/\s+/g, " ").trim();
+      if (!clean) return;
+      const bounded = clean.slice(0, 420);
+      if (!seenCommands.has(bounded)) {
+        seenCommands.add(bounded);
+        commands.push(bounded);
+      }
+    };
+
+    const referencedTokens: string[] = [];
+    const seenTokens = new Set<string>();
+    const addToken = (raw: string) => {
+      if (referencedTokens.length >= 64) return;
+      const clean = raw.trim();
+      if (!clean || clean.length < 3 || clean.length > 96) return;
+      if (!/^[a-zA-Z0-9._/-]+$/.test(clean)) return;
+      if (!seenTokens.has(clean)) {
+        seenTokens.add(clean);
+        referencedTokens.push(clean);
+      }
+    };
+
+    const urls: string[] = [];
+    const seenUrls = new Set<string>();
+    const addUrl = (raw: string) => {
+      if (urls.length >= 40) return;
+      const clean = raw.trim().replace(/[),.;:!?\]}>"'`]+$/g, "");
+      if (!clean || clean.length < 10 || clean.length > 400) return;
+      if (!seenUrls.has(clean)) {
+        seenUrls.add(clean);
+        urls.push(clean);
+      }
+    };
+
+    const PATH_EXTRACT_RE = /(?:~\/|\/(?:Users|home|workspace|workspaces|repos|code|src|opt|var\/folders|tmp)\/)[^\s"'`<>)\]},;]+/g;
+    const URL_EXTRACT_RE = /https?:\/\/[^\s"'`<>)\]},]+/g;
+    const BACKTICK_TOKEN_RE = /`([a-zA-Z0-9._/-]{3,96})`/g;
+    const extractTextSignals = (text: string | null | undefined, includeTokens: boolean) => {
+      if (!text) return;
+      // Sample both head and tail for long messages so bottom delivery summaries (links/paths/branches) are never cut off
+      const sample = text.length > 6_000
+        ? `${text.slice(0, 3_000)}\n${text.slice(-3_000)}`
+        : text;
+      for (const m of sample.match(PATH_EXTRACT_RE) ?? []) addPath(m);
+      for (const u of sample.match(URL_EXTRACT_RE) ?? []) addUrl(u);
+      if (includeTokens) {
+        let match: RegExpExecArray | null;
+        BACKTICK_TOKEN_RE.lastIndex = 0;
+        while ((match = BACKTICK_TOKEN_RE.exec(sample)) !== null) {
+          addToken(match[1]);
+        }
+      }
+    };
+
+    if (rootTask) {
+      extractTextSignals(rootTask.title, true);
+      extractTextSignals(rootTask.text, true);
+      extractTextSignals(rootTask.bossSummary, true);
+    }
+
+    const PATH_INPUT_KEYS = [
+      "file_path",
+      "filePath",
+      "path",
+      "Path",
+      "target_file",
+      "TargetFile",
+      "cwd",
+      "Cwd",
+      "workdir",
+      "directory",
+      "directoryPath",
+      "sourceDir",
+      "sourcePath",
+      "workspacePath",
+      "groupDir",
+      "rootDir",
+      "targetDir",
+      "archivePath",
+    ];
+    const CMD_INPUT_KEYS = ["command", "cmd", "CommandLine", "script"];
+
+    let toolCount = 0;
+    if (runIds.length > 0) {
+      const runIdsJson = JSON.stringify(runIds);
+      const toolRows = this.db.prepare(`SELECT name, label, input, output
+        FROM tool_executions
+        WHERE run_id IN (SELECT value FROM json_each(?))
+        ORDER BY rowid DESC LIMIT 160`).all(runIdsJson) as {
+        name: string;
+        label: string | null;
+        input: string | null;
+        output: string | null;
+      }[];
+      toolCount = toolRows.length;
+      for (const row of toolRows.reverse()) {
+        if (row.label) extractTextSignals(row.label, false);
+        if (row.input) {
+          const trimmed = row.input.trim();
+          if (trimmed.startsWith("{")) {
+            try {
+              const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+              for (const k of PATH_INPUT_KEYS) {
+                const v = parsed[k];
+                if (typeof v === "string" && v.trim()) addPath(v);
+              }
+              for (const k of CMD_INPUT_KEYS) {
+                const v = parsed[k];
+                if (typeof v === "string" && v.trim()) {
+                  addCommand(v);
+                  extractTextSignals(v, false);
+                }
+              }
+            } catch {
+              extractTextSignals(trimmed, false);
+            }
+          } else {
+            if (/bash|shell|exec|cmd|command|terminal/i.test(row.name)) {
+              addCommand(trimmed);
+            }
+            extractTextSignals(trimmed, false);
+          }
+        }
+        if (row.output) {
+          extractTextSignals(row.output, false);
+        }
+      }
+
+      const msgRows = this.db.prepare(`SELECT text
+        FROM messages
+        WHERE run_id IN (SELECT value FROM json_each(?))
+        ORDER BY created_at DESC LIMIT 16`).all(runIdsJson) as { text: string }[];
+      for (const msg of msgRows) {
+        extractTextSignals(msg.text, true);
+      }
+    }
+
+    if (rootTask) {
+      try {
+        const docs = this.workspace.listDocuments({ rootTaskId: rootTask.id, limit: 6 });
+        for (const doc of docs) {
+          extractTextSignals(doc.title, true);
+          extractTextSignals(doc.content, true);
+        }
+      } catch { /* ignore */ }
+    }
+
+    const signature = [
+      runIds.length,
+      toolCount,
+      workspacePaths.length,
+      touchedPaths.length,
+      commands.length,
+      referencedTokens.length,
+      urls.length,
+      latestUpdatedAt,
+    ].join(":");
+
+    return {
+      signature,
+      workspacePaths,
+      touchedPaths,
+      commands,
+      referencedTokens,
+      urls,
+      ...(startedAt !== undefined ? { startedAt } : {}),
+    };
+  }
+
+  listInboxItems(includeResolved = false, orgId?: string, precomputedMatters?: readonly MatterSummary[]): InboxItem[] {
     const dismissed = this.workspace.listDismissedInboxIds();
     const items: InboxItem[] = [];
 
@@ -3165,7 +3699,14 @@ export class AgentStore {
     }
 
     // 3. Delivered Matters awaiting user action (aligned with `disposition`)
-    const completedMatters = this.listMatters({ ...(orgId ? { orgId } : {}), phase: "completed", limit: 40 });
+    const precomputedById = precomputedMatters?.length
+      ? new Map(precomputedMatters.map((m) => [m.task.id, m]))
+      : undefined;
+    const completedMatters = precomputedById
+      ? this.background
+          .listMatters({ ...(orgId ? { orgId } : {}), phase: "completed", limit: 40 })
+          .map((t) => precomputedById.get(t.id) ?? this.buildMatterSummary(t, true))
+      : this.listMatters({ ...(orgId ? { orgId } : {}), phase: "completed", limit: 40 });
     for (const matter of completedMatters) {
       const updatedAt = matter.lastDeliveredAt ?? matter.task.finishedAt ?? matter.task.updatedAt;
       const id = `inbox:matter:${matter.task.id}`;
@@ -4719,6 +5260,15 @@ export class AgentStore {
     for (const { runId } of affected) this.excludeFromHistory(String(runId), removeIndex);
   }
 
+  channelRecentRunsSignature(channelId: string): string {
+    const rows = this.db.prepare(
+      `SELECT id, status, updated_at AS updatedAt, rewound_at AS rewoundAt
+       FROM runs WHERE channel_id = ? ORDER BY created_at DESC LIMIT 3`,
+    ).all(channelId) as { id: string; status: string; updatedAt: number; rewoundAt: number | null }[];
+    if (rows.length === 0) return "";
+    return rows.map((r) => `${r.id}:${r.status}:${r.updatedAt}:${r.rewoundAt ?? 0}`).join(",");
+  }
+
   snapshot(beforeRunId?: string, channelId = DEFAULT_CHANNEL_ID): Snapshot {
     const channel = this.workspace.getChannel(channelId);
     const pageSize = CONVERSATION_PAGE_SIZE;
@@ -5146,7 +5696,7 @@ export class AgentStore {
         runId: row.runId,
         channelId: row.channelId,
         channelTitle: row.extTitle || row.channelTitle,
-        platform: (row.extPlatform || "desktop") as "desktop" | "feishu" | "dingtalk" | "wechat" | "wecom" | "reddit" | "webhook",
+        platform: (row.extPlatform || "desktop") as "desktop" | "feishu" | "dingtalk" | "wechat" | "wecom" | "webhook" | `ext:${string}`,
         sourceKind: row.extSourceKind || "desktop",
         ...(externalChatId ? { externalChatId } : {}),
         ...(origin.senderName?.trim() ? { senderName: origin.senderName.trim() } : {}),
@@ -5673,6 +6223,7 @@ export class AgentStore {
       );
       shards.push({
         schemaVersion: 3,
+        minReaderVersion: 3,
         threadId: `task_${rootId}`,
         kind: "matter",
         updatedAt,
@@ -5721,6 +6272,7 @@ export class AgentStore {
       const safeChannelKey = ch.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64) || "default";
       shards.push({
         schemaVersion: 3,
+        minReaderVersion: 3,
         threadId: `direct_${safeChannelKey}`,
         kind: "direct",
         updatedAt,
@@ -6415,7 +6967,8 @@ export interface SyncThreadDocumentRevisionRow {
 }
 
 export interface SyncThreadShardV3 {
-  schemaVersion: 3;
+  schemaVersion: number;
+  minReaderVersion?: number;
   threadId: string;
   kind: "matter" | "direct";
   updatedAt: number;

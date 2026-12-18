@@ -7,7 +7,9 @@ import type {
   PluginConnectorContribution,
   PluginSidecarInstallJob,
 } from "../connectors/types.ts";
-import type { WorkspaceDiffSummary } from "../workspace-diff.ts";
+import type { ApplyWorkspaceChangesResult, WorkspaceDiffSummary } from "../workspace-diff.ts";
+import type { A2UISurfaceState } from "../a2ui.ts";
+import type { MicroToolTriggerIntent, ToolRegistryRecord } from "../protocol.ts";
 
 export const KEYLINE_PLUGIN_SCHEMA_VERSION = 1 as const;
 export const KEYLINE_PLUGIN_MANIFEST_FILE = "manifest.json";
@@ -17,6 +19,42 @@ export const KEYLINE_PLUGINS_DIR_NAME = "plugins";
 export const KEYLINE_PLUGINS_DATA_DIR_NAME = "plugins-data";
 
 export type KeylinePluginOs = "macos" | "windows" | "linux";
+export type PluginLocale = "zh-CN" | "en-US";
+
+export interface PluginFieldLocaleOverlay {
+  label?: string;
+  placeholder?: string;
+  help?: string;
+  options?: Record<string, string>;
+}
+
+export interface PluginManifestLocaleOverlay {
+  name?: string;
+  shortName?: string;
+  category?: string;
+  tagline?: string;
+  riskNotice?: string;
+  sidecarInstallDescription?: string;
+  workspacePanels?: Record<string, { title?: string }>;
+  contextActions?: Record<string, { label?: string }>;
+  workspaceHooks?: Record<string, { label?: string }>;
+  workspaceDiff?: Record<string, { label?: string }>;
+  statusBadges?: Record<string, { label?: string }>;
+  projectSettings?: Record<string, {
+    title?: string;
+    description?: string;
+    fields?: Record<string, PluginFieldLocaleOverlay>;
+    secretFields?: Record<string, PluginFieldLocaleOverlay>;
+  }>;
+  connectors?: Record<string, {
+    configFields?: Record<string, PluginFieldLocaleOverlay>;
+    secretFields?: Record<string, PluginFieldLocaleOverlay>;
+  }>;
+  executionBackends?: Record<string, { label?: string; description?: string }>;
+  agentTools?: Record<string, { description?: string }>;
+  microTools?: Record<string, { title?: string; description?: string }>;
+  islandWidgets?: Record<string, { title?: string; description?: string }>;
+}
 
 export type KeylinePluginPermission =
   | "net:localhost"
@@ -115,8 +153,16 @@ export interface PluginContextActionContribution {
   tone?: "default" | "accent" | "warn";
 }
 
+export type PluginWorkspaceHookEvent = "onResolve" | "onContext" | "onPrepare" | "onTeardown";
+
 export interface PluginWorkspaceHookContribution {
-  events: readonly ("onPrepare" | "onTeardown")[];
+  events: readonly PluginWorkspaceHookEvent[];
+  label?: string;
+  priority?: number;
+}
+
+export interface PluginWorkspaceDiffContribution {
+  id: string;
   label?: string;
   priority?: number;
 }
@@ -134,6 +180,9 @@ export interface PluginStatusBadgeContribution {
   slot: "desk.header" | "matter.header";
   label?: string;
   when?: string;
+  /** Optional panel ID in the same plugin opened when clicking this static header badge. */
+  targetPanelId?: string;
+  tone?: "neutral" | "ok" | "warn" | "accent";
 }
 
 export type ExecutionIsolationStrength = "process" | "container" | "remote_vm";
@@ -163,13 +212,204 @@ export interface PluginMicroToolContribution {
   title: string;
   description: string;
   entry: string;
-  ui?: "a2ui" | "schema";
+  ui?: "a2ui" | "schema" | "webview";
   scopeMode?: "global" | "project_bound";
+  keywords?: string[];
+  triggers?: MicroToolTriggerIntent[];
+  permissions?: string[];
+  inputSchema?: Record<string, unknown>;
+  defaultWindowSize?: { width: number; height: number };
+}
+
+export interface ResolvedPluginMicroTool {
+  pluginSlug: string;
+  pluginName: string;
+  toolSlug: string;
+  packageDir: string;
+  entry: string;
+  ui: "a2ui" | "schema" | "webview";
+  record: ToolRegistryRecord;
+}
+
+export type IslandCompactKind = "dot" | "ring" | "metric" | "progress" | "ticker";
+export type IslandExpandedUiMode = "template" | "a2ui" | "webview";
+export type IslandWidgetSpan = "half" | "full";
+export type IslandWidgetHeight = "sm" | "md";
+export type IslandTone = "neutral" | "accent" | "ok" | "warn" | "danger";
+
+export type IslandActionDescriptor =
+  | { kind: "rpc"; method: string; params?: Record<string, unknown> }
+  | { kind: "open_workspace"; target?: Record<string, unknown> }
+  | { kind: "open_panel"; pluginSlug?: string; panelId: string; payload?: Record<string, unknown> }
+  | { kind: "open_url"; url: string; title?: string }
+  | { kind: "copy"; text: string }
+  | { kind: "reveal_path"; path: string };
+
+export interface IslandCompactState {
+  kind?: IslandCompactKind;
+  icon?: string;
+  label?: string;
+  value?: string;
+  percent?: number;
+  tone?: IslandTone;
+  pulse?: boolean;
+  tooltip?: string;
+}
+
+export interface IslandActionButton {
+  id: string;
+  label: string;
+  icon?: string;
+  tone?: IslandTone;
+  action: IslandActionDescriptor;
+}
+
+export type IslandExpandedTemplatePayload =
+  | {
+      template: "ring-grid";
+      rings: Array<{
+        id: string;
+        label: string;
+        valueText: string;
+        percent?: number;
+        tone?: IslandTone;
+        icon?: string;
+        detail?: string;
+        action?: IslandActionDescriptor;
+      }>;
+    }
+  | {
+      template: "metric-tiles";
+      tiles: Array<{
+        id: string;
+        label: string;
+        value: string;
+        sublabel?: string;
+        tone?: IslandTone;
+        action?: IslandActionDescriptor;
+      }>;
+    }
+  | {
+      template: "status-list";
+      items: Array<{
+        id: string;
+        title: string;
+        subtitle?: string;
+        badge?: string;
+        tone?: IslandTone;
+        actionLabel?: string;
+        action?: IslandActionDescriptor;
+      }>;
+      emptyText?: string;
+    }
+  | {
+      template: "media-bar";
+      title: string;
+      subtitle?: string;
+      progress?: number;
+      tone?: IslandTone;
+      actions?: IslandActionButton[];
+    };
+
+export type IslandExpandedState =
+  | {
+      ui: "template";
+      payload: IslandExpandedTemplatePayload;
+      footerActions?: IslandActionButton[];
+    }
+  | {
+      ui: "a2ui";
+      surface: A2UISurfaceState;
+    }
+  | {
+      ui: "webview";
+      data?: Record<string, unknown>;
+    };
+
+export interface PluginIslandWidgetContribution {
+  id: string;
+  title: string;
+  description?: string;
+  icon?: string;
+  compact?: {
+    preferredSide?: "left" | "right";
+    kind: IslandCompactKind;
+  };
+  expanded?: {
+    ui: IslandExpandedUiMode;
+    entry?: string;
+    defaultSpan?: IslandWidgetSpan;
+    supportedSpans?: readonly IslandWidgetSpan[];
+    height?: IslandWidgetHeight;
+  };
+  supportsAlerts?: boolean;
+  when?: "always" | "when_active";
+  priority?: number;
+}
+
+export interface IslandWidgetRuntimeState {
+  pluginSlug: string;
+  widgetId: string;
+  active: boolean;
+  updatedAt: number;
+  expiresAt?: number;
+  priority?: number;
+  compact?: IslandCompactState;
+  expanded?: IslandExpandedState;
+}
+
+export interface IslandPluginAlert {
+  id: string;
+  pluginSlug: string;
+  widgetId: string;
+  title: string;
+  subtitle?: string;
+  body?: string;
+  icon?: string;
+  tone: IslandTone;
+  priority?: number;
+  durationMs?: number;
+  actions?: IslandActionButton[];
+  createdAt: number;
+}
+
+export interface ResolvedIslandWidgetDescriptor {
+  key: string;
+  pluginSlug: string;
+  pluginName: string;
+  pluginIconDataUrl?: string;
+  widgetId: string;
+  title: string;
+  description?: string;
+  icon?: string;
+  compact?: {
+    preferredSide: "left" | "right";
+    kind: IslandCompactKind;
+  };
+  expanded?: {
+    ui: IslandExpandedUiMode;
+    entry?: string;
+    defaultSpan: IslandWidgetSpan;
+    supportedSpans: IslandWidgetSpan[];
+    height: IslandWidgetHeight;
+  };
+  supportsAlerts: boolean;
+  when: "always" | "when_active";
+  priority: number;
+  running: boolean;
+  state?: IslandWidgetRuntimeState;
+}
+
+export interface PluginIslandSnapshotResponse {
+  widgets: ResolvedIslandWidgetDescriptor[];
+  alerts: IslandPluginAlert[];
+  updatedAt: number;
 }
 
 export interface KeylinePluginContributes {
   connectors?: readonly PluginConnectorContribution[];
   workspaceHooks?: readonly PluginWorkspaceHookContribution[];
+  workspaceDiff?: readonly PluginWorkspaceDiffContribution[];
   projectSettings?: readonly PluginProjectSettingsContribution[];
   statusBadges?: readonly PluginStatusBadgeContribution[];
   workspacePanels?: readonly PluginWorkspacePanelContribution[];
@@ -177,6 +417,7 @@ export interface KeylinePluginContributes {
   executionBackends?: readonly PluginExecutionBackendContribution[];
   agentTools?: readonly PluginAgentToolContribution[];
   microTools?: readonly PluginMicroToolContribution[];
+  islandWidgets?: readonly PluginIslandWidgetContribution[];
 }
 
 export interface KeylinePluginManifest {
@@ -196,6 +437,7 @@ export interface KeylinePluginManifest {
   riskNotice?: string;
   runtime: KeylinePluginRuntimeSpec;
   contributes: KeylinePluginContributes;
+  i18n?: Record<string, PluginManifestLocaleOverlay>;
 }
 
 export interface KeylinePluginImportPreview {
@@ -216,6 +458,7 @@ export interface KeylinePluginImportPreview {
   contributionSummary: {
     connectors: number;
     workspaceHooks: number;
+    workspaceDiff?: number;
     projectSettings: number;
     statusBadges: number;
     workspacePanels: number;
@@ -223,6 +466,7 @@ export interface KeylinePluginImportPreview {
     executionBackends: number;
     agentTools: number;
     microTools: number;
+    islandWidgets?: number;
   };
   supportsSidecar: boolean;
   sidecarCommand?: string;
@@ -289,6 +533,23 @@ export interface WorkspaceStatusBadge {
     | { kind: "rpc"; pluginSlug: string; method: string; params?: Record<string, unknown> };
 }
 
+export interface WorkspaceTaskActivity {
+  /** Compact deterministic fingerprint for caching workspace context hooks. */
+  signature: string;
+  /** Workspace directories where this task/conversation executed runs (most recent first). */
+  workspacePaths: string[];
+  /** Distinct local filesystem paths touched or referenced in tool calls, messages, and docs. */
+  touchedPaths: string[];
+  /** Shell commands executed during this task's runs (bounded, chronological). */
+  commands: string[];
+  /** Backtick-quoted tokens or concise identifiers referenced in task title, docs, and replies. */
+  referencedTokens: string[];
+  /** Distinct http(s) URLs observed in tool outputs, messages, and documents for this task. */
+  urls?: string[];
+  /** Epoch ms when this task/conversation started. */
+  startedAt?: number;
+}
+
 export interface WorkspaceContextSnapshot {
   matterId?: string;
   taskId?: string;
@@ -300,6 +561,10 @@ export interface WorkspaceContextSnapshot {
   baseCwd?: string;
   remoteCwd?: string;
   usedWorktree: boolean;
+  /** Generic key-value context variables contributed by Workspace SPI (`onContext` / `onResolve`) plugins for `when` clauses & badge labels. */
+  pluginContext?: Record<string, string | number | boolean>;
+  /** Generic, domain-agnostic execution activity observed for the current Matter/conversation (paths, commands, workspace dirs). */
+  activity?: WorkspaceTaskActivity;
   backendId: string;
   backendIsolation?: ExecutionIsolationStrength;
   backendHandleId?: string;
@@ -315,6 +580,95 @@ export interface WorkspaceContextSnapshot {
   }>;
   hasDiffConflicts: boolean;
   appearance?: "light" | "dark";
+  themeId?: string;
+  themeCssVars?: Record<string, string>;
+  locale?: PluginLocale;
+}
+
+export interface WorkspaceHookResolveInput {
+  runId: string;
+  taskId?: string;
+  rootTaskId?: string;
+  projectId?: string;
+  projectName?: string;
+  channelId?: string;
+  baseCwd?: string;
+  /** Optional explicit directory bound by the user/plugin on this Matter (separate from project default `baseCwd`). */
+  boundWorkspacePath?: string;
+  policy: "shared" | "isolated_dir" | "git_worktree";
+  projectConfig?: Record<string, unknown>;
+}
+
+export interface WorkspaceHookResolveResult {
+  handled?: boolean;
+  cwd?: string;
+  baseCwd?: string;
+  usedWorktree?: boolean;
+  /** When true, core treats the resolved workspace as persistent and never auto-deletes it or tears down its session on turn end. */
+  persistent?: boolean;
+  /** When true, core skips its fallback non-Git copy snapshot cleanly without emitting a warning. */
+  skipSnapshot?: boolean;
+  contextVars?: Record<string, string | number | boolean>;
+  statusBadges?: Omit<WorkspaceStatusBadge, "pluginSlug">[];
+  warnings?: string[];
+}
+
+export interface AggregatedWorkspaceResolveResult {
+  handled: boolean;
+  pluginSlug?: string;
+  cwd?: string;
+  baseCwd?: string;
+  usedWorktree?: boolean;
+  persistent?: boolean;
+  skipSnapshot?: boolean;
+  contextVars: Record<string, string | number | boolean>;
+  statusBadges: WorkspaceStatusBadge[];
+  warnings: string[];
+}
+
+export interface WorkspaceHookContextInput {
+  taskId?: string;
+  rootTaskId?: string;
+  projectId?: string;
+  projectName?: string;
+  channelId?: string;
+  cwd?: string;
+  baseCwd?: string;
+  activity?: WorkspaceTaskActivity;
+  projectConfig?: Record<string, unknown>;
+}
+
+export interface WorkspaceHookContextResult {
+  usedWorktree?: boolean;
+  contextVars?: Record<string, string | number | boolean>;
+  statusBadges?: Omit<WorkspaceStatusBadge, "pluginSlug">[];
+}
+
+export interface AggregatedWorkspaceContextResult {
+  usedWorktree?: boolean;
+  contextVars: Record<string, string | number | boolean>;
+  statusBadges: WorkspaceStatusBadge[];
+}
+
+export interface WorkspaceDiffProviderInput {
+  workspaceDir: string;
+  targetDir?: string;
+  projectId?: string;
+  projectConfig?: Record<string, unknown>;
+}
+
+export interface WorkspaceDiffApplyProviderInput extends WorkspaceDiffProviderInput {
+  paths?: readonly string[];
+  force?: boolean;
+  branchName?: string;
+  commitMessage?: string;
+}
+
+export interface WorkspaceDiffProviderResponse {
+  handled?: boolean;
+  summary?: WorkspaceDiffSummary;
+  hasChanges?: boolean;
+  result?: ApplyWorkspaceChangesResult | { discarded: boolean; removedWorktree: boolean };
 }
 
 export interface WorkspaceHookPrepareInput {

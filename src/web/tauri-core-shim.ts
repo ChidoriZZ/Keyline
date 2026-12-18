@@ -1,4 +1,11 @@
-import { cloudBridge } from "./cloud-bridge";
+import { cloudBridge } from "./cloud-bridge.ts";
+import {
+  applyLocaleSnapshot,
+  detectBrowserSystemLocale,
+  getLocaleSnapshot,
+  normalizeLocalePreference,
+  tr,
+} from "../shared/i18n.ts";
 
 export function isTauri(): boolean {
   return false;
@@ -77,10 +84,10 @@ function openWebLink(url: string): void {
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error("链接地址无效。");
+    throw new Error(tr("链接地址无效。", "Invalid link URL."));
   }
   if (parsed.protocol !== "https:" && parsed.protocol !== "http:" && parsed.protocol !== "mailto:") {
-    throw new Error("网页端仅支持打开 http/https/mailto 链接。");
+    throw new Error(tr("网页端仅支持打开 http/https/mailto 链接。", "The web app only supports opening http, https, or mailto links."));
   }
   window.open(parsed.toString(), "_blank", "noopener,noreferrer");
 }
@@ -196,13 +203,34 @@ const DIRECT_WORKSPACE_COMMAND_MAP: Record<string, string> = {
   agent_artifact_read: "artifact_read",
 };
 
-const DESKTOP_ONLY_ERROR = "该操作依赖本机桌面环境，请在电脑上的 Keyline 桌面客户端执行。";
+function getDesktopOnlyError(): string {
+  return tr(
+    "该操作依赖本机桌面环境，请在电脑上的 Keyline 桌面客户端执行。",
+    "This action requires the local desktop environment. Please perform it in the Keyline desktop app.",
+  );
+}
 
 export async function invoke<T = unknown>(
   cmd: string,
   args?: Record<string, unknown>,
 ): Promise<T> {
   const payload = args && typeof args === "object" ? args : {};
+
+  if (cmd === "locale_settings") {
+    return getLocaleSnapshot() as T;
+  }
+
+  if (cmd === "set_locale_preference") {
+    const preference = normalizeLocalePreference(payload.preference);
+    const systemLocale = detectBrowserSystemLocale();
+    const next = applyLocaleSnapshot({
+      preference,
+      systemLocale,
+      resolved: preference === "system" ? systemLocale : preference,
+    });
+    cloudBridge.emitEvent("locale-changed", next);
+    return next as T;
+  }
 
   if (cmd === "platform_capabilities") {
     return {
@@ -223,6 +251,10 @@ export async function invoke<T = unknown>(
       ? { ...(payload.args as Record<string, unknown>) }
       : {};
 
+    if (method === "host_locale_set") {
+      return { ok: true, locale: typeof rpcArgs.locale === "string" ? rpcArgs.locale : "zh-CN" } as T;
+    }
+
     // Handle web account/device controls natively inside the browser session
     if (method === "cloud_status_get") {
       return cloudBridge.buildCloudStatusSnapshot() as T;
@@ -239,6 +271,73 @@ export async function invoke<T = unknown>(
       const deviceId = typeof rpcArgs.deviceId === "string" ? rpcArgs.deviceId : "";
       if (deviceId) await cloudBridge.kickDevice(deviceId);
       return { ok: true, status: cloudBridge.buildCloudStatusSnapshot() } as T;
+    }
+    // Direct browser-to-cloud Space & Space Hub calls (work even when desktops are offline)
+    if (method === "space_invite_preview") {
+      const code = encodeURIComponent(String(rpcArgs.code ?? "").trim());
+      const res = await fetch(`/v1/spaces/invites/${code}/preview`);
+      return (await res.json()) as T;
+    }
+    if (method === "space_detail_get" && typeof rpcArgs.spaceId === "string") {
+      return cloudBridge.authedJson<T>(`/v1/spaces/${encodeURIComponent(rpcArgs.spaceId)}`);
+    }
+    if (method === "space_members_list" && typeof rpcArgs.spaceId === "string") {
+      return cloudBridge.authedJson<T>(`/v1/spaces/${encodeURIComponent(rpcArgs.spaceId)}/members`);
+    }
+    if (method === "space_invites_list" && typeof rpcArgs.spaceId === "string") {
+      return cloudBridge.authedJson<T>(`/v1/spaces/${encodeURIComponent(rpcArgs.spaceId)}/invites`);
+    }
+    if (method === "space_invite_revoke" && typeof rpcArgs.spaceId === "string" && typeof rpcArgs.inviteId === "string") {
+      return cloudBridge.authedJson<T>(
+        `/v1/spaces/${encodeURIComponent(rpcArgs.spaceId)}/invites/${encodeURIComponent(rpcArgs.inviteId)}`,
+        { method: "DELETE" },
+      );
+    }
+    if (method === "space_member_update_role" && typeof rpcArgs.spaceId === "string" && typeof rpcArgs.userId === "string") {
+      return cloudBridge.authedJson<T>(
+        `/v1/spaces/${encodeURIComponent(rpcArgs.spaceId)}/members/${encodeURIComponent(rpcArgs.userId)}`,
+        { method: "PATCH", body: JSON.stringify({ role: rpcArgs.role }) },
+      );
+    }
+    if (method === "space_member_remove" && typeof rpcArgs.spaceId === "string" && typeof rpcArgs.userId === "string") {
+      return cloudBridge.authedJson<T>(
+        `/v1/spaces/${encodeURIComponent(rpcArgs.spaceId)}/members/${encodeURIComponent(rpcArgs.userId)}`,
+        { method: "DELETE" },
+      );
+    }
+    if (method === "marketplace_catalog_list" && typeof rpcArgs.spaceId === "string" && rpcArgs.spaceId.trim()) {
+      const qs = new URLSearchParams();
+      if (typeof rpcArgs.q === "string" && rpcArgs.q.trim()) qs.set("q", rpcArgs.q.trim());
+      if (typeof rpcArgs.kind === "string" && rpcArgs.kind !== "all") qs.set("kind", rpcArgs.kind);
+      if (typeof rpcArgs.category === "string" && rpcArgs.category !== "all") qs.set("category", rpcArgs.category);
+      if (typeof rpcArgs.sort === "string") qs.set("sort", rpcArgs.sort);
+      const res = await cloudBridge.authedJson<{ ok: boolean; items: Array<Record<string, unknown>>; total: number }>(
+        `/v1/spaces/${encodeURIComponent(rpcArgs.spaceId.trim())}/templates?${qs.toString()}`,
+      );
+      return {
+        items: (res.items ?? []).map((item) => ({ ...item, source: "cloud" })),
+        total: res.total ?? 0,
+        cloudReachable: true,
+        serverUrl: window.location.origin,
+      } as T;
+    }
+    if (method === "cloud_approval_resolve" || method === "approval_resolve") {
+      const approvalId = typeof rpcArgs.approvalId === "string" && rpcArgs.approvalId.trim()
+        ? rpcArgs.approvalId.trim()
+        : (typeof rpcArgs.id === "string" ? rpcArgs.id.trim() : "");
+      const nextArgs = approvalId ? { ...rpcArgs, approvalId } : rpcArgs;
+      const result = await cloudBridge.invokeCloudWorkspaceRpc<Record<string, unknown>>(method, nextArgs);
+      if (approvalId) {
+        cloudBridge.markApprovalResolved(approvalId);
+      }
+      if (method === "cloud_approval_resolve") {
+        return {
+          ...(result && typeof result === "object" ? result : {}),
+          sent: true,
+          status: cloudBridge.buildCloudStatusSnapshot(),
+        } as T;
+      }
+      return result as T;
     }
 
     if ((method === "matter_create" || method === "matter_instruct") && rpcArgs.attachments) {
@@ -297,7 +396,7 @@ export async function invoke<T = unknown>(
 
   if (cmd === "agent_artifact_save" || cmd === "agent_artifact_open") {
     const id = typeof payload.id === "string" ? payload.id : "";
-    if (!id) throw new Error("产物标识无效。");
+    if (!id) throw new Error(tr("产物标识无效。", "Invalid artifact ID."));
     await downloadArtifactInBrowser(id);
     return undefined as T;
   }
@@ -320,7 +419,10 @@ export async function invoke<T = unknown>(
   }
 
   if (cmd === "agent_secret_approval_submit") {
-    throw new Error("机密信息仅允许在发起审批的本机桌面端安全录入，禁止跨设备提交。");
+    throw new Error(tr(
+      "机密信息仅允许在发起审批的本机桌面端安全录入，禁止跨设备提交。",
+      "Secrets can only be entered securely on the local desktop device that initiated the approval.",
+    ));
   }
 
   if (
@@ -339,7 +441,7 @@ export async function invoke<T = unknown>(
     || cmd === "agent_runtime_open_terminal_login"
     || cmd === "agent_project_wiki_import_files"
   ) {
-    throw new Error(DESKTOP_ONLY_ERROR);
+    throw new Error(getDesktopOnlyError());
   }
 
   if (
@@ -354,6 +456,34 @@ export async function invoke<T = unknown>(
 
   if (cmd === "desktop_material") {
     return "opaque" as T;
+  }
+
+  if (cmd === "theme_settings_get") {
+    try {
+      const raw = window.localStorage.getItem("keyline:theme:v1");
+      if (raw) return JSON.parse(raw) as T;
+    } catch {
+      // ignore malformed storage
+    }
+    return {
+      version: 1,
+      appearanceMode: "system",
+      activeThemeId: "classic",
+      customThemes: [],
+    } as T;
+  }
+
+  if (cmd === "theme_settings_save") {
+    const next = payload.settings && typeof payload.settings === "object"
+      ? payload.settings
+      : { version: 1, appearanceMode: "system", activeThemeId: "classic", customThemes: [] };
+    try {
+      window.localStorage.setItem("keyline:theme:v1", JSON.stringify(next));
+      window.dispatchEvent(new CustomEvent("keyline:theme-changed", { detail: next }));
+    } catch {
+      // ignore storage errors
+    }
+    return next as T;
   }
 
   if (

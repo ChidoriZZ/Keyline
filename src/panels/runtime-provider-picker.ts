@@ -1,5 +1,6 @@
 import type { RuntimeProviderRecord } from "../../packages/agent/protocol.ts";
 import { findRuntimeCatalogEntry } from "../../packages/agent/runtime-catalog.ts";
+import { tr } from "../shared/i18n.ts";
 
 export const MAX_INLINE_RUNTIME_SLOTS = 6;
 
@@ -24,10 +25,10 @@ export function providerDisplayLabel(provider: Pick<RuntimeProviderRecord, "kind
   if (/^Qwen\s+Code\s+CLI$/i.test(trimmed)) return "Qwen Code";
   if (/^Kimi\s+Code\s+CLI$/i.test(trimmed)) return "Kimi CLI";
   if (/^CodeBuddy(?:\s*\/\s*WorkBuddy)?\s+CLI$/i.test(trimmed)) return "CodeBuddy / WorkBuddy";
-  if (/^Doubao\s+CLI$/i.test(trimmed)) return "豆包工作";
+  if (/^Doubao\s+CLI$/i.test(trimmed)) return tr("豆包工作", "Doubao Work");
   if (/^Trae\s+CLI$/i.test(trimmed)) return "Trae";
   if (/^Qoder\s+CLI$/i.test(trimmed)) return "Qoder";
-  if (/^iFlow\s+CLI$/i.test(trimmed)) return "iFlow 心流";
+  if (/^iFlow\s+CLI$/i.test(trimmed)) return tr("iFlow 心流", "iFlow");
   return trimmed;
 }
 
@@ -66,30 +67,34 @@ export function runtimeCapabilityBadges(
       id: "protocol",
       label: provider.kind === "acp_local" ? "ACP" : "CLI",
       supported: true,
-      tooltip: provider.kind === "acp_local" ? "基于 ACP 结构化协议接入" : "基于本地 CLI 进程接入",
+      tooltip: provider.kind === "acp_local"
+        ? tr("基于 ACP 结构化协议接入", "Connected via structured ACP protocol")
+        : tr("基于本地 CLI 进程接入", "Connected via local CLI process"),
     },
     {
       id: "mcp",
-      label: supportsMcp ? "MCP" : "无 MCP",
+      label: supportsMcp ? "MCP" : tr("无 MCP", "No MCP"),
       supported: supportsMcp,
       tooltip: supportsMcp
-        ? "支持注入 Keyline MCP 与外部 MCP 工具、团队协作和长期记忆写入"
-        : "仅支持环境变量传入，无法调用团队协作、外部 MCP 或扩展工具",
+        ? tr("支持注入 Keyline MCP 与外部 MCP 工具、团队协作和长期记忆写入", "Supports Keyline MCP & external MCP tools, team collaboration, and long-term memory")
+        : tr("仅支持环境变量传入，无法调用团队协作、外部 MCP 或扩展工具", "Environment variables only; cannot invoke team collaboration, external MCP, or extension tools"),
     },
     {
       id: "resume",
-      label: supportsResume ? "多轮续接" : "单轮",
+      label: supportsResume ? tr("多轮续接", "Multi-turn") : tr("单轮", "Single-turn"),
       supported: supportsResume,
-      tooltip: supportsResume ? "支持复用外部引擎会话上下文" : "每轮独立调用",
+      tooltip: supportsResume
+        ? tr("支持复用外部引擎会话上下文", "Reuses external runtime session context across turns")
+        : tr("每轮独立调用", "Runs each turn independently"),
     },
   ];
 }
 
 export function revealInFileManagerLabel(): string {
   if (typeof navigator !== "undefined" && navigator.platform.startsWith("Mac")) {
-    return "在访达中打开";
+    return tr("在访达中打开", "Reveal in Finder");
   }
-  return "在文件管理器中打开";
+  return tr("在文件管理器中打开", "Reveal in File Manager");
 }
 
 /**
@@ -194,9 +199,9 @@ export function cliModelPresetsForProvider(
     };
   }
   return {
-    placeholder: "输入模型名覆盖默认配置（留空沿用本机 CLI 默认）",
+    placeholder: tr("输入模型名覆盖默认配置（留空沿用本机 CLI 默认）", "Enter a model name to override default (leave blank for local CLI default)"),
     suggestions: [],
-    hint: "留空则沿用本机 CLI 自身的默认模型设置。",
+    hint: tr("留空则沿用本机 CLI 自身的默认模型设置。", "Leave blank to use the local CLI's own default model setting."),
   };
 }
 
@@ -219,5 +224,194 @@ export function withAgentModelOverride(
     delete next.model;
   }
   return Object.keys(next).length > 0 ? next : undefined;
+}
+
+export function readAgentPinProviderSlot(
+  agent?: { runtimeOverride?: Record<string, unknown> } | null,
+): boolean {
+  return agent?.runtimeOverride?.pinProviderSlot === true;
+}
+
+export function withAgentPinProviderSlot(
+  existingOverride: Record<string, unknown> | undefined,
+  pinned: boolean,
+): Record<string, unknown> | undefined {
+  const next: Record<string, unknown> = { ...(existingOverride ?? {}) };
+  if (pinned) {
+    next.pinProviderSlot = true;
+  } else {
+    delete next.pinProviderSlot;
+  }
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+export function readProviderSlotLabel(
+  provider?: Pick<RuntimeProviderRecord, "id" | "preset" | "name" | "config"> | null,
+): string {
+  if (!provider) return "";
+  const cfg = provider.config && typeof provider.config === "object" && !Array.isArray(provider.config)
+    ? (provider.config as Record<string, unknown>)
+    : undefined;
+  const label = typeof cfg?.slotLabel === "string" ? cfg.slotLabel.trim() : "";
+  if (label) return label;
+  const entry = findRuntimeCatalogEntry(provider);
+  if (entry && provider.id === entry.id) {
+    return tr("默认账号", "Default");
+  }
+  const parts = provider.name.split(" · ");
+  if (parts.length > 1) return parts.slice(1).join(" · ").trim();
+  return provider.name.trim();
+}
+
+export function readProviderSlotRole(
+  provider?: Pick<RuntimeProviderRecord, "config"> | null,
+): "active" | "fallback_only" | "disabled" {
+  const cfg = provider?.config && typeof provider.config === "object" && !Array.isArray(provider.config)
+    ? (provider.config as Record<string, unknown>)
+    : undefined;
+  const raw = typeof cfg?.poolRole === "string" ? cfg.poolRole.trim() : "";
+  if (raw === "fallback_only" || raw === "disabled") return raw;
+  return "active";
+}
+
+export function readProviderSlotOrder(
+  provider: Pick<RuntimeProviderRecord, "id" | "preset" | "config">,
+): number {
+  const cfg = provider.config && typeof provider.config === "object" && !Array.isArray(provider.config)
+    ? (provider.config as Record<string, unknown>)
+    : undefined;
+  if (typeof cfg?.poolOrder === "number" && Number.isFinite(cfg.poolOrder)) {
+    return cfg.poolOrder;
+  }
+  const entry = findRuntimeCatalogEntry(provider);
+  if (entry && provider.id === entry.id) return 0;
+  return 100;
+}
+
+const COMMON_API_KEY_ENV_KEYS = [
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_AUTH_TOKEN",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "CURSOR_API_KEY",
+  "COPILOT_GITHUB_TOKEN",
+  "GH_TOKEN",
+  "FACTORY_API_KEY",
+  "AMP_API_KEY",
+  "DASHSCOPE_API_KEY",
+  "KIMI_API_KEY",
+  "MOONSHOT_API_KEY",
+  "OPENROUTER_API_KEY",
+  "DEEPSEEK_API_KEY",
+] as const;
+
+export function readProviderAuthMode(
+  provider?: Pick<RuntimeProviderRecord, "id" | "preset" | "name" | "command" | "config"> | null,
+  isPrimary?: boolean,
+): "default" | "oauth_isolated" | "api_key" | "custom_env" {
+  const cfg = provider?.config && typeof provider.config === "object" && !Array.isArray(provider.config)
+    ? (provider.config as Record<string, unknown>)
+    : undefined;
+  const raw = typeof cfg?.authMode === "string" ? cfg.authMode.trim() : "";
+  if (raw === "oauth_isolated" || raw === "api_key" || raw === "custom_env" || raw === "default") {
+    return raw;
+  }
+  const primary = isPrimary ?? Boolean(provider && findRuntimeCatalogEntry(provider)?.id === provider.id);
+  return primary ? "default" : "custom_env";
+}
+
+export function isBindOnlyOAuthSlot(
+  provider?: Pick<RuntimeProviderRecord, "id" | "preset" | "name" | "command" | "config"> | null,
+): boolean {
+  if (!provider) return false;
+  return readProviderAuthMode(provider) === "oauth_isolated";
+}
+
+export function isOAuthLikeSlot(
+  provider?: Pick<RuntimeProviderRecord, "id" | "preset" | "name" | "command" | "config"> | null,
+): boolean {
+  if (!provider) return false;
+  const mode = readProviderAuthMode(provider);
+  if (mode === "oauth_isolated") return true;
+  if (mode === "api_key" || mode === "custom_env") return false;
+  const cfg = provider.config && typeof provider.config === "object" && !Array.isArray(provider.config)
+    ? (provider.config as Record<string, unknown>)
+    : undefined;
+  const env = cfg?.env && typeof cfg.env === "object" && !Array.isArray(cfg.env)
+    ? (cfg.env as Record<string, unknown>)
+    : undefined;
+  const entry = findRuntimeCatalogEntry(provider);
+  const presetKeys = (entry?.multiSlotSpec?.apiKeyPresets ?? []).map((p) => p.apiKeyEnvVar);
+  if (env) {
+    for (const key of [...presetKeys, ...COMMON_API_KEY_ENV_KEYS]) {
+      const val = env[key];
+      if (typeof val === "string" && val.trim()) return false;
+    }
+  }
+  return true;
+}
+
+export interface RuntimeEngineProviderGroup<T extends RuntimeProviderRecord = RuntimeProviderRecord> {
+  key: string;
+  preset?: string;
+  primary: T;
+  slots: T[];
+  enabledSlots: T[];
+  /** Enabled slots eligible for automated rotation / rate-limit fallback (excludes bind-only OAuth slots). */
+  poolEligibleSlots: T[];
+  hasMultiSlots: boolean;
+  /** True only when at least 2 compliant slots can participate in automated rotation / fallback. */
+  hasAutoPool: boolean;
+  /** True when at least one slot in the group is a bind-only isolated OAuth profile. */
+  hasBindOnlyOAuthSlots: boolean;
+}
+
+export function groupRuntimeProvidersByEngine<T extends RuntimeProviderRecord>(
+  providers: readonly T[],
+): RuntimeEngineProviderGroup<T>[] {
+  const map = new Map<string, { preset?: string; items: T[] }>();
+  const order: string[] = [];
+
+  for (const p of providers) {
+    const entry = findRuntimeCatalogEntry(p);
+    const preset = (p.preset ?? entry?.preset)?.toLowerCase();
+    const key = preset && preset !== "custom" && preset !== "acp" ? `preset:${preset}` : `id:${p.id}`;
+    let bucket = map.get(key);
+    if (!bucket) {
+      bucket = { preset: preset && preset !== "custom" && preset !== "acp" ? preset : undefined, items: [] };
+      map.set(key, bucket);
+      order.push(key);
+    }
+    bucket.items.push(p);
+  }
+
+  return order.map((key) => {
+    const bucket = map.get(key)!;
+    const slots = [...bucket.items].sort((a, b) => {
+      const ordDiff = readProviderSlotOrder(a) - readProviderSlotOrder(b);
+      if (ordDiff !== 0) return ordDiff;
+      if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
+      return a.id.localeCompare(b.id);
+    });
+    const catalogPrimary = slots.find((s) => {
+      const entry = findRuntimeCatalogEntry(s);
+      return Boolean(entry && s.id === entry.id);
+    });
+    const primary = catalogPrimary ?? slots[0]!;
+    const enabledSlots = slots.filter((s) => readProviderSlotRole(s) !== "disabled");
+    const poolEligibleSlots = enabledSlots.filter((s) => !isBindOnlyOAuthSlot(s));
+    return {
+      key,
+      ...(bucket.preset ? { preset: bucket.preset } : {}),
+      primary,
+      slots,
+      enabledSlots,
+      poolEligibleSlots,
+      hasMultiSlots: slots.length > 1,
+      hasAutoPool: poolEligibleSlots.length > 1,
+      hasBindOnlyOAuthSlots: slots.some((s) => isBindOnlyOAuthSlot(s)),
+    };
+  });
 }
 

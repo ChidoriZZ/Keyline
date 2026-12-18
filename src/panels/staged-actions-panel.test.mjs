@@ -129,6 +129,7 @@ test("StagedActionsPanel aligns width and centering with other MatterXrayView co
   const panelSrc = readFileSync(path.join(REPO_ROOT, "src/panels/StagedActionsPanel.tsx"), "utf8");
 
   assert.doesNotMatch(panelSrc, /if\s*\(\s*!loading\s*&&\s*actions\.length\s*===\s*0/);
+  assert.doesNotMatch(panelSrc, /全部执行成功后自动完结此任务|pp-staged-close-check/);
   assert.match(xraySrc, /<StagedActionsPanel[\s\S]*?className="pp-matter-staged-panel"/);
 
   assert.match(css, /\.pp-staged-card\s*\{[^}]*box-sizing:\s*border-box/s);
@@ -144,4 +145,294 @@ test("StagedActionsPanel aligns width and centering with other MatterXrayView co
     css,
     /\.pp-ws-split-preview\s+\.pp-xray-embedded\s+\.pp-task-thread-composer\s+\.pp-staged-card\s*\{[^}]*max-width:\s*820px;/s,
   );
+
+  // Completed wiki & action receipts live chronologically inside the thread stream rather than
+  // staying pinned above the composer (no duplicate MatterWikiReceiptBar or completed staged bar).
+  assert.doesNotMatch(xraySrc, /<MatterWikiReceiptBar/);
+  assert.match(xraySrc, /<MatterThreadReceiptRow/);
+  assert.match(panelSrc, /visibleActionsCount\s*=\s*standaloneAction[\s\S]*?:\s*activeActions\.length;/);
+  assert.doesNotMatch(panelSrc, /已全部处理/);
+  assert.match(css, /\.pp-thread-receipt\s*\{/);
+});
+
+test("StagedActionsPanel keeps wiki proposal rows compact with per-item approve/reject and opens full diff in detail modal", async (t) => {
+  const {
+    StagedActionsPanel,
+    StagedActionDetailModal,
+    extractWikiStagedDetails,
+    partitionStagedActions,
+  } = await loadStagedActionsModule(t);
+
+  const proposalAction = {
+    id: "act-wiki-1",
+    orgId: "org-1",
+    matterId: "matter-1",
+    actionType: "project_wiki_write",
+    title: "资料库修订提案：wiki/decisions.md",
+    summary: "补充三端原生 App 集成的旧包兼容行为与分站验收口径。",
+    params: {
+      projectId: "proj-1",
+      relativePath: "wiki/decisions.md",
+      content: "# 决策记录\n\n## 分站验收口径\n- 国内站与国际站分开回归\n- 旧包需兼容降级",
+      baseSeq: 3,
+      source: "wiki_trust_guard",
+      conflictedHeadings: ["分站验收口径"],
+      unifiedDiff: [
+        "--- wiki/decisions.md (v3)",
+        "+++ wiki/decisions.md (proposed)",
+        "@@ -2,3 +2,4 @@",
+        " ## 分站验收口径",
+        "-- 原有单站口径",
+        "+- 国内站与国际站分开回归",
+        "+- 旧包需兼容降级",
+      ].join("\n"),
+    },
+    status: "staged",
+    selected: true,
+    createdAt: "2026-12-18T00:00:00Z",
+    updatedAt: "2026-12-18T00:00:00Z",
+  };
+
+  const details = extractWikiStagedDetails(proposalAction);
+  assert.ok(details);
+  assert.equal(details.isTrustProtected, true);
+  assert.equal(details.baseSeq, 3);
+  assert.equal(details.addedLines, 2);
+  assert.equal(details.removedLines, 1);
+  assert.deepEqual(details.conflictedHeadings, ["分站验收口径"]);
+  assert.equal(details.highlights.length, 3);
+
+  // List item must stay compact: NO inline diff preview lines, and MUST offer per-item 查看变更 / 驳回 / 同意落地
+  const html = renderToStaticMarkup(
+    React.createElement(StagedActionsPanel, {
+      standaloneAction: proposalAction,
+      onOpenLink: () => {},
+    }),
+  );
+  assert.match(html, /写入项目资料库/);
+  assert.match(html, /触及人工确认内容/);
+  assert.match(html, /v3/);
+  assert.match(html, /\+2/);
+  assert.match(html, /-1/);
+  assert.match(html, /涉及受保护章节：分站验收口径/);
+  assert.match(html, /查看变更/);
+  assert.match(html, /驳回/);
+  assert.match(html, /同意落地/);
+  assert.doesNotMatch(html, /pp-staged-diff-preview/);
+  assert.doesNotMatch(html, /国内站与国际站分开回归/);
+
+  // Clicking "查看变更" opens StagedActionDetailModal with full diff, stale base notice, edit tab, pager, and per-item decision buttons
+  const modalHtml = renderToStaticMarkup(
+    React.createElement(StagedActionDetailModal, {
+      action: proposalAction,
+      busy: false,
+      mode: "view",
+      draftText: proposalAction.params.content,
+      hasUnsavedDraft: false,
+      savingDraft: false,
+      liveWikiRevision: 5,
+      navIndex: 0,
+      navTotal: 3,
+      onStepNav: () => {},
+      onModeChange: () => {},
+      onDraftChange: () => {},
+      onSaveDraft: () => {},
+      onApprove: () => {},
+      onReject: () => {},
+      onOpenLink: () => {},
+      onClose: () => {},
+    }),
+  );
+  assert.match(modalHtml, /class="keyline-modal pp-staged-detail-modal"/);
+  assert.match(modalHtml, /国内站与国际站分开回归/);
+  assert.match(modalHtml, /旧包需兼容降级/);
+  assert.match(modalHtml, /打开文档/);
+  assert.match(modalHtml, /变更对比/);
+  assert.match(modalHtml, /编辑正文/);
+  assert.match(modalHtml, /当前文档已更新至 v5/);
+  assert.match(modalHtml, /1 \/ 3/);
+  assert.match(modalHtml, /驳回/);
+  assert.match(modalHtml, /同意落地/);
+
+  // Partitioning stacked actions separates pending items from approved/rejected ones
+  const part = partitionStagedActions([
+    proposalAction,
+    { ...proposalAction, id: "act-wiki-2", status: "executed" },
+    { ...proposalAction, id: "act-wiki-3", status: "cancelled" },
+    { ...proposalAction, id: "act-wiki-4", status: "staged", selected: false },
+  ]);
+  assert.equal(part.activeActions.length, 2);
+  assert.equal(part.selectedActive.length, 1);
+  assert.equal(part.completedActions.length, 1);
+  assert.equal(part.cancelledActions.length, 1);
+  assert.equal(part.resolvedActions.length, 2);
+  assert.equal(part.allActiveAreWiki, true);
+  assert.equal(part.hasNonWikiActive, false);
+});
+
+test("buildMatterThreadReceipts deduplicates wiki writes, collapses bursts, omits rejected actions, and interleaves chronologically", async () => {
+  const {
+    buildMatterThreadReceipts,
+    interleaveThreadEntriesAndReceipts,
+  } = await import(pathToFileURL(path.join(REPO_ROOT, "src/shared/matter-thread-receipts.ts")).href);
+
+  const t0 = 1_700_000_000_000;
+  const revisions = [
+    // Burst of 3 rapid wiki approvals at t0 + 10s..12s (no intervening chat turn)
+    {
+      id: "rev-3",
+      projectId: "proj-1",
+      seq: 3,
+      actorType: "user",
+      trustLevel: 3,
+      matterId: "m-1",
+      reason: "补充边界 1",
+      createdAt: t0 + 10_000,
+      changes: [{ id: "c3", relativePath: "wiki/runbook.md", linesAdded: 5, linesRemoved: 1, op: "modify", fileKind: "markdown" }],
+    },
+    {
+      id: "rev-4",
+      projectId: "proj-1",
+      seq: 4,
+      actorType: "user",
+      trustLevel: 3,
+      matterId: "m-1",
+      reason: "补充边界 2",
+      createdAt: t0 + 11_000,
+      changes: [{ id: "c4", relativePath: "wiki/runbook.md", linesAdded: 4, linesRemoved: 1, op: "modify", fileKind: "markdown" }],
+    },
+    {
+      id: "rev-5",
+      projectId: "proj-1",
+      seq: 5,
+      actorType: "user",
+      trustLevel: 3,
+      matterId: "m-1",
+      reason: "补充边界 3",
+      createdAt: t0 + 12_000,
+      changes: [{ id: "c5", relativePath: "wiki/runbook.md", linesAdded: 2, linesRemoved: 1, op: "modify", fileKind: "markdown" }],
+    },
+    // Later revision after another chat turn at t0 + 30s
+    {
+      id: "rev-6",
+      projectId: "proj-1",
+      seq: 6,
+      actorType: "agent",
+      trustLevel: 2,
+      matterId: "m-1",
+      reason: "记录验收结论",
+      createdAt: t0 + 40_000,
+      changes: [{ id: "c6", relativePath: "wiki/decisions.md", linesAdded: 6, linesRemoved: 0, op: "create", fileKind: "markdown" }],
+    },
+  ];
+
+  const executedActions = [
+    // Executed wiki write MUST be deduplicated (never create a second card alongside wiki_update)
+    {
+      id: "act-wiki-done",
+      actionType: "project_wiki_write",
+      title: "资料库修订提案：wiki/runbook.md",
+      params: { projectId: "proj-1", relativePath: "wiki/runbook.md" },
+      status: "executed",
+      selected: true,
+      orderIndex: 30,
+      createdAt: t0 + 5_000,
+      updatedAt: t0 + 10_000,
+      executedAt: t0 + 10_000,
+    },
+    // Executed non-wiki action MUST render as a staged_action receipt
+    {
+      id: "act-pr-done",
+      actionType: "git_create_pr",
+      title: "提交 PR #601",
+      params: { branchName: "feat/push" },
+      result: { prUrl: "https://github.com/org/repo/pull/601" },
+      status: "executed",
+      selected: true,
+      orderIndex: 20,
+      createdAt: t0 + 20_000,
+      updatedAt: t0 + 25_000,
+      executedAt: t0 + 25_000,
+    },
+    // Rejected action MUST stay silent
+    {
+      id: "act-rejected",
+      actionType: "feishu_doc_comment",
+      title: "已驳回的评论",
+      params: {},
+      status: "cancelled",
+      selected: true,
+      orderIndex: 50,
+      createdAt: t0 + 20_000,
+      updatedAt: t0 + 26_000,
+    },
+  ];
+
+  const entries = [
+    { id: "turn-1", at: t0 + 5_000 },
+    { id: "turn-2", at: t0 + 30_000 },
+    { id: "turn-3", at: t0 + 50_000 },
+  ];
+
+  const receipts = buildMatterThreadReceipts({
+    projectId: "proj-1",
+    revisions,
+    executedActions,
+    threadEntryTimes: entries.map((e) => e.at),
+  });
+
+  // 2 wiki update groups + 1 PR receipt (wiki staged action deduped, rejected omitted)
+  assert.equal(receipts.length, 3);
+  assert.equal(receipts[0].kind, "wiki_update");
+  assert.equal(receipts[0].revisionCount, 3);
+  assert.equal(receipts[0].firstSeq, 3);
+  assert.equal(receipts[0].lastSeq, 5);
+  assert.equal(receipts[0].isLatestWikiGroup, false);
+  assert.equal(receipts[0].files[0].added, 11);
+  assert.equal(receipts[0].files[0].removed, 3);
+
+  assert.equal(receipts[1].kind, "staged_action");
+  assert.equal(receipts[1].action.id, "act-pr-done");
+
+  assert.equal(receipts[2].kind, "wiki_update");
+  assert.equal(receipts[2].lastSeq, 6);
+  assert.equal(receipts[2].isLatestWikiGroup, true);
+
+  // Interleaving puts each receipt strictly between the surrounding turns
+  const merged = interleaveThreadEntriesAndReceipts(entries, receipts);
+  assert.deepEqual(
+    merged.map((m) => (m.kind === "entry" ? m.entry.id : m.receipt.id)),
+    [
+      "turn-1",
+      "receipt:wiki:3-5",
+      "receipt:action:act-pr-done",
+      "turn-2",
+      "receipt:wiki:6-6",
+      "turn-3",
+    ],
+  );
+
+  // A subsequent rollback clears isLatestWikiGroup on superseded updates and adds a rollback notice
+  const withRollback = buildMatterThreadReceipts({
+    projectId: "proj-1",
+    revisions: [
+      ...revisions,
+      {
+        id: "rev-7",
+        projectId: "proj-1",
+        seq: 7,
+        actorType: "rollback",
+        trustLevel: 3,
+        matterId: "m-1",
+        reason: "撤销本任务改动",
+        createdAt: t0 + 60_000,
+        changes: [{ id: "c7", relativePath: "wiki/decisions.md", linesAdded: 0, linesRemoved: 6, op: "delete", fileKind: "markdown" }],
+      },
+    ],
+    executedActions: [],
+    threadEntryTimes: entries.map((e) => e.at),
+  });
+  const latestUpdate = withRollback.filter((r) => r.kind === "wiki_update").at(-1);
+  assert.equal(latestUpdate?.isLatestWikiGroup, false);
+  assert.equal(withRollback.at(-1)?.kind, "wiki_rollback");
 });

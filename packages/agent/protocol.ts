@@ -1,4 +1,4 @@
-import type { ConnectorPlatform, ConnectorSourceKind } from "./connectors/types.ts";
+import type { ConnectorPlatform, ConnectorSourceKind, ConnectorTrustScope } from "./connectors/types.ts";
 
 export const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 export const MAX_TEXT_BYTES = 32 * 1024;
@@ -383,10 +383,35 @@ export interface DecisionOption {
   preferenceRule?: string;
 }
 
-export type ToolSourceKind = "builtin" | "agent_authored" | "community_package" | "community_mcp";
+export type ToolSourceKind = "builtin" | "agent_authored" | "community_package" | "community_mcp" | "plugin";
 export type ToolScopeMode = "global" | "project" | "project_bound";
 export type ToolDraftStatus = "drafting" | "tested" | "awaiting_approval" | "published" | "rejected";
 export type McpServerTransport = "stdio" | "sse" | "streamable_http";
+
+export type MicroToolTriggerIntent =
+  | "json"
+  | "url"
+  | "qr_generate"
+  | "qr_decode"
+  | "diff"
+  | "color"
+  | "calc"
+  | "image"
+  | "files"
+  | "clipboard";
+
+export const MICRO_TOOL_TRIGGER_INTENTS: readonly MicroToolTriggerIntent[] = [
+  "json",
+  "url",
+  "qr_generate",
+  "qr_decode",
+  "diff",
+  "color",
+  "calc",
+  "image",
+  "files",
+  "clipboard",
+] as const;
 
 export interface MicroToolProjectContext {
   id: string;
@@ -416,6 +441,12 @@ export interface ToolRegistryRecord {
   sourceRef?: string;
   packageDir?: string;
   hasCustomView: boolean;
+  uiKind?: "a2ui" | "schema" | "webview";
+  pluginSlug?: string;
+  pluginToolSlug?: string;
+  keywords?: string[];
+  triggers?: MicroToolTriggerIntent[];
+  defaultWindowSize?: { width: number; height: number };
   inputSchema: Record<string, unknown>;
   outputSchema: Record<string, unknown>;
   permissions: string[];
@@ -453,6 +484,12 @@ export interface ToolRegistryInput {
   sourceRef?: string;
   packageDir?: string;
   hasCustomView?: boolean;
+  uiKind?: "a2ui" | "schema" | "webview";
+  pluginSlug?: string;
+  pluginToolSlug?: string;
+  keywords?: string[];
+  triggers?: MicroToolTriggerIntent[];
+  defaultWindowSize?: { width: number; height: number };
   inputSchema?: Record<string, unknown>;
   outputSchema?: Record<string, unknown>;
   permissions?: string[];
@@ -466,6 +503,9 @@ export interface BuiltinToolSyncItem {
   title: string;
   description?: string;
   hasCustomView?: boolean;
+  keywords?: string[];
+  triggers?: MicroToolTriggerIntent[];
+  defaultWindowSize?: { width: number; height: number };
   inputSchema?: Record<string, unknown>;
   permissions?: string[];
   enabled?: boolean;
@@ -547,6 +587,8 @@ export type MatterDocumentKind = "plan" | "review" | "spec" | "doc";
 export type MatterDocumentFormat = "markdown" | "text" | "json";
 export type MatterDocumentStatus = "draft" | "proposed" | "approved" | "changes_requested" | "archived";
 
+export type CloudSpaceRole = "owner" | "admin" | "member";
+
 export interface Organization {
   id: string;
   slug: string;
@@ -558,6 +600,12 @@ export interface Organization {
   stateDir?: string;
   memberCount?: number;
   activeMatterCount?: number;
+  cloudSpaceId?: string;
+  cloudServerUrl?: string;
+  cloudSpaceRole?: CloudSpaceRole;
+  cloudMemberCount?: number;
+  cloudSpaceDetached?: boolean;
+  cloudSpaceSyncedAt?: number;
   archived: boolean;
   createdAt: number;
   updatedAt: number;
@@ -655,6 +703,7 @@ export interface ProjectWikiSavedFile {
   size: number;
   updatedAt: number;
   wikiLink: string;
+  currentRevision?: number;
 }
 
 export interface ProjectWikiReferenceGroup {
@@ -694,6 +743,118 @@ export interface ProjectWikiTreeResult {
   legacyPinnedDocs: ProjectWikiLegacyPinnedDoc[];
 }
 
+export type WikiActorType =
+  | "user"
+  | "agent"
+  | "curator"
+  | "signal_flow"
+  | "external"
+  | "sync"
+  | "rollback"
+  | "gardening";
+
+export type WikiTrustLevel = 1 | 2 | 3;
+
+export type WikiFileChangeOp = "create" | "update" | "rename" | "delete";
+
+export type WikiWriteMode = "replace" | "upsert_section" | "append_bullets";
+
+export interface WikiMutationProvenance {
+  actorType: WikiActorType;
+  actorId?: string;
+  trustLevel?: WikiTrustLevel;
+  matterId?: string;
+  taskId?: string;
+  runId?: string;
+  approvalId?: string;
+  rollbackOfSeq?: number;
+  reason?: string;
+}
+
+export interface WikiFileChangeRecord {
+  id: string;
+  revisionId: string;
+  projectId: string;
+  seq: number;
+  relativePath: string;
+  oldPath?: string;
+  op: WikiFileChangeOp;
+  fileKind: ProjectWikiFileKind;
+  prevBlobHash?: string;
+  nextBlobHash?: string;
+  affectedHeadings: string[];
+  linesAdded: number;
+  linesRemoved: number;
+  byteSize: number;
+  createdAt: number;
+}
+
+export interface WikiRevisionRecord {
+  id: string;
+  projectId: string;
+  seq: number;
+  actorType: WikiActorType;
+  actorId?: string;
+  trustLevel: WikiTrustLevel;
+  matterId?: string;
+  taskId?: string;
+  runId?: string;
+  approvalId?: string;
+  rollbackOfSeq?: number;
+  reason: string;
+  createdAt: number;
+  changes: WikiFileChangeRecord[];
+}
+
+export interface WikiFileHeadRecord {
+  projectId: string;
+  relativePath: string;
+  latestSeq: number;
+  latestBlobHash?: string;
+  deleted: boolean;
+  trustLevel: WikiTrustLevel;
+  lockedHeadings: string[];
+  updatedAt: number;
+}
+
+export interface WikiTraceHit {
+  relativePath: string;
+  seq: number;
+  changeKind: "introduced" | "modified" | "removed";
+  actorType: WikiActorType;
+  actorId?: string;
+  trustLevel: WikiTrustLevel;
+  matterId?: string;
+  taskId?: string;
+  reason: string;
+  createdAt: number;
+  matchedHeading?: string;
+  excerpt: string;
+}
+
+export interface WikiTrustConflict {
+  relativePath: string;
+  currentSeq: number;
+  currentTrustLevel: WikiTrustLevel;
+  attemptedTrustLevel: WikiTrustLevel;
+  conflictedHeadings: string[];
+  reason: string;
+  unifiedDiff: string;
+}
+
+export interface WikiHealthAuditReport {
+  projectId: string;
+  latestSeq: number;
+  totalTrackedDocs: number;
+  revisionsSinceLastGardening: number;
+  lockedL3Docs: number;
+  lockedL3Headings: number;
+  brokenLinks: Array<{ sourcePath: string; targetRef: string }>;
+  duplicateHeadings: Array<{ heading: string; paths: string[] }>;
+  staleDocs: Array<{ relativePath: string; lastSeq: number; updatedAt: number; ageDays: number }>;
+  recommendations: string[];
+}
+
 export interface ProjectWikiDocument {
   projectId: string;
   rootKey: string;
@@ -705,6 +866,10 @@ export interface ProjectWikiDocument {
   readonly: boolean;
   updatedAt: number;
   size: number;
+  currentRevision?: number;
+  trustLevel?: WikiTrustLevel;
+  lockedHeadings?: string[];
+  revisionMeta?: WikiRevisionRecord;
 }
 
 export interface FulltextWikiHit {
@@ -873,6 +1038,71 @@ export interface RuntimeProviderInput {
   lastCheckedAt?: number;
 }
 
+export type RuntimeSlotAuthMode = "default" | "oauth_isolated" | "api_key" | "custom_env";
+
+export type RuntimeSlotRole = "active" | "fallback_only" | "disabled";
+
+export type RuntimeRotationStrategy = "smart_balance" | "fill_then_next" | "round_robin" | "off";
+
+export interface RuntimeSlotMeta {
+  slotLabel?: string;
+  authMode: RuntimeSlotAuthMode;
+  isolatedDir?: string;
+  isolationEnvVar?: string;
+  poolRole: RuntimeSlotRole;
+  poolOrder?: number;
+  env: Record<string, string>;
+}
+
+export interface RuntimePresetPoolPolicy {
+  strategy: RuntimeRotationStrategy;
+  /** Keep an active multi-turn conversation pinned to its current healthy slot to preserve CLI resume & prompt cache. */
+  stickySession: boolean;
+  /** Remaining quota threshold (%) below which a slot is deprioritized in smart_balance / fill_then_next. */
+  lowQuotaThresholdPct: number;
+  /** Default cooldown duration (minutes) when a rate-limit error does not report an explicit reset timestamp. */
+  defaultCooldownMinutes: number;
+}
+
+export interface RuntimePoolSettings {
+  byPreset: Record<string, RuntimePresetPoolPolicy>;
+}
+
+export interface RuntimePoolSlotRuntimeState {
+  providerId: string;
+  inFlight: number;
+  cooldownUntil?: number;
+  status: "ok" | "warning" | "rate_limited" | "unavailable";
+  detail?: string;
+  maxUsedPercent?: number;
+}
+
+export interface RuntimePoolStateResponse {
+  settings: RuntimePoolSettings;
+  slotStates: Record<string, RuntimePoolSlotRuntimeState>;
+}
+
+export interface RuntimeSlotCreateInput {
+  preset: RuntimePreset;
+  slotLabel: string;
+  authMode: Exclude<RuntimeSlotAuthMode, "default">;
+  poolRole?: RuntimeSlotRole;
+  command?: string;
+  model?: string;
+  env?: Record<string, string>;
+}
+
+export interface RuntimeSlotUpdateInput {
+  providerId: string;
+  slotLabel?: string;
+  poolRole?: RuntimeSlotRole;
+  poolOrder?: number;
+  command?: string;
+  model?: string | null;
+  /** Patch env values: string sets/updates, null removes key. Omitted keys stay untouched. */
+  envPatch?: Record<string, string | null>;
+}
+
 export type RuntimePackageManager = "npm" | "pypi" | "homebrew" | "script" | "app";
 
 export interface RuntimePackageSpec {
@@ -1003,6 +1233,24 @@ export interface RuntimeLoginJob {
   error?: string;
 }
 
+export interface AgentMofliSurfaceStyle {
+  gradient?: {
+    kind: "linear" | "radial";
+    angle?: number;
+    center?: { x: number; y: number };
+    radius?: number;
+    stops: Array<{ offset: number; color: string }>;
+  };
+  params?: {
+    detail?: number;
+    fluff?: number;
+    sheen?: number;
+    shading?: number;
+    outlineWidth?: number;
+    outlineColor?: string;
+  };
+}
+
 export interface AgentMofliConfig {
   version: 1;
   skin: {
@@ -1012,6 +1260,7 @@ export interface AgentMofliConfig {
     rig: string;
     colors: Record<string, string>;
     variants?: Record<string, string>;
+    surface?: AgentMofliSurfaceStyle;
     rigConfig?: Record<string, number>;
     markings?: Array<{
       id: string;
@@ -1019,6 +1268,8 @@ export interface AgentMofliConfig {
       color: string;
       opacity: number;
       points: Array<{ x: number; y: number }>;
+      mode?: "fill" | "stroke";
+      width?: number;
     }>;
     design?: unknown;
   };
@@ -1029,7 +1280,10 @@ export interface AgentMofliConfig {
     type: string;
     version: 1;
     parameters?: Record<string, number>;
+    color?: string;
   }>;
+  /** Optional inline pure-JSON DeclarativeAttachmentData entries imported from a Mofli CreatureBundle. */
+  customAttachments?: Array<Record<string, unknown>>;
 }
 
 export interface AgentAvatar {
@@ -1494,6 +1748,8 @@ export interface ApprovalDecisionResult {
   note?: string;
   /** True when the originating run had already ended before the user resolved this approval. */
   detached?: boolean;
+  /** True when the originating run detached cleanly for a broker-backed planned restart (keep pending RPC open). */
+  detachedForRestart?: boolean;
   rememberedPreference?: {
     scope: string;
     key: string;
@@ -2790,6 +3046,200 @@ export function buildDirectChatPlannedRestartResumePrompt(originalUserText?: str
     : "Keyline 刚刚完成平滑更新重启，请承接刚才已保存的上下文与进展继续完成（不要重复已完成的步骤）。";
 }
 
+export interface InterruptedRunResumeBrief {
+  runId: string;
+  interruptedAt: number;
+  reason: "planned_restart" | "abnormal_exit";
+  completedTools: { name: string; label?: string; status: string }[];
+  interruptedTools: { name: string; label?: string }[];
+  expiredApprovals: { title: string; actionKind: string; command?: string }[];
+  lastThinking?: string;
+  lastPartialText?: string;
+  workspacePath?: string;
+  externalSessionId?: string;
+}
+
+export function buildInterruptedResumeTurnContext(
+  brief: InterruptedRunResumeBrief,
+  opts: {
+    sessionResumed?: boolean;
+    workspaceStatusSummary?: string;
+  } = {},
+): string {
+  const header = brief.reason === "planned_restart"
+    ? (opts.sessionResumed
+      ? "【Keyline 平滑更新重启 · 断点续跑指引】"
+      : "【Keyline 平滑更新重启 · 新会话断点恢复摘要】")
+    : (opts.sessionResumed
+      ? "【任务异常中断恢复 · 断点续跑指引】"
+      : "【任务异常中断恢复 · 新会话断点恢复摘要】");
+
+  const lines: string[] = [header];
+  if (opts.sessionResumed) {
+    lines.push(
+      brief.reason === "planned_restart"
+        ? "上一轮执行因 Keyline 更新重启而被中断，当前已续接原引擎会话。请先快速核对工作区现状，直接从断点继续收尾，**切勿重复执行已经完成的步骤或测试**。"
+        : "上一轮执行因进程意外中断而停止，当前已续接原引擎会话。请先核对工作区现状，从断点继续推进，不要重复已完成的工作。",
+    );
+  } else {
+    lines.push(
+      "上一轮执行在完成前被中断，且底层引擎未能续接原会话，已为你自动开启全新会话并附带中断前进度摘要。请先核对工作区现状与已有改动，直接从断点继续推进，**不要从零重做已经落盘的工作**。",
+    );
+  }
+
+  if (brief.workspacePath) {
+    lines.push(`- 复用工作区路径：\`${brief.workspacePath}\``);
+  }
+  if (brief.expiredApprovals.length > 0) {
+    lines.push("- 中断时挂起（已失效）的待审批操作（如需执行请重新发起或核实状态）：");
+    for (const ap of brief.expiredApprovals.slice(-4)) {
+      const cmdHint = ap.command ? `（命令：\`${boundText(ap.command.replace(/\s+/g, " "), 160)}\`）` : "";
+      lines.push(`  - [${ap.actionKind}] ${boundText(ap.title, 180)}${cmdHint}`);
+    }
+  }
+  if (brief.interruptedTools.length > 0) {
+    lines.push("- 中断瞬间正在执行（结果未知）的步骤：");
+    for (const tool of brief.interruptedTools.slice(-4)) {
+      lines.push(`  - ${tool.label ? `${tool.name}：${boundText(tool.label, 140)}` : tool.name}`);
+    }
+  }
+  if (brief.completedTools.length > 0) {
+    const toolLimit = opts.sessionResumed ? 6 : 12;
+    lines.push(`- 中断前已完成的近期工具步骤（共 ${brief.completedTools.length} 步，供核对避免重做）：`);
+    for (const tool of brief.completedTools.slice(-toolLimit)) {
+      lines.push(`  - [${tool.status}] ${tool.label ? `${tool.name}：${boundText(tool.label, 140)}` : tool.name}`);
+    }
+  }
+  if (!opts.sessionResumed) {
+    if (brief.lastThinking?.trim()) {
+      lines.push(`- 中断前最后思考要点：${boundText(brief.lastThinking.trim().replace(/\s+/g, " "), 500)}`);
+    }
+    if (brief.lastPartialText?.trim()) {
+      lines.push(`- 中断前已输出草稿片段：${boundText(brief.lastPartialText.trim(), 700)}`);
+    }
+  }
+  if (opts.workspaceStatusSummary?.trim()) {
+    lines.push(`- 当前工作区 Git 变更快照（\`git status --short\`）：\n\`\`\`\n${boundText(opts.workspaceStatusSummary.trim(), 1_400)}\n\`\`\``);
+  }
+  return lines.join("\n");
+}
+
+export interface BrokerPendingPermissionBinding {
+  rpcId: string | number;
+  approvalId: string;
+  approvalTitle: string;
+  actionKind: ApprovalActionKind;
+  toolCallId?: string;
+  permGroupKey?: string;
+  hasRmCommand?: boolean;
+  canSession?: boolean;
+  method?: string;
+  toolName?: string;
+  toolInput?: Record<string, unknown>;
+  options?: Array<{ optionId?: string; kind?: string; name?: string }>;
+}
+
+export type BrokerAdapterProtocol = "acp" | "codex_app_server" | "claude_stream" | "cli_process";
+
+export interface BrokerAdapterAttachState {
+  protocol: BrokerAdapterProtocol;
+  brokerProcId: string;
+  lastSeq: number;
+  externalSessionId?: string;
+  model?: string;
+  promptRpcId?: number;
+  nextRpcId?: number;
+  activeThreadId?: string;
+  activeTurnId?: string;
+  activeAgentMessageId?: string;
+  activeAgentMessagePhase?: string;
+  supportsSessionResume?: boolean;
+  supportsHttpMcp?: boolean;
+  collectedText: string;
+  fallbackLastText: string;
+  finalJsonResult?: string;
+  thoughtBuffer: string;
+  stderrTail?: string;
+  outputMode?: "text" | "jsonl" | "json";
+  sessionIdPattern?: string;
+  openToolCallIds?: string[];
+  seenToolCallIds?: string[];
+  rejectedToolCallIds?: string[];
+  sessionAllowedKeys?: string[];
+  sessionAllowedTools?: string[];
+  pendingPermissions?: BrokerPendingPermissionBinding[];
+  turnUsageState?: {
+    resumedExistingThread?: boolean;
+    baseline?: Record<string, number | undefined>;
+    lastCumulative?: Record<string, number | undefined>;
+    fallbackTurnDelta?: Record<string, number | undefined>;
+  };
+}
+
+export interface BrokerMcpGrantSnapshot {
+  token: string;
+  runId: string;
+  channelId: string;
+  agentId: string;
+  taskId?: string;
+  rootTaskId?: string;
+  role: ChannelRole | "reviewer";
+  taskDir: string;
+  inputsDir: string;
+  outputsDir: string;
+  cwd: string;
+  sharedDir?: string;
+  externalTrustScope?: ConnectorTrustScope;
+  unlockedToolsets?: string[];
+}
+
+export interface DetachedBrokerRunState {
+  runId: string;
+  assistantId: string;
+  channelId: string;
+  agentId: string;
+  providerId: string;
+  runtimeKind: RuntimeKind;
+  backgroundTaskId?: string;
+  rootTaskId?: string;
+  topicId?: string;
+  startedAt: number;
+  phase: RunPhase;
+  thinkingOrdinal: number;
+  openThinkingOrdinal?: number;
+  partial: string;
+  answer: string;
+  toolNamesById: Record<string, string>;
+  externalUsage?: RunUsage;
+  cwd: string;
+  baseCwd?: string;
+  taskDir: string;
+  inputsDir: string;
+  outputsDir: string;
+  sharedDir?: string;
+  usedWorktree: boolean;
+  persistentWorkspace?: boolean;
+  projectId?: string;
+  executionSafetyMode?: ExecutionSafetyMode;
+  aiAutoReviewEnabled?: boolean;
+  isFreshContextTask?: boolean;
+  sessionTaskScope?: string;
+  timeoutMs: number;
+  idleTimeoutMs?: number;
+  mcpGrant?: BrokerMcpGrantSnapshot;
+  adapterState: BrokerAdapterAttachState;
+}
+
+export interface RuntimeBrokerManifest {
+  pid: number;
+  socketPath: string;
+  token: string;
+  mcpProxyPort: number;
+  protocolVersion: number;
+  brokerVersion: string;
+  startedAt: number;
+}
+
 export type PlannedRestartReason = "update_restart" | "manual_restart" | "drain_swap";
 
 export interface PlannedRestartCheckpoint {
@@ -2801,6 +3251,9 @@ export interface PlannedRestartCheckpoint {
   targetRevision?: string;
   items: AbnormalExitRecoveryItem[];
   preservedAsyncCommandIds?: string[];
+  detachedBrokerRuns?: DetachedBrokerRunState[];
+  resumeBriefByTaskId?: Record<string, InterruptedRunResumeBrief>;
+  resumeBriefByRunId?: Record<string, InterruptedRunResumeBrief>;
 }
 
 export interface PlannedRestartResumeSummary {
@@ -2808,6 +3261,7 @@ export interface PlannedRestartResumeSummary {
   reason: PlannedRestartReason;
   resumedCount: number;
   reattachedAsyncCommandCount: number;
+  reattachedLiveRunsCount?: number;
   failedCount: number;
   completedAt: number;
 }
@@ -2830,6 +3284,10 @@ export interface RuntimeWorkActiveItem {
   kind: "foreground_chat" | "matter" | "async_command" | "browser";
   id: string;
   title: string;
+  startedAt?: number;
+  phase?: RunPhase;
+  waitingApprovalTitle?: string;
+  brokerProtected?: boolean;
 }
 
 export interface RuntimeWorkStatus {
@@ -2846,6 +3304,8 @@ export interface RuntimeWorkStatus {
   drainRequestedAt?: number;
   runtimeHash?: string;
   daemonPid?: number;
+  brokerActive?: boolean;
+  brokerProtectedRuns?: number;
   stagedUpdate: StagedUpdateManifest | null;
 }
 

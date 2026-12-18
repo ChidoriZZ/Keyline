@@ -40,6 +40,7 @@ import { runBuiltinToolHeadless } from "../builtin-tools.ts";
 import {
   buildProjectWikiTree,
   ensureProjectWikiScaffold,
+  extractMarkdownTitle,
   inspectProjectWikiFileEntry,
   readProjectWikiFile,
   resolveProjectWikiRoot,
@@ -47,6 +48,10 @@ import {
   searchProjectWikiDirect,
   writeProjectWikiFile,
 } from "../project-wiki.ts";
+import {
+  appendUniqueMarkdownBullets,
+  upsertMarkdownSection,
+} from "../project-wiki-curator.ts";
 import {
   clearToolDataDir,
   ensureToolSourcesRoot,
@@ -110,6 +115,7 @@ import {
   resolveReadableMemoryScopes,
   resolveWritableMemoryScope,
 } from "../unified-memory.ts";
+import { evaluateMemoryWriteInProjectContext } from "../memory-write-guard.ts";
 import {
   ensureMatterSharedDir, inferMimeType, listSharedWorkspaceFiles, materializeArtifactToDir,
   resolveAgentRuntimeSkillsDir, syncAgentRuntimeSkills,
@@ -395,6 +401,33 @@ export async function handleWorkspaceMcpTool(
           grant.externalTrustScope ?? "owner",
         );
         if (!target.allowed) throw new Error(target.reason);
+        const taskProjectId = grant.rootTaskId
+          ? ctx.store.background.findTask(grant.rootTaskId)?.projectId
+          : undefined;
+        const taskProject = taskProjectId ? ws.findProject(taskProjectId) : undefined;
+        if (taskProject) {
+          const guard = evaluateMemoryWriteInProjectContext({
+            project: taskProject,
+            orgWorkspaceDir: ctx.store.orgWorkspaceRoot(taskProject.orgId),
+            scope: target.scope,
+            key,
+            value,
+            scopeIntent: typeof args.scopeIntent === "string" ? args.scopeIntent : undefined,
+          });
+          if (guard.blocked) {
+            return {
+              saved: false,
+              blocked: true,
+              reason: guard.reason,
+              matchedSignal: guard.matchedSignal,
+              redirectTool: guard.redirectTool,
+              suggestedParams: {
+                projectId: guard.suggestedProjectId,
+                relativePath: guard.suggestedPath,
+              },
+            };
+          }
+        }
         const saved = ctx.store.memoryUpdate(target.scope, key, boundText(value, 900), `agent:${grant.agentId}`);
         return {
           ...saved.record,
@@ -429,7 +462,9 @@ export async function handleWorkspaceMcpTool(
           grant.externalTrustScope ?? "owner",
         );
         const staleDays = typeof args.staleDays === "number" && args.staleDays > 0 ? args.staleDays : 30;
-        return auditMemoryHealth(ctx.store.listMemory(), { staleDays, allowedScopes });
+        const orgId = grant.agent.orgId ?? ws.getActiveOrganizationId() ?? undefined;
+        const projects = ws.listProjects(true, orgId);
+        return auditMemoryHealth(ctx.store.listMemory(), { staleDays, allowedScopes, projects });
       }
 
       case "memory_consolidate": {
@@ -485,6 +520,8 @@ export async function handleWorkspaceMcpTool(
           relativePath: typeof args.relativePath === "string" ? args.relativePath : undefined,
           customMarkdown: typeof args.customMarkdown === "string" ? args.customMarkdown : undefined,
           writeToWiki: args.writeToWiki === true,
+          actorAgentId: grant.agentId,
+          runId: grant.runId,
         });
         if (result.writtenPath && result.projectId) {
           ctx.callbacks.onProjectWikiWritten?.({
@@ -509,10 +546,13 @@ export async function handleWorkspaceMcpTool(
 
       case "partner_list_channel_threads": {
         const trustScope = grant.externalTrustScope ?? "owner";
-        const platform = typeof args.platform === "string"
-          && (args.platform === "desktop" || args.platform === "feishu" || args.platform === "dingtalk" || args.platform === "wechat" || args.platform === "wecom" || args.platform === "reddit" || args.platform === "webhook")
-          ? args.platform
-          : undefined;
+        const rawPlatform = typeof args.platform === "string" ? args.platform.trim() : "";
+        const platform: ConnectorPlatform | "desktop" | undefined =
+          rawPlatform === "desktop" || rawPlatform === "feishu" || rawPlatform === "dingtalk"
+          || rawPlatform === "wechat" || rawPlatform === "wecom" || rawPlatform === "github"
+          || rawPlatform === "webhook" || rawPlatform.startsWith("ext:")
+            ? (rawPlatform as ConnectorPlatform | "desktop")
+            : undefined;
         const allThreads = ctx.store.listPartnerChannelThreads(grant.agentId, platform);
         if (trustScope === "owner") {
           return { trustScope, threads: allThreads };
@@ -529,10 +569,13 @@ export async function handleWorkspaceMcpTool(
       case "partner_search_channel_history": {
         const trustScope = grant.externalTrustScope ?? "owner";
         const query = typeof args.query === "string" ? args.query.trim() : "";
-        const platform = typeof args.platform === "string"
-          && (args.platform === "desktop" || args.platform === "feishu" || args.platform === "dingtalk" || args.platform === "wechat" || args.platform === "wecom" || args.platform === "reddit" || args.platform === "webhook")
-          ? args.platform
-          : undefined;
+        const rawPlatform = typeof args.platform === "string" ? args.platform.trim() : "";
+        const platform: ConnectorPlatform | "desktop" | undefined =
+          rawPlatform === "desktop" || rawPlatform === "feishu" || rawPlatform === "dingtalk"
+          || rawPlatform === "wechat" || rawPlatform === "wecom" || rawPlatform === "github"
+          || rawPlatform === "webhook" || rawPlatform.startsWith("ext:")
+            ? (rawPlatform as ConnectorPlatform | "desktop")
+            : undefined;
         const requestedChannelId = typeof args.channelId === "string" && args.channelId.trim()
           ? args.channelId.trim()
           : undefined;
@@ -1072,7 +1115,11 @@ export async function handleWorkspaceMcpTool(
           ...(typeof args.archived === "boolean" ? { archived: args.archived } : {}),
         });
         try {
-          ensureProjectWikiScaffold(ctx.store.orgWorkspaceRoot(saved.orgId), saved);
+          const orgWsDir = ctx.store.orgWorkspaceRoot(saved.orgId);
+          const scaffold = ensureProjectWikiScaffold(orgWsDir, saved);
+          if (scaffold.createdAgents) {
+            ctx.store.wikiVersions.recordInitialScaffold(orgWsDir, saved);
+          }
           ctx.store.syncProjectWikiFts(saved);
         } catch {
           // Best-effort
@@ -1112,15 +1159,117 @@ export async function handleWorkspaceMcpTool(
         const rootKey = typeof args.rootKey === "string" && args.rootKey.trim() ? args.rootKey.trim() : "wiki";
         const project = ws.getProject(projectId);
         const orgWorkspaceDir = ctx.store.orgWorkspaceRoot(project.orgId);
+        const requestedRevision = typeof args.revision === "number" && Number.isInteger(args.revision) && args.revision > 0
+          ? args.revision
+          : undefined;
+        if (requestedRevision !== undefined && rootKey === "wiki") {
+          return ctx.store.wikiVersions.readFileAtRevision(project.id, relativePath, requestedRevision);
+        }
         const meta = inspectProjectWikiFileEntry(orgWorkspaceDir, project, rootKey, relativePath);
+        if (rootKey === "wiki") {
+          ctx.store.wikiVersions.ensureExternalBaseline(orgWorkspaceDir, project, [meta.relativePath]);
+        }
+        const head = rootKey === "wiki" ? ctx.store.wikiVersions.getFileHead(project.id, meta.relativePath) : undefined;
+        if (rootKey === "wiki" && grant.rootTaskId && head) {
+          ctx.store.wikiVersions.recordTaskWikiRead(grant.rootTaskId, project.id, meta.relativePath, head.latestSeq);
+        }
         if (meta.fileKind === "asset") {
           return {
             ...meta,
+            ...(head ? { currentRevision: head.latestSeq, trustLevel: head.trustLevel } : {}),
             isAsset: true,
             note: "该文件为项目资料库中的非文本附件，可直接通过 absolutePath 读取或在项目资料库中预览/下载。",
           };
         }
-        return readProjectWikiFile(orgWorkspaceDir, project, rootKey, relativePath);
+        const doc = readProjectWikiFile(orgWorkspaceDir, project, rootKey, relativePath);
+        return {
+          ...doc,
+          ...(head ? { currentRevision: head.latestSeq, trustLevel: head.trustLevel, lockedHeadings: head.lockedHeadings } : {}),
+        };
+      }
+
+      case "project_wiki_history": {
+        const requestedId = typeof args.projectId === "string" ? args.projectId.trim() : "";
+        const inferredId = !requestedId && grant.rootTaskId
+          ? ctx.store.background.findTask(grant.rootTaskId)?.projectId
+          : undefined;
+        const projectId = requestedId || inferredId;
+        if (!projectId) {
+          throw new Error("请提供 projectId（可先调用 project_list 查看项目列表）。");
+        }
+        const project = ws.getProject(projectId);
+        const orgWorkspaceDir = ctx.store.orgWorkspaceRoot(project.orgId);
+        const rawAction = typeof args.action === "string" ? args.action.trim().toLowerCase() : "log";
+        const relativePath = typeof args.relativePath === "string" && args.relativePath.trim()
+          ? args.relativePath.trim()
+          : undefined;
+
+        if (rawAction === "diff") {
+          if (!relativePath) throw new Error("对比版本差异（action='diff'）时必须提供 relativePath。");
+          const fromRevision = typeof args.fromRevision === "number" && Number.isInteger(args.fromRevision) && args.fromRevision >= 0
+            ? args.fromRevision
+            : undefined;
+          const toRevision = typeof args.toRevision === "number" && Number.isInteger(args.toRevision) && args.toRevision > 0
+            ? args.toRevision
+            : undefined;
+          const diff = ctx.store.wikiVersions.diffRevisions({
+            orgWorkspaceDir,
+            project,
+            relativePath,
+            ...(fromRevision !== undefined ? { fromRevision } : {}),
+            ...(toRevision !== undefined ? { toRevision } : {}),
+          });
+          if (grant.rootTaskId && diff.toSeq > 0) {
+            ctx.store.wikiVersions.recordTaskWikiRead(grant.rootTaskId, project.id, diff.relativePath, diff.toSeq);
+          }
+          return {
+            action: "diff",
+            projectId: diff.projectId,
+            relativePath: diff.relativePath,
+            fromSeq: diff.fromSeq,
+            toSeq: diff.toSeq,
+            isMetaOnly: diff.isMetaOnly,
+            stats: diff.stats,
+            unified: boundText(diff.unified, 16_000),
+            ...(diff.fromRevision ? { fromRevision: diff.fromRevision } : {}),
+            ...(diff.toRevision ? { toRevision: diff.toRevision } : {}),
+          };
+        }
+
+        if (rawAction === "trace") {
+          const query = typeof args.query === "string" ? args.query.trim() : "";
+          if (!query) throw new Error("溯源追踪（action='trace'）时必须提供 query 关键词或小节标题。");
+          if (relativePath) {
+            ctx.store.wikiVersions.ensureExternalBaseline(orgWorkspaceDir, project, [relativePath]);
+          }
+          const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 15;
+          const hits = ctx.store.wikiVersions.traceRule({
+            projectId: project.id,
+            query,
+            ...(relativePath ? { relativePath } : {}),
+            limit,
+          });
+          return { action: "trace", projectId: project.id, query, total: hits.length, hits };
+        }
+
+        if (relativePath) {
+          ctx.store.wikiVersions.ensureExternalBaseline(orgWorkspaceDir, project, [relativePath]);
+        }
+        const matterId = typeof args.matterId === "string" && args.matterId.trim() ? args.matterId.trim() : undefined;
+        const limit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.max(1, Math.min(30, Math.floor(args.limit))) : 15;
+        const revisions = ctx.store.wikiVersions.listRevisions({
+          projectId: project.id,
+          ...(relativePath ? { relativePath } : {}),
+          ...(matterId ? { matterId } : {}),
+          limit,
+        });
+        return {
+          action: "log",
+          projectId: project.id,
+          latestSeq: ctx.store.wikiVersions.getLatestProjectSeq(project.id),
+          total: revisions.length,
+          revisions,
+        };
       }
 
       case "project_wiki_write": {
@@ -1137,14 +1286,97 @@ export async function handleWorkspaceMcpTool(
         }
         const relativePath = typeof args.relativePath === "string" ? args.relativePath.trim() : "";
         if (!relativePath) throw new Error("请提供 relativePath。");
-        if (typeof args.content !== "string") throw new Error("content 必须是字符串。");
+        const mode = args.mode === "upsert_section" || args.mode === "append_bullets" ? args.mode : "replace";
         const project = ws.getProject(projectId);
-        const savedDoc = writeProjectWikiFile(
-          ctx.store.orgWorkspaceRoot(project.orgId),
+        const orgWorkspaceDir = ctx.store.orgWorkspaceRoot(project.orgId);
+
+        let finalContent: string;
+        if (mode === "replace") {
+          if (typeof args.content !== "string") throw new Error("content 必须是字符串。");
+          finalContent = args.content;
+        } else {
+          let existingRaw: string | null = null;
+          try {
+            existingRaw = readProjectWikiFile(orgWorkspaceDir, project, "wiki", relativePath).content;
+          } catch {
+            existingRaw = null;
+          }
+          const pageTitle = existingRaw
+            ? extractMarkdownTitle(existingRaw, basename(relativePath))
+            : basename(relativePath).replace(/\.(?:md|markdown)$/i, "");
+          const dateStamp = new Date().toISOString().slice(0, 10);
+          if (mode === "upsert_section") {
+            const sectionHeading = typeof args.sectionHeading === "string" ? args.sectionHeading.trim() : "";
+            const body = typeof args.content === "string" ? args.content : "";
+            if (!sectionHeading || !body.trim()) {
+              throw new Error("mode='upsert_section' 必须提供 sectionHeading 与 content。");
+            }
+            const patched = upsertMarkdownSection(existingRaw, {
+              pageTitle,
+              sectionHeading,
+              content: body,
+              dateStamp,
+            });
+            finalContent = patched.content;
+          } else {
+            const bullets = Array.isArray(args.bullets)
+              ? args.bullets.filter((b): b is string => typeof b === "string" && b.trim().length > 0)
+              : (typeof args.content === "string"
+                  ? args.content.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+                  : []);
+            if (bullets.length === 0) {
+              throw new Error("mode='append_bullets' 必须提供非空的 bullets 数组或 content。");
+            }
+            const sectionHeading = typeof args.sectionHeading === "string" && args.sectionHeading.trim()
+              ? args.sectionHeading.trim()
+              : undefined;
+            const patched = appendUniqueMarkdownBullets(existingRaw, {
+              pageTitle,
+              ...(sectionHeading ? { sectionHeading } : {}),
+              bullets,
+              dateStamp,
+            });
+            finalContent = patched.content;
+          }
+        }
+
+        const baseRevision = typeof args.baseRevision === "number" && Number.isInteger(args.baseRevision) && args.baseRevision >= 0
+          ? args.baseRevision
+          : undefined;
+        const reason = typeof args.reason === "string" && args.reason.trim()
+          ? args.reason.trim()
+          : `${grant.agent.name} 更新 ${relativePath}`;
+        const committed = ctx.store.wikiVersions.applyChangeset({
+          orgWorkspaceDir,
           project,
-          relativePath,
-          args.content,
-        );
+          mutations: [{
+            op: "write_text",
+            relativePath,
+            content: finalContent,
+            ...(baseRevision !== undefined ? { baseRevision } : {}),
+          }],
+          provenance: {
+            actorType: "agent",
+            actorId: grant.agentId,
+            trustLevel: 2,
+            ...(grant.rootTaskId ? { matterId: grant.rootTaskId } : {}),
+            ...(grant.taskId ? { taskId: grant.taskId } : {}),
+            runId: grant.runId,
+            reason,
+          },
+        });
+        if (committed.conflict) {
+          return {
+            saved: false,
+            conflict: true,
+            conflicts: committed.conflicts,
+            message: "写入冲突：该文档在你读取之后已被其他任务或用户更新。请先查看 diffSinceBase，融合最新内容并携带最新 currentSeq 作为 baseRevision 后重新提交。",
+          };
+        }
+        const savedDoc = committed.writtenDocs[0] ?? readProjectWikiFile(orgWorkspaceDir, project, "wiki", relativePath);
+        if (grant.rootTaskId && committed.revision) {
+          ctx.store.wikiVersions.recordTaskWikiRead(grant.rootTaskId, project.id, savedDoc.relativePath, committed.revision.seq);
+        }
         ctx.store.syncProjectWikiFts(project);
         ctx.callbacks.onProjectWikiWritten?.({
           projectId: project.id,
@@ -1154,7 +1386,12 @@ export async function handleWorkspaceMcpTool(
           runId: grant.runId,
         });
         ctx.callbacks.onMatterChanged?.(grant.channelId);
-        return { saved: true, document: savedDoc };
+        return {
+          saved: true,
+          changed: committed.changed,
+          document: savedDoc,
+          ...(committed.revision ? { revision: committed.revision.seq } : {}),
+        };
       }
 
       case "project_wiki_save_file": {
@@ -1197,17 +1434,31 @@ export async function handleWorkspaceMcpTool(
 
         const relativePath = typeof args.relativePath === "string" ? args.relativePath.trim() : undefined;
         const overwrite = typeof args.overwrite === "boolean" ? args.overwrite : true;
+        const reason = typeof args.reason === "string" && args.reason.trim()
+          ? args.reason.trim()
+          : `${grant.agent.name} 归档项目文件 ${relativePath || fallbackFileName || basename(sourceAbsolutePath)}`;
         const project = ws.getProject(projectId);
-        const savedFile = saveProjectWikiFileFromSource(
-          ctx.store.orgWorkspaceRoot(project.orgId),
+        const committed = ctx.store.wikiVersions.applyChangeset({
+          orgWorkspaceDir: ctx.store.orgWorkspaceRoot(project.orgId),
           project,
-          {
+          mutations: [{
+            op: "save_asset",
             sourceAbsolutePath,
             ...(relativePath ? { relativePath } : {}),
             ...(fallbackFileName ? { fallbackFileName } : {}),
             overwrite,
+          }],
+          provenance: {
+            actorType: "agent",
+            actorId: grant.agentId,
+            trustLevel: 2,
+            ...(grant.rootTaskId ? { matterId: grant.rootTaskId } : {}),
+            ...(grant.taskId ? { taskId: grant.taskId } : {}),
+            runId: grant.runId,
+            reason,
           },
-        );
+        });
+        const savedFile = committed.savedFiles[0]!;
         ctx.store.syncProjectWikiFts(project);
         ctx.callbacks.onProjectWikiWritten?.({
           projectId: project.id,
@@ -1221,6 +1472,7 @@ export async function handleWorkspaceMcpTool(
           saved: true,
           file: savedFile,
           wikiLink: savedFile.wikiLink,
+          ...(committed.revision ? { revision: committed.revision.seq } : {}),
           hint: "该文件已直接落盘至项目资料库并出现在目录树中，后续任务也会自动感知；在项目 Wiki 文档中可用相对路径或 [[relativePath|文件名]] 引用，在回复中可用 wikiLink 直达项目资料库。",
         };
       }

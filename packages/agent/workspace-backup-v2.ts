@@ -9,7 +9,14 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { gunzipSync, gzipSync } from "node:zlib";
 import type { AgentStore } from "./store.ts";
+import { KEYLINE_APP_VERSION } from "./diagnostics-updater.ts";
+import {
+  applyPreservedUnknownFieldsToWorkspacePayload,
+  captureUnknownFieldsFromWorkspacePayload,
+} from "./sync-compat.ts";
+import { assertAppVersionCompatible } from "./version-compat.ts";
 import {
   createZipArchiveAsync,
   extractZipArchive,
@@ -120,6 +127,8 @@ export interface BackupV2Counts {
 export interface FullBackupManifestV2 {
   schemaVersion: 2;
   app: "keyline";
+  appVersion?: string;
+  minAppVersion?: string;
   exportedAt: number;
   sourceHomeDir: string;
   redactedSecrets: boolean;
@@ -606,6 +615,18 @@ export async function collectWorkspaceBackupV2Entries(
       });
       counts.wikiFiles += added.count;
     }
+    try {
+      const revLog = store.wikiVersions.exportRevisionLog(p.id, 100);
+      if (revLog.length > 0) {
+        const ndjson = revLog.map((row) => JSON.stringify(row)).join("\n");
+        const gz = gzipSync(Buffer.from(ndjson, "utf8"));
+        if (gz.byteLength <= 2 * 1024 * 1024) {
+          entries.push({ name: `wiki-history/${slug}.ndjson.gz`, data: gz });
+        }
+      }
+    } catch {
+      // Best-effort revision log export
+    }
     return {
       id: p.id,
       ...(p.orgId ? { orgId: p.orgId } : {}),
@@ -916,6 +937,12 @@ export async function collectWorkspaceBackupV2Entries(
     ...(browserLibrary ? { browserLibrary } : {}),
   };
 
+  // Preserve any unknown fields captured from newer Keyline peers during multi-device sync.
+  applyPreservedUnknownFieldsToWorkspacePayload(
+    (store as unknown as { db: import("node:sqlite").DatabaseSync }).db,
+    workspace as unknown as Record<string, unknown>,
+  );
+
   const workspaceJsonBuf = Buffer.from(JSON.stringify(workspace, null, 2), "utf8");
   entries.push({ name: "workspace.json", data: workspaceJsonBuf });
 
@@ -943,6 +970,7 @@ export async function collectWorkspaceBackupV2Entries(
   const manifest: FullBackupManifestV2 = {
     schemaVersion: 2,
     app: "keyline",
+    appVersion: KEYLINE_APP_VERSION,
     exportedAt,
     sourceHomeDir: home,
     redactedSecrets: !hasEncryptedSecrets,
@@ -1033,9 +1061,21 @@ function decodeParsedZipBackupEntries(extracted: ZipReadEntry[]): {
     throw new Error("备份归档缺少 manifest.json 或 workspace.json。");
   }
   const manifest = JSON.parse(manifestBuf.toString("utf8")) as FullBackupManifestV2;
-  if (manifest.app !== "keyline" || manifest.schemaVersion !== 2) {
+  if (manifest.app !== "keyline") {
+    throw new Error("不支持的 Keyline 备份归档格式。");
+  }
+  if (typeof manifest.schemaVersion === "number" && manifest.schemaVersion > 2) {
+    throw new Error(
+      `该备份归档由更新版 Keyline 生成（备份格式 v${manifest.schemaVersion}，当前最高支持 v2），请先升级 Keyline 后再恢复。`,
+    );
+  }
+  if (manifest.schemaVersion !== 2) {
     throw new Error("不支持的 Keyline 备份归档版本。");
   }
+  assertAppVersionCompatible({
+    minAppVersion: manifest.minAppVersion,
+    itemLabel: "工作区备份归档",
+  });
   // Verify SHA-256 checksums for integrity
   for (const [name, expectedHash] of Object.entries(manifest.checksums ?? {})) {
     const content = fileMap.get(name);
@@ -1206,6 +1246,14 @@ async function restoreParsedWorkspaceBackupV2(
   const wikiConflictDeviceName = syncOptions?.wikiConflictDeviceName?.trim() || undefined;
   const threeWay = syncOptions?.threeWay;
   const nowTs = Date.now();
+  if (syncOptions) {
+    // Capture any unknown future-version fields before applying known fields to local SQLite.
+    captureUnknownFieldsFromWorkspacePayload(
+      (store as unknown as { db: import("node:sqlite").DatabaseSync }).db,
+      workspace as unknown as Record<string, unknown>,
+      nowTs,
+    );
+  }
   const restored = emptyBackupV2Counts();
   const updated = emptyBackupV2Counts();
   const warnings: string[] = [];
@@ -1749,14 +1797,39 @@ async function restoreParsedWorkspaceBackupV2(
             }
             continue;
           }
-          mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-          writeFileSync(target, data, { mode: 0o600 });
+          try {
+            store.wikiVersions.recordSyncedFileBytes({
+              orgWorkspaceDir: orgWsDir,
+              project: targetProject,
+              relativePath: rel,
+              data,
+              sourceDeviceId: threeWay?.sourceDeviceId,
+              sourceDeviceName: threeWay?.sourceDeviceName ?? wikiConflictDeviceName,
+            });
+          } catch {
+            mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+            writeFileSync(target, data, { mode: 0o600 });
+          }
           if (threeWay) {
             threeWay.baselines[wikiLogicalKey] = remoteFileHash;
             threeWay.convergedLogicalKeys.add(wikiLogicalKey);
           }
           if (fileExists && !isNewlyCreatedProject) updated.wikiFiles += 1;
           else restored.wikiFiles += 1;
+        }
+      }
+      const histBlob = fileMap.get(`wiki-history/${slug}.ndjson.gz`);
+      if (histBlob) {
+        try {
+          const text = gunzipSync(histBlob).toString("utf8");
+          const parsedEntries = text
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .map((line) => JSON.parse(line));
+          store.wikiVersions.importRevisionLog(targetProject.id, parsedEntries);
+        } catch {
+          // Best-effort revision log import
         }
       }
     }
