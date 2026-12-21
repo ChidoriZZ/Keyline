@@ -5,7 +5,10 @@ import { join } from "node:path";
 
 const major = Number(process.versions.node.split(".")[0] || "22");
 const tsFlags = major < 24 ? ["--experimental-transform-types"] : [];
-
+const agentTests = "packages/agent";
+const uiTests = [
+  "src/panels", "src/plugins", "src/settings", "src/shared", "src/web", "packages/ui", "scripts",
+];
 function collectTests(dir) {
   try {
     return readdirSync(dir)
@@ -22,28 +25,11 @@ const suite = args[0] || "agent";
 let files = [];
 
 if (suite === "agent") {
-  files = collectTests("packages/agent");
+  files = collectTests(agentTests);
 } else if (suite === "ui") {
-  files = [
-    ...collectTests("src/panels"),
-    ...collectTests("src/plugins"),
-    ...collectTests("src/settings"),
-    ...collectTests("src/shared"),
-    ...collectTests("src/web"),
-    ...collectTests("packages/ui"),
-    ...collectTests("scripts"),
-  ];
-} else if (suite === "all") {
-  files = [
-    ...collectTests("packages/agent"),
-    ...collectTests("src/panels"),
-    ...collectTests("src/plugins"),
-    ...collectTests("src/settings"),
-    ...collectTests("src/shared"),
-    ...collectTests("src/web"),
-    ...collectTests("packages/ui"),
-    ...collectTests("scripts"),
-  ];
+  files = uiTests.flatMap(collectTests);
+} else if (suite === "all" || suite === "core") {
+  files = [agentTests, ...uiTests].flatMap(collectTests);
 } else {
   files = args;
 }
