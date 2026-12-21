@@ -1,3 +1,4 @@
+import { OFFLINE_WORKSPACE_METHODS } from "../shared/remote-commands.ts";
 import { readChallenge, type HumanAnswer, type HumanChallenge } from "../../packages/agent/human-verification.ts";
 import { readEntitlements, type ServiceSummary } from "../../packages/agent/service-entitlements.ts";
 import { DEFAULT_CHANNEL_ID, type RunTrace, type Snapshot } from "../../packages/agent/protocol.ts";
@@ -167,13 +168,6 @@ function detectWebPlatform(): string {
 
 export { isDesktopWorkstationDevice };
 
-// Match the device-scoped offline reads and queued actions supported by Cloud.
-const OFFLINE_WORKSPACE_METHODS = new Set([
-  "channel_workspace_bundle", "snapshot", "matter_xray", "run_trace", "doc_get", "doc_list", "approvals_list",
-  "organizations_list", "agents_list", "channels_list", "matters_list", "projects_list", "background_snapshot",
-  "matter_create", "send", "matter_instruct",
-]);
-
 async function rawRequest<T>(path: string, init: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
   const { timeoutMs, ...restInit } = init;
   const headers = new Headers(restInit.headers);
@@ -187,7 +181,7 @@ async function rawRequest<T>(path: string, init: RequestInit & { timeoutMs?: num
     headers.set("X-Keyline-Client-Kind", "web");
   }
   if (!headers.has("X-Keyline-Client-Version")) {
-    headers.set("X-Keyline-Client-Version", "web-0.4.0");
+    headers.set("X-Keyline-Client-Version", "web-0.4.1");
   }
   if (!headers.has("X-Keyline-Protocol-Version")) {
     headers.set("X-Keyline-Protocol-Version", "1");
@@ -645,7 +639,7 @@ export class CloudWebBridge {
       deviceName: detectWebDeviceName(),
       platform: detectWebPlatform(),
       arch: "browser",
-      appVersion: "web-0.4.0",
+      appVersion: "web-0.4.1",
       capabilities: {
         supportsWorkstation: false,
         isWebClient: true,
@@ -1115,7 +1109,7 @@ export class CloudWebBridge {
     }
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${proto}//${window.location.host}/v1/ws?token=${encodeURIComponent(active.accessToken)}&clientKind=web&clientVersion=web-0.4.0&protocolVersion=1&conversationPage=1`;
+    const wsUrl = `${proto}//${window.location.host}/v1/ws?token=${encodeURIComponent(active.accessToken)}&clientKind=web&clientVersion=web-0.4.1&protocolVersion=1&conversationPage=1`;
     let socket: WebSocket;
     try {
       socket = new WebSocket(wsUrl);
