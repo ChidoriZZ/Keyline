@@ -2,9 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   Artifact,
   MatterDocument,
+  MatterRunSummary,
   MatterXray,
-  ThinkingStep,
-  ToolExecution,
 } from "../../../packages/agent/protocol.ts";
 import { MobileCardInteraction } from "./mobile-card-context.ts";
 import type { MatterReplyInteractionState } from "../../panels/AgentSnippetCard";
@@ -21,6 +20,7 @@ import { MatterStatusGlyph } from "../../shared/MatterStatusGlyph.tsx";
 import { withLatestViewReceipt, deliveryJumpState, loadedDeliveryKey, missingTargetLabel, type MatterAttentionTarget } from "../../shared/matter-attention.ts";
 import {
   buildMatterThreadModel, isActiveFollowupItem, isBossInstructionItem, resolveMatterRootTurnAgentId,
+  type MatterRunTraceSegment,
 } from "../../shared/matter-thread-order.ts";
 import { hasSubsequentConversationAfter } from "../../shared/matter-thread-presentation.ts";
 import { cloudBridge } from "../cloud-bridge.ts";
@@ -46,56 +46,9 @@ import {
 } from "./MobilePrimitives.tsx";
 import type { MobileWorkspaceStore } from "./mobile-workspace-store.ts";
 
-function MobileTraceDisclosure({
-  tools,
-  thinking,
-}: {
-  tools?: readonly ToolExecution[];
-  thinking?: readonly ThinkingStep[];
-}) {
-  const { tr } = useI18n();
-  const [open, setOpen] = useState(false);
-  const visibleTools = (tools ?? []).filter((t) => t.name !== "capability_overview");
-  const visibleThinking = (thinking ?? []).filter((s) => Boolean(s.detail?.trim()));
-  const count = visibleTools.length + visibleThinking.length;
-  if (count === 0) return null;
-
-  return (
-    <div>
-      <button
-        type="button"
-        className="m-trace-toggle"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span>
-          {open
-            ? tr("收起执行过程 ({n})", "Hide trace ({n})", { n: count })
-            : tr("查看执行过程 ({n})", "View trace ({n})", { n: count })}
-        </span>
-      </button>
-      {open && (
-        <div className="m-trace-box">
-          {visibleThinking.map((step) => (
-            <div key={`think-${step.id}`} className="m-trace-step">
-              <span>💭</span>
-              <span>{step.detail}</span>
-            </div>
-          ))}
-          {visibleTools.map((tool) => (
-            <div key={tool.id} className="m-trace-step">
-              <span>{tool.status === "running" ? "⏳" : tool.status === "failed" ? "⚠️" : "✓"}</span>
-              <div>
-                <span className="m-trace-tool-name">{tool.label || tool.name}</span>
-                {tool.error && <div style={{ color: "var(--m-danger)" }}>{tool.error}</div>}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
+import { MobileAssistantMessage, MobileExecutionTrace } from "./MobileExecutionTrace.tsx";
+import { useMobileConversationHistory } from "./mobile-conversation-history.tsx";
+import { mergeMatterThreadPage, mergeMatterThreadRefresh } from "../../shared/matter-thread-page.ts";
 
 export function MobileMatterDetail({
   taskId,
@@ -119,6 +72,26 @@ export function MobileMatterDetail({
   const [error, setError] = useState("");
   const [menuOpen, setMenuOpen] = useState(false);
   const [activeDoc, setActiveDoc] = useState<MatterDocument | null>(null);
+  const [docLoadFailed, setDocLoadFailed] = useState(false);
+  const docRequest = useRef(0);
+  const closeDocument = useCallback(() => {
+    docRequest.current++;
+    setActiveDoc(null);
+  }, []);
+  const openDocument = useCallback(async (doc: MatterDocument) => {
+    const request = ++docRequest.current;
+    setActiveDoc(doc);
+    setDocLoadFailed(false);
+    if (!doc.contentDeferred) return;
+    try {
+      const full = await cloudBridge.invokeCloudWorkspaceRpc<MatterDocument | null>("doc_get", { id: doc.id, rootTaskId: taskId });
+      if (docRequest.current !== request) return;
+      if (full?.id !== doc.id) throw new Error("Document is unavailable");
+      setActiveDoc(full);
+    } catch {
+      if (docRequest.current === request) setDocLoadFailed(true);
+    }
+  }, [taskId]);
   const prefillRef = useRef<NonNullable<MatterReplyInteractionState["onPrefillPrompt"]>>(null);
   const [updating, setUpdating] = useState(false);
   const approvalTarget = useRef<HTMLDivElement>(null);
@@ -129,6 +102,7 @@ export function MobileMatterDetail({
   const mountedRef = useRef(true);
   const taskIdRef = useRef(taskId);
   const hasXrayRef = useRef(false);
+  const loadedHistory = useRef(false);
   const xrayInFlightRef = useRef(false);
   const xrayQueuedRef = useRef<{ silent: boolean } | null>(null);
   taskIdRef.current = taskId;
@@ -138,6 +112,7 @@ export function MobileMatterDetail({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      docRequest.current++;
       xrayQueuedRef.current = null;
     };
   }, []);
@@ -147,6 +122,7 @@ export function MobileMatterDetail({
     [store.matters, taskId],
   );
 
+  const { fetchMatterXray } = store;
   const loadXray = useCallback(async (silent = false) => {
     const requestedTaskId = taskId;
     if (xrayInFlightRef.current) {
@@ -160,9 +136,11 @@ export function MobileMatterDetail({
       setError("");
     }
     try {
-      const next = await store.fetchMatterXray(requestedTaskId);
+      const next = await fetchMatterXray(requestedTaskId);
       if (!mountedRef.current || taskIdRef.current !== requestedTaskId) return;
-      setXray(next);
+      setXray((previous) => loadedHistory.current && previous
+        && Boolean(previous.historyLimited) === Boolean(next.historyLimited)
+        ? mergeMatterThreadRefresh(previous, next) : next);
       setError("");
     } catch (err) {
       if (!mountedRef.current || taskIdRef.current !== requestedTaskId) return;
@@ -180,7 +158,7 @@ export function MobileMatterDetail({
         }
       }
     }
-  }, [store, taskId, tr]);
+  }, [fetchMatterXray, taskId, tr]);
 
   useEffect(() => {
     setXray(null);
@@ -188,14 +166,23 @@ export function MobileMatterDetail({
     setError("");
     setTab("thread");
     setMenuOpen(false);
-    setActiveDoc(null);
+    closeDocument();
+    loadedHistory.current = false;
     setRevealedTarget(false);
     setResolvedHere([]);
     void loadXray(false);
   }, [taskId]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const matterChannelId = xray?.matter.task.channelId ?? fallbackMatter?.task.channelId;
+  const wasCurrent = useRef(current);
   useEffect(() => {
-    const onUpdate = () => {
+    if (current && !wasCurrent.current) void loadXray(true);
+    wasCurrent.current = current;
+    if (!current) return;
+    const onUpdate = (payload: unknown) => {
+      const update = payload as { matterIds?: string[]; channelIds?: string[] } | undefined;
+      if (update?.matterIds?.length ? !update.matterIds.includes(taskId)
+        : update?.channelIds?.length && matterChannelId && !update.channelIds.includes(matterChannelId)) return;
       void loadXray(true);
     };
     const offWs = cloudBridge.addEventListener("cloud-workspace-updated", onUpdate);
@@ -204,7 +191,7 @@ export function MobileMatterDetail({
       offWs();
       offMatter();
     };
-  }, [loadXray]);
+  }, [current, loadXray, matterChannelId, taskId]);
 
   const matter = useMemo(() => withLatestViewReceipt(xray?.matter, fallbackMatter), [xray?.matter, fallbackMatter]);
   const pendingDecisions = useMemo(() => {
@@ -260,8 +247,9 @@ export function MobileMatterDetail({
       matter,
       timeline: xray?.timeline ?? [],
       runsByTask: xray?.runsByTask,
+      includeRoot: xray?.threadPage?.rootTurnIncluded !== false,
     });
-  }, [matter, xray?.timeline, xray?.runsByTask]);
+  }, [matter, xray?.timeline, xray?.runsByTask, xray?.threadPage?.rootTurnIncluded]);
 
   const deliverablesCount = (xray?.artifacts?.length ?? 0) + (xray?.documents?.length ?? 0);
 
@@ -290,6 +278,35 @@ export function MobileMatterDetail({
     contentVersion: threadContentVersion,
   });
 
+  const history = useMobileConversationHistory({
+    cursor: xray?.threadPage?.nextCursor,
+    historyLimited: xray?.historyLimited,
+    identity: taskId,
+    active: current && tab === "thread",
+    scroll: threadScroll,
+    async loadEarlier(cursor, beforePrepend) {
+      const page = await fetchMatterXray(taskId, cursor);
+      if (!mountedRef.current || taskIdRef.current !== taskId || !page.threadPage) return;
+      if (Boolean(page.historyLimited) !== Boolean(xray?.historyLimited)) {
+        await loadXray(true);
+        return;
+      }
+      beforePrepend();
+      loadedHistory.current = true;
+      setXray((head) => head?.threadPage?.nextCursor === cursor
+        && Boolean(head.historyLimited) === Boolean(page.historyLimited) ? mergeMatterThreadPage(page, head) : head);
+    },
+  });
+
+  const executionTrace = (run?: MatterRunSummary, segment?: MatterRunTraceSegment) => ({
+    runId: run?.runId,
+    scope: { taskId },
+    count: run?.traceCount,
+    cliLogCount: run?.cliLogCount,
+    tools: segment?.tools,
+    thinking: segment?.thinking,
+  });
+
   const jumpState = deliveryJumpState(target, xray, fallbackMatter);
   const missingJump = !revealedTarget && target && xray && (jumpState === "missing" || jumpState === "outdated"
     || (target.kind === "approval" && !pendingDecisions.some(ap => ap.id === target.id)));
@@ -300,7 +317,7 @@ export function MobileMatterDetail({
     const requestedDoc = target.kind === "document" ? xray.documents?.find((doc) => doc.id === target.id) : undefined;
     if (requestedDoc) {
       setTab("deliverables");
-      setActiveDoc(requestedDoc);
+      void openDocument(requestedDoc);
     } else if (target.kind === "artifact" && tab !== "deliverables") {
       setTab("deliverables");
       return;
@@ -313,14 +330,14 @@ export function MobileMatterDetail({
       artifactTarget.current.scrollIntoView({ block: "center" });
     }
     setRevealedTarget(true);
-  }, [current, target, taskId, xray, tab, revealedTarget, missingJump, jumpState, threadScroll.unpin]);
+  }, [current, target, taskId, xray, tab, revealedTarget, missingJump, jumpState, openDocument, threadScroll.unpin]);
 
   const deliveryKey = loadedDeliveryKey(xray?.matter, fallbackMatter);
   const latest = xray?.matter.latestDeliverable;
   const showingDelivery = tab === "thread"
     ? !threadScroll.showLatest && (!target || revealedTarget)
     : tab === "deliverables" && (latest?.kind === "document"
-      ? activeDoc?.id === latest.id && activeDoc.currentRevision === latest.revision
+      ? activeDoc?.id === latest.id && !activeDoc.contentDeferred && activeDoc.currentRevision === latest.revision
       : latest?.kind === "artifact" && target?.id === latest.id && revealedTarget && !activeDoc
         && xray?.artifacts.some((artifact) => artifact.id === latest.id));
   useEffect(() => {
@@ -478,9 +495,9 @@ export function MobileMatterDetail({
       {tab === "thread" && (
         <div className="m-chat-stream-stage">
           <div
-            ref={threadScroll.streamRef}
+            ref={history.setStream}
             className="m-chat-stream"
-            onScroll={threadScroll.handleScroll}
+            onScroll={history.handleScroll}
           >
             <div ref={threadScroll.contentRef} className="m-chat-stream-inner">
               {loading && !xray ? (
@@ -498,7 +515,8 @@ export function MobileMatterDetail({
                 </div>
               ) : (
                 <MobileCardInteraction.Provider value={cardInteraction}>
-                  {matter?.task.text && (
+                  {history.control}
+                  {matter?.task.text && xray?.threadPage?.rootTurnIncluded !== false && (
                 <div className="m-msg-row is-user">
                   <div className="m-msg-meta">
                     <span>{tr("你", "You")}</span>
@@ -528,43 +546,38 @@ export function MobileMatterDetail({
               {threadModel?.entries.map((entry, entryIndex, entries) => {
                 if (entry.kind === "root_report" && matter?.task.result?.text) {
                   return (
-                    <div key={entry.id} className="m-msg-row is-assistant">
-                      <div className="m-msg-meta">
-                        {hasRootReportAuthor && (
-                          <>
-                            <PartnerAvatar agent={rootActor} size="xs" />
-                            <strong>{rootActor?.name ?? rootActorId}</strong>
-                          </>
-                        )}
-                        <time>{formatMobileTime(entry.at)}</time>
-                      </div>
-                      <div className="m-bubble-assistant">
-                        <MobileTraceDisclosure
-                          tools={entry.runSegment?.tools}
-                          thinking={entry.runSegment?.thinking}
-                        />
-                        <MobileMarkdown
-                          text={matter.task.result.text}
-                          streaming={matter.task.status === "running" || matter.task.status === "queued"}
-                          superseded={threadModel.hasFollowupAfterRoot || hasSubsequentConversationAfter(entries, entryIndex)}
-                        />
-                        {(matter.task.result.artifacts?.length ?? 0) > 0 && (
-                          <div className="m-att-list">
-                            {matter.task.result.artifacts.map((art) => (
-                              <button
-                                key={art.id}
-                                type="button"
-                                className="m-att-chip"
-                                disabled={!store.workstationOnline}
-                                onClick={() => { void store.downloadArtifact(art.id, art.name); }}
-                              >
-                                <span>📎 {art.name}</span>
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </div>
+                    <MobileAssistantMessage
+                      key={entry.id}
+                      author={hasRootReportAuthor && (
+                        <>
+                          <PartnerAvatar agent={rootActor} size="xs" />
+                          <strong>{rootActor?.name ?? rootActorId}</strong>
+                        </>
+                      )}
+                      time={formatMobileTime(entry.at)}
+                      trace={executionTrace(rootRun, entry.runSegment)}
+                    >
+                      <MobileMarkdown
+                        text={matter.task.result.text}
+                        streaming={matter.task.status === "running" || matter.task.status === "queued"}
+                        superseded={threadModel.hasFollowupAfterRoot || hasSubsequentConversationAfter(entries, entryIndex)}
+                      />
+                      {(matter.task.result.artifacts?.length ?? 0) > 0 && (
+                        <div className="m-att-list">
+                          {matter.task.result.artifacts.map((art) => (
+                            <button
+                              key={art.id}
+                              type="button"
+                              className="m-att-chip"
+                              disabled={!store.workstationOnline}
+                              onClick={() => { void store.downloadArtifact(art.id, art.name); }}
+                            >
+                              <span>📎 {art.name}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </MobileAssistantMessage>
                   );
                 }
 
@@ -575,26 +588,24 @@ export function MobileMatterDetail({
                     </div>;
                   }
                   return (
-                    <div key={entry.id} className="m-msg-row is-assistant">
-                      <div className="m-msg-meta">
-                        <PartnerAvatar agent={rootActor} size="xs" />
-                        <strong>{rootActor?.name ?? tr("负责伙伴", "Lead Partner")}</strong>
-                        <time>{sidebarStatus?.statusLabel}</time>
+                    <MobileAssistantMessage
+                      key={entry.id}
+                      author={(
+                        <>
+                          <PartnerAvatar agent={rootActor} size="xs" />
+                          <strong>{rootActor?.name ?? tr("负责伙伴", "Lead Partner")}</strong>
+                        </>
+                      )}
+                      time={sidebarStatus?.statusLabel}
+                      trace={executionTrace(rootRun, entry.runSegment)}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 9, color: "var(--m-text-2)" }}>
+                        <span className="m-spinner is-sm" />
+                        <span>
+                          {summary || tr("伙伴正在电脑上推进任务…", "Partner is working on this task…")}
+                        </span>
                       </div>
-                      <div className="m-bubble-assistant">
-                        <MobileTraceDisclosure
-                          tools={entry.runSegment?.tools}
-                          thinking={entry.runSegment?.thinking}
-                        />
-                        <div style={{ display: "flex", alignItems: "center", gap: 9, color: "var(--m-text-2)" }}>
-                          <span className="m-spinner is-sm" />
-                          <span>
-                            {summary
-                              || tr("伙伴正在电脑上推进任务…", "Partner is working on this task…")}
-                          </span>
-                        </div>
-                      </div>
-                    </div>
+                    </MobileAssistantMessage>
                   );
                 }
 
@@ -609,10 +620,7 @@ export function MobileMatterDetail({
                 if (entry.kind === "run_segment") {
                   return (
                     <div key={entry.id} className="m-msg-row is-assistant">
-                      <MobileTraceDisclosure
-                        tools={entry.segment.tools}
-                        thinking={entry.segment.thinking}
-                      />
+                      <MobileExecutionTrace key={entry.runSummary.runId} {...executionTrace(entry.runSummary, entry.segment)} />
                     </div>
                   );
                 }
@@ -628,8 +636,8 @@ export function MobileMatterDetail({
                     return (
                       <div key={entry.id} className="m-msg-row is-user">
                         <div className="m-msg-meta">
-                          <span>{item.subKind === "followup_queued" ? tr("追问 · 等待上线", "Follow-up · Queued") : tr("补充指令", "Follow-up")}</span>
-                          <span>{formatMobileTime(item.at)}</span>
+                          {item.subKind === "followup_queued" && <span>{tr("等待上线", "Waiting for computer")}</span>}
+                          <time>{formatMobileTime(item.at)}</time>
                         </div>
                         <div className="m-bubble-user">{item.body || item.title}</div>
                       </div>
@@ -643,43 +651,45 @@ export function MobileMatterDetail({
                       .filter((a): a is Artifact => Boolean(a));
                     if (!item.body?.trim() && !item.title?.trim()) return null;
                     return (
-                      <div key={entry.id} className="m-msg-row is-assistant">
-                        <div className="m-msg-meta">
-                          <PartnerAvatar agent={sender} size="xs" />
-                          <strong>{sender?.name ?? item.title}</strong>
-                          <time>{formatMobileTime(item.at)}</time>
-                        </div>
-                        <div className="m-bubble-assistant">
-                          <MobileTraceDisclosure
-                            tools={entry.runSegment?.tools}
-                            thinking={entry.runSegment?.thinking}
+                      <MobileAssistantMessage
+                        key={entry.id}
+                        author={(
+                          <>
+                            <PartnerAvatar agent={sender} size="xs" />
+                            <strong>{sender?.name ?? item.title}</strong>
+                          </>
+                        )}
+                        time={formatMobileTime(item.at)}
+                        trace={executionTrace(
+                          item.taskId && item.kind === "followup" ? xray?.runsByTask?.[item.taskId] : undefined,
+                          entry.runSegment,
+                        )}
+                      >
+                        {item.body?.trim() ? (
+                          <MobileMarkdown
+                            text={item.body}
+                            streaming={isActiveFollowupItem(item) || item.metadata?.status === "running" || item.metadata?.status === "queued"}
+                            superseded={hasSubsequentConversationAfter(entries, entryIndex)}
                           />
-                          {item.body?.trim() ? (
-                            <MobileMarkdown
-                              text={item.body}
-                              streaming={isActiveFollowupItem(item) || item.metadata?.status === "running" || item.metadata?.status === "queued"}
-                              superseded={hasSubsequentConversationAfter(entries, entryIndex)}
-                            />
-                          ) : (
-                            <div>{item.title}</div>
-                          )}
-                          {attachedArts.length > 0 && (
-                            <div className="m-att-list">
-                              {attachedArts.map((art) => (
-                                <button
-                                  key={art.id}
-                                  type="button"
-                                  className="m-att-chip"
-                                  disabled={!store.workstationOnline}
-                                  onClick={() => { void store.downloadArtifact(art.id, art.name); }}
-                                >
-                                  <span>📎 {art.name}</span>
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </div>
+                        ) : (
+                          <div>{item.title}</div>
+                        )}
+                        {attachedArts.length > 0 && (
+                          <div className="m-att-list">
+                            {attachedArts.map((art) => (
+                              <button
+                                key={art.id}
+                                type="button"
+                                className="m-att-chip"
+                                disabled={!store.workstationOnline}
+                                onClick={() => { void store.downloadArtifact(art.id, art.name); }}
+                              >
+                                <span>📎 {art.name}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </MobileAssistantMessage>
                     );
                   }
 
@@ -860,7 +870,7 @@ export function MobileMatterDetail({
                       key={doc.id}
                       type="button"
                       className="m-list-cell"
-                      onClick={() => setActiveDoc(doc)}
+                      onClick={() => { void openDocument(doc); }}
                     >
                       <FileIcon />
                       <div className="m-cell-body">
@@ -936,13 +946,9 @@ export function MobileMatterDetail({
             : tr("补充要求、追问或继续推进…", "Reply with follow-up instructions…")
         }
         running={isRunning}
-        hintText={
-          isRunning
-            ? tr("伙伴正在推进中…", "Partner is working…")
-            : !store.workstationOnline
-              ? tr("追问等待「{name}」上线，文件与审批暂不可用", "Follow-ups wait for {name}. Files and approvals are unavailable.", { name: store.workstationName })
-              : undefined
-        }
+        hintText={!store.workstationOnline
+          ? tr("追问等待「{name}」上线，文件与审批暂不可用", "Follow-ups wait for {name}. Files and approvals are unavailable.", { name: store.workstationName })
+          : undefined}
         onSend={handleInstruct}
         onStop={isRunning ? () => { void store.stopMatter(taskId); } : undefined}
         onUploadFiles={store.uploadFiles}
@@ -1012,9 +1018,15 @@ export function MobileMatterDetail({
         open={Boolean(activeDoc)}
         tall
         title={activeDoc ? `${activeDoc.title} · v${activeDoc.currentRevision ?? 1}` : undefined}
-        onClose={() => setActiveDoc(null)}
+        onClose={closeDocument}
       >
-        {activeDoc && <MobileMarkdown text={activeDoc.content} superseded />}
+        {activeDoc && (activeDoc.contentDeferred
+          ? docLoadFailed ? (
+            <button type="button" className="m-btn m-btn-secondary" onClick={() => { void openDocument(activeDoc); }}>
+              {tr("加载失败，点击重试", "Failed to load. Tap to retry.")}
+            </button>
+          ) : <p role="status">{tr("正在加载文档…", "Loading document…")}</p>
+          : <MobileMarkdown text={activeDoc.content} superseded />)}
       </MobileBottomSheet>
     </section>
   );

@@ -367,6 +367,7 @@ import {
 } from "./os-sandbox.ts";
 import {
   formatRuntimePermissionTitle,
+  hasUnownedShellRemoval,
   isAlwaysApprovalChoice,
   isHighRiskDestructiveCommand,
   isSessionApprovalChoice,
@@ -379,6 +380,7 @@ import {
   removePersistedRuntimeCommandGrant,
   RUNTIME_COMMAND_GRANTS_SETTING_KEY,
   sanitizeRuntimePermissionDetail,
+  splitNativeQaRemovalRetryNoteForToolInput,
   upsertPersistedMcpElicitationGrant,
   upsertPersistedRuntimeCommandGrant,
   type PersistedMcpElicitationGrant,
@@ -2638,8 +2640,8 @@ export class AgentEngine {
     });
   }
 
-  private snapshot(beforeRunId?: string, channelId = DEFAULT_CHANNEL_ID) {
-    const snapshot = this.store.snapshot(beforeRunId, channelId);
+  private snapshot(beforeRunId?: string, channelId = DEFAULT_CHANNEL_ID, conversationPage = false) {
+    const snapshot = this.store.snapshot(beforeRunId, channelId, conversationPage);
     const active = this.foregroundRuns.get(channelId);
     const run = active && snapshot.runs.find(({ id }) => id === active.id);
     if (active && run) snapshot.messages = this.liveMessages(run, snapshot.messages, active);
@@ -3448,6 +3450,7 @@ export class AgentEngine {
         return this.snapshot(
           typeof args.beforeRunId === "string" ? args.beforeRunId : undefined,
           typeof args.channelId === "string" ? args.channelId : DEFAULT_CHANNEL_ID,
+          args.conversationPage === true,
         );
       case "runtime_providers_list":
         return this.listExternalProviders();
@@ -4196,6 +4199,11 @@ export class AgentEngine {
           validation(args.providerId, "执行器标识", 64),
           Boolean(args.refresh),
         );
+      case "run_trace":
+        return this.store.runTrace(validation(args.runId, "运行标识", 64), {
+          ...(args.taskId !== undefined ? { taskId: validation(args.taskId, "事项标识", 64) } : {}),
+          ...(args.channelId !== undefined ? { channelId: validation(args.channelId, "频道标识", 160) } : {}),
+        });
       case "run_logs":
         return this.store.runCliLogs(
           validation(args.runId, "运行标识", 64),
@@ -4262,7 +4270,10 @@ export class AgentEngine {
           activity: this.store.workspace.listActivityFeed(40, orgScope),
           tools: this.listAllRegisteredTools(),
           documents: hasActiveChannel
-            ? this.store.workspace.listDocuments({ ...(orgScope ? { orgId: orgScope } : {}), channelId: activeChannel, limit: 60 })
+            ? this.store.workspace.listDocuments({
+                ...(orgScope ? { orgId: orgScope } : {}),
+                channelId: activeChannel, limit: 60, metadataOnly: args.conversationPage === true,
+              })
             : [],
           inbox: this.store.listInboxItems(false, orgScope, baseMatters),
           activeRunCounts: this.activeCounts(),
@@ -4271,9 +4282,9 @@ export class AgentEngine {
           activeWakeupWatches: this.asyncWakeups.listActiveSummaries(),
           abnormalExitRecovery: this.store.getPendingAbnormalExitRecovery(),
           updateState: this.getUpdateStateSnapshot(),
-          snapshot: hasActiveChannel
+          snapshot: hasActiveChannel && args.includeSnapshot !== false
             ? this.snapshot(hasRequestedChannel && typeof args.beforeRunId === "string" && args.beforeRunId.trim()
-              ? args.beforeRunId.trim() : undefined, activeChannel)
+              ? args.beforeRunId.trim() : undefined, activeChannel, args.conversationPage === true)
             : { channelId: activeChannel, messages: [], runs: [], memory: [], hasEarlier: false },
         };
       }
@@ -5106,8 +5117,17 @@ export class AgentEngine {
           };
         })();
       }
-      case "matter_xray":
-        return this.getMatterXrayWithLiveState(validation(args.taskId, "事项标识", 64));
+      case "matter_xray": {
+        const taskId = validation(args.taskId, "事项标识", 64);
+        const request = args.threadPage;
+        if (!request || typeof request !== "object" || Array.isArray(request)) {
+          return this.getMatterXrayWithLiveState(taskId);
+        }
+        const before = (request as { before?: unknown }).before;
+        return this.getMatterXrayWithLiveState(taskId, {
+          ...(before !== undefined ? { before: validation(before, "分页位置", 64) } : {}),
+        });
+      }
       case "async_command_status": {
         const jobId = validation(args.jobId, "后台命令标识", 64);
         const rawTail = typeof args.tailChars === "number" && Number.isFinite(args.tailChars)
@@ -10554,6 +10574,18 @@ export class AgentEngine {
       ? detail.staticAutoApproveDecision
       : undefined;
 
+    if (input.safetyMode === "auto_approve" && command && hasUnownedShellRemoval(command, { cwd })) {
+      const onceOptions = input.perm.options?.filter(option => option.id === "accept" || option.id === "decline");
+      return {
+        decision: "ask",
+        detailOverrides: {
+          interceptionReason: "删除目标缺少本轮独占创建的凭据。请核对将删除的文件。",
+          grantCanAlways: false,
+        },
+        ...(onceOptions?.length === 2 ? { optionsOverride: onceOptions } : {}),
+      };
+    }
+
     const eligibility = checkAutoReviewEligibility({
       safetyMode: input.safetyMode,
       actionKind: input.perm.actionKind,
@@ -12039,8 +12071,8 @@ export class AgentEngine {
     return matches;
   }
 
-  private getMatterXrayWithLiveState(taskOrRootId: string): MatterXray {
-    const xray = this.store.getMatterXray(taskOrRootId);
+  private getMatterXrayWithLiveState(taskOrRootId: string, threadPage?: { before?: string }): MatterXray {
+    const xray = this.store.getMatterXray(taskOrRootId, threadPage);
     const rootId = xray.matter.task.id;
     const activeLeadRuns = this.findActiveMatterLeadRuns(rootId);
     const hasActiveLeadTurn = activeLeadRuns.length > 0 || this.store.hasActiveMatterTurn(rootId);
@@ -14002,12 +14034,14 @@ export class AgentEngine {
   private matchAutoApprovedRuntimeCommandGrant(
     perm: RuntimePermissionRequest,
     sessionScopeKey: string,
+    safetyMode?: ExecutionSafetyMode,
   ): ApprovalDecisionResult | undefined {
     const detail = perm.detail ?? {};
     if (detail.requestType === "mcp_elicitation") return undefined;
     const command = typeof detail.command === "string" ? detail.command : "";
     const cwd = typeof detail.cwd === "string" && detail.cwd.trim() ? detail.cwd.trim() : undefined;
-    if (command && isHighRiskDestructiveCommand(command, { cwd })) {
+    if (command && (isHighRiskDestructiveCommand(command, { cwd })
+      || (safetyMode === "auto_approve" && hasUnownedShellRemoval(command, { cwd })))) {
       return undefined;
     }
     const exactKey = typeof detail.grantRuleKey === "string" ? detail.grantRuleKey.trim() : "";
@@ -15106,8 +15140,16 @@ export class AgentEngine {
       const orgSharedDir = org ? join(orgWorkspaceDir, "shared") : undefined;
       const baseCwd = explicitBaseCwd
         ?? (rootTaskId && policy === "shared" ? sharedDir : (agentDirs?.workspaceDir ?? orgWorkspaceDir));
-      const effectiveSafetyMode = replyRoot && task?.taskKind === "matter"
-        ? "readonly" : parseOptionalSafetyMode(request.executionSafetyMode) ?? agent.executionSafetyMode;
+      const extMeta = this.externalRunMeta.get(runId);
+      const externalLink = extMeta?.externalLink ?? this.store.connectors.findChannelLinkByChannelId(channel.id);
+      const effectiveTrustScope: ConnectorTrustScope = extMeta?.trustScope ?? "owner";
+      const requestedSafetyMode = parseOptionalSafetyMode(request.executionSafetyMode);
+      const privateChatTaskRouting: BrokerMcpGrantSnapshot["privateChatTaskRouting"] =
+        channel.kind === "direct" && !backgroundTaskId && !externalLink && !extMeta
+          ? { executionSafetyMode: requestedSafetyMode, runtimeProviderId: request.runtimeProviderId }
+          : undefined;
+      const effectiveSafetyMode = privateChatTaskRouting || (replyRoot && task?.taskKind === "matter")
+        ? "readonly" : requestedSafetyMode ?? agent.executionSafetyMode;
 
       let currentAgent: AgentProfile = { ...agent, executionSafetyMode: effectiveSafetyMode };
 
@@ -15234,9 +15276,6 @@ export class AgentEngine {
       this.store.setRunWorkspacePath(runId, executionWorkspace.cwd);
       active.inputsDir = executionWorkspace.inputsDir;
 
-      const extMeta = this.externalRunMeta.get(runId);
-      const externalLink = extMeta?.externalLink ?? this.store.connectors.findChannelLinkByChannelId(channel.id);
-      const effectiveTrustScope: ConnectorTrustScope = extMeta?.trustScope ?? "owner";
       const pluginScope = {agentId:currentAgent.id,channelId:channel.id,taskId:backgroundTaskId};
       cleanupLegacyManagedWorkspaceSkills(executionWorkspace.cwd);
       const connectorGuidance = this.connectorPromptLines(extMeta ?? (externalLink ? { trustScope: effectiveTrustScope, externalLink } : undefined));
@@ -15780,6 +15819,11 @@ export class AgentEngine {
         const builtin = currentProvider.id === KEYLINE_RUNTIME_ID;
         const owner = effectiveTrustScope === "owner";
         const readOnly = effectiveSafetyMode === "readonly";
+        const localInteractiveWorkspace = supportsMcp && owner && !externalLink && !extMeta
+          && (!executionWorkspace.backendId || executionWorkspace.backendId === LOCAL_EXECUTION_BACKEND_ID)
+          && !task?.automationSource && !rootTaskEarly?.automationSource && !task?.scheduleId && !rootTaskEarly?.scheduleId;
+        const workspaceInspection = !builtin && localInteractiveWorkspace && isMacOsSandboxAvailable();
+        const workspaceTemporaryFiles = localInteractiveWorkspace && !readOnly && !privateChatTaskRouting;
         const allMemories = this.store.listMemory();
         const unifiedMemoryGuidance = buildUnifiedMemoryPrompt({
           agent: currentAgent,
@@ -15814,7 +15858,8 @@ export class AgentEngine {
           canWriteMemory: Boolean(currentAgent.mcpPolicy?.memoryWrite) && effectiveTrustScope === "owner",
           isExternalChannel: Boolean(externalLink),
         }) : [];
-        const v2Guidance = this.v2PromptLines(currentAgent, Boolean(backgroundTaskId), backgroundTaskId, channel.id, supportsMcp);
+        const v2Guidance = this.v2PromptLines(currentAgent, Boolean(backgroundTaskId), backgroundTaskId,
+          channel.id, supportsMcp, Boolean(privateChatTaskRouting));
         const resolvedAgentSystemPrompt = this.resolveAgentSystemPrompt(agent, channel.orgId);
         // Do not persist a run's mutable plugin authorization, skill index, MCP
         // instructions or explicit skill bodies in the durable troubleshooting brief.
@@ -15839,7 +15884,8 @@ export class AgentEngine {
           writeFileSync(join(executionWorkspace.taskDir, "brief.md"), briefLines.join("\n"), { encoding: "utf8", mode: 0o600 });
         } catch { /* non-fatal brief refresh */ }
 
-        const extraMcpServers = !builtin && supportsMcp ? await this.resolveAgentMcpServersWithSecrets(currentAgent) : [];
+        const extraMcpServers = !privateChatTaskRouting && !builtin && supportsMcp
+          ? await this.resolveAgentMcpServersWithSecrets(currentAgent) : [];
         const pluginGuidance = owner && supportsMcp
           ? await this.capabilities.prepareAgent(pluginScope, readOnly) : [];
         const skills = owner ? this.capabilities.listSkills(pluginScope, readOnly) : [];
@@ -15899,7 +15945,10 @@ export class AgentEngine {
           outputsDir: executionWorkspace.outputsDir,
           cwd: executionWorkspace.cwd,
           sharedDir: executionWorkspace.sharedDir,
+          ...(workspaceInspection ? { workspaceInspection: true } : {}),
+          ...(workspaceTemporaryFiles ? { workspaceTemporaryFiles: true } : {}),
           externalTrustScope: extMeta?.trustScope ?? "owner",
+          ...(privateChatTaskRouting ? { privateChatTaskRouting } : {}),
           externalLink,
           externalInboundMessageId: extMeta?.inboundMessageId,
           externalInboundInThread: extMeta?.inboundInThread,
@@ -15967,8 +16016,9 @@ export class AgentEngine {
         await attemptAdapter.run({
           externalTrustScope: effectiveTrustScope,
           sessionTaskScope,
-          piForegroundDesk: builtin && supportsMcp && this.shouldEnableForegroundDeskOrchestration(
-            channel.id, currentAgent, Boolean(backgroundTaskId)),
+          piForegroundDesk: builtin && supportsMcp && (Boolean(privateChatTaskRouting)
+            || this.shouldEnableForegroundDeskOrchestration(channel.id, currentAgent, Boolean(backgroundTaskId))),
+          ...(privateChatTaskRouting ? { privateChatTaskRouting: true } : {}),
           runId,
           channelId: channel.id,
           taskId: backgroundTaskId,
@@ -15985,6 +16035,15 @@ export class AgentEngine {
             ...unifiedMemoryGuidance,
             ...autonomyGuidance,
             ...v2Guidance,
+            ...(workspaceInspection ? ["检查当前工作区文件或本地 Git 状态时优先调用 `workspace_read_command`。可传入只读命令和相对执行目录。工具仅在只读、断网的工作区沙箱运行。其他操作沿用运行时的正常执行与审批流程。"] : []),
+            ...(workspaceTemporaryFiles ? [
+              "本轮可丢弃的截图测试源码和临时日志，请用 `workspace_create_temp_file` 在目标目录内独占新建；使用返回的路径做测试或截图，保留返回的清理凭据。需清理时单独调用 `workspace_cleanup_temp_file`，传入该凭据。截图成品和用户交付物应保存为任务产物。",
+            ] : []),
+            ...(effectiveSafetyMode === "auto_approve" ? [
+              "在「帮我批准」档位，先独立完成只读核对、构建、测试与其他可独立完成的本地准备。把推送远端、对外发送、发布和不可逆变更放进独立工具调用，写清实际目标，并保留前置失败即停止的依赖。",
+              "同一次交付的本地准备完成后再发起远端变更。已经给出的确认只覆盖当时的目标和已审阅的变更范围。",
+              "把截图、生成工程和测试与删除拆开执行，保留原顺序和失败条件。如果混合命令被拒绝，请立即按顺序重试。删除前能完成的步骤照常做，删除后才能完成的步骤在清理成功后继续。",
+            ] : []),
             ...(executionWorkspace.promptNotes?.length
               ? [`## Workspace Environment Notes\n${executionWorkspace.promptNotes.map((line) => `- ${line}`).join("\n")}`]
               : []),
@@ -16037,12 +16096,16 @@ export class AgentEngine {
                         outputsDir: executionWorkspace.outputsDir,
                         cwd: executionWorkspace.cwd,
                         ...(executionWorkspace.sharedDir ? { sharedDir: executionWorkspace.sharedDir } : {}),
+                        ...(workspaceInspection ? { workspaceInspection: true } : {}),
+                        ...(workspaceTemporaryFiles ? { workspaceTemporaryFiles: true } : {}),
                         externalTrustScope: effectiveTrustScope,
+                        ...(privateChatTaskRouting ? { privateChatTaskRouting } : {}),
                         ...(unlockedToolsets.length > 0 ? { unlockedToolsets } : {}),
                       }
                     : undefined;
                   return {
                     runId,
+                    ...(privateChatTaskRouting ? { privateChatTaskRouting: true } : {}),
                     assistantId: submission.assistantId,
                     channelId: channel.id,
                     agentId: currentAgent.id,
@@ -16095,9 +16158,14 @@ export class AgentEngine {
             }
           },
           onPermissionRequest: async (perm) => {
+            if (privateChatTaskRouting && perm.detail.requestType !== "user_input") {
+              return { status: "rejected", chosenOptionId: "decline", note: "请在任务中执行需要额外权限的操作。" };
+            }
+            const splitNote = splitNativeQaRemovalRetryNoteForToolInput(perm.detail, effectiveSafetyMode ?? "workspace_write");
+            if (splitNote) return { status: "rejected", chosenOptionId: "decline", note: splitNote };
             const elicitationSessionScope = rootTaskId ? `matter:${rootTaskId}` : `channel:${channel.id}`;
             const autoApproved = this.matchAutoApprovedMcpElicitation(perm, elicitationSessionScope)
-              ?? this.matchAutoApprovedRuntimeCommandGrant(perm, elicitationSessionScope);
+              ?? this.matchAutoApprovedRuntimeCommandGrant(perm, elicitationSessionScope, effectiveSafetyMode);
             if (autoApproved) return autoApproved;
 
             const rootMatterTitle = rootTaskId ? this.store.background.findTask(rootTaskId)?.title : undefined;
@@ -16409,30 +16477,31 @@ export class AgentEngine {
       if (active.detachedForRestart) {
         return;
       }
-      // Auto-collect any deliverable files placed in taskDir/outputs/
-      collectOutputArtifacts(
-        executionWorkspace.outputsDir,
-        (file) => {
-          if (this.store.findMatchingRunOutputArtifactByFile(runId, file.name, file.filePath, file.size)) {
-            return null;
-          }
-          return this.store.putArtifactFromFile(runId, file.name, file.mimeType, file.filePath);
-        },
-        16,
-        {
-          onSkip: (skip) => {
-            if (skip.reason === "duplicate") return;
-            this.store.event(runId, "artifact_skipped", {
-              name: skip.name,
-              size: skip.size,
-              reason: skip.reason,
-            });
+      if (!privateChatTaskRouting) {
+        collectOutputArtifacts(
+          executionWorkspace.outputsDir,
+          (file) => {
+            if (this.store.findMatchingRunOutputArtifactByFile(runId, file.name, file.filePath, file.size)) {
+              return null;
+            }
+            return this.store.putArtifactFromFile(runId, file.name, file.mimeType, file.filePath);
           },
-        },
-      );
+          16,
+          {
+            onSkip: (skip) => {
+              if (skip.reason === "duplicate") return;
+              this.store.event(runId, "artifact_skipped", {
+                name: skip.name,
+                size: skip.size,
+                reason: skip.reason,
+              });
+            },
+          },
+        );
+      }
 
       // Sync optional file-based memory updates written by non-MCP CLI engines
-      if (status === "completed" && !active.stopRequested) {
+      if (!privateChatTaskRouting && status === "completed" && !active.stopRequested) {
         const memSync = applyCliMemoryUpdatesFile({
           filePath: memoryUpdatesPath,
           agent,
@@ -16653,6 +16722,7 @@ export class AgentEngine {
     backgroundTaskId?: string,
     channelId?: string,
     supportsMcp = true,
+    privateChatTaskRouting = false,
   ): string[] {
     const org = agentProfile.orgId ? this.store.workspace.findOrganization(agentProfile.orgId) : undefined;
     const orgPrefix = org
@@ -16682,7 +16752,9 @@ export class AgentEngine {
         }),
       ]
       : [];
-    if (!supportsMcp) return [...orgPrefix, ...projectPrefix];
+    if (!supportsMcp) return [...orgPrefix, ...projectPrefix, ...(privateChatTaskRouting ? [
+      "当前为伙伴私聊。直接回答问题和澄清需求。用户明确要求实际执行或产出正式交付物时，通过任务推进。当前引擎无法调用立项工具，请提示用户从工作台的任务入口发起，不能声称已经开始执行。",
+    ] : [])];
     const activeOrgProjects = agentProfile.orgId
       ? this.store.workspace.listProjects(false, agentProfile.orgId)
       : [];
@@ -16708,13 +16780,19 @@ export class AgentEngine {
       : undefined;
     const ownerHandoffRule = "如果你是当前任务负责人，确认整件任务的主要工作和最终交付应由另一位伙伴负责，用 team_handoff 的 transferOwnership: true 移交负责人。例如，你完成初步排查，剩余工作都由负责实现和验证的伙伴推进，就请对方接管整件任务。新负责人直接交付并接收后续未点名的用户消息。临时协助、独立核查或用户要求你继续牵头时，沿用普通交接。移交时省略 returnToAgentId。接任伙伴已在处理这件任务时，设置 autoWake: false，避免重复开工。";
 
-    if (this.shouldEnableForegroundDeskOrchestration(channelId, agentProfile, startedInBackground)) {
+    if (privateChatTaskRouting || this.shouldEnableForegroundDeskOrchestration(channelId, agentProfile, startedInBackground)) {
       return [
         ...orgPrefix,
+        ...(privateChatTaskRouting ? [
+          "【伙伴私聊】沟通、讨论方案、澄清需求和短时只读查询可在此处完成。用户明确要求执行、修改、持续推进或产出可验收成果时，先用 matter_create 建立一项正式任务，把执行交给任务。未明确授权执行时继续讨论。已有任务的同一目标请引导到原任务继续，避免重复立项。",
+          "当前会话只提供短时只读查询和立项。需要文档、工具、脚本、对外操作等实际成果时先立项。立项成功后在本轮回复放入返回的 taskLink，明确已开始进入任务流程，不提前宣称已交付。",
+        ] : []),
         "【对话中主动识别并立项协议】你可以在当前对话中直接解答轻量问题；当用户提出的是需要后台执行、多步骤生产、渲染/编译/运行脚本或产出正式交付物的工作时，必须主动调用 matter_create 创建 1 个顶层任务在后台推进，不要在当前聊天里长时间阻塞执行。",
         "判断规则：",
         "1. 轻量问答、即时讨论、澄清需求或几秒内可完成的简短整理或检查：直接在当前对话回答，无需立项。只要求检查时不改成果、不转派返工。",
-        "2. 用户要求保存评审意见、提交正式计划或沉淀长文档：调用 matter_doc_write（如 docKey='plan', kind='plan', status='proposed' 或 docKey='review.md', kind='review'）写入版本化文档，供用户在右侧文档栏阅读或批复。",
+        privateChatTaskRouting
+          ? "2. 用户要求保存评审意见、提交正式计划或沉淀长文档：先立项，由任务产出版本化文档供用户阅读或批复。"
+          : "2. 用户要求保存评审意见、提交正式计划或沉淀长文档：调用 matter_doc_write（如 docKey='plan', kind='plan', status='proposed' 或 docKey='review.md', kind='review'）写入版本化文档，供用户在右侧文档栏阅读或批复。",
         "3. 需要正式产出或耗时执行的工作（例如：生成或剪辑视频/音频、编写或改造代码工程、批量处理文件、深度调研报告、创建并装配新伙伴，或需要多伙伴协作推进的事项）：",
         `   - 立即调用 matter_create 创建 1 个顶层任务（填写简洁 title、完整自包含 brief 与 1 句 bossSummary）；`,
         canTeam
@@ -19683,9 +19761,14 @@ export class AgentEngine {
               active.timeoutControl = control ?? undefined;
             },
             onPermissionRequest: async (perm) => {
+              if (record.privateChatTaskRouting && perm.detail.requestType !== "user_input") {
+                return { status: "rejected", chosenOptionId: "decline", note: "请在任务中执行需要额外权限的操作。" };
+              }
+              const splitNote = splitNativeQaRemovalRetryNoteForToolInput(perm.detail, agent.executionSafetyMode ?? "workspace_write");
+              if (splitNote) return { status: "rejected", chosenOptionId: "decline", note: splitNote };
               const elicitationSessionScope = resolvedRootTaskId ? `matter:${resolvedRootTaskId}` : `channel:${channel.id}`;
               const autoApproved = this.matchAutoApprovedMcpElicitation(perm, elicitationSessionScope)
-                ?? this.matchAutoApprovedRuntimeCommandGrant(perm, elicitationSessionScope);
+                ?? this.matchAutoApprovedRuntimeCommandGrant(perm, elicitationSessionScope, agent.executionSafetyMode);
               if (autoApproved) return autoApproved;
               const rootMatterTitle = resolvedRootTaskId ? this.store.background.findTask(resolvedRootTaskId)?.title : undefined;
               const userIntent = extractConciseAutoReviewUserIntent(rootMatterTitle, submission.text);
@@ -19851,16 +19934,18 @@ export class AgentEngine {
 
       if (active.detachedForRestart) return;
       closeOpenThinking();
-      collectOutputArtifacts(
-        record.outputsDir,
-        (file) => {
-          if (this.store.findMatchingRunOutputArtifactByFile(runId, file.name, file.filePath, file.size)) {
-            return null;
-          }
-          return this.store.putArtifactFromFile(runId, file.name, file.mimeType, file.filePath);
-        },
-        16,
-      );
+      if (!record.privateChatTaskRouting) {
+        collectOutputArtifacts(
+          record.outputsDir,
+          (file) => {
+            if (this.store.findMatchingRunOutputArtifactByFile(runId, file.name, file.filePath, file.size)) {
+              return null;
+            }
+            return this.store.putArtifactFromFile(runId, file.name, file.mimeType, file.filePath);
+          },
+          16,
+        );
+      }
     } catch (error) {
       if (active.detachedForRestart) return;
       if (active.interruptedByShutdown || (this.closed && !active.stopRequested)) {

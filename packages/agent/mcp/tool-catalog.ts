@@ -29,6 +29,12 @@ import {
   MCP_TOOLSET_ORDER,
 } from "./toolset-registry.ts";
 
+const PRIVATE_CHAT_ROUTING_TOOLS = new Set([
+  "matter_create",
+  "boss_ask_decision",
+  "boss_request_capability",
+]);
+
 export interface ResolvedMcpCatalog {
   /** Tiered descriptors exposed in `tools/list` (Core + Hot-Context Auto-Mount + Gateway). */
   exposedTools: McpToolDescriptor[];
@@ -165,6 +171,7 @@ export function buildMcpCatalogForGrant(grant: McpRunGrant, ctx: McpToolContext)
     if (isReadonlyMode && (READONLY_HIDDEN_TOOLS.has(raw.name) || providers.some(p => p.hiddenInReadOnly?.includes(raw.name)))) return;
     if (isReadonlyMode && opts.toolset === "browser" && browserToolAccess(raw.name) !== "read") return;
     const tool = annotateKeylineMcpTool(raw);
+    if (grant.privateChatTaskRouting && !isToolReadOnlyDescriptor(tool) && !PRIVATE_CHAT_ROUTING_TOOLS.has(tool.name)) return;
     if (!authorizedTools.has(tool.name)) {
       authorizedTools.set(tool.name, tool);
     }
@@ -537,6 +544,42 @@ export function buildMcpCatalogForGrant(grant: McpRunGrant, ctx: McpToolContext)
       },
       { expose: Boolean(hot.project || unlocked.has("project_admin")), toolset: "project_admin" },
     );
+  }
+
+  if (isOwner && grant.workspaceInspection) {
+    register({
+      name: "workspace_read_command",
+      description: "Inspect files and local Git state in this run's workspace in a read-only, offline sandbox. Use for git status/log/diff, ls, rg, grep, cat, and sed -n line ranges. Read-only command sequences and pipes are supported. Use the runtime's normal permission flow for unsupported or out-of-scope commands.",
+      inputSchema: {
+        type: "object",
+        properties: { command: { type: "string", maxLength: 2000 }, cwd: { type: "string" } },
+        required: ["command"],
+        additionalProperties: false,
+      },
+    }, { expose: true });
+  }
+
+  if (isOwner && grant.workspaceTemporaryFiles && !isReadonlyMode) {
+    register({
+      name: "workspace_create_temp_file",
+      description: "Create a disposable file in a new private directory inside the current workspace. Set directory to the relative parent (for example the test suite's source directory) and filename to a single leaf name with its required extension. Supply content for temporary test source or omit it to reserve a file for disposable output written in place. Use the returned path for the work and save the returned id for cleanup. Store deliverable screenshots and other artifacts separately.",
+      inputSchema: {
+        type: "object",
+        properties: { directory: { type: "string" }, filename: { type: "string" }, content: { type: "string" } },
+        required: ["filename"],
+        additionalProperties: false,
+      },
+    }, { expose: true });
+    register({
+      name: "workspace_cleanup_temp_file",
+      description: "Remove the exact disposable file created by workspace_create_temp_file in this run. Pass its returned id. If the host cannot confirm ownership, leave the file in place or ask for a separate deletion approval without including build, test or screenshot commands.",
+      inputSchema: {
+        type: "object",
+        properties: { id: { type: "string" } },
+        required: ["id"],
+        additionalProperties: false,
+      },
+    }, { expose: true });
   }
 
   // 6. Async Commands (owner)
@@ -1349,7 +1392,7 @@ export function buildMcpCatalogForGrant(grant: McpRunGrant, ctx: McpToolContext)
     register(
       {
         name: "browser_click",
-        description: "Click a current snapshot ref or unique CSS selector. Use verifyText to check for expected visible text. ok only means dispatched. If verification.textFound is not true, inspect the page before retrying.",
+        description: "Click a current snapshot ref or unique CSS selector. For staged form fields, click the form's actual submit button to request one approval for the entire form. Verified read-only links and search controls can navigate directly. Use verifyText before claiming success or retrying.",
         inputSchema: {
           type: "object",
           properties: {
@@ -1367,7 +1410,7 @@ export function buildMcpCatalogForGrant(grant: McpRunGrant, ctx: McpToolContext)
     register(
       {
         name: "browser_type",
-        description: "Type by current ref or unique selector. Checks value before submit. Use verifyText for expected visible receipt text. Check verification.textFound before claiming success.",
+        description: "Type by current ref or unique selector. If staged:true is returned, the field is saved as a draft for this page and no text has been entered on the site. Continue staging fields, then click the form's submit button. For a search, use submit:true to run a verified GET query directly. Use verifyText on the final action.",
         inputSchema: {
           type: "object",
           properties: {

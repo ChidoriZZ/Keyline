@@ -11,9 +11,11 @@ import {
   extractApprovalDetailSummary,
   formatApprovalDisplayTitle,
   formatApprovalTabLabel,
+  isBrowserFormSubmitApproval,
   isRejectApprovalOption,
   orderDecisionChoicesForList,
   resolveApprovalOptions,
+  shouldHideApprovalSummaryInExplainBlock,
   type ApprovalDetailSummary,
   type ApprovalResolveExtra,
   type ApprovalResolveOutcome,
@@ -41,15 +43,28 @@ const APPROVAL_ACTION_KIND_EN: Record<ApprovalRequest["actionKind"], string> = {
   capability_grant: "Capability Grant",
 };
 
+export function ApprovalReviewReason({ reason }: { reason?: string }) {
+  const { tr } = useI18n();
+  if (!reason) return null;
+  return (
+    <div className="pp-approval-explain-box" data-keyline-selectable="">
+      <span className="pp-approval-explain-title">{tr("为什么需要你确认", "Why your approval is needed")}</span>
+      <p className="pp-approval-dock-summary">{reason}</p>
+    </div>
+  );
+}
+
 export function ApprovalDetailBlock({
   approval,
   meta: providedMeta,
   compact = false,
+  showReviewReason = true,
   onOpenLink,
 }: {
   approval: ApprovalRequest;
   meta?: ApprovalDetailSummary;
   compact?: boolean;
+  showReviewReason?: boolean;
   onOpenLink?: (href: string) => void;
 }) {
   const { tr, locale } = useI18n();
@@ -63,14 +78,18 @@ export function ApprovalDetailBlock({
     setCopied(false);
   }, [approval.id]);
 
+  const interceptionReason = meta.reviewEscalationReason && meta.interceptionReason?.includes(meta.reviewEscalationReason)
+    ? undefined
+    : meta.interceptionReason;
   const hasExplainBlock = Boolean(
-    meta.interceptionReason
+    interceptionReason
     || meta.riskSignals.length > 0
     || (meta.aiExplanation && (meta.aiExplanation.status === "pending" || Boolean(meta.aiExplanation.whatItDoes))),
   );
 
   const hasDetail = Boolean(
     hasExplainBlock
+    || (showReviewReason && meta.reviewEscalationReason)
     || meta.command
     || meta.cwd
     || meta.paths.length > 0
@@ -114,6 +133,7 @@ export function ApprovalDetailBlock({
 
   return (
     <div className="pp-approval-detail-box" data-compact={compact || undefined} data-keyline-selectable="">
+      {showReviewReason && <ApprovalReviewReason reason={meta.reviewEscalationReason} />}
       {hasExplainBlock && (
         <div className="pp-approval-explain-box" data-compact={compact || undefined}>
           <div className="pp-approval-explain-head">
@@ -154,10 +174,10 @@ export function ApprovalDetailBlock({
                 </div>
               )
             )}
-            {meta.interceptionReason && (
+            {interceptionReason && (
               <div className="pp-approval-explain-row is-reason">
                 <span className="pp-approval-explain-key">{tr("拦截原因", "Why intercepted")}</span>
-                <span className="pp-approval-explain-val">{meta.interceptionReason}</span>
+                <span className="pp-approval-explain-val">{interceptionReason}</span>
               </div>
             )}
           </div>
@@ -324,7 +344,7 @@ export function ApprovalDetailBlock({
         </div>
       )}
 
-      {meta.reason && meta.reason !== approval.summary && approval.actionKind !== "browser_takeover" && (
+      {meta.reason && meta.reason !== approval.summary && meta.reason !== meta.reviewEscalationReason && approval.actionKind !== "browser_takeover" && (
         <div className="pp-approval-detail-row">
           <span className="pp-approval-detail-label">{tr("申请说明", "Reason")}</span>
           <span><ApprovalRichText text={meta.reason} onOpenLink={onOpenLink} /></span>
@@ -496,12 +516,7 @@ export function ComposerApprovalDock({
   const summaryText = meta.isConnectorExternalSend && meta.initialDraftText
     ? meta.initialDraftText
     : current.summary;
-  const hideSummaryInExplainBlock = Boolean(
-    !meta.isConnectorExternalSend
-    && summaryText
-    && (meta.interceptionReason || meta.riskSignals.length > 0 || meta.aiExplanation?.status === "ready")
-    && (meta.aiExplanation?.status === "ready" || (meta.instantSummary && summaryText.trim() === meta.instantSummary.trim())),
-  );
+  const hideSummaryInExplainBlock = shouldHideApprovalSummaryInExplainBlock(current, meta, summaryText);
 
   const draft = approvalDraftState(meta, draftText, note);
   const handleChoose = async (opt: DecisionOption) => {
@@ -651,6 +666,8 @@ export function ComposerApprovalDock({
               <div className="pp-approval-dock-title">{displayTitle}</div>
             </div>
 
+            <ApprovalReviewReason reason={meta.reviewEscalationReason} />
+
             {meta.recommendation && (
               <div className="pp-decision-recommendation">
                 <span className="pp-decision-rec-kicker">{tr("推荐建议", "Recommendation")}</span>
@@ -674,7 +691,7 @@ export function ComposerApprovalDock({
             ) : (
               summaryText && !hideSummaryInExplainBlock && !(current.actionKind === "secret_input" && meta.secretInput && hideSecretSummary) && (
                 <p className="pp-approval-dock-summary">
-                  <ApprovalRichText text={summaryText} onOpenLink={onOpenLink} />
+                  {isBrowserFormSubmitApproval(current) ? summaryText : <ApprovalRichText text={summaryText} onOpenLink={onOpenLink} />}
                 </p>
               )
             )}
@@ -689,7 +706,7 @@ export function ComposerApprovalDock({
                 onOpenLink={onOpenLink}
               />
             ) : (
-              <ApprovalDetailBlock approval={current} meta={meta} compact onOpenLink={onOpenLink} />
+              <ApprovalDetailBlock approval={current} meta={meta} compact showReviewReason={false} onOpenLink={onOpenLink} />
             )}
 
             {current.attempted && current.attempted.length > 0 && (

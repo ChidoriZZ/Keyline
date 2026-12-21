@@ -66,7 +66,7 @@ import { CONVERSATION_STREAM_MIN_WIDTH, solveSplitPaneWidths, useContainerWidth 
 import { PartnerAvatar } from "./PartnerAvatar";
 import { TaskProjectHeading, TaskProjectLabel } from "./TaskProjectLabel";
 import { readAgentModelOverride } from "./runtime-provider-picker";
-import { ApprovalDetailBlock, ApprovalMessageDraft } from "./ComposerApprovalDock";
+import { ApprovalDetailBlock, ApprovalMessageDraft, ApprovalReviewReason } from "./ComposerApprovalDock";
 import { ApprovalRichText } from "./ApprovalRichText";
 import { SecretBlindInputForm } from "./SecretBlindInputForm";
 import {
@@ -74,10 +74,12 @@ import {
   approvalDraftState,
   extractApprovalDetailSummary,
   formatApprovalDisplayTitle,
+  isBrowserFormSubmitApproval,
   isRejectApprovalOption,
   orderDecisionChoicesForList,
   resolveApprovalOptions,
   resolveInboxItemSource,
+  shouldHideApprovalSummaryInExplainBlock,
   type ApprovalResolveExtra,
   type ApprovalResolveOutcome,
 } from "../shared/approval-presentation";
@@ -255,12 +257,7 @@ export function DecisionCard({
     ? meta.initialDraftText
     : undefined;
   const summaryText = externalDraftText ?? approval.summary;
-  const hideSummaryInExplainBlock = Boolean(
-    !meta.isConnectorExternalSend
-    && summaryText
-    && (meta.interceptionReason || meta.riskSignals.length > 0 || meta.aiExplanation?.status === "ready")
-    && (meta.aiExplanation?.status === "ready" || (meta.instantSummary && summaryText.trim() === meta.instantSummary.trim())),
-  );
+  const hideSummaryInExplainBlock = shouldHideApprovalSummaryInExplainBlock(approval, meta, summaryText);
 
   const draft = approvalDraftState(meta, draftText, note);
   const triggerOption = async (opt: DecisionOption) => {
@@ -324,6 +321,8 @@ export function DecisionCard({
         </div>
       </div>
 
+      <ApprovalReviewReason reason={meta.reviewEscalationReason} />
+
       {meta.recommendation && (
         <div className="pp-decision-recommendation" data-keyline-selectable="">
           <span className="pp-decision-rec-kicker">{tr("推荐建议", "Recommendation")}</span>
@@ -347,7 +346,7 @@ export function DecisionCard({
       ) : (
         summaryText && !hideSummaryInExplainBlock && (
           <p className="pp-decision-summary" data-keyline-selectable="">
-            <ApprovalRichText text={summaryText} onOpenLink={onOpenLink} />
+            {isBrowserFormSubmitApproval(approval) ? summaryText : <ApprovalRichText text={summaryText} onOpenLink={onOpenLink} />}
           </p>
         )
       )}
@@ -361,7 +360,7 @@ export function DecisionCard({
         />
       ) : (
         <>
-          <ApprovalDetailBlock approval={approval} meta={meta} compact={compact} onOpenLink={onOpenLink} />
+          <ApprovalDetailBlock approval={approval} meta={meta} compact={compact} showReviewReason={false} onOpenLink={onOpenLink} />
 
           {!compact && approval.attempted && approval.attempted.length > 0 && (
             <details className="pp-decision-attempted" data-keyline-selectable="">

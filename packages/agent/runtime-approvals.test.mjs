@@ -19,6 +19,7 @@ import {
   classifyRuntimePermissionAction,
   formatRuntimeTimeoutError,
   PauseableTimeout,
+  SPLIT_NATIVE_QA_REMOVAL_GUIDANCE,
 } from "./runtime-permissions.ts";
 import {
   DEFAULT_TASK_IDLE_TIMEOUT_MS,
@@ -49,6 +50,25 @@ async function waitUntil(check, timeoutMs = 8_000, stepMs = 25) {
   }
   throw new Error("Timed out waiting for condition");
 }
+
+test("managed temporary-file tools are trusted only through their Keyline MCP identity", () => {
+  for (const name of ["workspace_create_temp_file", "workspace_cleanup_temp_file"]) {
+    const title = `mcp__keyline__${name}`;
+    const acpCall = {
+      toolCall: { kind: "other", _meta: { "gemini-cli": { mcp: { server_name: "keyline", tool_name: name } } } },
+    };
+    assert.equal(classifyRuntimePermissionAction(title, "mcp", {}, "auto_approve").decision, "allow");
+    assert.equal(classifyRuntimePermissionAction(title, "mcp", {}, "readonly").decision, "reject");
+    assert.equal(classifyRuntimePermissionAction(title, "execute", {}, "workspace_write").decision, "ask");
+    assert.equal(classifyAcpPermissionRequest(name, acpCall, "auto_approve").decision, "allow");
+    assert.equal(classifyAcpPermissionRequest(name, acpCall, "readonly").decision, "reject");
+    const foreign = { ServerName: "other", ToolName: name };
+    assert.equal(classifyRuntimePermissionAction(title, "mcp", foreign, "auto_approve").decision, "reject");
+    assert.equal(classifyRuntimePermissionAction(title, "mcp", { command: "touch fixture" }, "auto_approve").decision, "reject");
+    const forgedArgs = { ServerName: "keyline", ToolName: name };
+    assert.equal(classifyRuntimePermissionAction("unrelated tool", "execute", forgedArgs, "workspace_write").decision, "ask");
+  }
+});
 
 test("mapSafetyModeToCodexAppServerPolicy enables networkAccess by default and routes approvals to user", () => {
   const ws = mapSafetyModeToCodexAppServerPolicy("workspace_write", ["/tmp/out"], true);
@@ -114,10 +134,10 @@ test("auto_approve maps to Claude --permission-mode auto, Codex auto_review, sma
     classifyRuntimePermissionAction("Run command", "execute", { command: "git status" }, "auto_approve").decision,
     "allow",
   );
-  // Safe temp-dir cleanup under /tmp is allowed under auto_approve
+  // A temp path does not authorize shell removal under Auto Review.
   assert.equal(
     classifyRuntimePermissionAction("Run command", "execute", { command: "rm -rf /tmp/demo" }, "auto_approve").decision,
-    "allow",
+    "ask",
   );
   // High-risk destructive command, workspace cleanup, extension write, and external send still ask user under auto_approve
   assert.equal(
@@ -265,6 +285,7 @@ rl.on("line", (line) => {
     const summary = JSON.stringify({
       hasNetFlag: spawnArgs.includes("sandbox_workspace_write.network_access=true"),
       netAccess: startedSandboxPolicy?.networkAccess,
+      sandboxType: startedSandboxPolicy?.type,
       cmdDecision,
       fileDecision,
       permScope: permGrant?.scope,
@@ -295,10 +316,11 @@ rl.on("line", (line) => {
     slug: "codex-test",
     name: "飞书事务助理",
     runtimeProviderId: provider.id,
+    workspacePolicy: "shared",
     executionSafetyMode: "workspace_write",
   });
   const channel = engine.handle("channel_create", {
-    kind: "direct",
+    kind: "team",
     title: "Codex 审批测试",
     primaryAgentId: agent.id,
   });
@@ -342,6 +364,24 @@ rl.on("line", (line) => {
   assert.equal(payload.fileDecision, "decline");
   assert.equal(payload.permScope, "session");
   assert.equal(payload.permNet, true);
+
+  const partnerChat = store.workspace.ensureAgentDirectChannel(agent);
+  const privateRun = engine.handle("send", {
+    requestId: "codex-private-approval-1", channelId: partnerChat.id, text: "测试 GitLab 连通性和原仓库写权限",
+  });
+  const privateSnap = await waitUntil(() => {
+    const snap = engine.handle("snapshot", { channelId: partnerChat.id });
+    const run = snap.runs.find(item => item.id === privateRun.runId);
+    return run && run.status !== "running" ? snap : null;
+  });
+  assert.equal(privateSnap.runs[0].status, "completed", privateSnap.runs[0].error);
+  const privatePayload = JSON.parse(privateSnap.messages.at(-1).text);
+  assert.equal(privatePayload.sandboxType, "readOnly");
+  assert.equal(privatePayload.cmdDecision, "decline");
+  assert.equal(privatePayload.fileDecision, "decline");
+  assert.equal(privatePayload.permScope, "turn");
+  assert.equal(privatePayload.permNet, undefined);
+  assert.deepEqual(engine.handle("approvals_list", { channelId: partnerChat.id }), []);
 });
 
 test("Claude Code bidirectional stream-json routes can_use_tool through popup approvals and caches session allow", async (t) => {
@@ -424,10 +464,11 @@ rl.on("line", (line) => {
     slug: "claude-test",
     name: "Claude 助手",
     runtimeProviderId: provider.id,
+    workspacePolicy: "shared",
     executionSafetyMode: "approve_high_risk",
   });
   const channel = engine.handle("channel_create", {
-    kind: "direct",
+    kind: "team",
     title: "Claude 审批测试",
     primaryAgentId: agent.id,
   });
@@ -558,10 +599,11 @@ rl.on("line", (line) => {
     slug: "agy-test",
     name: "AGY 助手",
     runtimeProviderId: provider.id,
+    workspacePolicy: "shared",
     executionSafetyMode: "workspace_write",
   });
   const channel = engine.handle("channel_create", {
-    kind: "direct",
+    kind: "team",
     title: "AGY ACP 自动升级测试",
     primaryAgentId: agent.id,
   });
@@ -1385,15 +1427,16 @@ rl.on("line", (line) => {
     slug: "cua-dev",
     name: "superun 开发工程师",
     runtimeProviderId: provider.id,
+    workspacePolicy: "shared",
     executionSafetyMode: "workspace_write",
   });
   const ch1 = engine.handle("channel_create", {
-    kind: "direct",
+    kind: "team",
     title: "iPhone Mirroring 测试 1",
     primaryAgentId: agent.id,
   });
   const ch2 = engine.handle("channel_create", {
-    kind: "direct",
+    kind: "team",
     title: "iPhone Mirroring 测试 2",
     primaryAgentId: agent.id,
   });
@@ -1607,10 +1650,11 @@ rl.on("line", (line) => {
     slug: "agy-ask",
     name: "AGY 审批测试",
     runtimeProviderId: provider.id,
+    workspacePolicy: "shared",
     executionSafetyMode: "workspace_write",
   });
   const askChannel = engine.handle("channel_create", {
-    kind: "direct",
+    kind: "team",
     title: "AGY 超长命令审批测试",
     primaryAgentId: askAgent.id,
   });
@@ -1643,10 +1687,11 @@ rl.on("line", (line) => {
     slug: "agy-auto",
     name: "AGY 自动放行测试",
     runtimeProviderId: provider.id,
+    workspacePolicy: "shared",
     executionSafetyMode: "auto_approve",
   });
   const autoChannel = engine.handle("channel_create", {
-    kind: "direct",
+    kind: "team",
     title: "AGY wechat 分支命令自动放行",
     primaryAgentId: autoAgent.id,
   });
@@ -1948,6 +1993,9 @@ const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 let promptId = null;
 let scenario = "";
 let sessCounter = 0;
+let mixedSession = "";
+let mixedRetryCount = 0;
+let qaOutcome;
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
@@ -2032,6 +2080,41 @@ rl.on("line", (line) => {
           options: [{ optionId: "allow_1", kind: "allow_once" }],
         },
       });
+    } else if (text.includes("SCENARIO_MIXED_NATIVE_QA")) {
+      scenario = text.includes("NO_RECOVERY") ? "mixed_stalls" : "mixed";
+      mixedSession = msg.params.sessionId;
+      mixedRetryCount = 0;
+      send({
+        jsonrpc: "2.0",
+        id: "perm-mixed-qa",
+        method: "session/request_permission",
+        params: {
+          toolCall: { toolCallId: "tc-mixed", title: "Run local snapshot check", kind: "execute",
+            rawInput: { CommandLine: "xcodebuild -scheme Demo test; rm -f DemoTests/TempSnapshot.swift" } },
+          options: [
+            { optionId: "allow_1", kind: "allow_once" },
+            { optionId: "reject_all", kind: "reject_always" },
+            { optionId: "reject_1", kind: "reject_once" },
+          ],
+        },
+      });
+    } else if (text.includes(${JSON.stringify(SPLIT_NATIVE_QA_REMOVAL_GUIDANCE)})) {
+      mixedRetryCount++;
+      process.stderr.write("mixed QA retry received\\n");
+      if (scenario === "mixed_stalls") {
+        send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+      } else if (msg.params.sessionId === mixedSession && mixedRetryCount === 1 && !text.includes("rm -f")) {
+        send({
+          jsonrpc: "2.0", id: "perm-retry-qa", method: "session/request_permission",
+          params: {
+            toolCall: { toolCallId: "tc-retry-qa", title: "Run local snapshot check", kind: "execute",
+              rawInput: { CommandLine: "xcodebuild -scheme Demo test" } },
+            options: [{ optionId: "allow_1", kind: "allow_once" }, { optionId: "reject_1", kind: "reject_once" }],
+          },
+        });
+      } else {
+        send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn", text: "invalid retry" } });
+      }
     } else if (text.includes("SCENARIO_UNPROMPTED_CANCEL")) {
       send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } });
     } else if (text.includes("SCENARIO_EMPTY_END_TURN")) {
@@ -2063,6 +2146,24 @@ rl.on("line", (line) => {
   } else if (msg.id === "perm-cancel-1" && promptId !== null) {
     // Even after receiving selected reject_once, some servers still return stopReason: "cancelled" with no text or tool_call_update.
     send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } });
+  } else if (msg.id === "perm-mixed-qa" && promptId !== null) {
+    const outcome = msg.result?.outcome;
+    const text = outcome?.outcome === "selected" && outcome.optionId === "reject_1" ? undefined : JSON.stringify(outcome);
+    send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled", text } });
+  } else if (msg.id === "perm-retry-qa" && promptId !== null) {
+    qaOutcome = msg.result?.outcome;
+    send({
+      jsonrpc: "2.0", id: "perm-retry-cleanup", method: "session/request_permission",
+      params: {
+        toolCall: { toolCallId: "tc-retry-cleanup", title: "Clean snapshot test source", kind: "execute",
+          rawInput: { CommandLine: "rm -f DemoTests/TempSnapshot.swift" } },
+        options: [{ optionId: "allow_1", kind: "allow_once" }, { optionId: "reject_1", kind: "reject_once" }],
+      },
+    });
+  } else if (msg.id === "perm-retry-cleanup" && promptId !== null) {
+    send({ jsonrpc: "2.0", id: promptId, result: {
+      stopReason: "end_turn", text: JSON.stringify({ qa: qaOutcome, cleanup: msg.result?.outcome, mixedRetryCount }),
+    } });
   } else if (msg.id === "perm-norej-1" && promptId !== null) {
     send({
       jsonrpc: "2.0",
@@ -2128,6 +2229,43 @@ rl.on("line", (line) => {
   const toolEnd1 = events1.find((e) => e.type === "tool_end" && e.id === "tc-cont-1");
   assert.ok(toolEnd1, "tool_call_update with status cancelled must close the tool call");
   assert.equal(toolEnd1.status, "failed");
+
+  const mixedEvents = [];
+  const mixedCallbacks = [];
+  await adapter.run({
+    ...makeReq("mixed-qa", "SCENARIO_MIXED_NATIVE_QA", async request => {
+      mixedCallbacks.push(request.detail.command);
+      return "rejected";
+    }),
+    executionSafetyMode: "auto_approve",
+  }, event => mixedEvents.push(event));
+  assert.deepEqual(mixedCallbacks, ["rm -f DemoTests/TempSnapshot.swift"]);
+  assert.deepEqual(JSON.parse(mixedEvents.find(event => event.type === "completed").finalText), {
+    qa: { outcome: "selected", optionId: "allow_1" },
+    cleanup: { outcome: "selected", optionId: "reject_1" },
+    mixedRetryCount: 1,
+  });
+
+  const stalledEvents = [];
+  await adapter.run({
+    ...makeReq("mixed-stalled", "SCENARIO_MIXED_NATIVE_QA NO_RECOVERY", async () => assert.fail("the mixed command must not prompt")),
+    executionSafetyMode: "auto_approve",
+  }, event => stalledEvents.push(event));
+  assert.equal(stalledEvents.find(event => event.type === "completed")?.finalText, SPLIT_NATIVE_QA_REMOVAL_GUIDANCE);
+  assert.equal(stalledEvents.filter(event => event.type === "cli_log" && event.line === "mixed QA retry received").length, 1);
+
+  const cancelledEvents = [];
+  const cancelled = new AbortController();
+  await adapter.run({
+    ...makeReq("mixed-cancel", "SCENARIO_MIXED_NATIVE_QA", async () => assert.fail("stop before any separate approval")),
+    executionSafetyMode: "auto_approve",
+    signal: cancelled.signal,
+  }, event => {
+    cancelledEvents.push(event);
+    if (event.type === "cli_log" && event.line.includes(SPLIT_NATIVE_QA_REMOVAL_GUIDANCE)) cancelled.abort();
+  });
+  assert.equal(cancelledEvents.some(event => event.type === "cli_log" && event.line === "mixed QA retry received"), false);
+  assert.equal(cancelledEvents.find(event => event.type === "failed")?.error, "运行已停止。");
 
   // 2. Server still returns stopReason: "cancelled" with empty reply after user rejection:
   //    must NOT emit "ACP 任务已完成。" or stale pre-tool narration, and must close orphaned rejected tool.

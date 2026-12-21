@@ -161,7 +161,12 @@ export interface McpRunGrant {
   cwd: string;
   sharedDir?: string;
   externalTrustScope?: ConnectorTrustScope;
+  privateChatTaskRouting?: import("../protocol.ts").BrokerMcpGrantSnapshot["privateChatTaskRouting"];
   externalLink?: ExternalChannelLink;
+  /** The host enables scoped read-only terminal inspection for local runs. */
+  workspaceInspection?: boolean;
+  /** The host can issue temporary-file ownership for this local run. */
+  workspaceTemporaryFiles?: boolean;
   externalInboundMessageId?: string;
   externalInboundInThread?: boolean;
   externalSupportsThreads?: boolean;
@@ -224,6 +229,7 @@ export interface McpBridgeCallbacks {
     actionKind: ApprovalActionKind;
     title: string;
     summary?: string;
+    options?: DecisionOption[];
     detail: Record<string, unknown>;
   }) => Promise<"approved" | "rejected">;
   requestDecisionCard?: (
@@ -647,6 +653,7 @@ const CORE_READ_ONLY_TOOLS = new Set([
   "quick_action_list",
   "project_list_files",
   "project_read_file",
+  "workspace_read_command",
   "project_list",
   "project_wiki_list",
   "project_wiki_read",

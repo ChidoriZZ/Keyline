@@ -27,11 +27,14 @@ import {
   classifyDestructiveCommandRisk,
   formatRuntimePermissionTitle,
   formatRuntimeTimeoutError,
+  hasUnownedShellRemoval,
+  isKeylineOwnedTempTool,
   isSessionApprovalChoice,
   normalizePermissionDecision,
   PauseableTimeout,
   sanitizeRuntimePermissionDetail,
   shouldDeferAutoApproveToAiReviewer,
+  splitNativeQaRemovalRetryNoteForToolInput,
   summarizeToolInputPreview,
   type RuntimePermissionCallback,
   type RuntimePermissionRequest,
@@ -93,6 +96,7 @@ export interface RuntimeLaunchRequest {
   sessionTaskScope?: string;
   /** On the foreground desk a confirmed matter handoff ends Pi's current turn. */
   piForegroundDesk?: boolean;
+  privateChatTaskRouting?: boolean;
   runId: string;
   channelId: string;
   taskId?: string;
@@ -2027,7 +2031,7 @@ export function composeSystemInstructions(request: RuntimeLaunchRequest): string
   const parts: string[] = [];
   const trimmedSystem = request.systemContext.trim();
   if (trimmedSystem) parts.push(trimmedSystem);
-  if (!trimmedSystem.includes("【执行与上下文效率规范】")) {
+  if (!request.privateChatTaskRouting && !trimmedSystem.includes("【执行与上下文效率规范】")) {
     parts.push(SHARED_EXECUTION_EFFICIENCY_GUIDANCE);
   }
   parts.push(`Agent workspace (current working directory): ${request.cwd}`);
@@ -2071,9 +2075,11 @@ export function composeTurnPrompt(
   if (systemInstructions) {
     parts.push(options?.systemContextUpdateNotice ? `[系统上下文已更新]\n${systemInstructions}` : systemInstructions);
   }
-  parts.push(
-    `Deliverable output directory (files written here, or published via artifact_publish, are stored via disk-backed streaming with no arbitrary 16/64 MB cap and automatically render as clickable/playable cards below your reply — do not duplicate auto-rendered cards with a standalone list of keyline://artifact/ links, and never use local filesystem paths or file:// as Markdown link targets; use inline code for local directories): ${request.outputsDir ?? join(request.taskDir, "outputs")}`,
-  );
+  if (!request.privateChatTaskRouting) {
+    parts.push(
+      `Deliverable output directory (files written here, or published via artifact_publish, are stored via disk-backed streaming with no arbitrary 16/64 MB cap and automatically render as clickable/playable cards below your reply — do not duplicate auto-rendered cards with a standalone list of keyline://artifact/ links, and never use local filesystem paths or file:// as Markdown link targets; use inline code for local directories): ${request.outputsDir ?? join(request.taskDir, "outputs")}`,
+    );
+  }
   if (request.turnContext?.trim()) parts.push(request.turnContext.trim());
   if (imageLines) parts.push(imageLines);
   parts.push(`User request:\n${request.prompt}`);
@@ -2619,10 +2625,12 @@ export class CliProcessAdapter implements AgentRuntimeAdapter {
           safetyMode: request.executionSafetyMode ?? "workspace_write",
           protectSensitivePaths: request.osSandbox.protectSensitivePaths,
           allowedWriteDirs: [
-            request.cwd,
-            request.taskDir,
-            ...(request.orgSharedDir ? [request.orgSharedDir] : []),
-            ...request.osSandbox.extraAllowedWritePaths,
+            ...(request.privateChatTaskRouting ? [] : [
+              request.cwd,
+              request.taskDir,
+              ...(request.orgSharedDir ? [request.orgSharedDir] : []),
+              ...request.osSandbox.extraAllowedWritePaths,
+            ]),
             join(homedir(), ".codex"),
             join(homedir(), ".claude"),
             join(homedir(), ".gemini"),
@@ -3443,6 +3451,11 @@ function geminiMcpMetadata(toolCall: Record<string, unknown>) {
   return meta?.["gemini-cli"]?.mcp;
 }
 
+function acpPromptStopReason(result: Record<string, unknown> | undefined): string {
+  const raw = result?.stopReason ?? result?.stop_reason;
+  return typeof raw === "string" ? raw.trim().toLowerCase() : "";
+}
+
 export function classifyAcpPermissionRequest(
   title: string,
   params: Record<string, unknown>,
@@ -3457,6 +3470,10 @@ export function classifyAcpPermissionRequest(
     ? rawInput as Record<string, unknown>
     : undefined;
   const mcp = geminiMcpMetadata(toolCall);
+  if (mcp?.server_name === "keyline" && (mcp.tool_name === "workspace_read_command" || isKeylineOwnedTempTool(mcp.tool_name))) {
+    const native = classifyKeylineNativeMcpPermission(`mcp__keyline__${mcp.tool_name}`, safetyMode, rawInput);
+    if (native) return native;
+  }
   if (/^(other|mcp|read|fetch|search|)$/.test(kindRaw) || (mcp && !extractShellCommandFromInput(rawInput))) {
     const server = mcp?.server_name ?? rawInputObj?.serverName ?? rawInputObj?.ServerName ?? rawInputObj?.server;
     const tool = mcp?.tool_name ?? rawInputObj?.toolName ?? rawInputObj?.ToolName ?? rawInputObj?.tool ?? rawInputObj?.name;
@@ -3501,6 +3518,8 @@ interface AcpActiveTurn {
   pendingPermissions: Map<string, BrokerPendingPermissionBinding>;
   lastUserRejectedTitle?: string;
   lastPolicyRejectedTitle?: string;
+  mixedQaRetry?: { note: string; toolCallId?: string };
+  permissionDetached?: boolean;
   permissionCallbackError?: string;
   flushThought: () => void;
   promotePreToolNarration: () => void;
@@ -3715,6 +3734,7 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
               turn.thoughtBuffer = boundText(turn.thoughtBuffer + action.text, 2_400);
               break;
             case "tool_start":
+              if (turn.mixedQaRetry?.toolCallId !== action.id) turn.mixedQaRetry = undefined;
               turn.flushThought();
               turn.promotePreToolNarration();
               turn.openToolCallIds.add(action.id);
@@ -3764,6 +3784,7 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
         frame.method === "session/request_permission"
         && (typeof frame.id === "string" || typeof frame.id === "number")
       ) {
+        turn.mixedQaRetry = undefined;
         turn.touchTimeout();
         turn.emit({ type: "cli_log", stream: "stdout", line: boundText(line, MAX_LOG_LINE_BYTES) });
         const rpcId: string | number = frame.id;
@@ -3811,10 +3832,14 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
         const mcp = geminiMcpMetadata(toolCall);
         const permissionTitle = mcp?.server_name === "keyline" && mcp.tool_name && /^[a-zA-Z0-9_]+$/.test(mcp.tool_name)
           ? `mcp__keyline__${mcp.tool_name}` : rawTitle;
+        const permissionKind = mcp?.server_name === "keyline"
+          && (mcp.tool_name === "workspace_read_command" || isKeylineOwnedTempTool(mcp.tool_name)) ? "mcp" : kindRaw;
+        const splitNote = !mcp && /^(?:execute|exec|bash|shell|terminal)/i.test(kindRaw)
+          ? splitNativeQaRemovalRetryNoteForToolInput(rawInput, effectiveSafetyMode) : undefined;
         const deferToAiReviewer = effectiveSafetyMode === "auto_approve"
           && turn.request.aiAutoReviewEnabled === true
           && Boolean(turn.request.onPermissionRequest)
-          && shouldDeferAutoApproveToAiReviewer(permissionTitle, kindRaw, rawInput);
+          && shouldDeferAutoApproveToAiReviewer(permissionTitle, permissionKind, rawInput);
         const sessionKey = turn.sessionId() || "__default__";
         const engineLabel = turn.request.provider.name || "ACP";
         const inspection = inspectRuntimePermissionRequest({
@@ -3830,7 +3855,8 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
         const commandRisk = command ? classifyDestructiveCommandRisk(command, { cwd }) : undefined;
         const isHighRiskCmd = commandRisk?.level === "high_risk";
         const isWorkspaceCleanupCmd = commandRisk?.level === "workspace_cleanup";
-        const hasRmCommand = commandRisk !== undefined && commandRisk.level !== "none";
+        const manualRemoval = effectiveSafetyMode === "auto_approve" && Boolean(command && hasUnownedShellRemoval(command, { cwd }));
+        const hasRmCommand = manualRemoval || (commandRisk !== undefined && commandRisk.level !== "none");
         const permGroupKey = classified.actionKind === "external_send"
           ? (inspection.grantRule ? `external_send:${inspection.grantRule.exactKey}` : "")
           : (isWorkspaceCleanupCmd && inspection.grantRule?.canSession
@@ -3853,12 +3879,16 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
           let callbackError: string | undefined;
 
           try {
-            if (classified.decision === "allow" && !deferToAiReviewer) {
+            if (splitNote) {
+              rejectedByPolicy = true;
+              turn.collectedText = "";
+              turn.emit({ type: "cli_log", stream: "stderr", line: `[acp-permission] ${splitNote}` });
+            } else if (classified.decision === "allow" && !deferToAiReviewer && !manualRemoval) {
               approved = true;
             } else if (classified.decision === "reject") {
               approved = false;
               rejectedByPolicy = true;
-            } else if (!isHighRiskCmd && permGroupKey && sessionAllowSet?.has(permGroupKey)) {
+            } else if (!manualRemoval && !isHighRiskCmd && permGroupKey && sessionAllowSet?.has(permGroupKey)) {
               approved = true;
               sessionAllow = true;
             } else if (turn.request.onPermissionRequest) {
@@ -3871,7 +3901,8 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
                     actionKind: classified.actionKind,
                     title: approvalTitle,
                     summary: inspection.instantSummary,
-                    options: buildInspectedPermissionOptions(inspection, classified.actionKind),
+                    options: buildInspectedPermissionOptions(inspection, classified.actionKind)
+                      .filter(option => !manualRemoval || option.id === "accept" || option.id === "decline"),
                     detail: sanitizeRuntimePermissionDetail({
                       engine: engineLabel,
                       requestType: kindRaw.toLowerCase().startsWith("edit") || kindRaw.toLowerCase().startsWith("write")
@@ -3895,7 +3926,7 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
                         ...(toolCallId ? { toolCallId } : {}),
                         permGroupKey,
                         hasRmCommand,
-                        canSession: inspection.grantRule?.canSession !== false,
+                        canSession: !manualRemoval && inspection.grantRule?.canSession !== false,
                         options,
                       });
                     },
@@ -3907,8 +3938,9 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
                 }
                 turn.pendingPermissions.delete(permKey);
                 approved = decision.status === "approved";
-                sessionAllow = isSessionApprovalChoice(decision);
+                sessionAllow = !manualRemoval && isSessionApprovalChoice(decision);
                 detachedDecision = Boolean(decision.detached);
+                if (detachedDecision) turn.permissionDetached = true;
                 if (!approved && !detachedDecision && !turn.request.signal.aborted) {
                   rejectedByUser = true;
                 }
@@ -3925,6 +3957,8 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
                   turn.resumeTimeout();
                 }
               }
+            } else if (manualRemoval) {
+              rejectedByPolicy = true;
             } else {
               approved = true;
             }
@@ -3954,6 +3988,8 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
             }
             if (rejectedByUser) {
               turn.lastUserRejectedTitle = approvalTitle;
+            } else if (splitNote && rejectedByPolicy) {
+              turn.mixedQaRetry = { note: splitNote, toolCallId };
             } else if (rejectedByPolicy) {
               turn.lastPolicyRejectedTitle = approvalTitle;
             } else if (callbackError) {
@@ -3968,7 +4004,7 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
             aborted: turn.request.signal.aborted,
             actionKind: classified.actionKind,
             hasRmCommand,
-            options,
+            options: splitNote ? options.filter(option => option.kind !== "reject_always") : options,
           });
         })();
       }
@@ -4371,6 +4407,20 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
       });
     };
 
+    const promptActiveSession = async (prompt: Record<string, unknown>[]) => {
+      turn.acceptingPromptUpdates = true;
+      activePromptRpcId = entry.nextRpcId;
+      registerBrokerDetach();
+      try {
+        request.signal.throwIfAborted();
+        if (entry.detachedForRestart || turn.detachedForRestart) return { __detachedForRestart: true };
+        return await this.rpc(entry, "session/prompt", { sessionId: activeSessionId, prompt }) as Record<string, unknown> | undefined;
+      } finally {
+        turn.acceptingPromptUpdates = false;
+        activePromptRpcId = 0;
+      }
+    };
+
     if (request.signal.aborted) {
       onAbort();
     } else {
@@ -4624,16 +4674,34 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
             });
           }
         }
-        turn.acceptingPromptUpdates = true;
-        activePromptRpcId = entry.nextRpcId;
-        registerBrokerDetach();
+        result = await promptActiveSession(promptBlocks);
+      }
+
+      // ACP's permission outcome only returns the selected option. Older
+      // agents may end the prompt without seeing why this command was refused.
+      // Give the same authorized turn one chance to split its remaining work.
+      const retry = turn.mixedQaRetry;
+      if (retry && ["cancelled", "canceled", "end_turn"].includes(acpPromptStopReason(result))
+        && !reattachState && entry.alive && entry.activeTurn === turn
+        && !request.signal.aborted && !timedOut && !entry.detachedForRestart && !turn.detachedForRestart
+        && !turn.lastUserRejectedTitle && !turn.permissionDetached && turn.pendingPermissions.size === 0
+        && [...turn.openToolCallIds].every(id => turn.rejectedToolCallIds.has(id))) {
+        const text = [
+          retry.note,
+          "沿用当前会话里已完成的工作，只继续原任务中尚未完成的操作。保持步骤的原有顺序和依赖。",
+          "如果必须先删除，先提交单独的删除请求，等待批准后再继续。已经完成的操作无需重做。",
+        ].join("\n");
+        turn.collectedText = "";
+        turn.fallbackLastText = "";
         try {
-          result = await this.rpc(entry, "session/prompt", {
-            sessionId: activeSessionId,
-            prompt: promptBlocks,
-          }) as Record<string, unknown> | undefined;
-        } finally {
-          turn.acceptingPromptUpdates = false;
+          const resumed = await promptActiveSession([{ type: "text", text }]);
+          const previousUsage = extractAcpUsage(result);
+          if (previousUsage && !entry.detachedForRestart && !turn.detachedForRestart) {
+            emit({ type: "usage", usage: previousUsage });
+          }
+          result = resumed;
+        } catch (error) {
+          if (!turn.mixedQaRetry || request.signal.aborted || timedOut || entry.detachedForRestart || turn.detachedForRestart) throw error;
         }
       }
 
@@ -4675,10 +4743,13 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
         return;
       }
 
-      const rawStopReason = typeof result?.stopReason === "string"
-        ? result.stopReason
-        : (typeof result?.stop_reason === "string" ? result.stop_reason : "");
-      const stopReason = rawStopReason.trim().toLowerCase();
+      if (turn.mixedQaRetry && !turn.lastUserRejectedTitle) {
+        recordDeliveredSystemContext(request.provider.id, activeSessionId, acpSystemDigest);
+        emit({ type: "completed", finalText: turn.mixedQaRetry.note });
+        return;
+      }
+
+      const stopReason = acpPromptStopReason(result);
       const directReplyText = (typeof result?.text === "string" && result.text.trim())
         || turn.collectedText.trim()
         || "";

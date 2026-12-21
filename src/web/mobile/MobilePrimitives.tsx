@@ -472,6 +472,7 @@ export function MobileBottomSheet({
   open,
   title,
   tall,
+  panelClassName,
   onClose,
   footer,
   children,
@@ -479,6 +480,7 @@ export function MobileBottomSheet({
   open: boolean;
   title?: string;
   tall?: boolean;
+  panelClassName?: string;
   onClose: () => void;
   footer?: ReactNode;
   children: ReactNode;
@@ -525,7 +527,7 @@ export function MobileBottomSheet({
     <div className="m-sheet-portal" role="dialog" aria-modal="true" aria-label={title || tr("面板", "Sheet")}>
       <div className="m-sheet-backdrop" onClick={onClose} aria-hidden="true" />
       <div
-        className={`m-sheet${tall ? " is-tall" : ""}`}
+        className={`m-sheet${tall ? " is-tall" : ""}${panelClassName ? ` ${panelClassName}` : ""}`}
         style={dragY > 0 ? { transform: `translate3d(0, ${dragY}px, 0)`, transition: "none" } : undefined}
       >
         <div
@@ -753,7 +755,9 @@ export function MobileComposer({
     }
   };
 
-  const canSend = !disabled && !uploading && !sending && (text.trim().length > 0 || attachments.length > 0);
+  const hasDraft = text.trim().length > 0 || attachments.length > 0;
+  const canSend = !disabled && !uploading && !sending && hasDraft;
+  const canStop = running && onStop;
 
   const handleSubmit = async (ev?: FormEvent) => {
     ev?.preventDefault();
@@ -774,16 +778,7 @@ export function MobileComposer({
 
   return (
     <form className="m-composer-dock" onSubmit={(e) => { void handleSubmit(e); }}>
-      {hintText && (
-        <div className="m-composer-hint">
-          <span>{hintText}</span>
-          {running && onStop && (
-            <button type="button" className="m-conn-banner-btn" onClick={onStop}>
-              {tr("停止", "Stop")}
-            </button>
-          )}
-        </div>
-      )}
+      {hintText && <div className="m-composer-hint"><span>{hintText}</span></div>}
 
       {attachments.length > 0 && (
         <div className="m-composer-files">
@@ -833,7 +828,7 @@ export function MobileComposer({
           />
         </div>
 
-        {running && !text.trim() && attachments.length === 0 && onStop ? (
+        {canStop && (
           <button
             type="button"
             className="m-composer-send-btn is-stop"
@@ -842,7 +837,8 @@ export function MobileComposer({
           >
             <StopSquareIcon />
           </button>
-        ) : (
+        )}
+        {(!canStop || hasDraft) && (
           <button
             type="submit"
             className="m-composer-send-btn"

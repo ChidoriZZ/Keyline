@@ -13,10 +13,12 @@ import {
   orderDecisionChoicesForList,
   pickRemoteApproveOptionId,
   pickRemoteRejectOptionId,
+  requiresFullApprovalDetails,
   resolveApprovalOptions,
   resolveInboxItemSource,
   selectChannelPendingApprovals,
   selectMatterPendingApprovals,
+  shouldHideApprovalSummaryInExplainBlock,
 } from "./approval-presentation.ts";
 
 test("an edited outgoing message survives preview without falling back to the original or a private comment", () => {
@@ -47,6 +49,58 @@ function makeApproval(overrides = {}) {
     ...overrides,
   };
 }
+
+test("the browser form summary stays visible when the approval has an AI explanation", () => {
+  const form = makeApproval({
+    actionKind: "external_send",
+    title: "提交申请",
+    summary: "目标页面：申请单\n已填写：申请理由\n已清空：备注",
+    detail: {
+      requestType: "browser_form_submit",
+      aiCommandExplanation: { status: "ready", whatItDoes: "提交申请。" },
+    },
+  });
+  assert.equal(shouldHideApprovalSummaryInExplainBlock(form, extractApprovalDetailSummary(form), form.summary), false);
+
+  const regular = { ...form, detail: { aiCommandExplanation: form.detail.aiCommandExplanation } };
+  assert.equal(shouldHideApprovalSummaryInExplainBlock(regular, extractApprovalDetailSummary(regular), regular.summary), true);
+});
+
+test("runtime review escalations expose the actual reason without replacing the operation explanation", () => {
+  const reason = "推送会更新共享分支，请核对提交范围。";
+  const detail = {
+    source: "runtime_permission",
+    aiAutoReview: { decision: "ask", outcome: "ai_escalated", riskLevel: "medium", reason },
+    aiCommandExplanation: { status: "ready", whatItDoes: "提交并推送变更。", impact: "修改共享分支。", checkFocus: "核对目标分支。" },
+  };
+  const approval = makeApproval({ detail });
+  const meta = extractApprovalDetailSummary(approval);
+  assert.equal(meta.reviewEscalationReason, reason);
+  assert.equal(meta.aiExplanation?.whatItDoes, "提交并推送变更。");
+  assert.equal(meta.aiExplanation?.impact, "修改共享分支。");
+  assert.equal(meta.aiExplanation?.checkFocus, "核对目标分支。");
+  assert.equal(shouldHideApprovalSummaryInExplainBlock(approval, meta, reason), true);
+  assert.equal(requiresFullApprovalDetails(approval), true);
+
+  const upstream = makeApproval({ detail: { source: "runtime_permission", upstreamAutoReviewed: true, reason } });
+  assert.equal(extractApprovalDetailSummary(upstream).reviewEscalationReason, reason);
+  assert.equal(requiresFullApprovalDetails(upstream), true);
+
+  const nuclear = makeApproval({ detail: { source: "runtime_permission", aiAutoReview: { decision: "ask", outcome: "nuclear_veto", reason } } });
+  assert.equal(requiresFullApprovalDetails(nuclear), true);
+
+  for (const unverifiedDetail of [
+    { source: "runtime_permission", interceptionReason: reason },
+    { ...detail, aiAutoReview: { decision: "ask", riskLevel: "low", reason } },
+    { ...detail, aiAutoReview: { decision: "allow", riskLevel: "high", reason } },
+    { ...detail, source: "connector" },
+    { upstreamAutoReviewed: true, reason },
+  ]) {
+    const unverified = makeApproval({ detail: unverifiedDetail });
+    assert.equal(extractApprovalDetailSummary(unverified).reviewEscalationReason, undefined);
+    assert.equal(requiresFullApprovalDetails(unverified), false);
+  }
+});
 
 test("selectChannelPendingApprovals isolates channel chat approvals and excludes task approvals", () => {
   const approvals = [

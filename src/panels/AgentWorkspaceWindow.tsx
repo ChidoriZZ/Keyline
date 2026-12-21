@@ -11,7 +11,7 @@ import { getPlatformShortLabels } from "../plugins/connector-catalog";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+  useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
   type CSSProperties, type FormEvent, type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
@@ -67,6 +67,8 @@ import {
   type ComposerSlashCommand,
 } from "../../packages/agent/composer-commands.ts";
 import { isActiveMatterPhase } from "../shared/matter-thread-order";
+import { mergeMatterThreadPage, mergeMatterThreadRefresh } from "../shared/matter-thread-page";
+import { ConversationPagesContext } from "./conversation-pages";
 import { withPendingApprovals } from "../shared/matter-attention";
 import {
   computeProjectNavActivityMap,
@@ -124,7 +126,7 @@ import {
 } from "./PaperclipViews";
 import type { SettingsLocation } from "../settings/settings-navigation";
 import { PartnerSettingsView, type PartnerSavePayload } from "./PartnerSettingsView";
-import { MatterXrayView } from "./MatterXrayView";
+import { MatterXrayView, type MatterCompanionToolRequest } from "./MatterXrayView";
 import { derivePartnerCompanionScene } from "./mofli-partner";
 import { PartnerAvatar } from "./PartnerAvatar";
 import { applyAgentOrder } from "./partner-reorder";
@@ -228,7 +230,8 @@ import {
   formatPlannedRestartResumeWhisper,
 } from "./StagedUpdateBanner";
 import type { PlannedRestartResumeSummary, UpdateStateSnapshot } from "../../packages/agent/protocol.ts";
-import { ToolsWorkspaceView, type ToolsWorkspaceLaunchRequest } from "./ToolsWorkspaceView";
+import { ToolsWorkspaceView, type ToolQuestionSubmission, type ToolsWorkspaceLaunchRequest } from "./ToolsWorkspaceView";
+import { formatToolTaskReference } from "../shared/tool-task-reference";
 import { MarketplaceWorkspaceView, teamResourceManager, useMarketplaceInventory } from "./MarketplaceWorkspaceView";
 import { sharingChanged } from "./PersonalResources";
 import { TeamHub, useTeamDirectory } from "./TeamHub";
@@ -244,7 +247,7 @@ import { DeskHeader, DeskHeaderProvider } from "./DeskHeader";
 import { useWindowsCategories, useWindowsNavigation } from "./windows-workspace";
 import { DeskListSidebar, DeskListSidebarToggle, useDeskListSidebar } from "./DeskListSidebar";
 import { useConversationStreamScroll } from "./conversation-stream-scroll";
-import { ConversationNavigator } from "./ConversationNavigator";
+import { ConversationHistoryTop, ConversationNavigator, type LoadEarlierConversation } from "./ConversationNavigator";
 import { chatNavigationTurns, withChatHistory, type ChatPage } from "./conversation-navigation";
 import { ScrollToBottomButton } from "./ScrollToBottomButton";
 import { CONVERSATION_STREAM_MIN_WIDTH, solveSplitPaneWidths, useContainerWidth } from "./pane-layout";
@@ -404,6 +407,7 @@ export function AgentWorkspaceWindow({
   draft: controlledDraft,
   onDraftChange,
 }: AgentWorkspaceProps = {}) {
+  const cloudConversationPages = useContext(ConversationPagesContext);
   const providerEntries = useProviderUis();
   const { tr, locale } = useI18n();
   const [section, setSectionState] = useState<DeskSection>(() => (initialChannelId || initialAgentId ? "chat" : initialSettingsPage ? "settings" : readStoredSection()));
@@ -443,13 +447,13 @@ export function AgentWorkspaceWindow({
   const [projectShortcutsActive, setProjectShortcutsActive] = useState(false);
   const [taskSidebarOpen, setTaskSidebarOpen] = useState(false);
   const [taskSidebarExtensionId, setTaskSidebarExtensionId] = useState("overview");
-  const [companionToolRequest, setCompanionToolRequest] = useState<{
+  const [companionToolRequest, setCompanionToolRequest] = useState<MatterCompanionToolRequest | null>(null);
+  const [toolQuestionTask, setToolQuestionTask] = useState<{
+    orgId: string;
     toolId: string;
-    returnScope?: string;
-    returnOrgId?: string;
-    initialInput?: Record<string, unknown>;
-    toggle?: boolean;
-    nonce: number;
+    toolTitle: string;
+    viewKey: string;
+    matter: MatterSummary;
   } | null>(null);
   const [mountedMatterId, setMountedMatterId] = useState<string | null>(null);
   const mountedMatterIdRef = useRef<string | null>(null);
@@ -614,6 +618,7 @@ export function AgentWorkspaceWindow({
   const autoDiscoveredRef = useRef(false);
   const [logsByRun, setLogsByRun] = useState<Record<string, CliLogEntry[]>>({});
   const [xrayByMatter, setXrayByMatter] = useState<Record<string, MatterXray>>({});
+  const expandedMatterThreads = useRef(new Set<string>());
   const [failedXrayIds, setFailedXrayIds] = useState<ReadonlySet<string>>(() => new Set());
   const [chatPreviewArtifact, setChatPreviewArtifact] = useState<AgentArtifactFile | null>(null);
   const [chatPreviewToolImage, setChatPreviewToolImage] = useState<ToolImageTarget | null>(null);
@@ -743,27 +748,33 @@ export function AgentWorkspaceWindow({
   useEffect(() => {
     historyRequest.current++;
     setChatHistory(undefined);
-  }, [bundle?.snapshot.channelId]);
+  }, [bundle?.snapshot.channelId, computerMenu?.activeId]);
   const chatPage = useMemo(
     () => bundle && withChatHistory(bundle.snapshot, chatHistory),
     [bundle?.snapshot, chatHistory],
   );
-  const loadEarlierTurns = async () => {
+  const loadEarlierTurns: LoadEarlierConversation = async (beforeCommit) => {
     const beforeRunId = chatPage?.runs[0]?.id;
     if (!chatPage?.channelId || !beforeRunId) return;
     const request = ++historyRequest.current;
     try {
-      const { snapshot: older } = await workspaceRpc<WorkspaceBundle>("channel_workspace_bundle", {
-        channelId: chatPage.channelId, orgId: bundle?.activeOrgId, beforeRunId,
-      });
+      const older = cloudConversationPages
+        ? await cloudConversationPages.readConversationPage(chatPage.channelId, beforeRunId)
+        : (await workspaceRpc<WorkspaceBundle>("channel_workspace_bundle", {
+            channelId: chatPage.channelId, orgId: bundle?.activeOrgId, beforeRunId,
+          })).snapshot;
       if (request !== historyRequest.current || older.channelId !== chatPage.channelId) return;
+      beforeCommit?.();
       setChatHistory({
         channelId: chatPage.channelId,
         runs: [...older.runs, ...chatPage.runs],
         messages: [...older.messages, ...chatPage.messages],
         hasEarlier: older.hasEarlier,
+        tasks: [...(older.tasks ?? []), ...(chatPage.tasks ?? [])],
+        historyLimited: older.historyLimited,
       });
     } catch (failure) {
+      if (cloudConversationPages) throw failure;
       if (request === historyRequest.current) setError(errorText(failure));
     }
   };
@@ -1162,6 +1173,7 @@ export function AgentWorkspaceWindow({
         const next = await workspaceRpc<WorkspaceBundle>("channel_workspace_bundle", {
           channelId: cid,
           ...(targetOrgId ? { orgId: targetOrgId } : {}),
+          ...(cloudConversationPages ? { conversationPage: true } : {}),
         });
         if (workspaceMountedRef.current && epoch === bundleSyncEpochRef.current) {
           silentBundleFailCountRef.current = 0;
@@ -1250,7 +1262,7 @@ export function AgentWorkspaceWindow({
     })();
     bundleInFlightRef.current = requestPromise;
     return requestPromise;
-  }, [channelId]);
+  }, [channelId, cloudConversationPages]);
 
   // Built-in 0-Token A2UI tools are seeded natively by WorkspaceStore on boot.
 
@@ -1329,6 +1341,9 @@ export function AgentWorkspaceWindow({
     let eventBundleTimer: number | null = null;
     let eventBundleTimerDueAt = 0;
     let lastEventBundleSyncAt = 0;
+    let conversationTimer: number | null = null;
+    let conversationInFlight = false;
+    let conversationDirty = false;
     lastSnapshotStructSigRef.current = "";
     let pendingSnapshot: Snapshot | null = null;
     let pendingDeltas: Map<string, { channelId?: string; runId: string; assistantId: string; text: string }> | null = null;
@@ -1426,6 +1441,38 @@ export function AgentWorkspaceWindow({
         void loadBundle(channelId, undefined, { silent: true });
       }, delay);
     };
+    const scheduleConversationSync = () => {
+      if (!cloudConversationPages || !mounted || sectionRef.current !== "chat" || partnerConfigOpenRef.current) return;
+      if (document.hidden) {
+        needsRefreshOnVisible = true;
+        return;
+      }
+      if (conversationInFlight) {
+        conversationDirty = true;
+        return;
+      }
+      if (conversationTimer !== null) return;
+      conversationTimer = window.setTimeout(async () => {
+        conversationTimer = null;
+        if (!mounted) return;
+        conversationInFlight = true;
+        try {
+          const next = await cloudConversationPages.readConversationPage(channelId);
+          if (mounted && next.channelId === channelId) {
+            pendingSnapshot = next;
+            if (snapshotRafId === 0) snapshotRafId = requestAnimationFrame(flushPendingSnapshot);
+          }
+        } catch (failure) {
+          if (mounted) scheduleEventBundleSync(600);
+        } finally {
+          conversationInFlight = false;
+          if (conversationDirty) {
+            conversationDirty = false;
+            scheduleConversationSync();
+          }
+        }
+      }, 180);
+    };
 
     let wasHidden = document.hidden;
     const onVisibilityOrFocus = () => {
@@ -1468,6 +1515,10 @@ export function AgentWorkspaceWindow({
         }
         const incoming = event.payload;
         const isCurrentChannel = !incoming.channelId || incoming.channelId === channelId;
+        if (cloudConversationPages) {
+          if (isCurrentChannel) scheduleConversationSync();
+          return;
+        }
         if (isCurrentChannel) {
           pendingSnapshot = incoming;
           if (snapshotRafId === 0) {
@@ -1508,6 +1559,11 @@ export function AgentWorkspaceWindow({
         }
         scheduleEventBundleSync(220);
       }),
+      ...(cloudConversationPages ? [
+        listen<{ channelId?: string }>("conversation-updated", (event) => {
+          if (!event.payload?.channelId || event.payload.channelId === channelId) scheduleConversationSync();
+        }),
+      ] : []),
     ]).then((list) => {
       if (mounted) unlisteners.push(...list);
       else list.forEach((fn) => fn());
@@ -1524,14 +1580,16 @@ export function AgentWorkspaceWindow({
         window.clearTimeout(eventBundleTimer);
         eventBundleTimer = null;
       }
+      if (conversationTimer !== null) window.clearTimeout(conversationTimer);
       unlisteners.forEach((fn) => fn());
     };
-  }, [channelId, loadBundle]);
+  }, [channelId, cloudConversationPages, loadBundle]);
 
   const currentChannel = useMemo(
     () => resolveActiveDirectChannel(bundle?.channels ?? [], channelId, bundle?.agents ?? []),
     [bundle?.channels, bundle?.agents, channelId],
   );
+  const directPartnerChat = currentChannel?.kind === "direct" && !isExternalChannel(currentChannel);
 
   useEffect(() => {
     if (bundle && currentChannel && currentChannel.id !== channelId) {
@@ -1852,6 +1910,11 @@ export function AgentWorkspaceWindow({
 
   const organizations = useMemo(() => bundle?.organizations?.filter(org => !org.archived) ?? [], [bundle?.organizations]);
   const activeOrgId = bundle?.activeOrgId ?? null;
+  const toolQuestionOrgRef = useRef(activeOrgId);
+  toolQuestionOrgRef.current = activeOrgId;
+  const activeToolQuestionTask = toolQuestionTask?.orgId === activeOrgId ? toolQuestionTask : null;
+  const activeToolQuestionTaskRef = useRef(activeToolQuestionTask);
+  activeToolQuestionTaskRef.current = activeToolQuestionTask;
   const activeOrg = useMemo(
     () => organizations.find((o) => o.id === activeOrgId) ?? organizations[0],
     [organizations, activeOrgId],
@@ -2295,7 +2358,9 @@ export function AgentWorkspaceWindow({
         const append = (draft: AgentDraft) => addAgentDraftInput(draft, draftText, incomingAttachments);
         if (target.taskId) {
           composerDraftCache.update(key, append, { immediate: true });
-          await focusMatterByIdRef.current(target.taskId);
+          if (sectionRef.current !== "tools" || activeToolQuestionTaskRef.current?.matter.task.id !== target.taskId) {
+            await focusMatterByIdRef.current(target.taskId);
+          }
         } else {
           updateChatDraftForChannel(target.channelId, append);
           setPartnerConfigMode(null);
@@ -2807,7 +2872,10 @@ export function AgentWorkspaceWindow({
     let requestPromise: Promise<MatterXray | null> | null = null;
     requestPromise = (async (): Promise<MatterXray | null> => {
       try {
-        const xray = await workspaceRpc<MatterXray>("matter_xray", { taskId: rootTaskId });
+        const xray = await workspaceRpc<MatterXray>("matter_xray", {
+          taskId: rootTaskId,
+          ...(cloudConversationPages ? { threadPage: {} } : {}),
+        });
         if (!workspaceMountedRef.current) return null;
         xraySilentFailCountRef.current.delete(rootTaskId);
         xraySilentFailCountRef.current.delete(xray.matter.task.id);
@@ -2819,7 +2887,9 @@ export function AgentWorkspaceWindow({
         setXrayByMatter((prev) => {
           const existing = prev[xray.matter.task.id] ?? prev[rootTaskId];
           if (existing?.matter.task.partnerCreation && newestPartnerTask(existing.matter, xray.matter) !== xray.matter.task) return prev;
-          const shared = existing ? reconcileValue(existing, xray) : xray;
+          const next = existing && expandedMatterThreads.current.has(rootTaskId)
+            ? mergeMatterThreadRefresh(existing, xray) : xray;
+          const shared = existing ? reconcileValue(existing, next) : next;
           if (prev[xray.matter.task.id] === shared && prev[rootTaskId] === shared) return prev;
           return { ...prev, [xray.matter.task.id]: shared, [rootTaskId]: shared };
         });
@@ -2865,6 +2935,24 @@ export function AgentWorkspaceWindow({
 
     xrayInFlightRef.current.set(rootTaskId, requestPromise);
     return requestPromise;
+  }, [cloudConversationPages]);
+
+  const loadEarlierMatter = useCallback(async (current: MatterXray, beforeCommit?: () => void) => {
+    const taskId = current.matter.task.id;
+    const cursor = current.threadPage?.nextCursor;
+    if (!cursor) return;
+    const older = await workspaceRpc<MatterXray>("matter_xray", { taskId, threadPage: { before: cursor } });
+    if (!workspaceMountedRef.current || older.matter.task.id !== taskId) return;
+    if (!older.threadPage || older.threadPage.nextCursor === cursor) throw new Error("Missing earlier task page");
+    beforeCommit?.();
+    expandedMatterThreads.current.add(taskId);
+    setXrayByMatter((prev) => {
+      const latest = prev[taskId];
+      if (!latest?.threadPage || latest.threadPage.nextCursor === older.threadPage?.nextCursor) return prev;
+      const contiguous = latest.threadPage.nextCursor === cursor ? latest : mergeMatterThreadRefresh(current, latest);
+      const next = mergeMatterThreadPage(older, contiguous);
+      return { ...prev, [taskId]: next };
+    });
   }, []);
 
   const focusCreatedMatter = useCallback(async (created: MatterSummary) => {
@@ -2923,6 +3011,26 @@ export function AgentWorkspaceWindow({
 
   focusCreatedMatterRef.current = focusCreatedMatter;
   focusMatterByIdRef.current = focusMatterById;
+
+  const submitToolQuestion = async ({ toolId, toolTitle, viewKey, requestId, question, context }: ToolQuestionSubmission) => {
+    const orgId = activeOrgId;
+    if (!orgId) throw new Error(tr("当前工作区还未就绪，请稍后再试。", "This workspace is still loading. Try again shortly."));
+    const reference = formatToolTaskReference({ toolId, toolTitle, context, isEnglish: locale === "en-US" });
+    const matter = await workspaceRpc<MatterSummary>("matter_create", {
+      orgId,
+      requestId,
+      title: deriveTaskTitleFromText(`${toolTitle} · ${question}`),
+      autoTitle: true,
+      text: `${question}\n\n${reference}`,
+    });
+    if (!workspaceMountedRef.current || toolQuestionOrgRef.current !== orgId) return;
+    setBundle((prev) => prev?.activeOrgId === orgId
+      ? { ...prev, matters: upsertMatterSummary(prev.matters, matter) }
+      : prev);
+    setToolQuestionTask({ orgId, toolId, toolTitle, viewKey, matter });
+    void loadMatterXray(matter.task.id);
+    void loadBundle();
+  };
 
   const handlePartnerCreationAction = useCallback(async (action: PartnerCreationAction) => {
     try {
@@ -3166,7 +3274,7 @@ export function AgentWorkspaceWindow({
 
   const viewedLiveMatterId = (section === "tasks" || section === "automations")
     ? activeTasksMatterId
-    : sidebarTaskId;
+    : section === "tools" ? activeToolQuestionTask?.matter.task.id : sidebarTaskId;
   const viewedLiveMatter = viewedLiveMatterId
     ? (xrayByMatter[viewedLiveMatterId]?.matter ?? matters.find((m) => m.task.id === viewedLiveMatterId))
     : undefined;
@@ -3255,6 +3363,11 @@ export function AgentWorkspaceWindow({
           scheduleMatterRefresh(300);
         }
       }),
+      ...(cloudConversationPages ? [
+        listen<{ channelId?: string }>("conversation-updated", (event) => {
+          if (!event.payload?.channelId || event.payload.channelId === matterChannelId) scheduleMatterRefresh(200);
+        }),
+      ] : []),
     ]);
     return () => {
       mounted = false;
@@ -3263,7 +3376,7 @@ export function AgentWorkspaceWindow({
       if (refreshTimer !== null) window.clearTimeout(refreshTimer);
       void unlistenPromises.then((fns) => fns.forEach((fn) => fn()));
     };
-  }, [viewedLiveMatterId, viewedLiveMatterChannelId, loadMatterXray]);
+  }, [viewedLiveMatterId, viewedLiveMatterChannelId, cloudConversationPages, loadMatterXray]);
 
   const handleOpenAgentById = useCallback((agentId: string) => {
     const target = agentsByIdRef.current.get(agentId);
@@ -3354,7 +3467,7 @@ export function AgentWorkspaceWindow({
         return;
       }
       if (internal.kind === "task") {
-        if (section === "chat" && !partnerConfigMode) {
+        if (section === "chat" && !partnerConfigMode && !directPartnerChat) {
           openMatterInSidebar(internal.id);
         } else {
           openMatterXray(internal.id);
@@ -3365,7 +3478,7 @@ export function AgentWorkspaceWindow({
         void workspaceRpc<MatterDocument>("doc_get", { id: internal.id })
           .then((doc) => {
             if (doc?.rootTaskId) {
-              if (sectionRef.current === "chat" && !partnerConfigOpenRef.current) {
+              if (sectionRef.current === "chat" && !partnerConfigOpenRef.current && !directPartnerChat) {
                 openMatterInSidebar(doc.rootTaskId);
               } else {
                 openMatterXray(doc.rootTaskId);
@@ -3514,7 +3627,10 @@ export function AgentWorkspaceWindow({
         return;
       }
       if (destination.kind === "matter_sidebar") {
+        const matterId = mountedMatterIdRef.current;
+        if (!matterId) return;
         setCompanionToolRequest({
+          matterId,
           toolId: destination.toolId,
           returnScope: request.returnScope,
           returnOrgId: request.returnOrgId,
@@ -3546,6 +3662,7 @@ export function AgentWorkspaceWindow({
         matchedTool,
         section: sectionRef.current,
         partnerConfigOpen: partnerConfigOpenRef.current,
+        directPartnerChat,
         mountedMatterId: mountedMatterIdRef.current,
       }));
       return;
@@ -3560,6 +3677,7 @@ export function AgentWorkspaceWindow({
         matchedTool: refreshedTool,
         section: sectionRef.current,
         partnerConfigOpen: partnerConfigOpenRef.current,
+        directPartnerChat,
         mountedMatterId: mountedMatterIdRef.current,
       }));
     });
@@ -5812,7 +5930,7 @@ export function AgentWorkspaceWindow({
 
   const partnerToolsExt = useConversationToolsExtension({
     tools: bundle?.tools ?? [],
-    selectedToolId: partnerSidebarToolId,
+    selectedToolId: directPartnerChat ? null : partnerSidebarToolId,
     toolHandoff: partnerSidebarToolHandoff,
     reloadNonce: partnerSidebarToolReloadSeq,
     onSelectToolId: handleSelectPartnerSidebarTool,
@@ -6132,7 +6250,7 @@ export function AgentWorkspaceWindow({
     }
     if (destination.kind === "tool") {
       const launch = toolContinuationLaunch(request, destination, current.tools ?? []);
-      const chat = sectionRef.current === "chat" && !partnerConfigOpenRef.current && continuationChannel.current
+      const chat = sectionRef.current === "chat" && !partnerConfigOpenRef.current && !directPartnerChat && continuationChannel.current
         && request.returnScope === "channel:" + continuationChannel.current;
       const task = (sectionRef.current === "tasks" || sectionRef.current === "automations")
         && mountedMatterIdRef.current && request.returnScope === "task:" + mountedMatterIdRef.current;
@@ -6391,6 +6509,8 @@ export function AgentWorkspaceWindow({
       projectWikiActive: matterWikiActive,
       fallbackMatter,
       onBack,
+      embedded = false,
+      liveToolId,
     }: {
       sidebarToggle?: ReactNode;
       headerActions?: ReactNode;
@@ -6398,6 +6518,8 @@ export function AgentWorkspaceWindow({
       projectWikiActive?: boolean;
       fallbackMatter?: MatterSummary;
       onBack?: () => void;
+      embedded?: boolean;
+      liveToolId?: string;
     },
   ) => {
     const resolvedFallback = fallbackMatter ?? matters.find((m) => m.task.id === matterId);
@@ -6411,6 +6533,7 @@ export function AgentWorkspaceWindow({
     const matterOwnerProvider = matterOwner ? providersById.get(matterOwner.runtimeProviderId) : undefined;
     return (
       <MatterXrayView
+        embedded={embedded}
         headerLeading={sidebarToggle}
         headerExtraActions={headerActions}
         onToggleProjectWiki={onToggleProjectWiki}
@@ -6424,6 +6547,9 @@ export function AgentWorkspaceWindow({
           ? { ...detail, matter: activeMatterSummary } : detail}
         fallbackMatter={resolvedFallback}
         waitingForHistory={!detail && !failedXrayIds.has(matterId)}
+        onLoadEarlier={cloudConversationPages && detail?.threadPage?.nextCursor
+          ? (beforeCommit) => loadEarlierMatter(detail, beforeCommit)
+          : undefined}
         allMatters={matters}
         agents={bundle?.agents ?? []}
         projects={projects}
@@ -6472,7 +6598,11 @@ export function AgentWorkspaceWindow({
         }}
         onDeleteTask={(matter) => setPendingDeleteMatter(matter)}
         onLoadLogs={(runId) => { void loadRunLogs(runId); }}
-        onOpenLink={openExternalLink}
+        onOpenLink={(url) => {
+          const link = liveToolId ? agentInternalLink(url) : null;
+          if (link?.kind === "tool" && link.id === liveToolId) return;
+          openExternalLink(url);
+        }}
         onMarkViewed={handleMarkMatterViewed}
         onSetDisposition={configuring ? undefined : handleSetMatterDisposition}
         onRequestWait={(m, preset) => setWaitModalRequest({ matter: m, initialReason: preset?.reason })}
@@ -6505,7 +6635,7 @@ export function AgentWorkspaceWindow({
         browserOccluded={browserOccluded}
         tools={bundle?.tools ?? []}
         companionToolRequest={companionToolRequest}
-        onConsumeCompanionToolRequest={() => setCompanionToolRequest(null)}
+        onConsumeCompanionToolRequest={(nonce) => setCompanionToolRequest((current) => current?.nonce === nonce ? null : current)}
         onMountedMatterChange={(mountedId) => {
           mountedMatterIdRef.current = mountedId;
           setMountedMatterId(mountedId);
@@ -6516,18 +6646,18 @@ export function AgentWorkspaceWindow({
     );
   };
 
-  const canOpenToolInSidebar = (section === "chat" && !partnerConfigMode)
+  const canOpenToolInSidebar = (section === "chat" && !partnerConfigMode && !directPartnerChat)
     || ((section === "tasks" || section === "automations") && Boolean(mountedMatterId));
 
   const partnerCardActions = useMemo(() => ({
-    referenceTasks: bundle?.snapshot.tasks?.filter(task => task.orgId === activeOrgId && task.partnerCreation),
+    referenceTasks: chatPage?.tasks?.filter(task => task.orgId === activeOrgId && task.partnerCreation),
     providers: bundle?.providers ?? [],
     onAction: handlePartnerCreationAction,
     onStartChat: (agentId: string) => openChannelTarget({ agentId }),
     onOpenTask: focusMatterById,
     onOpenSettings: () => { setSettingsPage("runtimes"); setSection("settings"); },
     onDiscoverRuntimes: handleDiscoverCli,
-  }), [bundle?.providers, bundle?.snapshot.tasks, activeOrgId, handlePartnerCreationAction, openChannelTarget, focusMatterById, handleDiscoverCli]);
+  }), [bundle?.providers, chatPage?.tasks, activeOrgId, handlePartnerCreationAction, openChannelTarget, focusMatterById, handleDiscoverCli]);
   const markdownMatters = useMemo(() => {
     const active = mountedMatterId ? xrayByMatter[mountedMatterId]?.matter : undefined;
     if (!active?.task.partnerCreation || active.task.orgId !== activeOrgId) return matters;
@@ -7295,6 +7425,28 @@ export function AgentWorkspaceWindow({
             onCreateMicroTool={() => openNewMicroToolTask()}
             onToolsChanged={() => { void loadBundle(); }}
             onOpenLink={openExternalLink}
+            onSubmitToolQuestion={activeAgents.length > 0 ? submitToolQuestion : undefined}
+            toolTask={activeToolQuestionTask ? {
+              matterId: activeToolQuestionTask.matter.task.id,
+              viewKey: activeToolQuestionTask.viewKey,
+              content: renderMatterDetailView(activeToolQuestionTask.matter.task.id, {
+                fallbackMatter: activeToolQuestionTask.matter,
+                embedded: true,
+                liveToolId: activeToolQuestionTask.toolId,
+              }),
+              onOpen: () => openMatterXray(activeToolQuestionTask.matter.task.id),
+              onClose: () => setToolQuestionTask(null),
+              onReference: (context) => {
+                const { orgId, toolId, toolTitle, matter } = activeToolQuestionTask;
+                if (toolQuestionOrgRef.current !== orgId) return;
+                const reference = formatToolTaskReference({ toolId, toolTitle, context, isEnglish: locale === "en-US" });
+                composerDraftCache.update(matterDraftKey(matter.task.id), (draft) => {
+                  const merged = mergePrefillIntoDraft(draft.text, reference);
+                  return !merged || merged.mode === "already_present" ? draft
+                    : { ...draft, text: merged.text, requestId: crypto.randomUUID() };
+                }, { immediate: true });
+              },
+            } : undefined}
             onCreatePlaybook={() => {
               setPlaybookEditorDraft({
                 projectId: null,
@@ -8256,6 +8408,12 @@ export function AgentWorkspaceWindow({
                         key={hasRuns ? `runs-${stageChannelId}` : "empty-stage"}
                         className={`agent-history-inner${hasRuns ? " pp-conv-stream-enter" : ""}`}
                       >
+                        {cloudConversationPages && !awaitingChatHistory && <ConversationHistoryTop
+                          key={stageChannelId}
+                          scroll={chatScroll}
+                          loadEarlier={chatPage?.hasEarlier ? loadEarlierTurns : undefined}
+                          historyLimited={chatPage?.historyLimited}
+                        />}
                         {awaitingChatHistory ? (
                           error && error === bundleErrorRef.current ? (
                             <div className="agent-empty">
@@ -8407,7 +8565,7 @@ export function AgentWorkspaceWindow({
                             onPreviewArtifact={openChatArtifactPreview}
                             onPreviewToolImage={setChatPreviewToolImage}
                             onOpenDocumentInSidebar={openDocumentInSidebar}
-                            onOpenMatterInSidebar={openMatterInSidebar}
+                            onOpenMatterInSidebar={directPartnerChat ? openMatterXray : openMatterInSidebar}
                             onRequestExternalSend={handleRequestExternalSend}
                           />
                         );
@@ -8477,7 +8635,7 @@ export function AgentWorkspaceWindow({
                       key={stageChannelId}
                       turns={chatTurns}
                       scroll={chatScroll}
-                      onLoadEarlier={chatPage?.hasEarlier ? loadEarlierTurns : undefined}
+                      onLoadEarlier={!cloudConversationPages && chatPage?.hasEarlier ? loadEarlierTurns : undefined}
                     />}
                     {!awaitingChatHistory && chatScroll.showLatest && hasRuns && (
                       <ScrollToBottomButton onClick={() => chatScroll.scrollToBottom("smooth")} />
@@ -8828,7 +8986,7 @@ export function AgentWorkspaceWindow({
                 onDismissNotice={() => setError("")}
                 showStop={Boolean(runningRun)}
                 onSubmit={handleComposerSubmit}
-                onOpenTask={(taskId) => openMatterInSidebar(taskId)}
+                onOpenTask={directPartnerChat ? openMatterXray : openMatterInSidebar}
                 onOpenMessage={() => {}}
                 runActions={runningRun ? (
                   <Tooltip

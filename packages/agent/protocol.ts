@@ -898,6 +898,7 @@ export interface MatterDocument {
   kind: MatterDocumentKind;
   format: MatterDocumentFormat;
   content: string;
+  contentDeferred?: boolean;
   status: MatterDocumentStatus;
   authorType: "user" | "agent" | "system";
   authorAgentId?: string;
@@ -1979,6 +1980,7 @@ export interface Run {
   workspacePath?: string;
   parentRunId?: string;
   cliLogCount?: number;
+  traceCount?: number;
   usage?: RunUsage;
   thinking?: ThinkingStep[];
   tools: ToolExecution[];
@@ -2160,6 +2162,8 @@ export interface Snapshot {
   runs: Run[];
   memory: Memory[];
   hasEarlier: boolean;
+  /** The cloud cache may hold only part of the conversation while its computer is offline. */
+  historyLimited?: boolean;
   tasks?: BackgroundTask[];
   schedules?: TaskSchedule[];
   hasEarlierTasks?: boolean;
@@ -2209,6 +2213,8 @@ export interface PartnerCreationAction {
 }
 
 export interface BackgroundTask {
+  /** Metadata-only entry outside the current conversation page. */
+  detailsDeferred?: true;
   /** Cloud queue receipt only. A local queued task already belongs to the execution engine. */
   cloudQueued?: boolean;
   partnerCreation?: PartnerCreationState;
@@ -2385,6 +2391,13 @@ export interface MatterRunSummary {
   thinking?: ThinkingStep[];
   tools: ToolExecution[];
   cliLogCount: number;
+  traceCount?: number;
+}
+
+export interface RunTrace {
+  tools: ToolExecution[];
+  thinking?: ThinkingStep[];
+  cliLogCount?: number;
 }
 
 export type MatterInstructionDeliveryMode = "auto" | "steer" | "interrupt" | "queue";
@@ -2400,6 +2413,9 @@ export interface MatterXray {
   documents?: MatterDocument[];
   runsByTask?: Record<string, MatterRunSummary>;
   reviewsByTask?: Record<string, TaskReview[]>;
+  threadPage?: { nextCursor?: string; rootTurnIncluded: boolean };
+  /** The cloud cache may hold only part of the conversation while its computer is offline. */
+  historyLimited?: boolean;
   /** Live runtime hint: true when the active lead turn supports in-turn steering (e.g. Codex turn/steer). */
   canSteerActiveTurn?: boolean;
   /** Live runtime hint: true when a lead turn (root matter / followup / recovery) is currently executing. */
@@ -3333,11 +3349,16 @@ export interface BrokerMcpGrantSnapshot {
   cwd: string;
   sharedDir?: string;
   externalTrustScope?: ConnectorTrustScope;
+  /** The originating user's overrides for a task started from a conversational turn. */
+  privateChatTaskRouting?: { executionSafetyMode?: ExecutionSafetyMode; runtimeProviderId?: string };
+  workspaceInspection?: boolean;
+  workspaceTemporaryFiles?: boolean;
   unlockedToolsets?: string[];
 }
 
 export interface DetachedBrokerRunState {
   runId: string;
+  privateChatTaskRouting?: boolean;
   assistantId: string;
   channelId: string;
   agentId: string;

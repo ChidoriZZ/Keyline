@@ -35,6 +35,7 @@ import {
 import {
   formatApprovalDisplayTitle,
   isRejectApprovalOption,
+  requiresFullApprovalDetails,
 } from "../shared/approval-presentation";
 import { detectSystemPermissionFromMessage } from "../shared/system-permissions";
 import { tr as i18nTr, useI18n } from "../shared/i18n";
@@ -1696,7 +1697,11 @@ export function DesktopPetWindow() {
 
                   {ap ? (
                     <div className="dp-bubble-actions">
-                      {ap.actionKind === "secret_input" ? (
+                      {requiresFullApprovalDetails(ap) ? (
+                        <button type="button" className="dp-inline-btn is-primary" onClick={openBubbleTarget}>
+                          {tr("查看详情 →", "Review Details →")}
+                        </button>
+                      ) : ap.actionKind === "secret_input" ? (
                         <>
                           <button
                             type="button"
@@ -2173,7 +2178,11 @@ export function DesktopPetWindow() {
                             </div>
                           </div>
                           <div className="dp-approval-actions">
-                            {ap.actionKind === "secret_input" ? (
+                            {requiresFullApprovalDetails(ap) ? (
+                              <button type="button" className="dp-inline-btn is-primary" onClick={() => openWorkspace(apTarget)}>
+                                {tr("查看详情 →", "Review Details →")}
+                              </button>
+                            ) : ap.actionKind === "secret_input" ? (
                               <>
                                 <button
                                   type="button"

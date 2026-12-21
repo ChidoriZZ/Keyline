@@ -499,6 +499,42 @@ test("reconcilePetBubbleQueue evicts viewed/closed/resumed matters and race-reso
   assert.strictEqual(stable, afterFresh);
 });
 
+test("compact approvals open the workspace to review the full browser form summary", () => {
+  const form = makeApproval("ap-form", {
+    actionKind: "external_send",
+    rootTaskId: "task-form",
+    detail: { requestType: "browser_form_submit" },
+    options: [
+      { id: "accept", label: "批准并提交", tone: "primary" },
+      { id: "decline", label: "取消提交", tone: "destructive" },
+    ],
+  });
+  assert.deepEqual(resolveApprovalDisplayOptions(form), []);
+  assert.equal(buildApprovalNotificationTarget(form).taskId, "task-form");
+  assert.equal(buildApprovalNotificationTarget(form).approvalId, "ap-form");
+  assert.deepEqual(resolveApprovalDisplayOptions({ ...form, detail: {} }).map((option) => option.id), ["accept", "decline"]);
+});
+
+test("compact approvals require details for marked runtime review escalations only", () => {
+  const regular = makeApproval("ap-regular", {
+    actionKind: "destructive_command",
+    detail: { source: "runtime_permission" },
+    options: [
+      { id: "accept", label: "批准本次", tone: "primary" },
+      { id: "decline", label: "拒绝", tone: "destructive" },
+    ],
+  });
+  assert.deepEqual(resolveApprovalDisplayOptions(regular).map((option) => option.id), ["accept", "decline"]);
+  assert.deepEqual(resolveApprovalDisplayOptions({
+    ...regular,
+    detail: { ...regular.detail, aiAutoReview: { decision: "ask", riskLevel: "medium" } },
+  }), []);
+  assert.deepEqual(resolveApprovalDisplayOptions({
+    ...regular,
+    detail: { ...regular.detail, upstreamAutoReviewed: true },
+  }), []);
+});
+
 test("resolveApprovalDisplayOptions preserves reject button on 4-option approvals and promotes recommended choice", () => {
   const fourOpts = resolveApprovalDisplayOptions(makeApproval("ap-4", {
     options: [

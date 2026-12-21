@@ -2,6 +2,7 @@ import type { ApprovalRequest, DecisionOption, MatterSummary } from "../../packa
 import {
   formatApprovalDisplayTitle,
   isRejectApprovalOption,
+  requiresFullApprovalDetails,
 } from "../shared/approval-presentation.ts";
 import {
   getMatterDeliveredTimestamp,
@@ -663,9 +664,8 @@ export function resolvePetBubbleWindowSize(params: {
 }
 
 export function resolveApprovalDisplayOptions(approval: ApprovalRequest): DecisionOption[] {
-  // Blind secret input requires typing into Keyline's desktop password form;
-  // never expose a 1-click approve button on the floating pet bubble.
-  if (approval.actionKind === "secret_input") {
+  // These requests need the workspace card rather than a clipped notification preview.
+  if (approval.actionKind === "secret_input" || requiresFullApprovalDetails(approval)) {
     return [];
   }
   const rawOpts: DecisionOption[] = Array.isArray(approval.options) && approval.options.length > 0

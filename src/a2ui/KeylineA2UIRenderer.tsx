@@ -96,6 +96,7 @@ export interface KeylineA2UIRendererProps {
   renderToolEmbed?: (spec: A2UIToolEmbedSpec) => ReactNode;
   busy?: boolean;
   inline?: boolean;
+  selectChartPoints?: boolean;
 }
 
 function resolveA2UIText(
@@ -1147,6 +1148,7 @@ export function KeylineA2UIRenderer({
   renderToolEmbed,
   busy = false,
   inline = false,
+  selectChartPoints = false,
 }: KeylineA2UIRendererProps) {
   const { tr } = useI18n();
   const debounceTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -1226,8 +1228,9 @@ export function KeylineA2UIRenderer({
           comp.scroll ? "a2ui-scroll" : "",
         ].filter(Boolean).join(" ");
         const children = Array.isArray(comp.children) ? comp.children : [];
+        const actionGroup = children.length > 0 && children.every((id) => surface.components[id]?.type === "Button");
         return (
-          <div key={comp.id} className={cls}>
+          <div key={comp.id} className={cls} data-action-group={actionGroup || undefined}>
             {children.map((cid) => renderNode(cid, nextVisited))}
           </div>
         );
@@ -1243,8 +1246,9 @@ export function KeylineA2UIRenderer({
           comp.grow ? "a2ui-grow" : "",
         ].filter(Boolean).join(" ");
         const children = Array.isArray(comp.children) ? comp.children : [];
+        const actionGroup = children.length > 0 && children.every((id) => surface.components[id]?.type === "Button");
         return (
-          <div key={comp.id} className={cls} data-wrap={comp.wrap ? "true" : undefined}>
+          <div key={comp.id} className={cls} data-wrap={comp.wrap ? "true" : undefined} data-action-group={actionGroup || undefined}>
             {children.map((cid) => renderNode(cid, nextVisited))}
           </div>
         );
@@ -1503,6 +1507,8 @@ export function KeylineA2UIRenderer({
                     ? listPresentation.valueStyle
                     : "plain";
                   const usePill = itemValueStyle === "pill";
+                  const mobileStatus = hasTonedValue && resolveKeyValueListPresentation([item]).valueStyle === "pill";
+                  const groups = mobileStatus ? [item.value] : item.value.split(/(\s+[|｜]\s+)/);
                   const valueNode = item.value ? (
                     <span
                       className="a2ui-kv-value"
@@ -1510,8 +1516,11 @@ export function KeylineA2UIRenderer({
                       data-tone={item.tone}
                       data-pill={usePill ? "true" : undefined}
                       data-value-style={itemValueStyle}
+                      data-mobile-status={mobileStatus ? "short" : hasTonedValue ? "detail" : undefined}
                     >
-                      {item.value}
+                      {groups.length === 1 ? item.value : groups.map((part, i) => (
+                        <span key={i} className={i % 2 ? "a2ui-kv-value-separator" : "a2ui-kv-value-group"}>{part}</span>
+                      ))}
                     </span>
                   ) : null;
                   return (
@@ -2168,6 +2177,7 @@ export function KeylineA2UIRenderer({
             spec={spec}
             title={title}
             height={comp.height}
+            selectPoints={selectChartPoints}
           />
         );
       }
@@ -2350,6 +2360,7 @@ function A2UITableView({
         <div className="a2ui-table-search">
           <TextField
             type="text"
+            data-tool-context-filter
             value={filter}
             placeholder={
               searchPlaceholder || tr(
@@ -2473,11 +2484,13 @@ function A2UIChartView({
   spec,
   title,
   height,
+  selectPoints = false,
 }: {
   kind: "vega-lite" | "mermaid";
   spec: string | Record<string, unknown> | undefined;
   title?: string;
   height?: number;
+  selectPoints?: boolean;
 }) {
   const { tr } = useI18n();
   const viewportRef = useRef<HTMLDivElement>(null);
@@ -2485,6 +2498,7 @@ function A2UIChartView({
   const lastPaletteSigRef = useRef("");
   const [svgHtml, setSvgHtml] = useState<string | null>(null);
   const [hover, setHover] = useState<ChartHover>();
+  const [selectedPoint, setSelectedPoint] = useState<ChartHover>();
   const [width, setWidth] = useState(0);
   const [theme, setTheme] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -2599,9 +2613,12 @@ function A2UIChartView({
     };
   }, [kind, serialized, width, normalizedHeight, theme]);
 
+  useEffect(() => setSelectedPoint(undefined), [serialized]);
+
   const hovering = hover !== undefined;
+  const selecting = selectedPoint !== undefined;
   useEffect(() => {
-    if (!hovering) return;
+    if (!hovering && !selecting) return;
     const hide = () => setHover(undefined);
     const dismiss = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape" && !event.isComposing) {
@@ -2618,7 +2635,7 @@ function A2UIChartView({
       window.removeEventListener("blur", hide);
       window.removeEventListener("keydown", dismiss, true);
     };
-  }, [hovering]);
+  }, [hovering, selecting]);
 
   const errorText = error === null
     ? ""
@@ -2632,6 +2649,7 @@ function A2UIChartView({
         className="a2ui-chart-viewport"
         data-kind={kind}
         data-hovering={hovering || undefined}
+        onClick={selectPoints && hovering ? () => setSelectedPoint(hover) : undefined}
         onPointerLeave={hovering ? () => setHover(undefined) : undefined}
       >
         {kind === "vega-lite" && (
@@ -2654,8 +2672,17 @@ function A2UIChartView({
             dangerouslySetInnerHTML={svgHtml ? { __html: svgHtml } : undefined}
           />
         ) : null}
-        {kind === "vega-lite" && !errorText && hover && <AgentChartTooltip hover={hover} />}
+        {kind === "vega-lite" && !errorText && (selectedPoint
+          ? <AgentChartTooltip hover={selectedPoint} selectionLabel={title || tr("选中的图表数据点", "Selected chart point")} />
+          : hover && <AgentChartTooltip hover={hover} />)}
       </div>
+      {selectedPoint && (
+        <div data-tool-context-ignore>
+          <Button variant="text" size="small" onClick={() => setSelectedPoint(undefined)}>
+            {tr("取消数据点选择", "Clear selected data point")}
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

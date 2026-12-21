@@ -100,6 +100,8 @@ import { useConversationBrowserExtension } from "./ConversationBrowserExtension"
 import { CapabilityPanel } from "./CapabilityPanel";
 import { CapabilityDock, useCapabilityWorkspace } from "./CapabilityWorkspace";
 import { useConversationToolsExtension, type ConversationSidebarToolHandoff } from "./ConversationToolsExtension";
+import { formatToolTaskReference, parseToolTaskReference } from "../shared/tool-task-reference";
+import type { ToolViewContext } from "../shared/tool-view-context";
 import { WorkspaceDiffPanel } from "./WorkspaceDiffPanel";
 import { PluginWebviewHost } from "./PluginWebviewHost";
 import {
@@ -128,7 +130,7 @@ import {
   resolveSidebarTransitionOnMatterSwitch,
 } from "./desk-header-actions";
 import { useConversationStreamScroll } from "./conversation-stream-scroll";
-import { ConversationNavigator } from "./ConversationNavigator";
+import { ConversationHistoryTop, ConversationNavigator, type LoadEarlierConversation } from "./ConversationNavigator";
 import { prepareMatterTurns } from "./matter-turn-navigation";
 import { ScrollToBottomButton } from "./ScrollToBottomButton";
 import { AgentLoading } from "./AgentLoading";
@@ -197,6 +199,7 @@ function matterRunSummaryToRun(
       runtimeModel: summary.runtimeModel,
       usage: summary.usage,
       cliLogCount: summary.cliLogCount,
+      traceCount: summary.traceCount,
       ...(summary.thinking?.length ? { thinking: summary.thinking } : {}),
       tools: summary.tools,
       artifacts: [],
@@ -245,6 +248,7 @@ function matterRunSummaryToRun(
     runtimeModel: summary.runtimeModel,
     usage: summary.usage,
     cliLogCount: summary.cliLogCount,
+    traceCount: summary.traceCount,
     ...(thinking?.length ? { thinking } : {}),
     tools: segment.tools,
     artifacts: [],
@@ -405,7 +409,7 @@ function SystemNoticeGlyph({ icon }: { icon: SystemNoticeIcon }) {
 type SystemNoticePresentation = Extract<MatterTimelinePresentation, { kind: "system_notice" }>;
 
 function ThreadSystemEventRow({ notice }: { notice: SystemNoticePresentation }) {
-  useI18n();
+  const { tr } = useI18n();
   const [expanded, setExpanded] = useState(false);
   const detailText = notice.detail?.trim() ?? "";
   const canExpand = Boolean(detailText);
@@ -457,10 +461,18 @@ function ThreadSystemEventRow({ notice }: { notice: SystemNoticePresentation }) 
         <span className="pp-thread-system-rule" aria-hidden="true" />
       </div>
       {expanded && canExpand && (
-        <div className="pp-thread-system-detail">{detailText}</div>
+        <div className="pp-thread-system-detail" role="region" aria-label={tr("通知详情", "Notice details")} tabIndex={0}>
+          {detailText}
+        </div>
       )}
     </div>
   );
+}
+
+export interface MatterCompanionToolRequest extends ConversationSidebarToolHandoff {
+  matterId: string;
+  toggle?: boolean;
+  nonce: number;
 }
 
 export const MatterXrayView = memo(function MatterXrayView({
@@ -491,6 +503,7 @@ export const MatterXrayView = memo(function MatterXrayView({
   onSidebarExtensionChange,
   onBack,
   onOpenFullPage,
+  onLoadEarlier,
   onRefresh,
   onResolveApproval,
   onInstructMatter,
@@ -569,6 +582,7 @@ export const MatterXrayView = memo(function MatterXrayView({
   onSidebarExtensionChange?: (extensionId: string) => void;
   onBack?: () => void;
   onOpenFullPage?: (rootTaskId: string) => void;
+  onLoadEarlier?: LoadEarlierConversation;
   onRefresh: (rootTaskId: string) => void;
   onResolveApproval: (
     id: string,
@@ -630,15 +644,8 @@ export const MatterXrayView = memo(function MatterXrayView({
   onConsumeBrowserReveal?: () => void;
   browserOccluded?: boolean;
   tools?: readonly ToolRegistryRecord[];
-  companionToolRequest?: {
-    toolId: string;
-    returnScope?: string;
-    returnOrgId?: string;
-    initialInput?: Record<string, unknown>;
-    toggle?: boolean;
-    nonce: number;
-  } | null;
-  onConsumeCompanionToolRequest?: () => void;
+  companionToolRequest?: MatterCompanionToolRequest | null;
+  onConsumeCompanionToolRequest?: (nonce: number) => void;
   onMountedMatterChange?: (matterId: string | null) => void;
   onOpenGlobalTools?: (toolId: string) => void;
   onToolsChanged?: () => void;
@@ -646,6 +653,16 @@ export const MatterXrayView = memo(function MatterXrayView({
   const { tr, locale, isEn } = useI18n();
   const matter = useMemo(() => withLatestViewReceipt(xray?.matter, fallbackMatter), [xray?.matter, fallbackMatter]);
   const matterId = matter?.task.id;
+  const matterOrgId = matter?.task.orgId;
+  const matterScope = matterId ? "task:" + matterId : undefined;
+  const scopedCompanionToolRequest = companionToolRequest && companionToolRequest.matterId === matterId
+    && (!companionToolRequest.returnOrgId || companionToolRequest.returnOrgId === matterOrgId)
+    && (!companionToolRequest.returnScope || companionToolRequest.returnScope === matterScope)
+    ? companionToolRequest : null;
+  const matterScopeRef = useRef(matterScope);
+  matterScopeRef.current = matterScope;
+  const sourceToolId = useMemo(() => parseToolTaskReference(matter?.task.text ?? ""), [matter?.task.text]);
+  const sourceTool = tools.find((tool) => tool.enabled && tool.id === sourceToolId);
   const matterDraftPersistenceKey = matterId ? matterDraftKey(matterId) : null;
   const {
     store: instructionDraftStore,
@@ -802,9 +819,13 @@ export const MatterXrayView = memo(function MatterXrayView({
   const [highlightedTurnTaskId, setHighlightedTurnTaskId] = useState<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const threadStreamElRef = useRef<HTMLDivElement | null>(null);
-  const [companionToolId, setCompanionToolId] = useState<string | null>(null);
-  const [companionToolHandoff, setCompanionToolHandoff] = useState<ConversationSidebarToolHandoff | null>(null);
-  const [companionToolReloadSeq, setCompanionToolReloadSeq] = useState(0);
+  const [selectedCompanionTool, setSelectedCompanionTool] = useState<{
+    matterId: string;
+    handoff: ConversationSidebarToolHandoff;
+  } | null>(null);
+  const companionToolHandoff = selectedCompanionTool && selectedCompanionTool.matterId === matterId
+    ? selectedCompanionTool.handoff
+    : null;
   const taskSidebar = useConversationSidebar({
     widthStorageKey: "keyline.paperclip.taskRailWidth",
     defaultWidth: 360,
@@ -875,16 +896,13 @@ export const MatterXrayView = memo(function MatterXrayView({
         ? "browser"
         : initialDocumentId || initialArtifactId
           ? "files"
-          : companionToolRequest
+          : scopedCompanionToolRequest
             ? "tools"
             : null,
     });
     taskSidebar.setFullscreen(transition.nextFullscreen);
-    if (transition.resetCompanionTool) {
-      setCompanionToolId(null);
-      setCompanionToolHandoff(null);
-    }
-  }, [matterId, browserRevealRequest, initialDocumentId, initialArtifactId, companionToolRequest, taskSidebar.setFullscreen]);
+    setSelectedCompanionTool((current) => current?.matterId === matterId ? current : null);
+  }, [matterId, browserRevealRequest, initialDocumentId, initialArtifactId, scopedCompanionToolRequest, taskSidebar.setFullscreen]);
 
   useEffect(() => {
     if (!taskSwitcherOpen) return;
@@ -1156,75 +1174,81 @@ export const MatterXrayView = memo(function MatterXrayView({
     toolId: string,
     handoff?: Omit<ConversationSidebarToolHandoff, "toolId">,
   ) => {
-    setCompanionToolId(toolId);
-    const hasHandoff = Boolean(
-      (handoff?.initialInput && Object.keys(handoff.initialInput).length > 0)
-    );
-    setCompanionToolHandoff(hasHandoff ? { toolId, ...handoff } : null);
-    if (handoff?.initialInput && Object.keys(handoff.initialInput).length > 0) {
-      setCompanionToolReloadSeq((n) => n + 1);
+    if (!matterId) return;
+    setSelectedCompanionTool({
+      matterId,
+      handoff: { toolId, ...handoff, returnScope: matterScope, returnOrgId: matterOrgId },
+    });
+  }, [matterId, matterScope, matterOrgId]);
+
+  const handleReferenceToolView = useCallback((tool: ToolRegistryRecord, context: ToolViewContext) => {
+    if (!matterScope || matterScopeRef.current !== matterScope) return;
+    const reference = formatToolTaskReference({ toolId: tool.id, toolTitle: tool.title, context, isEnglish: isEn });
+    const merged = mergePrefillIntoDraft(instructionDraftStore.getSnapshot().text, reference);
+    if (!merged) return;
+    if (merged.mode !== "already_present") {
+      setInstructionDraft((draft) => ({ ...draft, text: merged.text, requestId: crypto.randomUUID() }));
     }
-  }, []);
+    taskSidebar.setFullscreen(false);
+    requestAnimationFrame(() => {
+      if (matterScopeRef.current === matterScope) {
+        applyPrefillFocusToComposer(composerRef.current, Math.max(0, merged.text.lastIndexOf(reference) - 2));
+      }
+    });
+  }, [matterScope, instructionDraftStore, setInstructionDraft, taskSidebar.setFullscreen, isEn]);
 
   const taskToolsExt = useConversationToolsExtension({
     tools,
-    selectedToolId: companionToolId,
+    selectedToolId: companionToolHandoff?.toolId ?? null,
     toolHandoff: companionToolHandoff,
-    reloadNonce: companionToolReloadSeq,
     onSelectToolId: handleSelectCompanionTool,
     onOpenGlobalTools,
     onToolsChanged,
     onOpenLink,
+    onReferenceToolView: handleReferenceToolView,
   });
 
   useEffect(() => {
-    if (embedded || !companionToolRequest || !matterId) return;
+    const request = scopedCompanionToolRequest;
+    if (embedded || !request || !matterId) return;
     const requestedTool = tools.find(
-      (t) => t.enabled && (t.id === companionToolRequest.toolId || t.slug === companionToolRequest.toolId),
+      (tool) => tool.enabled && (tool.id === request.toolId || tool.slug === request.toolId),
     );
     if (!requestedTool) {
-      onConsumeCompanionToolRequest?.();
+      onConsumeCompanionToolRequest?.(request.nonce);
       return;
     }
-    const isSameOpen = Boolean(
-      companionToolRequest.toggle
-      && taskSidebarOpenRef.current
-      && taskSidebarExtRef.current === "tools"
-      && taskToolsExt.activeTool?.id === requestedTool.id,
-    );
-    if (isSameOpen) {
+    const isSameTool = taskToolsExt.activeTool?.id === requestedTool.id;
+    if (request.toggle && taskSidebarOpenRef.current && taskSidebarExtRef.current === "tools" && isSameTool) {
       taskSidebar.setOpen(false);
     } else {
-      const hasInitialInput = Boolean(
-        companionToolRequest.initialInput && Object.keys(companionToolRequest.initialInput).length > 0,
-      );
-      setCompanionToolId(requestedTool.id);
-      setCompanionToolHandoff(
-        hasInitialInput
-          ? {
-              toolId: requestedTool.id,
-              ...(hasInitialInput ? { initialInput: companionToolRequest.initialInput } : {}),
-              returnScope: companionToolRequest.returnScope,
-              returnOrgId: companionToolRequest.returnOrgId,
-              nonce: companionToolRequest.nonce,
-            }
-          : null,
-      );
-      if (!companionToolRequest.toggle) {
-        setCompanionToolReloadSeq((n) => n + 1);
+      if (!isSameTool || request.initialInput) {
+        handleSelectCompanionTool(requestedTool.id, { initialInput: request.initialInput, nonce: request.nonce });
       }
       taskSidebar.openExtension("tools");
     }
-    onConsumeCompanionToolRequest?.();
+    onConsumeCompanionToolRequest?.(request.nonce);
   }, [
-    companionToolRequest,
+    scopedCompanionToolRequest,
     embedded,
     matterId,
     onConsumeCompanionToolRequest,
+    handleSelectCompanionTool,
     taskSidebar.openExtension,
     taskSidebar.setOpen,
     taskToolsExt.activeTool?.id,
     tools,
+  ]);
+
+  useEffect(() => {
+    if (embedded || !matterId || !sourceTool || scopedCompanionToolRequest || companionToolHandoff) return;
+    handleSelectCompanionTool(sourceTool.id);
+    if (!initialDocumentId && !initialArtifactId && !browserRevealRequest) {
+      taskSidebar.openExtension("tools");
+    }
+  }, [
+    embedded, matterId, sourceTool, scopedCompanionToolRequest, companionToolHandoff,
+    handleSelectCompanionTool, initialDocumentId, initialArtifactId, browserRevealRequest, taskSidebar.openExtension,
   ]);
 
   const onMountedMatterChangeRef = useRef(onMountedMatterChange);
@@ -1238,10 +1262,11 @@ export const MatterXrayView = memo(function MatterXrayView({
   }, [embedded, matterId]);
 
   useEffect(() => {
-    if (!taskToolsExt.extension && taskSidebar.activeExtensionId === "tools") {
+    if (!taskToolsExt.extension && taskSidebar.activeExtensionId === "tools"
+      && !scopedCompanionToolRequest && !sourceTool) {
       taskSidebar.setActiveExtensionId("overview");
     }
-  }, [taskSidebar.activeExtensionId, taskSidebar.setActiveExtensionId, taskToolsExt.extension]);
+  }, [taskSidebar.activeExtensionId, taskSidebar.setActiveExtensionId, taskToolsExt.extension, scopedCompanionToolRequest, sourceTool]);
 
   const matterDocsForSidebar = useMemo(() => xray?.documents ?? [], [xray?.documents]);
   const taskFilesRefreshToken = matter
@@ -1370,12 +1395,13 @@ export const MatterXrayView = memo(function MatterXrayView({
     [timeline, xray?.runsByTask, inputArtifactsById, artifactsById, locale],
   );
   const visibleTimeline = queueDock.visibleTimeline;
+  const includeRootTurn = xray?.threadPage?.rootTurnIncluded !== false;
 
   const threadModel = useMemo(
     () => (matter
-      ? buildMatterThreadModel({ matter, timeline: visibleTimeline, rootRunSummary, runsByTask })
+      ? buildMatterThreadModel({ matter, timeline: visibleTimeline, rootRunSummary, runsByTask, includeRoot: includeRootTurn })
       : null),
-    [matter, visibleTimeline, rootRunSummary, runsByTask],
+    [matter, visibleTimeline, rootRunSummary, runsByTask, includeRootTurn],
   );
 
   const hasRenderedRootTurn = useMemo(
@@ -1444,9 +1470,9 @@ export const MatterXrayView = memo(function MatterXrayView({
 
   const matterTurns = useMemo(
     () => matter && threadModel
-      ? prepareMatterTurns(matter.task, threadModel.entries, presentationCtx, inputArtifactsById, artifactsById)
+      ? prepareMatterTurns(matter.task, threadModel.entries, presentationCtx, inputArtifactsById, artifactsById, includeRootTurn)
       : null,
-    [matter, threadModel, presentationCtx, inputArtifactsById, artifactsById],
+    [matter, threadModel, presentationCtx, inputArtifactsById, artifactsById, includeRootTurn],
   );
 
   const entryDocsById = useMemo(
@@ -2469,12 +2495,15 @@ export const MatterXrayView = memo(function MatterXrayView({
                   const subRunApprovals = subRunSummary
                     ? foldedApprovals.sidebarApprovalsByRunId.get(subRunSummary.runId)
                     : undefined;
-                  if (!subRun || (subRun.tools.length === 0 && (subRun.cliLogCount ?? 0) === 0 && !(subRunApprovals?.length))) {
+                  if (!subRun || (
+                    subRun.tools.length === 0 && !(subRun.traceCount || subRun.cliLogCount || subRunApprovals?.length)
+                  )) {
                     return null;
                   }
                   return (
                     <RunExecutionTrace
                       run={subRun}
+                      matterTaskId={matterId}
                       cliLogs={subLogs}
                       approvals={subRunApprovals}
                       showDiagnostics
@@ -2712,6 +2741,12 @@ export const MatterXrayView = memo(function MatterXrayView({
           onScroll={threadScroll.handleScroll}
         >
           <div ref={threadScroll.contentRef} className="pp-task-thread-inner">
+          {xray?.threadPage && <ConversationHistoryTop
+            key={matter.task.id}
+            scroll={threadScroll}
+            loadEarlier={onLoadEarlier}
+            historyLimited={xray.historyLimited}
+          />}
           {!matter.signalOrigin && matter.task.orgId && isTauri() && matter.task.automationSource && !matter.task.scheduleId &&
             <div className="sr-origin"><button type="button" className="pp-text-link" onClick={()=>{
               const source=matter.task.automationSource!;
@@ -2726,7 +2761,7 @@ export const MatterXrayView = memo(function MatterXrayView({
             </button>
           </div>}
           {/* Initial User Prompt */}
-          {(() => {
+          {includeRootTurn && (() => {
             const { attachments: initialAttachments, text: initialText } = matterTurns.initial;
             const brief = triggerBrief(matter.task.automationSource, initialText || matter.task.text);
             const showBrief = !!brief && !fullTriggerInput;
@@ -2814,6 +2849,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                 >
                   <RunExecutionTrace
                     run={segRun}
+                    matterTaskId={matterId}
                     approvals={segApprovals}
                     hasVisibleReply
                     disableLogStepFallback
@@ -2847,6 +2883,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                   {segmentedRootRun ? (
                     <RunExecutionTrace
                       run={segmentedRootRun}
+                      matterTaskId={matterId}
                       cliLogs={rootLogs}
                       approvals={rootEntryApprovals}
                       hasVisibleReply={false}
@@ -2936,6 +2973,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                   {segmentedRootRun ? (
                     <RunExecutionTrace
                       run={segmentedRootRun}
+                      matterTaskId={matterId}
                       cliLogs={rootLogs}
                       approvals={rootEntryApprovals}
                       hasVisibleReply={false}
@@ -3025,6 +3063,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                   {segmentedRootRun ? (
                     <RunExecutionTrace
                       run={segmentedRootRun}
+                      matterTaskId={matterId}
                       cliLogs={rootLogs}
                       approvals={rootEntryApprovals}
                       finalReplyText={matter.task.result.text}
@@ -3312,6 +3351,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                   {followupRun ? (
                     <RunExecutionTrace
                       run={followupRun}
+                      matterTaskId={matterId}
                       cliLogs={followupLogs}
                       approvals={followupEntryApprovals}
                       finalReplyText={followupBody || undefined}
@@ -3510,6 +3550,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                 isTurnActive
                 || linkedRun.tools.length > 0
                 || (linkedRun.thinking?.length ?? 0) > 0
+                || (linkedRun.traceCount ?? 0) > 0
                 || (linkedRun.cliLogCount ?? 0) > 0
                 || (linkedApprovals?.length ?? 0) > 0
               ),
@@ -3557,6 +3598,7 @@ export const MatterXrayView = memo(function MatterXrayView({
                 {showTrace && linkedRun ? (
                   <RunExecutionTrace
                     run={linkedRun}
+                    matterTaskId={matterId}
                     cliLogs={linkedLogs}
                     approvals={linkedApprovals}
                     finalReplyText={bodyText || undefined}
