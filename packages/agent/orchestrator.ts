@@ -14,6 +14,7 @@ import {
   type IndependentVerifyCheckedPath,
 } from "./independent-verify.ts";
 import type { AgentStore } from "./store.ts";
+import type { BackgroundTaskInput } from "./background-store.ts";
 import {
   buildMatterRelayChain,
   computeMatterRelayWaveState,
@@ -942,6 +943,7 @@ export class TeamOrchestrator {
       metadata: {
         ...(options?.triggerMeta ?? {}),
         followupTaskId: followup.id,
+        ...(!options?.assigneeAgentId?.trim() ? { followMatterOwner: true } : {}),
         ...(priorDisposition === "closed" || priorDisposition === "waiting" ? { priorDisposition } : {}),
         ...(isInterveningPartner ? { interveningAgentId: ownerAgentId } : {}),
         ...(options?.deliveryMode ? { deliveryMode: options.deliveryMode } : {}),
@@ -1191,6 +1193,8 @@ export class TeamOrchestrator {
     channelId?: string;
     rootTaskId: string;
     sourceTaskId?: string;
+    projectId?: string;
+    transferOwnership?: boolean;
     fromAgentId: string;
     toAgentId: string;
     subject: string;
@@ -1213,6 +1217,11 @@ export class TeamOrchestrator {
     const toAgent = this.store.workspace.getAgent(params.toAgentId);
     if (toAgent.archived) {
       throw new Error(`目标伙伴「${toAgent.name}」已归档，无法接收交接。`);
+    }
+    if ((params.projectId || params.transferOwnership) && (matter.taskKind !== "matter" || !matter.orgId || channelId !== matter.channelId
+      || fromAgent.orgId !== matter.orgId || toAgent.orgId !== matter.orgId)) {
+      if (params.transferOwnership) throw new Error("只能将当前任务交接给同一工作空间的伙伴。");
+      throw new Error("仅可在当前任务及其所在空间内补充项目归属。");
     }
 
     const targetHasPriorRunInMatter = Boolean(
@@ -1247,6 +1256,11 @@ export class TeamOrchestrator {
       : undefined;
 
     const autoWake = params.autoWake !== false;
+    if (params.transferOwnership && (fromAgent.archived || matter.matterPhase === "cancelled"
+      || fromAgent.id === toAgent.id || params.returnToAgentId
+      || (params.intent !== "collaborate" && params.intent !== "revision"))) {
+      throw new Error("移交负责人适用于活跃任务的协作或修改交接，请选择另一位伙伴并省略自动回传。");
+    }
     const waveState = this.getMatterRelayWaveState(rootId);
 
     if (autoWake && waveState.nextHop > waveState.maxHops) {
@@ -1263,7 +1277,7 @@ export class TeamOrchestrator {
     const artifactIds = this.store.matterHandoffArtifacts(matter, { ...params, channelId, autoWake });
     const intentLabel = MATTER_RELAY_INTENT_LABELS[params.intent];
 
-    let wokenTask: BackgroundTask | undefined;
+    let wakeTask: BackgroundTaskInput | undefined;
     if (autoWake) {
       const docs = this.store.workspace.listDocuments({ rootTaskId: rootId, limit: 5 });
       const waveMails = this.store.workspace.listMail({ rootTaskId: rootId, limit: 200 });
@@ -1306,6 +1320,9 @@ export class TeamOrchestrator {
         const recentDigest = isolateSession ? undefined : this.buildRecentGroupTurnsDigest(rootId, matter);
         const sections = [
           relayHeader,
+          ...(params.transferOwnership
+            ? ["你已接任这件主任务的负责人。接手整个任务，直接向用户交付，并继续响应用户在此任务里的后续消息。"]
+            : []),
           ...latestRequest,
           `## 交接主题与内容\n主题：${subject}\n\n${summary}`,
           ...(nextAction ? [`## 期望你完成的动作\n${nextAction}`] : []),
@@ -1328,9 +1345,8 @@ export class TeamOrchestrator {
             : "协助";
       const requestId = `relay:${params.intent}${isolateSession ? ":fresh" : ""}:${randomUUID().slice(0, 8)}`;
 
-      wokenTask = this.store.createBackgroundTask({
+      wakeTask = {
         ...(matter.orgId ? { orgId: matter.orgId } : {}),
-        ...(matter.projectId ? { projectId: matter.projectId } : {}),
         requestId,
         title: `${taskTitlePrefix}：${boundText(subject, 88)}`,
         text: targetPrompt,
@@ -1344,44 +1360,48 @@ export class TeamOrchestrator {
         workspaceMode: matter.workspaceMode ?? "shared",
         ...(matter.workspacePath ? { workspacePath: matter.workspacePath } : {}),
         priority: (matter.priority ?? 0) + 5,
-      });
+      };
     }
 
     const mailBody = nextAction ? `${summary}\n\n下一步期望动作：${nextAction}` : summary;
-    const mail = this.store.workspace.sendMail({
-      channelId,
-      taskId: wokenTask?.id ?? params.sourceTaskId ?? rootId,
+    const { mail, wokenTask, assignedProject, nextOwnerId } = this.store.commitMatterHandoff({
       rootTaskId: rootId,
-      fromAgentId: fromAgent.id,
-      toAgentId: toAgent.id,
-      kind: params.intent === "review" ? "review_request" : "handoff",
-      subject,
-      body: mailBody,
-      artifactIds,
-      hopCount: hop,
-      metadata: {
-        ...(autoWake ? { matterRelay: true } : {}),
-        relayIntent: params.intent,
-        contextMode,
-        ...(autoWake ? { relayHop: hop, relayMaxHops: waveState.maxHops, relayWaveId: waveState.waveId } : {}),
-        relayFromAgentId: fromAgent.id,
-        relayToAgentId: toAgent.id,
-        ...(params.sourceTaskId ? { sourceTaskId: params.sourceTaskId } : {}),
-        ...(wokenTask ? { wokenTaskId: wokenTask.id } : {}),
-        ...(freshContext ? { freshContext: true } : {}),
-        ...(nextAction ? { nextAction } : {}),
-        ...(effectiveReturnToId ? { returnToAgentId: effectiveReturnToId } : {}),
-        ...(params.autoReturn ? { autoReturn: true } : {}),
-        ...(params.intent === "review" && wokenTask
-          ? { systemReviewDispatch: true, ...(isolateSession ? { independentReview: true } : {}), reviewTaskId: wokenTask.id }
-          : {}),
+      projectId: params.projectId,
+      transferOwnership: params.transferOwnership,
+      wakeTask,
+      mail: {
+        channelId,
+        taskId: params.sourceTaskId ?? rootId,
+        rootTaskId: rootId,
+        fromAgentId: fromAgent.id,
+        toAgentId: toAgent.id,
+        kind: params.intent === "review" ? "review_request" : "handoff",
+        subject,
+        body: mailBody,
+        artifactIds,
+        hopCount: hop,
+        metadata: {
+          ...(autoWake ? { matterRelay: true } : {}),
+          relayIntent: params.intent,
+          contextMode,
+          ...(autoWake ? { relayHop: hop, relayMaxHops: waveState.maxHops, relayWaveId: waveState.waveId } : {}),
+          relayFromAgentId: fromAgent.id,
+          relayToAgentId: toAgent.id,
+          ...(params.sourceTaskId ? { sourceTaskId: params.sourceTaskId } : {}),
+          ...(freshContext ? { freshContext: true } : {}),
+          ...(nextAction ? { nextAction } : {}),
+          ...(effectiveReturnToId ? { returnToAgentId: effectiveReturnToId } : {}),
+          ...(params.autoReturn ? { autoReturn: true } : {}),
+          ...(params.intent === "review" && autoWake && isolateSession ? { independentReview: true } : {}),
+        },
       },
-    }, wokenTask?.createdAt);
+    });
 
     this.addMatterCollaborators(rootId, fromAgent.id, toAgent.id, effectiveReturnToId);
 
     if (autoWake && wokenTask && matter.matterPhase !== "cancelled") {
-      const supersedeStaleRoot = matter.status === "interrupted" || matter.status === "failed" || matter.status === "stopped";
+      const supersedeStaleRoot = matter.status === "interrupted" || matter.status === "failed" || matter.status === "stopped"
+        || Boolean(nextOwnerId && matter.status === "queued");
       this.store.updateMatterMeta(rootId, {
         ...(supersedeStaleRoot ? { status: "completed" as const, error: null, finishedAt: matter.finishedAt ?? wokenTask.createdAt } : {}),
         matterPhase: "running",
@@ -1406,13 +1426,17 @@ export class TeamOrchestrator {
       ok: true,
       mail,
       ...(wokenTask ? { wokenTaskId: wokenTask.id } : {}),
+      ...(assignedProject ? { assignedProjectId: assignedProject.id } : {}),
+      ...(nextOwnerId ? { ownerAgentId: nextOwnerId } : {}),
       relayIntent: params.intent,
       contextMode,
       hopCount: hop,
       maxHops: waveState.maxHops,
       remainingHops,
       ...(effectiveReturnToId ? { returnToAgentId: effectiveReturnToId } : {}),
-      message: autoWake
+      message: nextOwnerId
+        ? `「${toAgent.name}」已接任任务负责人。${autoWake ? "对方将直接推进，" : ""}后续未点名的消息将由对方接收。请简短告知用户并结束本轮。`
+        : autoWake
         ? `已将球权传给「${toAgent.name}」（${intentLabel} · 第 ${hop}/${waveState.maxHops} 跳，剩余 ${remainingHops} 跳）。${returnHint}无需等待，请简短告知用户并立即结束本轮，由对方直接在群聊中推进并发言。`
         : `已记录向「${toAgent.name}」的交接信息（未唤醒）。`,
     };
