@@ -19,6 +19,7 @@ test("service entitlements use the signed-in account, recheck cloud upgrades and
     accessToken: "test-access", refreshToken: "test-refresh",
   });
   let capabilities = [];
+  let cloudEnabled = false;
   const queries = [];
   const cloud = new KeylineCloudService({
     store,
@@ -31,7 +32,7 @@ test("service entitlements use the signed-in account, recheck cloud upgrades and
       return Response.json({
         ok: true, account: user, plans: [], grants: [], teams: [], isAdmin: true, adminUrl: "/admin/services",
         ai: { enabled: false, remainingPercent: 0, resetsAt: Date.now(), packRemainingPercent: null },
-        cloud: { storageMB: null, usedBytes: 0, retentionDays: 1 },
+        cloud: { enabled: cloudEnabled, storageMB: null, usedBytes: 0, retentionDays: 1, trialDaysAvailable: 30 },
       });
     },
   });
@@ -47,18 +48,25 @@ test("service entitlements use the signed-in account, recheck cloud upgrades and
   capabilities = ["entitlements.v1"];
   const result = await cloud.getEntitlements();
   assert.equal(result.state, "ready");
-  assert.equal(result.summary.isAdmin, false);
+  assert.equal("isAdmin" in result.summary, false);
+  assert.equal("plans" in result.summary, false);
   assert.equal("adminUrl" in result.summary, false);
   assert.equal(result.serverUrl, serverUrl);
   assert.equal(result.summary.account.id, user.id);
+  assert.equal("trialDaysAvailable" in result.summary.cloud, false);
+  assert.equal(cloud.getStatusSnapshot().personalCloudEnabled, false);
   assert.equal(queries.length, 1);
   const [[url, init]] = queries;
-  assert.equal(url, serverUrl + "/v1/entitlements?bundles=1");
+  assert.equal(url, serverUrl + "/v1/entitlements?bundles=1&view=usage");
   assert.equal(init.method, "GET");
   assert.equal(init.headers.authorization, "Bearer test-access");
   assert.equal(init.headers["x-keyline-client-kind"], "desktop");
   assert.ok(init.headers["x-keyline-client-version"]);
+  cloudEnabled = true;
+  const refreshed = await cloud.getEntitlements();
+  assert.equal(refreshed.summary.cloud.enabled, true);
+  assert.equal(cloud.getStatusSnapshot().personalCloudEnabled, true);
   await cloud.logout();
   assert.deepEqual(await cloud.getEntitlements(), {state:"signedOut"});
-  assert.equal(queries.length, 1);
+  assert.equal(queries.length, 2);
 });
