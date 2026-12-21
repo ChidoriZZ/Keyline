@@ -35,7 +35,7 @@ import {
   type DesktopPetSettingsRecord,
   type PartnerCompanionScene,
 } from "./mofli-partner";
-import feishuLogoUrl from "./assets/connectors/feishu.svg";
+import { PluginSites, type PluginSitesProps } from "./PluginSites";
 
 export type { QuickSiteItem };
 
@@ -91,18 +91,6 @@ function SiteBrandGlyph({ site }: { site: QuickSiteItem }) {
           <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z" />
         </svg>
       );
-    case "feishu":
-      return (
-        <img
-          src={feishuLogoUrl}
-          alt=""
-          width={21}
-          height={21}
-          draggable={false}
-          aria-hidden="true"
-          style={{ display: "block" }}
-        />
-      );
     case "google":
       return (
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -117,13 +105,6 @@ function SiteBrandGlyph({ site }: { site: QuickSiteItem }) {
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true">
           <path d="M6.2 3.2 10.4 4.7v11.6l5.4-3.1-2.4-1.1-1.5-3.7 7.9 2.8v4L10.4 20.8 6.2 18.4V3.2Z" fill="#008373" />
           <path d="M10.4 16.3 19.8 11.2v4L10.4 20.8v-4.5Z" fill="#00a896" />
-        </svg>
-      );
-    case "notion":
-      return (
-        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-          <rect x="4" y="3.5" width="16" height="17" rx="3" stroke="currentColor" strokeWidth="1.75" />
-          <path d="M8.7 16V8.4h1.6l3.9 5.3V8.4h1.4V16h-1.5l-4-5.4V16H8.7Z" fill="currentColor" />
         </svg>
       );
     default: {
@@ -204,7 +185,7 @@ function StartSuggestLeadingIcon({ item }: { item: BrowserOmniboxSuggestion }) {
   );
 }
 
-export interface EmbeddedBrowserStartPageProps {
+export interface EmbeddedBrowserStartPageProps extends PluginSitesProps {
   compact: boolean;
   busy: boolean;
   allTabs: BrowserTabSnapshot[];
@@ -216,6 +197,9 @@ export interface EmbeddedBrowserStartPageProps {
 }
 
 export function EmbeddedBrowserStartPage({
+  scope,
+  startTabId,
+  onPluginOpened,
   compact,
   busy,
   allTabs,
@@ -420,7 +404,7 @@ export function EmbeddedBrowserStartPage({
             />
           </div>
           <h2 className="eb-start-title">{t("Keyline 浏览器", "Keyline Browser")}</h2>
-          <p className="eb-start-sub">{t("共享登录态，按任务隔离你与伙伴的浏览页签", "Share sign-in sessions, with your and Partners' tabs isolated by Task")}</p>
+          <p className="eb-start-sub">{t("按任务管理页签，引用网页或选文与伙伴协作", "Organize tabs by task and share pages or selected text with your partner")}</p>
 
           {(activeAgentTabs.length > 0 || awaitingTabs.length > 0) && (
             <div className="eb-start-live-pills">
@@ -523,6 +507,8 @@ export function EmbeddedBrowserStartPage({
           )}
         </div>
 
+        <PluginSites startTabId={startTabId} scope={scope} onPluginOpened={onPluginOpened} />
+
         {/* Safari-Style Favorites Tile Grid */}
         <section className="eb-start-section" aria-label={t("常用网站", "Favorites")}>
           <div className="eb-start-section-head">
@@ -538,7 +524,7 @@ export function EmbeddedBrowserStartPage({
                     <circle cx="8" cy="8" r="2.2" />
                     <path d="M8 2.2v1.5m0 8.6v1.5M2.2 8h1.5m8.6 0h1.5M3.9 3.9l1.1 1.1m6 6 1.1 1.1M12.1 3.9 11 5m-6 6-1.1 1.1" />
                   </svg>
-                  <span>{library.bookmarks.length === 0 && library.history.length === 0 ? t("浏览器设置 / 导入 Chrome", "Browser Settings / Import Chrome") : t("浏览器设置", "Browser Settings")}</span>
+                  <span>{library.bookmarks.length === 0 && library.history.length === 0 ? t("内置浏览器设置 / 导入 Chrome", "Built-in Browser Settings / Import Chrome") : t("内置浏览器设置", "Built-in Browser Settings")}</span>
                 </button>
               )}
               {library.quickSitesCustomized && (

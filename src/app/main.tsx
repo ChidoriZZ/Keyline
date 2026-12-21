@@ -1,14 +1,18 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { syncProviderUis } from "../plugins/provider-sync";
 import { lazy, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import "../shared/panel.css";
+import "../../packages/ui/disclosure.css";
 import "../../packages/ui/segmented-capsule.css";
 import "../../packages/ui/menu.css";
 import "../../packages/ui/tooltip.css";
 import { LauncherFrame } from "./LauncherFrame";
 import { WindowErrorBoundary } from "./WindowErrorBoundary";
+import { NoticeProvider } from "../shared/FloatingNotice";
+import { WorkspaceLoading } from "../shared/WorkspaceLoading";
 import { initI18nSync } from "../shared/i18n-sync";
 import { installImePinyinSpaceFix } from "../shared/ime-pinyin-spaces";
 import { initThemeRuntime } from "../shared/theme-runtime";
@@ -25,18 +29,22 @@ const Launcher = lazy(() =>
 const ScreenshotOverlay = lazy(() =>
   import("../panels/ScreenshotOverlay").then(({ ScreenshotOverlay }) => ({ default: ScreenshotOverlay })),
 );
-const Settings = lazy(() =>
-  import("../settings/Settings").then(({ Settings }) => ({ default: Settings })),
-);
+const Settings = lazy(async () => {
+  const view = import("../settings/Settings").then(({ Settings }) => ({ default: Settings }));
+  await syncProviderUis();
+  return view;
+});
 const PinnedToolWindow = lazy(() =>
   import("../a2ui/PinnedToolWindow").then(({ PinnedToolWindow }) => ({ default: PinnedToolWindow })),
 );
 const PinnedScreenshotWindow = lazy(() =>
   import("../panels/PinnedScreenshotWindow").then(({ PinnedScreenshotWindow }) => ({ default: PinnedScreenshotWindow })),
 );
-const AgentWorkspaceWindow = lazy(() =>
-  import("../panels/AgentWorkspaceWindow").then(({ AgentWorkspaceWindow }) => ({ default: AgentWorkspaceWindow })),
-);
+const AgentWorkspaceWindow = lazy(async () => {
+  const view = import("../panels/AgentWorkspaceWindow").then(({ AgentWorkspaceWindow }) => ({ default: AgentWorkspaceWindow }));
+  await syncProviderUis();
+  return view;
+});
 const DesktopPetWindow = lazy(() =>
   import("../panels/DesktopPetWindow").then(({ DesktopPetWindow }) => ({ default: DesktopPetWindow })),
 );
@@ -141,6 +149,7 @@ if (label === "launcher" || pinned || pinnedShot || label === "agent-workspace")
   document.addEventListener("drop", preventFileNavigation);
 }
 if (isTauri()) {
+  if (/^win/i.test(navigator.platform)) document.documentElement.dataset.desktopPlatform = "windows";
   if (label === "launcher" || label === "context") {
     watchPanelMotion(root, label);
   }
@@ -151,12 +160,14 @@ if (isTauri()) {
 }
 createRoot(root).render(
   <WindowErrorBoundary windowLabel={pinned ? "pinned-tool" : pinnedShot ? "pinned-shot" : label}>
-    <Suspense fallback={null}>
-      {pinned ? <PinnedToolWindow /> : pinnedShot ? <PinnedScreenshotWindow /> : label === "context" ? <ContextPanel /> : label === "screenshot" ? <ScreenshotOverlay /> : label === "settings" ? <Settings /> :
-        label === "agent-workspace" ? <AgentWorkspaceWindow /> :
-        label === "desktop-pet" ? <DesktopPetWindow /> :
-        label === "dynamic-island" ? <DynamicIslandWindow /> :
-        isTauri() ? <LauncherFrame><Launcher /></LauncherFrame> : <Launcher />}
-    </Suspense>
+    <NoticeProvider>
+      <Suspense fallback={label === "agent-workspace" ? <WorkspaceLoading /> : null}>
+        {pinned ? <PinnedToolWindow /> : pinnedShot ? <PinnedScreenshotWindow /> : label === "context" ? <ContextPanel /> : label === "screenshot" ? <ScreenshotOverlay /> : label === "settings" ? <Settings /> :
+          label === "agent-workspace" ? <AgentWorkspaceWindow /> :
+          label === "desktop-pet" ? <DesktopPetWindow /> :
+          label === "dynamic-island" ? <DynamicIslandWindow /> :
+          isTauri() ? <LauncherFrame><Launcher /></LauncherFrame> : <Launcher />}
+      </Suspense>
+    </NoticeProvider>
   </WindowErrorBoundary>,
 );

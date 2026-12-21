@@ -33,6 +33,7 @@ export interface CloudDeviceEngineCap {
 export interface CloudDeviceView {
   deviceId: string;
   name: string;
+  remark?: string;
   platform: string;
   arch: string;
   appVersion: string;
@@ -40,6 +41,7 @@ export interface CloudDeviceView {
     engines?: CloudDeviceEngineCap[];
     projects?: Array<{ id: string; name: string; hasLocalCwd: boolean }>;
     supportsWorkstation?: boolean;
+    isWebClient?: boolean;
     appVersion?: string;
   };
   online: boolean;
@@ -84,6 +86,11 @@ export interface CloudRemoteWorkstationRunView {
 export type CloudWsStatusView = "disconnected" | "connecting" | "connected" | "reconnecting";
 
 export interface CloudStatusSnapshotView {
+  workstationId?: string;
+  projectionEnabled?: boolean;
+  supportsDeviceRemarks?: boolean;
+  supportsPersonalSharing?: boolean;
+  personalCloudEnabled?: boolean;
   signedIn: boolean;
   serverUrl: string;
   defaultServerUrl: string;
@@ -158,8 +165,33 @@ export function formatCloudRegionLabel(region?: string | null): string {
   return map[clean] ?? region!.trim();
 }
 
+export function deviceDisplayName(device: Pick<CloudDeviceView, "name" | "remark">): string {
+  return device.remark?.trim() || device.name;
+}
+
+export function deviceNameForId(
+  status: Pick<CloudStatusSnapshotView, "devices"> | null,
+  deviceId: string | undefined,
+  fallback: string,
+): string {
+  const device = status?.devices?.find(d => d.deviceId === deviceId);
+  return device ? deviceDisplayName(device) : fallback;
+}
+
+export function isDesktopWorkstationDevice(d: Pick<CloudDeviceView, "platform" | "isCurrentDevice"> & {
+  capabilities?: Pick<NonNullable<CloudDeviceView["capabilities"]>, "supportsWorkstation" | "isWebClient">;
+}): boolean {
+  return !d.isCurrentDevice && d.capabilities?.supportsWorkstation !== false && !d.capabilities?.isWebClient
+    && !/web$|^(?:android|ios|ipados)$/i.test(d.platform);
+}
+
+export function otherComputers(account: { devices: readonly CloudDeviceView[] | null; deviceId?: string }): CloudDeviceView[] {
+  return (account.devices ?? []).filter(d => d.deviceId !== account.deviceId && isDesktopWorkstationDevice(d))
+    .sort((a, b) => Number(b.online) - Number(a.online) || (b.lastSeenAt || 0) - (a.lastSeenAt || 0));
+}
+
 export function pickOnlinePeerWorkstations(devices: readonly CloudDeviceView[]): CloudDeviceView[] {
-  return devices.filter((d) => d.online && !d.isCurrentDevice);
+  return otherComputers({ devices }).filter(d => d.online);
 }
 
 export function summarizeAvailableDeviceEngines(device: CloudDeviceView): string[] {
@@ -239,7 +271,7 @@ export function evaluateLocalEngineConsistencyClient(params: {
     if (hit) {
       matchingRemoteDevices.push({
         deviceId: dev.deviceId,
-        deviceName: dev.name,
+        deviceName: deviceDisplayName(dev),
         platform: dev.platform,
         engineId: hit.id,
         engineName: hit.name || primaryName,

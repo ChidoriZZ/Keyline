@@ -1,11 +1,14 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { PartnerAvatar } from "../../panels/PartnerAvatar.tsx";
+import { TaskProjectLabel } from "../../panels/TaskProjectLabel.tsx";
 import { useI18n } from "../../shared/i18n.ts";
+import { WorkspaceLoading } from "../../shared/WorkspaceLoading.tsx";
 import { resolveMatterSidebarStatus } from "../../shared/matter-disposition.ts";
+import { matterAttention, pendingByMatter } from "../../shared/matter-attention.ts";
 import { MatterStatusGlyph } from "../../shared/MatterStatusGlyph.tsx";
 import {
   filterMobileMatters,
-  findProjectName,
+  mobileCardSummary,
   formatMobileTime,
   type MobileTaskFilter,
 } from "./mobile-helpers.ts";
@@ -22,19 +25,22 @@ import type { MobileWorkspaceStore } from "./mobile-workspace-store.ts";
 
 export function MobileTasksTab({
   store,
+  attentionCounts,
   onOpenMatter,
   onOpenNewTask,
-  onOpenOrgSwitcher,
+  leading,
 }: {
   store: MobileWorkspaceStore;
+  attentionCounts: string;
   onOpenMatter: (taskId: string) => void;
   onOpenNewTask: (projectId?: string) => void;
-  onOpenOrgSwitcher: () => void;
+  leading: ReactNode;
 }) {
   const { tr } = useI18n();
   const [filter, setFilter] = useState<MobileTaskFilter>("all");
   const [projectFilter, setProjectFilter] = useState<string>("all");
   const [showSearch, setShowSearch] = useState(false);
+  const searchRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [projectSheetOpen, setProjectSheetOpen] = useState(false);
 
@@ -42,7 +48,9 @@ export function MobileTasksTab({
     () => store.projects.filter((p) => !p.archived),
     [store.projects],
   );
+  const projectsById = useMemo(() => new Map(store.projects.map((p) => [p.id, p])), [store.projects]);
 
+  const pendingApprovalsByMatter = useMemo(() => pendingByMatter(store.pendingApprovals), [store.pendingApprovals]);
   const { items, counts } = useMemo(
     () =>
       filterMobileMatters({
@@ -51,51 +59,33 @@ export function MobileTasksTab({
         projectId: projectFilter,
         query,
         agentsById: store.agentsById,
+        pendingApprovalsByMatter,
       }),
-    [store.matters, filter, projectFilter, query, store.agentsById],
+    [store.matters, filter, projectFilter, query, store.agentsById, pendingApprovalsByMatter],
   );
-
-  const pendingApprovalsByMatter = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const ap of store.pendingApprovals) {
-      const key = ap.rootTaskId || ap.taskId;
-      if (key) map.set(key, (map.get(key) ?? 0) + 1);
-    }
-    return map;
-  }, [store.pendingApprovals]);
 
   const filterChips: Array<{ id: MobileTaskFilter; label: string; count: number }> = [
     { id: "all", label: tr("全部", "All"), count: counts.all },
     { id: "my_turn", label: tr("待处理", "My Turn"), count: counts.my_turn },
-    { id: "in_progress", label: tr("进行中", "Running"), count: counts.in_progress },
+    { id: "in_progress", label: store.workstationOnline ? tr("进行中", "Running") : tr("未完成", "Open"), count: counts.in_progress },
     { id: "waiting", label: tr("搁置", "Waiting"), count: counts.waiting },
     { id: "closed", label: tr("已完成", "Done"), count: counts.closed },
   ];
 
+  const hasQuery = Boolean(query.trim());
+  const filtered = hasQuery || projectFilter !== "all" || filter !== "all";
   const selectedProjectLabel = projectFilter === "all"
     ? tr("全部项目", "All Projects")
     : projectFilter === "unassigned"
       ? tr("未归属", "Unassigned")
-      : findProjectName(activeProjects, projectFilter) ?? tr("项目", "Project");
+      : projectsById.get(projectFilter)?.name ?? tr("项目", "Project");
 
   return (
     <>
       <MobileNavBar
-        left={
-          store.activeOrg ? (
-            <button
-              type="button"
-              className="m-org-pill-btn"
-              onClick={onOpenOrgSwitcher}
-              aria-label={tr("切换工作空间", "Switch workspace")}
-            >
-              <span className="m-org-dot" style={{ background: store.activeOrg.color || "var(--m-text)" }} />
-              <span>{store.activeOrg.name}</span>
-              <ChevronDownIcon />
-            </button>
-          ) : null
-        }
+        left={leading}
         title={tr("任务", "Tasks")}
+        subtitle={attentionCounts}
         right={
           <>
             <button
@@ -103,10 +93,8 @@ export function MobileTasksTab({
               className="m-nav-icon-btn"
               aria-label={tr("搜索任务", "Search tasks")}
               onClick={() => {
-                setShowSearch((prev) => {
-                  if (prev) setQuery("");
-                  return !prev;
-                });
+                if (showSearch) setQuery("");
+                setShowSearch(!showSearch);
               }}
             >
               <SearchIcon />
@@ -117,7 +105,7 @@ export function MobileTasksTab({
               aria-label={tr("新建任务", "New task")}
               onClick={() => onOpenNewTask(projectFilter)}
             >
-              <PlusIcon />
+              <PlusIcon circled />
             </button>
           </>
         }
@@ -128,7 +116,9 @@ export function MobileTasksTab({
           <div className="m-search-box">
             <SearchIcon />
             <input
+              ref={searchRef}
               type="search"
+              aria-label={tr("搜索任务", "Search tasks")}
               placeholder={tr("搜索任务标题、摘要或伙伴", "Search tasks or partners")}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -138,8 +128,11 @@ export function MobileTasksTab({
               <button
                 type="button"
                 className="m-search-clear"
-                aria-label={tr("清空", "Clear")}
-                onClick={() => setQuery("")}
+                aria-label={tr("清空搜索", "Clear search")}
+                onClick={() => {
+                  setQuery("");
+                  searchRef.current?.focus();
+                }}
               >
                 ×
               </button>
@@ -148,124 +141,118 @@ export function MobileTasksTab({
         </div>
       )}
 
-      <div className="m-chip-rail" role="tablist" aria-label={tr("任务筛选", "Task filters")}>
+      <div className="m-task-filters">
         {activeProjects.length > 0 && (
           <button
             type="button"
-            className={`m-chip${projectFilter !== "all" ? " is-active" : ""}`}
+            aria-haspopup="dialog"
+            aria-expanded={projectSheetOpen}
+            className={`m-chip m-task-project-filter${projectFilter !== "all" ? " is-active" : ""}`}
             onClick={() => setProjectSheetOpen(true)}
           >
             <span>{selectedProjectLabel}</span>
             <ChevronDownIcon />
           </button>
         )}
-        {filterChips.map((chip) => (
-          <button
-            key={chip.id}
-            type="button"
-            role="tab"
-            aria-selected={filter === chip.id}
-            className={`m-chip${filter === chip.id ? " is-active" : ""}`}
-            onClick={() => setFilter(chip.id)}
-          >
-            <span>{chip.label}</span>
-            {chip.count > 0 && <span className="m-chip-count">{chip.count}</span>}
-          </button>
-        ))}
+        <div className="m-chip-rail" role="tablist" aria-label={tr("任务筛选", "Task filters")}>
+          {filterChips.map((chip) => (
+            <button
+              key={chip.id}
+              type="button"
+              role="tab"
+              aria-selected={filter === chip.id}
+              className={`m-chip${filter === chip.id ? " is-active" : ""}`}
+              onClick={() => setFilter(chip.id)}
+            >
+              <span>{chip.label}</span>
+              {chip.count > 0 && <span className="m-chip-count">{chip.count}</span>}
+            </button>
+          ))}
+        </div>
       </div>
 
       {store.loading ? (
-        <div className="m-empty">
-          <span className="m-spinner" />
-          <p>{tr("正在同步云端任务…", "Syncing tasks…")}</p>
-        </div>
+        <WorkspaceLoading label={tr("正在读取任务", "Loading tasks")} />
       ) : items.length === 0 ? (
         <div className="m-empty">
           <div className="m-empty-icon">
             <TasksTabIcon active />
           </div>
           <h3>
-            {query
-              ? tr("没有匹配的任务", "No matching tasks")
-              : filter === "my_turn"
-                ? tr("当前没有待处理的任务", "Nothing needs your attention")
-                : tr("还没有任务", "No Tasks Yet")}
+            {!hasQuery && filter === "my_turn" ? tr("当前没有待处理的任务", "Nothing needs your attention")
+              : filtered ? tr("没有匹配的任务", "No matching tasks")
+              : !store.workstationOnline ? tr("暂无可查看的任务", "No tasks available offline")
+              : tr("还没有任务", "No Tasks Yet")}
           </h3>
-          <p>
-            {tr(
-              "点击右上角「+」即可随时布置任务，即使电脑休眠也会排队并在上线后自动执行。",
-              "Tap + to create a task anytime. Even if your desktop is asleep, it queues and runs once online.",
-            )}
-          </p>
-          <button
-            type="button"
-            className="m-btn m-btn-primary m-btn-sm"
-            style={{ marginTop: 6 }}
-            onClick={() => onOpenNewTask(projectFilter)}
-          >
-            <PlusIcon />
-            <span>{tr("新建任务", "New Task")}</span>
-          </button>
+          {hasQuery ? (
+            <p>{tr("换个关键词试试。", "Try another search term.")}</p>
+          ) : filtered ? (
+            <button
+              type="button"
+              className="m-btn m-btn-secondary m-btn-sm"
+              onClick={() => {
+                setFilter("all");
+                setProjectFilter("all");
+              }}
+            >
+              {tr("清空筛选", "Clear filters")}
+            </button>
+          ) : (
+            <p>
+              {store.workstationOnline
+                ? tr("点击右上角「+」新建任务。", "Tap + to create a task.")
+                : tr("新任务将排队，等这台电脑上线后执行。", "New tasks will wait for this computer to come online.")}
+            </p>
+          )}
         </div>
       ) : (
         <div className="m-flat-list">
           {items.map((matter) => {
             const ownerId = matter.ownerAgentId || matter.task.ownerAgentId || "";
             const owner = store.agentsById.get(ownerId);
-            const pendingCount = Math.max(
-              matter.pendingDecisionCount ?? 0,
-              pendingApprovalsByMatter.get(matter.task.id) ?? 0,
-            );
+            const approval = pendingApprovalsByMatter.get(matter.task.id);
+            const summary = mobileCardSummary(matterAttention(matter, approval)?.text || matter.bossSummary || "") || matter.task.text;
+            const pendingCount = Math.max(matter.pendingDecisionCount ?? 0, approval ? 1 : 0);
             const phaseFallback = matter.task.status === "queued" ? tr("排队中", "Queued") : tr("推进中", "Running");
             const sidebarStatus = resolveMatterSidebarStatus(matter, phaseFallback, {
               pendingApprovalCount: pendingCount,
             });
-            const projectName = findProjectName(activeProjects, matter.task.projectId);
+            const showRecord = !store.workstationOnline && !matter.task.cloudQueued && sidebarStatus.statusTone === "busy";
+            const project = matter.task.projectId ? projectsById.get(matter.task.projectId) : undefined;
             const updatedAt = matter.lastDeliveredAt ?? matter.task.updatedAt ?? matter.task.createdAt;
 
             return (
-              <button
+              <div
                 key={matter.task.id}
-                type="button"
                 className="m-flat-row is-task"
                 onClick={() => onOpenMatter(matter.task.id)}
               >
                 <span className="m-task-glyph-col">
-                  <MatterStatusGlyph kind={sidebarStatus.iconKind} />
+                  <MatterStatusGlyph kind={showRecord ? "waiting" : sidebarStatus.iconKind} />
                 </span>
 
                 <div className="m-cell-body">
                   <div className="m-cell-top" style={{ alignItems: "flex-start" }}>
-                    <h3 className="m-task-title">{matter.task.title || tr("未命名任务", "Untitled Task")}</h3>
+                    <button type="button" className="m-task-title">{matter.task.title || tr("未命名任务", "Untitled Task")}</button>
                     <span className="m-cell-time">{formatMobileTime(updatedAt)}</span>
                   </div>
 
-                  {(matter.bossSummary || matter.task.text) && (
-                    <p className="m-task-summary">{matter.bossSummary || matter.task.text}</p>
-                  )}
+                  {summary && summary.trim() !== matter.task.title?.trim() && <p className="m-task-summary">{summary}</p>}
 
                   <div className="m-task-foot">
                     <div className="m-task-owner">
+                      {projectFilter === "all" && project && <TaskProjectLabel project={project} />}
                       <PartnerAvatar agent={owner} size="xs" />
                       <span>{owner?.name ?? tr("默认伙伴", "Default Partner")}</span>
-                      {projectName && <span className="m-pill is-muted">{projectName}</span>}
                     </div>
-                    <div className="m-task-meta-pills">
-                      {sidebarStatus.railTag && (
-                        <span className={`m-pill is-${sidebarStatus.railTag.tone}`}>
-                          {sidebarStatus.railTag.label}
-                        </span>
-                      )}
-                      {matter.subtaskCount > 0 && (
-                        <span>
-                          {matter.progressDone}/{matter.progressTotal || matter.subtaskCount}
-                        </span>
-                      )}
-                      {matter.artifactCount > 0 && <span>📎 {matter.artifactCount}</span>}
-                    </div>
+                    {showRecord ? <span className="m-pill is-muted">{tr("上次记录", "Saved record")}</span> : sidebarStatus.railTag && (
+                      <span className={`m-pill is-${sidebarStatus.railTag.tone}`}>
+                        {sidebarStatus.railTag.label}
+                      </span>
+                    )}
                   </div>
                 </div>
-              </button>
+              </div>
             );
           })}
         </div>

@@ -1,3 +1,10 @@
+import { extractTableMaterials } from "../shared/tool-table-import.ts";
+import { WorkFilePicker, type PickRequest } from "./WorkFilePicker";
+import { SaveWorkDialog, type WorkSaveRequest } from "./SaveWorkDialog";
+import { checkedSaveFiles, type WorkBinding } from "../shared/work-save.ts";
+import { materialDisplayNames } from "../shared/tool-materials.ts";
+import { bytesToBase64 } from "../shared/tool-launcher.ts";
+import { toolReturnRoute } from "../shared/tool-return.ts";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -10,7 +17,9 @@ import {
 } from "../../packages/agent/a2ui.ts";
 import { findBuiltinTool } from "../../packages/agent/builtin-tools.ts";
 import { Button } from "../../packages/ui/index.js";
+import { toolExportError } from "../shared/tool-export.ts";
 import { getSecretInputCopy } from "../shared/approval-presentation.ts";
+import { useNotice } from "../shared/FloatingNotice";
 import { tr as trCurrent, useI18n } from "../shared/i18n";
 import { usePlatformCapabilities } from "../shared/platform-capabilities.ts";
 import { getBuiltinA2UIController } from "./builtin-controllers";
@@ -25,8 +34,9 @@ export interface ToolPanelHostProps {
   pluginSlug?: string;
   pluginToolSlug?: string;
   initialInput?: Record<string, unknown>;
-  /** Optional TaskProject ID injected into `tool_a2ui_init` for `project_bound` tools. */
-  projectId?: string;
+  workBinding?: WorkBinding;
+  returnScope?: string;
+  returnOrgId?: string;
   /** Rendering mode: full panel/pinned window (default) vs compact inline mini-window inside chat. */
   presentation?: "panel" | "inline";
   /** Called whenever the active A2UI surface changes (e.g. layout switches between compact and split). */
@@ -37,6 +47,20 @@ export interface ToolPanelHostProps {
   onOpenLink?: (url: string) => void;
   /** Called whenever the tool initializes / runs so parent lists can refresh usage counters. */
   onUsageChanged?: () => void;
+}
+
+interface OriginalMaterial {
+  name: string;
+  mime: string;
+  text?: string;
+  base64?: string;
+}
+
+function isOriginalMaterial(value: unknown): value is OriginalMaterial {
+  if (!value || typeof value !== "object") return false;
+  const item = value as Partial<OriginalMaterial>;
+  return typeof item.name === "string" && typeof item.mime === "string"
+    && (typeof item.text === "string" || typeof item.base64 === "string");
 }
 
 interface PendingToolSecretPrompt {
@@ -55,7 +79,9 @@ export function ToolPanelHost({
   pluginSlug,
   pluginToolSlug,
   initialInput,
-  projectId,
+  workBinding,
+  returnScope,
+  returnOrgId,
   presentation = "panel",
   onSurfaceChange,
   onOpenTool,
@@ -70,7 +96,6 @@ export function ToolPanelHost({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [retryNonce, setRetryNonce] = useState(0);
-  const [toast, setToast] = useState<{ tone: "ok" | "info" | "warn" | "error"; text: string } | null>(null);
   const platformCaps = usePlatformCapabilities();
   const toolSecretCopy = getSecretInputCopy("tool_secret", platformCaps.platform);
   const [secretPrompt, setSecretPrompt] = useState<PendingToolSecretPrompt | null>(null);
@@ -78,6 +103,30 @@ export function ToolPanelHost({
   const [secretRevealed, setSecretRevealed] = useState(false);
   const [secretSaving, setSecretSaving] = useState(false);
   const [secretError, setSecretError] = useState("");
+
+  const [pickRequest, setPickRequest] = useState<PickRequest>();
+  const [savingWork, setSavingWork] = useState<WorkSaveRequest | null>(null);
+  const [savedBinding, setSavedBinding] = useState<WorkBinding>();
+  const historyOrg = useRef<string | undefined>(undefined);
+  // Files live only for this panel session. Extensions receive a random reference, never a file path.
+  const drops = useRef(new Map<string, File>());
+  const rememberDrop = useCallback((file: File) => {
+    if (!historyOrg.current) return;
+    const id = crypto.randomUUID();
+    if (drops.current.size >= 64) drops.current.delete(drops.current.keys().next().value!);
+    drops.current.set(id, file);
+    return id;
+  }, []);
+  const materialsRef = useRef<OriginalMaterial[]>([]);
+  materialsRef.current = Array.isArray(initialInput?.keylineMaterials)
+    ? initialInput.keylineMaterials : [];
+  const [forward, setForward] = useState<{
+    effect: Extract<A2UIEffect, { type: "open_new_task" }>;
+    materials: (OriginalMaterial & { label: string })[];
+    selected: number[];
+    includeQuestion?: boolean;
+  } | null>(null);
+  const [forwarding, setForwarding] = useState(false);
 
   const sessionIdRef = useRef<string | null>(null);
   const surfaceRef = useRef<A2UISurfaceState | null>(null);
@@ -90,7 +139,6 @@ export function ToolPanelHost({
   onUsageChangedRef.current = onUsageChanged;
   const onSurfaceChangeRef = useRef(onSurfaceChange);
   onSurfaceChangeRef.current = onSurfaceChange;
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dispatchActionRef = useRef<((action: A2UIUserAction) => Promise<void>) | null>(null);
   const controller = getBuiltinA2UIController(toolId);
   const isPluginWebview = uiKind === "webview" || webviewFallback;
@@ -99,25 +147,15 @@ export function ToolPanelHost({
     onSurfaceChangeRef.current?.(surface);
   }, [surface]);
 
+  const showNotice = useNotice();
   const showToast = useCallback((text: string, tone: "ok" | "info" | "warn" | "error" = "ok") => {
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    setToast({ tone, text });
-    toastTimerRef.current = setTimeout(() => setToast(null), 2200);
-  }, []);
+    showNotice(text, { tone: tone === "ok" ? "success" : tone });
+  }, [showNotice]);
 
   const handleOpenUrl = useCallback(async (rawUrl: string) => {
-    let url = typeof rawUrl === "string" ? rawUrl.trim() : "";
+    const url = typeof rawUrl === "string" ? rawUrl.trim() : "";
     if (!url) return;
     if (/^keyline:\/\//i.test(url)) {
-      // Auto-inherit active projectId for keyline://task/new when tool didn't pass one explicitly.
-      if (projectId && /^keyline:\/\/task\/new(?:\?|$)/i.test(url)) {
-        const qIdx = url.indexOf("?");
-        const params = new URLSearchParams(qIdx >= 0 ? url.slice(qIdx + 1) : "");
-        if (!params.get("projectId") && !params.get("project")) {
-          params.set("projectId", projectId);
-          url = `keyline://task/new?${params.toString()}`;
-        }
-      }
       if (onOpenLinkRef.current) {
         onOpenLinkRef.current(url);
         return;
@@ -134,14 +172,21 @@ export function ToolPanelHost({
       return;
     }
     await invoke("agent_open_link", { url });
-  }, [projectId]);
+  }, []);
 
   const runEffects = useCallback(async (effects?: A2UIEffect[]) => {
     if (!effects?.length) return;
     for (const eff of effects) {
       try {
+        if (eff.type === "save_file" || eff.type === "copy_image") {
+          const problem = toolExportError(eff.type, eff);
+          if (problem) {
+            showToast(problem, "error");
+            return; // A later success toast must not conceal the failed export.
+          }
+        }
         if (eff.type === "toast") {
-          showToast(eff.text, eff.tone ?? "info");
+          showToast(trCurrent("小工具 · {text}", "Tool · {text}", { text: eff.text }), eff.tone ?? "info");
         } else if (eff.type === "copy_text") {
           try {
             await invoke("copy_text", { text: eff.text });
@@ -161,13 +206,56 @@ export function ToolPanelHost({
           if (saved) showToast(trCurrent("已保存 {filename}", "Saved {filename}", { filename: eff.filename }), "ok");
         } else if (eff.type === "open_url") {
           await handleOpenUrl(eff.url);
+        } else if (eff.type === "pick_data_source") {
+          const sessionId = sessionIdRef.current;
+          if (!isTauri() || !sessionId) throw new Error(trCurrent("请在桌面版选择来源。", "Select a source on desktop."));
+          const selected = await invoke<{ id: string; label: string; kind: string } | null>("tool_pick_data_source", {
+            sessionId, toolId, kind: eff.kind,
+          });
+          if (selected && sessionIdRef.current === sessionId && surfaceRef.current) {
+            await dispatchActionRef.current?.({
+              surfaceId: surfaceRef.current.surfaceId,
+              actionName: "source_picked", sourceComponentId: "__host_system__",
+              context: selected, dataModel: surfaceRef.current.dataModel,
+            });
+          }
+        } else if (eff.type === "configure_schedule") {
+          if (!isTauri()) throw new Error(trCurrent("请在桌面版配置定时规则。", "Configure a schedule in the desktop app."));
+          if (!eff.input || typeof eff.input !== "object" || Array.isArray(eff.input)
+              || new TextEncoder().encode(JSON.stringify(eff.input)).byteLength > 32_000) {
+            throw new Error(trCurrent("定时输入无效或过长，请使用快照。", "Invalid or oversized input. Use a snapshot."));
+          }
+          await invoke("agent_workspace_open", { target: {
+            toolHandoffId: crypto.randomUUID(), returnOrgId,
+            toolSchedule: { toolId, input: eff.input },
+          } });
+        } else if (eff.type === "save_work") {
+          const orgId = historyOrg.current;
+          if (!orgId) throw new Error(trCurrent("请在工作区中重新打开工具。","Reopen this tool in a workspace."));
+          const files = checkedSaveFiles(eff, materialsRef.current, drops.current);
+          setSavingWork(prev => prev ?? {requestId:crypto.randomUUID(),orgId,effect:eff,files});
         } else if (eff.type === "open_new_task") {
+          if (Array.isArray(eff.materialIndices) && isTauri()) {
+            const indices = new Set(eff.materialIndices);
+            const originals = materialsRef.current;
+            const labels = materialDisplayNames(originals.map(item => isOriginalMaterial(item) ? item : { name: "" }));
+            const materials = originals.flatMap((item, i) => indices.has(i) && isOriginalMaterial(item)
+              ? [{ ...item, label: labels[i] }] : []);
+            if (materials.length) {
+              setForward({ effect: eff, materials, selected: [] });
+            } else {
+              await invoke("agent_workspace_open", { target: {
+                toolHandoffId: crypto.randomUUID(),
+                toolNewTask: { projectId: eff.projectId }, agentId: eff.agentId, draftText: eff.text ?? "", returnOrgId,
+              } });
+            }
+            continue;
+          }
           const params = new URLSearchParams();
           if (typeof eff.text === "string" && eff.text.trim()) {
             params.set("text", eff.text.trim().slice(0, 4_000));
           }
           const targetProjectId = (typeof eff.projectId === "string" && eff.projectId.trim())
-            || projectId
             || "";
           if (targetProjectId) params.set("projectId", targetProjectId);
           if (typeof eff.agentId === "string" && eff.agentId.trim()) {
@@ -186,12 +274,13 @@ export function ToolPanelHost({
             : undefined;
           await invoke("agent_workspace_open", {
             target: {
-              section: "chat",
+              toolHandoffId: crypto.randomUUID(),
+              ...(toolReturnRoute(returnScope, returnOrgId) ?? { section: "chat" }),
               draftText: eff.text ?? "",
               ...(attachments ? { attachments } : {}),
             },
           });
-          showToast(trCurrent("已带入伙伴对话草稿", "Added to Partner chat draft"), "ok");
+          if (!returnScope) showToast(trCurrent("已带入伙伴对话草稿", "Added to Partner chat draft"), "ok");
         } else if (eff.type === "prompt_secret") {
           setSecretValue("");
           setSecretRevealed(false);
@@ -216,7 +305,6 @@ export function ToolPanelHost({
                 width: def?.defaultWindowSize.width ?? 880,
                 height: def?.defaultWindowSize.height ?? 620,
                 initialInput: eff.initialInput ?? {},
-                ...(projectId ? { projectId } : {}),
               },
             });
           }
@@ -228,20 +316,10 @@ export function ToolPanelHost({
               if (!isTauri()) {
                 contextPayload = { ok: false, mode, error: trCurrent("当前环境不支持读取剪贴板图片。", "Reading clipboard images is not supported in this environment.") };
               } else {
-                const snap = await invoke<{ items: Array<{ id: string; kind: string }> }>("clipboard_history_list", {
-                  query: null,
-                  kind: "image",
-                  limit: 1,
-                });
-                const latestImg = snap?.items?.find((it) => it.kind === "image");
-                if (!latestImg) {
-                  contextPayload = { ok: false, mode, error: trCurrent("剪贴板中没有图片", "No image in clipboard") };
-                } else {
-                  const base64 = await invoke<string>("quick_read_clipboard_image", { recordId: latestImg.id });
-                  contextPayload = base64
-                    ? { ok: true, mode, base64, mimeType: "image/png", name: trCurrent("剪贴板图片.png", "clipboard-image.png") }
-                    : { ok: false, mode, error: trCurrent("无法读取剪贴板图片内容", "Unable to read clipboard image content") };
-                }
+                const preview = await invoke<{ kind: string; imageBase64?: string }>("launcher_clipboard_preview");
+                contextPayload = preview.kind === "image" && preview.imageBase64
+                  ? { ok: true, mode, base64: preview.imageBase64, mimeType: "image/png", name: trCurrent("剪贴板图片.png", "clipboard-image.png") }
+                  : { ok: false, mode, error: trCurrent("剪贴板中没有图片", "No image in clipboard") };
               }
             } else {
               let text = "";
@@ -358,7 +436,7 @@ export function ToolPanelHost({
         showToast(typeof err === "string" ? err : err instanceof Error ? err.message : trCurrent("操作失败", "Action failed"), "error");
       }
     }
-  }, [handleOpenUrl, projectId, showToast]);
+  }, [handleOpenUrl, showToast, returnScope, returnOrgId, toolId]);
 
   const applyResponse = useCallback((res: A2UIResponse) => {
     if (res.sessionId) sessionIdRef.current = res.sessionId;
@@ -371,10 +449,16 @@ export function ToolPanelHost({
   }, [runEffects]);
 
   // Serialize initialInput so memoized callers don't unnecessarily re-init
-  const inputSignature = JSON.stringify(initialInput ?? {});
+  const question = typeof initialInput?.keylineQuestion === "string" ? initialInput.keylineQuestion.trim() : "";
+  const origin = toolReturnRoute(returnScope);
+  const inputSignature = JSON.stringify({
+    ...initialInput, keylineReturnAvailable: origin ? true : undefined,
+    keylineReturnKind: origin?.taskId ? "task" : origin?.channelId ? "channel" : undefined,
+  });
 
   useEffect(() => {
     setWebviewFallback(false);
+    setForward(null);
   }, [toolId, uiKind]);
 
   useEffect(() => {
@@ -391,6 +475,12 @@ export function ToolPanelHost({
     setSurface(null);
 
     const parsedInput = JSON.parse(inputSignature) as Record<string, unknown>;
+    delete parsedInput.keylineHistoryAvailable;
+    drops.current.clear();
+    historyOrg.current = undefined;
+    setSavingWork(null);
+    setPickRequest(undefined);
+    setSavedBinding(undefined);
 
     const boot = async () => {
       try {
@@ -430,14 +520,27 @@ export function ToolPanelHost({
             }
             unlistenUpdates = unlisten;
           }
+          if (presentation !== "inline" && isTauri()) {
+            const scope = returnOrgId ? {orgId:returnOrgId} : await invoke<{orgId?:string}>("agent_workspace_rpc",
+              {method:"work_history_scope",args:{}}).catch(()=>undefined);
+            if (cancelled) return;
+            historyOrg.current = scope?.orgId;
+            if (scope?.orgId) parsedInput.keylineHistoryAvailable = true;
+          }
+          if (parsedInput.keylineExtractTables === true && Array.isArray(parsedInput.keylineMaterials)) {
+            delete parsedInput.keylineExtractTables;
+            // Keep originals in materialsRef for the separate, opt-in attachment step.
+            parsedInput.keylineMaterials = await extractTableMaterials(parsedInput.keylineMaterials);
+            if (cancelled) return;
+          }
           const res = await invoke<A2UIResponse>("agent_workspace_rpc", {
             method: "tool_a2ui_init",
             args: {
               toolId,
+              ...(historyOrg.current || returnOrgId ? { sourceOrgId: historyOrg.current || returnOrgId } : {}),
               input: parsedInput,
               presentation,
               ...(presentation === "inline" ? { silentUsage: true } : {}),
-              ...(projectId ? { projectId } : {}),
             },
           });
           if (cancelled) {
@@ -499,7 +602,7 @@ export function ToolPanelHost({
         }).catch(() => {});
       }
     };
-  }, [applyResponse, controller, inputSignature, isPluginWebview, presentation, projectId, retryNonce, toolId]);
+  }, [applyResponse, controller, inputSignature, isPluginWebview, presentation, retryNonce, returnOrgId, toolId]);
 
   const handleUserAction = useCallback(async (action: A2UIUserAction) => {
     setBusy(true);
@@ -564,7 +667,6 @@ export function ToolPanelHost({
     try {
       await invoke("agent_tool_secret_set", {
         toolId,
-        projectId: projectId ?? null,
         key: secretPrompt.key,
         value: trimmed,
       });
@@ -589,7 +691,7 @@ export function ToolPanelHost({
     } finally {
       setSecretSaving(false);
     }
-  }, [handleUserAction, projectId, secretPrompt, secretSaving, secretValue, showToast, toolId, toolSecretCopy.savedToastLabel, toolSecretCopy.submitErrorFallback]);
+  }, [handleUserAction, secretPrompt, secretSaving, secretValue, showToast, toolId, toolSecretCopy.savedToastLabel, toolSecretCopy.submitErrorFallback]);
 
   // Live refresh hook for host-backed tools like Clipboard History
   useEffect(() => {
@@ -623,12 +725,6 @@ export function ToolPanelHost({
     return () => clearTimeout(timer);
   }, [loading, surface]);
 
-  useEffect(() => {
-    return () => {
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    };
-  }, []);
-
   const handleDataChange = useCallback((nextDataModel: Record<string, unknown>) => {
     setSurface((prev) => (prev ? { ...prev, dataModel: nextDataModel } : prev));
   }, []);
@@ -642,7 +738,7 @@ export function ToolPanelHost({
           toolSlug={pluginToolSlug}
           title={title}
           initialInput={initialInput}
-          onToast={(text, tone) => showToast(text, tone)}
+          onToast={(text, tone) => showToast(`${title || pluginSlug || tr("小工具", "Tool")} · ${text}`, tone)}
           onOpenTool={(nextToolId, nextInput, pinned) => {
             onOpenToolRef.current?.(nextToolId, nextInput, pinned);
           }}
@@ -650,11 +746,6 @@ export function ToolPanelHost({
             void handleOpenUrl(url);
           }}
         />
-        {toast && (
-          <div className="a2ui-toast" data-tone={toast.tone} role="status">
-            {toast.text}
-          </div>
-        )}
       </div>
     );
   }
@@ -683,8 +774,17 @@ export function ToolPanelHost({
     );
   }
 
+  // Older tools may only understand the files. Keep the user's intent visible
+  // without ever treating it as a row of data or a request to run a command.
+  const showQuestion = question && surface && !Object.values(surface.components).some(c =>
+    (c.type === "Text" && typeof c.text === "string" && c.text.includes(question))
+    || (c.type === "CodeBlock" && typeof c.code === "string" && c.code.includes(question)));
   return (
     <div className="a2ui-root" data-presentation={presentation}>
+      {showQuestion && <details className="a2ui-original-question">
+        <summary>{tr("本次问题", "Your question")} · {question.slice(0, 90)}</summary>
+        <div>{question}</div>
+      </details>}
       {surface && (
         <A2UIErrorBoundary
           resetKey={surface}
@@ -698,6 +798,10 @@ export function ToolPanelHost({
           )}
         >
           <KeylineA2UIRenderer
+            rememberDrop={rememberDrop}
+            pickHistory={historyOrg.current ? (accept,limit,extensions,bytes)=>{
+              if (historyOrg.current) setPickRequest({accept,orgId:historyOrg.current,limit,extensions,bytes});
+            } : undefined}
             surface={surface}
             busy={busy}
             onDataChange={handleDataChange}
@@ -709,6 +813,73 @@ export function ToolPanelHost({
             onUserAction={(action) => { void handleUserAction(action); }}
           />
         </A2UIErrorBoundary>
+      )}
+      {pickRequest && <WorkFilePicker request={pickRequest} onClose={()=>setPickRequest(undefined)}/>}
+      {savingWork && (
+        <SaveWorkDialog request={savingWork} toolId={toolId} question={question}
+          origin={savedBinding?.taskId ?? workBinding?.taskId ?? origin?.taskId}
+          binding={savedBinding ?? workBinding} onClose={()=>setSavingWork(null)}
+          onSaved={task=>setSavedBinding({taskId:task.id,projectId:task.projectId,updatedAt:task.updatedAt})} />
+      )}
+      {forward && (
+        <div className="a2ui-secret-backdrop" role="dialog" aria-modal="true"
+          aria-label={tr("转交伙伴", "Hand off to a partner")}
+          onKeyDown={event => { if (event.key === "Escape" && !forwarding) setForward(null); }}>
+          <form className="a2ui-secret-sheet" onSubmit={async event => {
+            event.preventDefault();
+            if (forwarding) return;
+            setForwarding(true);
+            try {
+              const { effect, materials, selected } = forward;
+              const attachments = selected.map(index => {
+                const item = materials[index];
+                return {
+                  id: crypto.randomUUID(), name: item.name, type: item.mime,
+                  base64: item.base64 ?? bytesToBase64(new TextEncoder().encode(item.text)),
+                };
+              });
+              await invoke("agent_workspace_open", { target: {
+                toolHandoffId: crypto.randomUUID(),
+                toolNewTask: { projectId: effect.projectId }, agentId: effect.agentId,
+                draftText: forward.includeQuestion && question && !effect.text?.includes(question)
+                  ? [question, effect.text].filter(Boolean).join("\n\n") : effect.text ?? "",
+                attachments, returnOrgId,
+              } });
+              setForward(null);
+            } catch (error) {
+              showToast(String(error), "error");
+            } finally {
+              setForwarding(false);
+            }
+          }}>
+            <div className="a2ui-secret-title">{tr("附上原始材料？", "Include original materials?")}</div>
+            <p className="a2ui-secret-desc">{tr("分析结果会加入新任务草稿。可另选最多 6 份原件，确认后再发送。", "The result goes into a new task draft. Optionally attach up to six originals and review before sending.")}</p>
+            <div style={{ maxHeight: "35vh", overflow: "auto" }}>
+              {question && !forward.effect.text?.includes(question) &&
+                <label className="a2ui-secret-label" style={{ justifyContent: "flex-start", overflowWrap: "anywhere" }}>
+                  <input type="checkbox" checked={!!forward.includeQuestion} disabled={forwarding}
+                    onChange={e => setForward({ ...forward, includeQuestion: e.target.checked })} />
+                  {tr("附上本次问题", "Include my question")} · {question}
+                </label>}
+              {forward.materials.map((file, index) => {
+                const checked = forward.selected.includes(index);
+                return <label key={index} className="a2ui-secret-label" style={{ justifyContent: "flex-start", overflowWrap: "anywhere" }}>
+                  <input type="checkbox" checked={checked} disabled={forwarding || (!checked && forward.selected.length >= 6)}
+                    onChange={() => setForward({ ...forward, selected: checked
+                      ? forward.selected.filter(i => i !== index) : [...forward.selected, index] })}/>
+                  {file.label}
+                </label>;
+              })}
+            </div>
+            <div className="a2ui-secret-actions">
+              <Button type="button" size="small" variant="glass" disabled={forwarding} onClick={() => setForward(null)}>{tr("取消", "Cancel")}</Button>
+              <Button type="submit" size="small" variant="filled" disabled={forwarding} autoFocus>
+                {forward.selected.length ? tr("带入结果和 {n} 份原件", "Include result and {n} originals", { n: forward.selected.length })
+                  : tr("只带入结果", "Use result only")}
+              </Button>
+            </div>
+          </form>
+        </div>
       )}
       {secretPrompt && (
         <div
@@ -797,11 +968,6 @@ export function ToolPanelHost({
               </Button>
             </div>
           </form>
-        </div>
-      )}
-      {toast && (
-        <div className="a2ui-toast" data-tone={toast.tone} role="status">
-          {toast.text}
         </div>
       )}
     </div>

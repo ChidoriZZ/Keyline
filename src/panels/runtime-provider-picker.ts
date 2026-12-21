@@ -1,8 +1,20 @@
-import type { RuntimeProviderRecord } from "../../packages/agent/protocol.ts";
-import { findRuntimeCatalogEntry } from "../../packages/agent/runtime-catalog.ts";
+import type { RuntimeModelCatalog, RuntimeModelOption, RuntimeProviderRecord } from "../../packages/agent/protocol.ts";
+import { KEYLINE_RUNTIME_ID, findRuntimeCatalogEntry, runtimeEngineKey } from "../../packages/agent/runtime-catalog.ts";
 import { tr } from "../shared/i18n.ts";
 
 export const MAX_INLINE_RUNTIME_SLOTS = 6;
+
+export function isKeylineRuntime(provider?: { id: string } | null): boolean {
+  return provider?.id === KEYLINE_RUNTIME_ID;
+}
+
+/** Keep an already usable local setup. Offer the built-in engine before CLI installation. */
+export function onboardingRuntimeId(providers: readonly RuntimeProviderRecord[]): string {
+  return providers.find((p) => p.available && !isKeylineRuntime(p))?.id
+    ?? providers.find(isKeylineRuntime)?.id
+    ?? providers[0]?.id
+    ?? "";
+}
 
 export type RuntimePickerFilterMode = "all" | "ready";
 
@@ -60,6 +72,13 @@ export function runtimeCapabilityBadges(
 ): RuntimeCapabilityBadge[] {
   if (!provider) return [];
   const entry = findRuntimeCatalogEntry(provider);
+  if (isKeylineRuntime(provider)) {
+    return [
+      { id: "protocol", label: tr("内置", "Built-in"), supported: true, tooltip: tr("使用 Keyline 账号，无需安装或配置密钥", "Use your Keyline account without installing tools or entering API keys") },
+      { id: "mcp", label: tr("本机工具", "Local tools"), supported: true, tooltip: tr("按伙伴权限调用 Keyline 工具", "Uses Keyline tools with this partner’s permissions") },
+      { id: "resume", label: tr("多轮续接", "Multi-turn"), supported: true, tooltip: tr("在本机延续当前对话", "Keeps the current conversation context on this device") },
+    ];
+  }
   const supportsMcp = providerSupportsMcp(provider);
   const supportsResume = provider.kind === "acp_local" || entry?.supportsResume === true;
   return [
@@ -76,8 +95,8 @@ export function runtimeCapabilityBadges(
       label: supportsMcp ? "MCP" : tr("无 MCP", "No MCP"),
       supported: supportsMcp,
       tooltip: supportsMcp
-        ? tr("支持注入 Keyline MCP 与外部 MCP 工具、团队协作和长期记忆写入", "Supports Keyline MCP & external MCP tools, team collaboration, and long-term memory")
-        : tr("仅支持环境变量传入，无法调用团队协作、外部 MCP 或扩展工具", "Environment variables only; cannot invoke team collaboration, external MCP, or extension tools"),
+        ? tr("支持注入 Keyline MCP 与外部 MCP 工具、伙伴协作和长期记忆写入", "Supports Keyline MCP & external MCP tools, partner collaboration, and long-term memory")
+        : tr("仅支持环境变量传入，无法调用伙伴协作、外部 MCP 或扩展工具", "Environment variables only; cannot invoke partner collaboration, external MCP, or extension tools"),
     },
     {
       id: "resume",
@@ -136,6 +155,9 @@ export function selectVisibleRuntimeProviders<
   maxSlots: number = MAX_INLINE_RUNTIME_SLOTS,
 ): { visible: T[]; overflowCount: number } {
   const external = sortRuntimeProvidersByReadiness(providers.filter(isExternalRuntimeProvider));
+  // Pin the built-in option even when logged out, without hiding a selected CLI.
+  const builtinIndex = external.findIndex(isKeylineRuntime);
+  if (builtinIndex > 0) external.unshift(...external.splice(builtinIndex, 1));
   if (external.length <= maxSlots) {
     return { visible: external, overflowCount: 0 };
   }
@@ -176,9 +198,51 @@ export function filterRuntimeProviders<
       provider.preset ?? "",
       provider.command ?? "",
       provider.detectedVersion ?? "",
+      isKeylineRuntime(provider) ? "内置 云端 built-in cloud" : "",
     ].join(" ").toLowerCase();
     return haystack.includes(normalizedQuery);
   });
+}
+
+/** A blank choice inherits the runtime default. Only local runtimes accept custom IDs. */
+export function runtimeModelChoice(
+  provider: Pick<RuntimeProviderRecord, "id"> | undefined,
+  catalog: RuntimeModelCatalog | null,
+  value: string,
+) {
+  const current = catalog?.providerId === provider?.id ? catalog : null;
+  const builtin = isKeylineRuntime(provider);
+  const models = current?.models ?? [];
+  const id = value.trim();
+  const match = models.find((model) => model.id === id);
+  const configured = current?.configuredDefault;
+  const fallback = configured
+    ? models.find((model) => model.id === configured)
+    : models.find((model) => model.isDefault) ?? (builtin && models.length === 1 ? models[0] : undefined);
+  const defaultUnavailable = Boolean(builtin && configured && !fallback && models.length);
+  const defaultHint = builtin ? fallback?.displayName || fallback?.id : configured || fallback?.displayName || fallback?.id;
+  const invalid = builtin && (id ? !match : defaultUnavailable);
+  const stale = invalid && models.length > 0;
+  const label = stale
+    ? tr("原模型不可用，请重新选择", "Model unavailable. Choose another.")
+    : id
+      ? (match?.displayName || id)
+      : defaultHint
+        ? tr("沿用默认 · {hint}", "Default · {hint}", { hint: defaultHint })
+        : tr("沿用默认模型", "Use default model");
+  return { id, label, defaultHint, defaultUnavailable, invalid, stale };
+}
+
+export function runtimeModelFromSearch(
+  provider: Pick<RuntimeProviderRecord, "id">,
+  filtered: readonly RuntimeModelOption[],
+  query: string,
+) {
+  const trimmed = query.trim();
+  if (!trimmed) return undefined;
+  if (filtered.length === 1) return filtered[0].id;
+  if (!isKeylineRuntime(provider)) return trimmed;
+  return filtered.find((model) => model.id.toLowerCase() === trimmed.toLowerCase())?.id;
 }
 
 export interface CliModelPresetSpec {
@@ -376,7 +440,7 @@ export function groupRuntimeProvidersByEngine<T extends RuntimeProviderRecord>(
   for (const p of providers) {
     const entry = findRuntimeCatalogEntry(p);
     const preset = (p.preset ?? entry?.preset)?.toLowerCase();
-    const key = preset && preset !== "custom" && preset !== "acp" ? `preset:${preset}` : `id:${p.id}`;
+    const key = runtimeEngineKey(p);
     let bucket = map.get(key);
     if (!bucket) {
       bucket = { preset: preset && preset !== "custom" && preset !== "acp" ? preset : undefined, items: [] };

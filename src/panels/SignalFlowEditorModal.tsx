@@ -1,4 +1,9 @@
-import { invoke } from "@tauri-apps/api/core";
+import { bindingFields, checkPortableBinding, remapBindingField } from "../../packages/agent/portable-flows.ts";
+import { useProviderUis } from "../plugins/provider-ui";
+import { automationSource, automationSources } from "../plugins/automation.ts";
+import { AutomationFields, type AutomationFieldsProps } from "../plugins/automation-fields";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { formatSignalSourceKindLabel } from "./automation-view-model";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Button,
@@ -26,6 +31,9 @@ import type {
   TaskProject,
   ToolRegistryRecord,
 } from "../../packages/agent/protocol.ts";
+import { mergeTriggerEdit, triggerProject } from "../shared/trigger-editor";
+import { isIssueSource, isTaskTarget, issueAccount, issueDraft, issuePolicy, issueSite, prepareIssueFlow } from "./issue-delivery.ts";
+import { IssueDeliveryFields, IssueDeliveryReview, IssueDeliveryStatus, useIssueDelivery, type DeliveryReview } from "./IssueDelivery";
 import { useImeCompositionGuard } from "../shared/useImeGuard";
 import { tr as i18nTr, useI18n } from "../shared/i18n";
 
@@ -63,31 +71,28 @@ export interface SignalFlowEditorModalProps {
   onAutomationApplied?: (result: { kind: "schedule" | "watcher" | "signal_flow"; title: string }) => Promise<void> | void;
   onFineTuneExternalDraft?: (draft: AutomationDraft) => void;
   onSwitchToSchedule?: () => void;
+  onSetupSource?: (page: "plugins" | "connectors") => void;
   onOpenMatter?: (matterId: string) => void;
 }
 
 function getAiInspirationPills(t: typeof i18nTr): string[] {
   return [
     t(
-      "盯住飞书表格里状态为待排查的缺陷，自动排查修复并把 PR 和状态更新存草稿等我确认",
-      "Watch our Feishu table for bugs marked Pending Investigation, auto-investigate and fix them, and stage the PR and status update as drafts for my review",
+      "盯住表格里状态为待排查的缺陷，自动排查修复并把 PR 和状态更新存草稿等我确认",
+      "Watch our table for bugs marked Pending Investigation, auto-investigate and fix them, and stage the PR and status update as drafts for my review",
     ),
     t(
       "工作日早上 9:00 汇总昨日重要进展",
       "Summarize yesterday's key updates every weekday at 9:00 AM",
     ),
-    t(
-      "GitHub 仓库有新 Issue 时自动分析根因并整理修复建议",
-      "When a new GitHub Issue is opened, analyze the root cause and draft fix recommendations",
-    ),
+    ...automationSources.flatMap(source => source.inspiration ? [source.inspiration()] : []),
   ];
 }
 
 function getSourceOptions(t: typeof i18nTr): Array<{ value: SignalSourceKind; label: string }> {
   return [
-    { value: "feishu_bitable", label: t("飞书多维表格", "Feishu Bitable") },
+    ...automationSources.map(source => ({ value: source.kind, label: source.label() })),
     { value: "connector_event", label: t("外部渠道消息（实时）", "External Channel Messages (Real-time)") },
-    { value: "github_repo", label: t("GitHub 仓库动态", "GitHub Repository Activity") },
     { value: "web_url", label: t("网页内容变更", "Webpage Content Changes") },
     { value: "folder", label: t("本地文件夹", "Local Folder") },
     { value: "micro_tool", label: t("小工具轮询", "Micro-Tool Polling") },
@@ -102,6 +107,9 @@ function getFieldOps(t: typeof i18nTr): Array<{ value: SignalFieldOp; label: str
     { value: "contains", label: t("包含", "Contains") },
     { value: "not_contains", label: t("不包含", "Does not contain") },
     { value: "in", label: t("属于（逗号分隔）", "In (comma-separated)") },
+    { value: "not_in", label: t("不属于（逗号分隔）", "Not in (comma-separated)") },
+    { value: "gt", label: t("大于", "Greater than") },
+    { value: "lt", label: t("小于", "Less than") },
     { value: "not_empty", label: t("非空", "Is not empty") },
     { value: "empty", label: t("为空", "Is empty") },
     { value: "regex", label: t("正则匹配", "Matches regex") },
@@ -140,7 +148,7 @@ function buildPartnerSetupPrompt(userIntent: string): string {
       "",
       "【配置步骤与原则】",
       "1. 按「触发器（何时触发）+ 任务（触发后做什么）」的灵活方式设计，任务说明保持自然清晰，不要套用僵硬流程。",
-      "2. 如涉及飞书多维表格、外部群聊或三方数据，先调用 `feishu_bitable_inspect` / `feishu_bitable_list_records` 等工具探查真实表头与样例；若需要自定义三方接口采集，可用 `keyline_save_micro_tool` 沉淀一个 0-Token 小工具。",
+      "2. 如涉及外部数据，请先使用已授权的插件工具核对字段和样例；若需要自定义三方接口采集，可用 `keyline_save_micro_tool` 沉淀一个 0-Token 小工具。",
       "3. 用 `signal_flow_dry_run` 试跑真实样本，核对筛选条件是否准确、会不会误触历史记录；如果有不明确的链接、字段或权限，直接在对话里向主人确认。",
       "4. 确认无误后调用 `signal_flow_upsert`（或 `schedule_upsert` / `watcher_upsert`）落盘启用；对外写操作默认开启「先存草稿等主人收尾（stage_for_review）」，并在回复中简明汇报触发条件、任务说明与试跑结果。",
     ].join("\n"),
@@ -152,7 +160,7 @@ function buildPartnerSetupPrompt(userIntent: string): string {
       "",
       "[Setup Steps & Guidelines]",
       "1. Design it flexibly as Trigger (when to fire) + Task (what to do), keeping the task instructions natural and clear without rigid boilerplate.",
-      "2. If Feishu Bitable, external group chats, or third-party data are involved, call `feishu_bitable_inspect` / `feishu_bitable_list_records` first to inspect real column headers and sample records; if custom third-party polling is needed, use `keyline_save_micro_tool` to save a 0-Token Micro-Tool.",
+      "2. For external data, use authorized plugin tools to inspect fields and sample records; if custom third-party polling is needed, use `keyline_save_micro_tool` to save a 0-Token Micro-Tool.",
       "3. Run `signal_flow_dry_run` against real samples to verify filter accuracy and avoid triggering historical records; if any links, fields, or permissions are unclear, ask the user directly in the chat.",
       "4. Once verified, call `signal_flow_upsert` (or `schedule_upsert` / `watcher_upsert`) to save and enable it; default external write operations to draft staging for review (`stage_for_review`), and briefly summarize the trigger, task instructions, and dry-run results in your reply.",
     ].join("\n"),
@@ -191,15 +199,21 @@ export function SignalFlowEditorModal({
   onAutomationApplied,
   onFineTuneExternalDraft,
   onSwitchToSchedule,
+  onSetupSource,
   onOpenMatter,
 }: SignalFlowEditorModalProps) {
   const { tr, isEn } = useI18n();
-  const aiInspirationPills = useMemo(() => getAiInspirationPills(tr), [tr]);
-  const sourceOptions = useMemo(() => getSourceOptions(tr), [tr]);
+  const providerEntries = useProviderUis();
+  const aiInspirationPills = useMemo(() => getAiInspirationPills(tr), [tr,providerEntries]);
+  const sourceOptions = useMemo(() => getSourceOptions(tr), [tr,providerEntries]);
   const fieldOps = useMemo(() => getFieldOps(tr), [tr]);
   const dedupOptions = useMemo(() => getDedupOptions(tr), [tr]);
   const targetModeOptions = useMemo(() => getTargetModeOptions(tr), [tr]);
   const isEditingExisting = isRuleWithId(initialFlow);
+  const binding = initialFlow?.filter?.packBinding;
+  const [localToolInput, setLocalToolInput] = useState("");
+  const [inspectedFields, setInspectedFields] = useState<string[]>([]);
+  const [checkedKeys, setCheckedKeys] = useState({ source: "", preview: "" });
   const [mode, setMode] = useState<"ai" | "manual">(isEditingExisting ? "manual" : initialMode);
 
   // ---- AI one-sentence creation state ----
@@ -218,26 +232,22 @@ export function SignalFlowEditorModal({
   // ---- Manual Trigger + Task state ----
   const [title, setTitle] = useState("");
   const [projectId, setProjectId] = useState(defaultProjectId ?? "");
-  const [sourceKind, setSourceKind] = useState<SignalSourceKind>("feishu_bitable");
+  const [sourceKind, setSourceKind] = useState<SignalSourceKind>("web_url");
 
   // Source-specific fields
-  const [feishuUrl, setFeishuUrl] = useState("");
-  const [feishuEndpointId, setFeishuEndpointId] = useState("");
-  const [feishuTableId, setFeishuTableId] = useState("");
-  const [feishuViewId, setFeishuViewId] = useState("");
-  const [inspectedFields, setInspectedFields] = useState<Array<{ fieldName: string; type?: number }>>([]);
-  const [inspectedTitle, setInspectedTitle] = useState("");
-  const [inspecting, setInspecting] = useState(false);
+  const [pluginSource, setPluginSource] = useState<SignalSourceConfig>();
+  const sourceEditor = automationSource(sourceKind);
 
   const [connectorEndpointId, setConnectorEndpointId] = useState("");
   const [connectorChatId, setConnectorChatId] = useState("");
   const [includeNonMention, setIncludeNonMention] = useState(true);
 
   const [sourceToolId, setSourceToolId] = useState("");
-  const [githubRepo, setGithubRepo] = useState("");
-  const [githubEndpointId, setGithubEndpointId] = useState("");
   const [webUrl, setWebUrl] = useState("");
   const [folderPath, setFolderPath] = useState("");
+  const [pickingFolder, setPickingFolder] = useState(false);
+  const folderRequest = useRef(0);
+  const previewRequest = useRef(0);
   const [webhookSlug, setWebhookSlug] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
 
@@ -277,14 +287,19 @@ export function SignalFlowEditorModal({
   const [dryRunResult, setDryRunResult] = useState<SignalFlowDryRunResult | null>(null);
   const [manualError, setManualError] = useState<string | null>(null);
 
-  const feishuEndpoints = useMemo(
-    () => endpoints.filter((ep) => ep.platform === "feishu" && ep.enabled),
-    [endpoints],
-  );
-  const githubEndpoints = useMemo(
-    () => endpoints.filter((ep) => ep.platform === "github" && ep.enabled),
-    [endpoints],
-  );
+  const [manualBase, setManualBase] = useState<SignalFlowRuleInput>();
+  const localEditor = isTauri() && !!orgId && !binding;
+  const existingDeliveryFlow = localEditor && isEditingExisting && isIssueSource(initialFlow.source.kind)
+    ? initialFlow.id : undefined;
+  const delivery = useIssueDelivery(open, existingDeliveryFlow, orgId);
+  const showDelivery = localEditor && !delivery.legacy && isIssueSource(sourceKind) && isTaskTarget(targetKind);
+  const localProcessing = showDelivery && delivery.enabled;
+  const storedSource = initialFlow?.source;
+  const storedEndpoint = storedSource && "endpointId" in storedSource ?
+    endpoints.find(endpoint => endpoint.id === storedSource.endpointId) : undefined;
+  const [review, setReview] = useState<DeliveryReview | null>(null);
+  const [acknowledged, setAcknowledged] = useState(false);
+
   const activeAgents = useMemo(() => agents.filter((a) => !a.archived), [agents]);
   const activeProjects = useMemo(() => projects.filter((p) => !p.archived), [projects]);
   const enabledMicroTools = useMemo(
@@ -293,22 +308,39 @@ export function SignalFlowEditorModal({
   );
 
   const hydrateManualFromFlow = (flow: SignalFlowRule | SignalFlowRuleInput) => {
+    setManualBase(flow);
     setTitle(flow.title || "");
-    setProjectId(flow.projectId ?? defaultProjectId ?? "");
-    setSourceKind(flow.source.kind);
+    const targetProject = "projectId" in flow.target ? flow.target.projectId : undefined;
+    setProjectId(isRuleWithId(flow) ? triggerProject(flow) : flow.projectId ?? targetProject ?? (flow.filter?.packBinding ? "" : defaultProjectId ?? ""));
+    // This modal is reused across rules. Start unrelated controls empty so a
+    // source change cannot pick up the last rule's channel, webhook or tool.
+    setConnectorEndpointId("");
+    setConnectorChatId("");
+    setIncludeNonMention(true);
+    setSourceToolId("");
+    setWebUrl("");
+    setFolderPath("");
+    setWebhookSlug("");
+    setWebhookSecret("");
+    setPollIntervalSec(180);
+    setSeedExisting(true);
+    setOwnerAgentId("");
+    setTargetToolId("");
+    setWikiDest("project_wiki");
+    setWikiPath("notes/signal-digest.md");
+    setLocalToolInput(flow.source.kind === "micro_tool" && flow.source.toolInput
+      ? JSON.stringify(flow.source.toolInput, null, 2) : "");
+    setCheckedKeys({source:"", preview:""});
     setInspectedFields([]);
-    setInspectedTitle("");
+    setSourceKind(flow.source.kind);
+    setPluginSource(flow.source);
     setDryRunResult(null);
     setManualError(null);
 
     const src = flow.source;
-    if (src.kind === "feishu_bitable") {
-      setFeishuUrl(src.urlOrToken || "");
-      setFeishuEndpointId(src.endpointId || "");
-      setFeishuTableId(src.tableId || "");
-      setFeishuViewId(src.viewId || "");
-      setPollIntervalSec(src.pollIntervalSec ?? 180);
-      setSeedExisting(src.seedExisting !== false);
+    if (automationSource(src.kind) || isIssueSource(src.kind)) {
+      setPollIntervalSec(("pollIntervalSec" in src && src.pollIntervalSec) || 180);
+      setSeedExisting(!("seedExisting" in src) || src.seedExisting !== false);
     } else if (src.kind === "connector_event") {
       setConnectorEndpointId(src.endpointId || "");
       setConnectorChatId(src.externalChatId || "");
@@ -317,16 +349,13 @@ export function SignalFlowEditorModal({
       setSourceToolId(src.toolId || "");
       setPollIntervalSec(src.pollIntervalSec ?? 180);
       setSeedExisting(src.seedExisting !== false);
-    } else if (src.kind === "github_repo") {
-      setGithubRepo(src.repo || "");
-      setGithubEndpointId(src.endpointId || "");
-      setPollIntervalSec(src.pollIntervalSec ?? 300);
-      setSeedExisting(src.seedExisting !== false);
     } else if (src.kind === "web_url") {
       setWebUrl(src.url || "");
+      setSeedExisting(src.seedExisting !== false);
       setPollIntervalSec(src.pollIntervalSec ?? 300);
     } else if (src.kind === "folder") {
       setFolderPath(src.folderPath || "");
+      setSeedExisting(src.seedExisting !== false);
     } else if (src.kind === "webhook") {
       setWebhookSlug(src.pathSlug || "");
       setWebhookSecret(src.secretToken || "");
@@ -367,7 +396,8 @@ export function SignalFlowEditorModal({
     setStagedTemplates(flow.effectPolicy?.stagedActionTemplates ? [...flow.effectPolicy.stagedActionTemplates] : []);
     setShowAdvanced(
       Boolean(
-        flow.filter?.textPattern
+        flow.filter?.packBinding?.needsAgent || flow.filter?.packBinding?.needsProject
+        || flow.filter?.textPattern
         || flow.filter?.excludePattern
         || flow.filter?.aiTriageEnabled
         || tgt.kind === "run_micro_tool"
@@ -386,6 +416,10 @@ export function SignalFlowEditorModal({
     setDryRunResult(null);
     setManualError(null);
 
+    setReview(null);
+    setAcknowledged(false);
+    setManualBase(undefined);
+
     if (initialFlow) {
       setMode("manual");
       hydrateManualFromFlow(initialFlow);
@@ -393,21 +427,17 @@ export function SignalFlowEditorModal({
     }
 
     setMode(initialMode);
+    setLocalToolInput("");
+    setCheckedKeys({ source:"", preview:"" });
+    setInspectedFields([]);
     setTitle("");
     setProjectId(defaultProjectId ?? "");
-    setSourceKind("feishu_bitable");
-    setFeishuUrl("");
-    setFeishuEndpointId("");
-    setFeishuTableId("");
-    setFeishuViewId("");
-    setInspectedFields([]);
-    setInspectedTitle("");
+    setSourceKind("web_url");
+    setPluginSource(undefined);
     setConnectorEndpointId("");
     setConnectorChatId("");
     setIncludeNonMention(true);
     setSourceToolId(enabledMicroTools[0]?.id ?? "");
-    setGithubRepo("");
-    setGithubEndpointId(githubEndpoints[0]?.id ?? "");
     setWebUrl("");
     setFolderPath("");
     setWebhookSlug(`hook-${Date.now().toString(36).slice(-5)}`);
@@ -434,20 +464,12 @@ export function SignalFlowEditorModal({
     setStagedTemplates([]);
     setShowAdvanced(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, initialFlow, initialMode, defaultProjectId]);
+  }, [open, initialFlow, initialMode, defaultProjectId, orgId]);
 
   const buildManualInput = (): SignalFlowRuleInput => {
     let source: SignalSourceConfig;
-    if (sourceKind === "feishu_bitable") {
-      source = {
-        kind: "feishu_bitable",
-        ...(feishuEndpointId ? { endpointId: feishuEndpointId } : {}),
-        urlOrToken: feishuUrl.trim(),
-        ...(feishuTableId.trim() ? { tableId: feishuTableId.trim() } : {}),
-        ...(feishuViewId.trim() ? { viewId: feishuViewId.trim() } : {}),
-        pollIntervalSec: Math.max(30, pollIntervalSec),
-        seedExisting,
-      };
+    if (sourceEditor) {
+      source = sourceEditor.build(pluginSource, pollIntervalSec, seedExisting, endpoints);
     } else if (sourceKind === "connector_event") {
       const ep = endpoints.find((e) => e.id === connectorEndpointId);
       source = {
@@ -459,41 +481,49 @@ export function SignalFlowEditorModal({
         ignoreLocalBots: true,
       };
     } else if (sourceKind === "micro_tool") {
+      let toolInput: Record<string, unknown> | undefined;
+      if (binding && localToolInput.trim()) {
+        try {
+          toolInput = JSON.parse(localToolInput);
+          if (!toolInput || typeof toolInput !== "object" || Array.isArray(toolInput)) throw new Error();
+        } catch {
+          throw new Error(tr("小工具输入应为 JSON 对象。", "Enter a JSON object for the tool input."));
+        }
+      }
       source = {
+        ...(toolInput ? {toolInput} : {}),
         kind: "micro_tool",
         toolId: sourceToolId,
         pollIntervalSec: Math.max(30, pollIntervalSec),
-        seedExisting,
-      };
-    } else if (sourceKind === "github_repo") {
-      source = {
-        kind: "github_repo",
-        endpointId: githubEndpointId || githubEndpoints[0]?.id || "",
-        repo: githubRepo.trim(),
-        events: ["issues_opened", "pr_opened", "issue_comments", "pr_comments"],
-        pollIntervalSec: Math.max(60, pollIntervalSec),
         seedExisting,
       };
     } else if (sourceKind === "web_url") {
       source = {
         kind: "web_url",
         url: webUrl.trim(),
-        extractMode: "text",
+        extractMode: binding && initialFlow?.source.kind === "web_url" ? initialFlow.source.extractMode : "text",
+        ...(binding ? {seedExisting} : {}),
         pollIntervalSec: Math.max(60, pollIntervalSec),
       };
     } else if (sourceKind === "folder") {
       source = {
         kind: "folder",
+        ...(binding && initialFlow?.source.kind === "folder"
+          ? { extensions: initialFlow.source.extensions, recursive: initialFlow.source.recursive, seedExisting } : {}),
         folderPath: folderPath.trim(),
       };
-    } else {
+    } else if (sourceKind === "webhook") {
       source = {
         kind: "webhook",
-        pathSlug: webhookSlug.trim() || `hook-${Date.now().toString(36).slice(-5)}`,
+        pathSlug: webhookSlug.trim() || (isEditingExisting && initialFlow.source.kind === "webhook"
+          ? undefined : `hook-${Date.now().toString(36).slice(-5)}`),
         ...(webhookSecret.trim() ? { secretToken: webhookSecret.trim() } : {}),
       };
+    } else {
+      throw new Error(tr("请先安装并启用该自动化来源的插件。","Enable the plugin for this source first."));
     }
 
+    const previousTarget = manualBase?.target;
     let target: SignalTargetConfig;
     if (targetKind === "run_micro_tool") {
       target = { kind: "run_micro_tool", toolId: targetToolId };
@@ -508,20 +538,17 @@ export function SignalFlowEditorModal({
       };
     } else if (targetKind === "execute_action" && preservedExecuteTarget) {
       target = preservedExecuteTarget;
-    } else if (targetKind === "create_matter") {
-      target = {
-        kind: "create_matter",
-        ...(projectId ? { projectId } : {}),
-        ...(ownerAgentId ? { ownerAgentId } : {}),
-        ...(promptTemplate.trim() ? { promptTemplate: promptTemplate.trim() } : {}),
-      };
     } else {
+      const task = previousTarget?.kind === "create_matter" || previousTarget?.kind === "wake_or_create_matter"
+        ? previousTarget : undefined;
       target = {
-        kind: "wake_or_create_matter",
-        ...(projectId ? { projectId } : {}),
-        ...(ownerAgentId ? { ownerAgentId } : {}),
-        ...(promptTemplate.trim() ? { promptTemplate: promptTemplate.trim() } : {}),
+        ...task,
+        kind: targetKind === "create_matter" ? "create_matter" : "wake_or_create_matter",
+        projectId: projectId || undefined,
+        ownerAgentId: ownerAgentId || undefined,
+        promptTemplate: promptTemplate.trim() || undefined,
       };
+      if (target.kind === "create_matter" && "wakeInstructionTemplate" in target) delete target.wakeInstructionTemplate;
     }
 
     const cleanPreds = fieldPredicates.filter((p) => p.field.trim().length > 0);
@@ -529,16 +556,19 @@ export function SignalFlowEditorModal({
       title,
       sourceKind,
       promptTemplate,
-      inspectedTitle || (sourceKind === "github_repo" ? githubRepo : ""),
+      sourceEditor?.titleHint(source),
     );
 
-    return {
+    const input: SignalFlowRuleInput = {
       ...(isEditingExisting ? { id: initialFlow.id } : {}),
       title: effectiveTitle,
+      description: manualBase?.description,
       ...(projectId ? { projectId } : {}),
       enabled: isEditingExisting ? initialFlow.enabled : true,
       source,
       filter: {
+        ...(binding ? {packBinding: {...binding, pending: false}} : {}),
+        filterToolId: manualBase?.filter?.filterToolId,
         ...(cleanPreds.length > 0 ? { fieldPredicates: cleanPreds } : {}),
         ...(textPattern.trim() ? { textPattern: textPattern.trim() } : {}),
         ...(excludePattern.trim() ? { excludePattern: excludePattern.trim() } : {}),
@@ -548,17 +578,25 @@ export function SignalFlowEditorModal({
       governor: {
         dedupMode,
         maxConcurrentActive: Math.max(1, maxConcurrentActive),
-        maxDispatchPerRun: 5,
+        maxDispatchPerRun: manualBase?.governor?.maxDispatchPerRun ?? 5,
         dailyDispatchLimit: Math.max(1, dailyDispatchLimit),
-        cooldownSec: 0,
+        cooldownSec: manualBase?.governor?.cooldownSec ?? 0,
         batchWindowSec: Math.max(0, batchWindowSec),
       },
       target,
       effectPolicy: {
         defaultWriteMode: writeMode,
+        autoNotifyOnStage: manualBase?.effectPolicy?.autoNotifyOnStage,
         ...(stagedTemplates.length > 0 ? { stagedActionTemplates: stagedTemplates } : {}),
       },
     };
+    // Explicit Issue approval uses its own constrained preview and save.
+    // Reapplying hidden routing or write grants here would defeat that scope.
+    if (localProcessing) return prepareIssueFlow(input);
+    return isEditingExisting ? mergeTriggerEdit(initialFlow,input,{
+      pollIntervalSec, seedExisting, providerSource:pluginSource,
+      providerFields:sourceEditor && [sourceEditor.spec.input,...(sourceEditor.spec.advanced ?? []).map(field=>field.key)],
+    }) : input;
   };
 
   // ---- AI handlers ----
@@ -587,6 +625,10 @@ export function SignalFlowEditorModal({
 
   const handleNlApply = async () => {
     if (!nlDraft || nlApplying) return;
+    const src = nlDraft.signalFlow?.source;
+    if (src && !sourceOptions.some(option=>option.value===src.kind)) return setNlError(tr("请先启用此来源的插件。","Enable the source plugin first."));
+    const pluginError = src && automationSource(src.kind)?.validate(src, endpoints);
+    if (pluginError) return setNlError(pluginError);
     const finalTitle = nlEditedTitle.trim() || nlDraft.title;
     const effective: AutomationDraft = { ...nlDraft, title: finalTitle };
     setNlApplying(true);
@@ -630,6 +672,8 @@ export function SignalFlowEditorModal({
     if (!nlDraft) return;
     const finalTitle = nlEditedTitle.trim() || nlDraft.title;
     if (nlDraft.kind === "signal_flow" && nlDraft.signalFlow) {
+      delivery.setEnabled(false);
+      delivery.setDraft(issueDraft());
       hydrateManualFromFlow({ ...nlDraft.signalFlow, title: finalTitle });
       setMode("manual");
       return;
@@ -668,46 +712,71 @@ export function SignalFlowEditorModal({
     }
   };
 
-  // ---- Manual handlers ----
-  const handleInspectFeishu = async () => {
-    if (!feishuUrl.trim()) {
-      setManualError(tr("请先粘贴飞书多维表格或知识库表格链接。", "Please paste a Feishu Bitable or Wiki table URL first."));
-      return;
-    }
-    setInspecting(true);
+  // Retain sampled column names while remapping, but invalidate counts as soon as the rule changes.
+  const selectedEndpoint = sourceEditor?.active(pluginSource, endpoints);
+  const sourceKey = JSON.stringify([sourceKind, pluginSource, selectedEndpoint?.id, folderPath, webUrl, sourceToolId]);
+  const previewKey = JSON.stringify([sourceKey, localProcessing, seedExisting, fieldPredicates, textPattern, excludePattern, stagedTemplates,
+    projectId, ownerAgentId, targetKind, targetToolId, dedupMode, promptTemplate, aiTriageEnabled, aiTriageInstruction,
+    pollIntervalSec, maxConcurrentActive, dailyDispatchLimit, batchWindowSec, writeMode, wikiDest, wikiPath]);
+  const sampleFields = inspectedFields.length ? inspectedFields
+    : checkedKeys.source === sourceKey ? dryRunResult?.schemaHints?.fields ?? [] : [];
+  const mappedFields = binding && sourceEditor?.spec.inspect ? bindingFields(fieldPredicates, stagedTemplates) : [];
+  const currentPreview = checkedKeys.preview === previewKey;
+  const missingFields = inspectedFields.length ? mappedFields.filter(field => !inspectedFields.includes(field)) : [];
+  const sourceAvailable = sourceOptions.some(option => option.value === sourceKind);
+  const setupPage = !sourceAvailable ? "plugins" : (sourceEditor && !sourceEditor.available(endpoints).length ? "connectors" : null);
+  const unavailable = !!(binding && setupPage);
+  const errorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (manualError) errorRef.current?.scrollIntoView({ block: "nearest" });
+  }, [manualError]);
+  useEffect(() => {
+    setPickingFolder(false);
+    setDryRunning(false);
+    return () => { folderRequest.current++; previewRequest.current++; };
+  }, [open, initialFlow, sourceKind]);
+  useEffect(() => { setManualError(null); }, [previewKey]);
+  const pickFolder = async () => {
+    if (pickingFolder) return;
+    const id = ++folderRequest.current;
+    setPickingFolder(true);
     setManualError(null);
     try {
-      const res = await workspaceRpc<{
-        ok: boolean;
-        title?: string;
-        tableId?: string;
-        viewId?: string;
-        fields?: Array<{ fieldName: string; type?: number }>;
-        guidance?: { message?: string };
-      }>("feishu_bitable_inspect", {
-        ...(feishuEndpointId ? { endpointId: feishuEndpointId } : {}),
-        urlOrToken: feishuUrl.trim(),
-        ...(feishuTableId.trim() ? { tableId: feishuTableId.trim() } : {}),
+      const next = await invoke<string | null>("agent_pick_directory", {
+        title: tr("选择要监听的本地文件夹", "Choose a local folder to watch"),
       });
-      if (!res.ok) {
-        setManualError(res.guidance?.message || tr("无法读取表格结构，请确认飞书已授权多维表格只读权限。", "Unable to read table schema. Please make sure Feishu has read-only permission for Bitable."));
-        return;
-      }
-      if (res.tableId && !feishuTableId) setFeishuTableId(res.tableId);
-      if (res.viewId && !feishuViewId) setFeishuViewId(res.viewId);
-      if (res.title) {
-        setInspectedTitle(res.title);
-        if (!title.trim()) setTitle(tr("{title} · 自动处理", "{title} · Auto-handle", { title: res.title }));
-      }
-      setInspectedFields(res.fields ?? []);
+      if (id === folderRequest.current && next?.trim()) setFolderPath(next.trim());
+    } catch (err) {
+      if (id === folderRequest.current) setManualError(errorMessageText(err));
+    } finally {
+      if (id === folderRequest.current) setPickingFolder(false);
+    }
+  };
+  const applyMapping = (field: string, to: string) => {
+    if (field === to.trim()) return;
+    try {
+      const result = remapBindingField(field, to.trim(), fieldPredicates, stagedTemplates);
+      setFieldPredicates(result.predicates);
+      setStagedTemplates(result.templates);
+      setManualError(null);
     } catch (err) {
       setManualError(errorMessageText(err));
-    } finally {
-      setInspecting(false);
     }
   };
 
+  // ---- Manual handlers ----
+  const sourceError = () => {
+    if (sourceKind === "folder" && !folderPath.trim()) return tr("请选择本机文件夹或输入绝对路径。", "Choose a local folder or enter its absolute path.");
+    if (sourceKind === "web_url" && !/^https?:\/\/[^\s]+$/i.test(webUrl.trim())) return tr("请输入以 http 或 https 开头的完整网址。", "Enter a full http or https URL.");
+    if (missingFields.length) return tr("请先选择与「{fields}」对应的本机列。", "Map these fields to local columns first: {fields}", {fields: missingFields.join(", ")});
+    return sourceEditor?.validate(pluginSource, endpoints);
+  };
+
   const handleManualDryRun = async () => {
+    if (dryRunning || saving || unavailable || pickingFolder) return;
+    const problem = sourceError();
+    if (problem) return setManualError(problem);
+    const request = ++previewRequest.current;
     setDryRunning(true);
     setManualError(null);
     setDryRunResult(null);
@@ -717,32 +786,29 @@ export function SignalFlowEditorModal({
         flow: input,
         limit: 5,
       });
+      if (request !== previewRequest.current) return;
+      setCheckedKeys({source:sourceKey, preview:previewKey});
       setDryRunResult(res);
-      if (!res.ok && res.error) setManualError(res.error);
+      if (!res.ok) setManualError(res.error || tr("未能读取来源，请核对配置后重试。","Could not read the source. Check its settings and retry."));
     } catch (err) {
-      setManualError(errorMessageText(err));
+      if (request === previewRequest.current) setManualError(errorMessageText(err));
     } finally {
-      setDryRunning(false);
+      if (request === previewRequest.current) setDryRunning(false);
     }
   };
 
   const handleManualSave = async () => {
-    if (sourceKind === "feishu_bitable" && !feishuUrl.trim()) {
-      setManualError(tr("请粘贴飞书多维表格或知识库表格链接。", "Please paste a Feishu Bitable or Wiki table URL."));
+    if (dryRunning || saving || unavailable || pickingFolder || delivery.blocked || delivery.busy) return;
+    const problem = sourceError();
+    if (!localProcessing && delivery.inspection?.policy && initialFlow && (!sourceEditor || problem) && isIssueSource(sourceKind)) {
+      // A missing connection or plugin must not prevent revocation. Keep the saved rule intact.
+      const {id, title, description, enabled, projectId, source, filter, governor, target, effectPolicy} = initialFlow;
+      setReview({flow:{id, title, description, enabled, projectId, source, filter, governor, target, effectPolicy},
+        policy:null, account:"", partner:"", project:"", revokeOnly:true});
+      setManualError(null);
       return;
     }
-    if (sourceKind === "github_repo" && !githubRepo.trim()) {
-      setManualError(tr("请填写 GitHub 仓库（如 owner/repo）。", "Please enter a GitHub repository (e.g. owner/repo)."));
-      return;
-    }
-    if (sourceKind === "web_url" && !webUrl.trim()) {
-      setManualError(tr("请填写要监测的网址。", "Please enter a webpage URL to monitor."));
-      return;
-    }
-    if (sourceKind === "folder" && !folderPath.trim()) {
-      setManualError(tr("请填写本地文件夹路径。", "Please enter a local folder path."));
-      return;
-    }
+    if (problem) return setManualError(problem);
     if (sourceKind === "micro_tool" && !sourceToolId) {
       setManualError(tr("请选择一个用于拉取数据的小工具。", "Please select a Micro-Tool to fetch data."));
       return;
@@ -755,7 +821,33 @@ export function SignalFlowEditorModal({
     setManualError(null);
     try {
       const input = buildManualInput();
-      const saved = await workspaceRpc<SignalFlowRule>("signal_flow_upsert", { input });
+      if (binding) {
+        checkPortableBinding(input);
+        if ((sourceKind === "micro_tool" && !selectedSourceTool) || (targetKind === "run_micro_tool" && !selectedTargetTool)) {
+          throw new Error(tr("请先启用或选择本机可用的小工具。", "Enable or select an available local tool first."));
+        }
+        if (binding.pending && canManualDryRun && (!dryRunResult?.ok || !currentPreview)) {
+          throw new Error(tr("请用当前配置完成一次只读预检。", "Run a read-only preview with the current settings first."));
+        }
+      }
+      if (localProcessing || delivery.inspection?.policy) {
+        if (localProcessing && (!selectedAgent || !selectedProject || !selectedEndpoint)) {
+          throw new Error(tr("请选择有效的账号、本机项目和负责伙伴。", "Select an active account, local project and partner."));
+        }
+        if (localProcessing && !selectedProject?.defaultCwd) {
+          throw new Error(tr("请先在项目设置中将默认目录绑定到本机 Git 仓库。", "Point the default project folder to your local Git repository first."));
+        }
+        setAcknowledged(false);
+        setReview({
+          flow: input, policy: localProcessing ? issuePolicy(delivery.draft) : null,
+          account: selectedEndpoint ? issueAccount(selectedEndpoint) : "", partner: selectedAgent?.name ?? "",
+          project: selectedProject?.name ?? "", directory: selectedProject?.defaultCwd,
+        });
+        return;
+      }
+      const saved = await workspaceRpc<SignalFlowRule>("signal_flow_upsert", {
+        flow: input, orgId, ...(isEditingExisting ? { editingBase: initialFlow } : {}),
+      });
       await Promise.resolve(onSaved(saved));
       onClose();
     } catch (err) {
@@ -765,24 +857,50 @@ export function SignalFlowEditorModal({
     }
   };
 
-  const canManualDryRun = sourceKind !== "connector_event" && sourceKind !== "webhook";
+  const confirmDelivery = async () => {
+    if (!review || saving || (review.policy && !acknowledged)) return;
+    setSaving(true);
+    setManualError(null);
+    try {
+      const saved = await workspaceRpc<SignalFlowRule>("signal_flow_delivery_save", {
+        flow: review.flow, policy: review.policy, orgId,
+        ...(isEditingExisting ? { editingBase: initialFlow } : {}),
+      });
+      await Promise.resolve(onSaved(saved));
+      onClose();
+    } catch (err) {
+      setManualError(errorMessageText(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const canManualDryRun = !(binding && sourceKind === "micro_tool") && sourceOptions.some(option => option.value === sourceKind) && sourceKind !== "connector_event" && sourceKind !== "webhook";
+  const needsPreview = binding?.pending && canManualDryRun && (!dryRunResult?.ok || !currentPreview);
   const canNlDryRun = Boolean(
     nlDraft?.kind === "signal_flow"
     && nlDraft.signalFlow
+    && sourceOptions.some(option => option.value === nlDraft.signalFlow?.source.kind)
     && nlDraft.signalFlow.source.kind !== "connector_event"
     && nlDraft.signalFlow.source.kind !== "webhook"
-    && (nlDraft.signalFlow.source.kind !== "feishu_bitable" || Boolean(nlDraft.signalFlow.source.urlOrToken?.trim())),
+    && !automationSource(nlDraft.signalFlow.source.kind)?.validate(nlDraft.signalFlow.source, endpoints),
   );
 
-  const selectedSourceLabel = sourceOptions.find((s) => s.value === sourceKind)?.label ?? tr("飞书多维表格", "Feishu Bitable");
+  const selectedSourceLabel = sourceOptions.find((s) => s.value === sourceKind)?.label ?? formatSignalSourceKindLabel(sourceKind);
   const selectedAgent = activeAgents.find((a) => a.id === ownerAgentId);
   const selectedProject = activeProjects.find((p) => p.id === projectId);
-  const selectedFeishuEndpoint = feishuEndpoints.find((ep) => ep.id === feishuEndpointId);
+  const fieldProps: AutomationFieldsProps = {
+    source: pluginSource, setSource: source => { setInspectedFields([]); setPluginSource(source); }, endpoints, setManualError,
+    onInspectedFields: setInspectedFields,
+    suggestTitle: hint => setTitle(prev => prev.trim() ? prev :
+      tr("{title} · 自动处理", "{title} · Auto-handle", { title: hint })),
+    addFilter: field => setFieldPredicates(prev => [...prev, { field, op: "eq", value: "" }]),
+  };
   const selectedConnectorEndpoint = endpoints.find((ep) => ep.id === connectorEndpointId);
-  const selectedGithubEndpoint = githubEndpoints.find((ep) => ep.id === githubEndpointId);
   const selectedSourceTool = enabledMicroTools.find((t) => t.id === sourceToolId);
   const selectedTargetTool = enabledMicroTools.find((t) => t.id === targetToolId);
-  const selectedDedupLabel = dedupOptions.find((d) => d.value === dedupMode)?.label ?? dedupOptions[0]!.label;
+  const effectiveDedup = localProcessing ? "once_per_entity" : dedupMode;
+  const selectedDedupLabel = dedupOptions.find((d) => d.value === effectiveDedup)?.label ?? dedupOptions[0]!.label;
   const selectedTargetModeLabel = targetModeOptions.find((t) => t.value === targetKind)?.label
     ?? (targetKind === "execute_action" ? tr("直接执行/暂存外部动作", "Execute / Stage External Action") : targetModeOptions[0]!.label);
 
@@ -794,7 +912,7 @@ export function SignalFlowEditorModal({
     !seedExisting,
     aiTriageEnabled,
     targetKind !== "wake_or_create_matter",
-    Boolean(feishuTableId.trim() || feishuViewId.trim()),
+    sourceEditor?.hasAdvanced(pluginSource),
   ].filter(Boolean).length;
 
   const nlTaskPreview = useMemo(() => {
@@ -808,7 +926,53 @@ export function SignalFlowEditorModal({
     return nlDraft.summary;
   }, [nlDraft]);
 
-  const modalTitle = isEditingExisting ? tr("编辑自动化", "Edit Automation") : tr("新建自动化", "New Automation");
+  const preview = dryRunResult && currentPreview && dryRunResult.ok ? (
+    <div className="pp-auto-dryrun-box">
+      {binding && seedExisting && !(isEditingExisting && initialFlow.seeded) && <div>
+        {tr("首次开启只记录现有数据，随后按规则触发。", "The first poll saves a baseline. Future events will trigger the rule.")}
+      </div>}
+      <div className="pp-auto-dryrun-summary" role="status">
+        {binding ? (
+          <>{tr("读取 {total} 条，命中 {matched} 条。预计触发 {count} 条。未建任务或回写。", "Read {total}, matched {matched}. Would trigger {count}. No tasks or writes.", {
+            total: dryRunResult.totalFetched, matched: dryRunResult.matchedCount, count: dryRunResult.wouldDispatchCount,
+          })}</>
+        ) : isEn ? (
+          <>
+            Dry run: fetched <strong>{dryRunResult.totalFetched}</strong> · matched <strong>{dryRunResult.matchedCount}</strong> · would trigger <strong>{dryRunResult.wouldDispatchCount}</strong> (no tasks created)
+          </>
+        ) : (
+          <>
+            试跑结果：读取 <strong>{dryRunResult.totalFetched}</strong> 条 · 命中 <strong>{dryRunResult.matchedCount}</strong> 条 · 将触发 <strong>{dryRunResult.wouldDispatchCount}</strong> 条（未建任务）
+          </>
+        )}
+      </div>
+      {binding && !dryRunResult.totalFetched && <div>{tr("暂未读到符合来源范围的数据。可添加一条样本再预检，也可先保存。", "No items found in this source. Add a sample and preview again, or save now.")}</div>}
+      {dryRunResult.samples.length > 0 && (
+        <div className="pp-auto-dryrun-samples">
+          {dryRunResult.samples.map((s, idx) => (
+            <div key={idx} className="pp-auto-dryrun-item">
+              <div className="pp-auto-dryrun-item-head">
+                <span className="pp-auto-dryrun-item-title">{s.signal.title || s.signal.entityKey}</span>
+                <span
+                  className="pp-auto-dryrun-item-status"
+                  data-matched={(s.matched && (s.dedupAction === "new" || s.dedupAction === "update_linked")) || undefined}
+                >
+                  {s.matched && (s.dedupAction === "new" || s.dedupAction === "update_linked")
+                    ? tr("将触发（{target}）", "Will trigger ({target})", { target: s.resolvedTargetPreview || tr("任务", "Task") })
+                    : (s.skipReason || tr("跳过", "Skipped"))}
+                </span>
+              </div>
+              {s.signal.summary && (
+                <div className="pp-auto-dryrun-item-sub">{s.signal.summary.slice(0, 140)}</div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  ) : null;
+
+  const modalTitle = binding?.pending ? tr("配置自动化", "Set up automation") : isEditingExisting ? tr("编辑自动化", "Edit Automation") : tr("新建自动化", "New Automation");
 
   const footerActions = mode === "ai" ? (
     nlDraft ? (
@@ -891,14 +1055,14 @@ export function SignalFlowEditorModal({
   ) : (
     <div className="pp-org-modal-footer pp-auto-modal-footer-split">
       <div>
-        {canManualDryRun && (
+        {canManualDryRun && (!binding?.pending || (dryRunResult?.ok && currentPreview)) && (
           <button
             type="button"
             className="pp-org-ghost-btn"
             disabled={saving || dryRunning}
             onClick={() => { void handleManualDryRun(); }}
           >
-            {dryRunning ? tr("试跑中…", "Testing…") : tr("试跑看看", "Dry Run")}
+            {dryRunning ? tr("试跑中…", "Testing…") : binding ? tr("只读预检", "Read-only preview") : tr("试跑看看", "Dry Run")}
           </button>
         )}
       </div>
@@ -914,14 +1078,109 @@ export function SignalFlowEditorModal({
         <button
           type="button"
           className="pp-onboard-primary-btn pp-org-save-btn"
-          disabled={saving}
-          onClick={() => { void handleManualSave(); }}
+          disabled={saving || dryRunning || pickingFolder || delivery.blocked || delivery.busy}
+          onClick={() => { void (needsPreview ? handleManualDryRun() : handleManualSave()); }}
         >
-          {saving ? tr("保存中…", "Saving…") : isEditingExisting ? tr("保存", "Save") : tr("创建", "Create")}
+          {needsPreview ? (dryRunning ? tr("预检中…", "Previewing…") : tr("只读预检", "Read-only preview")) :
+            saving ? tr("保存中…", "Saving…") : binding?.pending ? tr("保存并保持暂停", "Save paused") :
+            localProcessing ? tr("预览授权", "Review permissions") :
+            delivery.inspection?.policy ? tr("预览撤销", "Review revocation") :
+            isEditingExisting ? tr("保存", "Save") : tr("创建", "Create")}
         </button>
       </div>
     </div>
   );
+
+  if (open && review) {
+    const back = () => {
+      if (saving) return;
+      setReview(null);
+      setManualError(null);
+      setAcknowledged(false);
+    };
+    return <Modal open className="pp-org-modal pp-auto-form-modal pp-auto-unified-modal"
+      title={review.policy ? tr("确认本机自动处理授权", "Authorize automatic processing") : tr("撤销本机授权", "Revoke local permission")}
+      onCancel={back}
+      actions={<div className="pp-org-modal-footer">
+        <button type="button" className="pp-org-ghost-btn" disabled={saving} onClick={back}>
+          {tr("返回修改", "Back to edit")}
+        </button>
+        <button type="button" className="pp-onboard-primary-btn pp-org-save-btn"
+          disabled={saving || (!!review.policy && !acknowledged)} onClick={() => void confirmDelivery()}>
+          {saving ? tr("保存中…", "Saving…") : review.policy
+            ? tr("确认授权并保存", "Authorize and save") : tr("撤销授权并保存", "Revoke and save")}
+        </button>
+      </div>}>
+      <IssueDeliveryReview review={review} checked={acknowledged} onChange={setAcknowledged}
+        onResume={isEditingExisting && !initialFlow.enabled ? enabled => {
+          setAcknowledged(false);
+          setReview({...review, flow:{...review.flow, enabled}});
+        } : undefined} />
+      {manualError && <div ref={errorRef} className="pp-auto-inline-error" role="alert">{manualError}</div>}
+    </Modal>;
+  }
+
+  const noAgent = localProcessing ? tr("请选择伙伴", "Select partner") : tr("自动指派", "Auto-assign");
+  const noProject = localProcessing ? tr("请选择项目", "Select project") : tr("不归属项目", "No project");
+  const assignmentFields = (
+    <div className="pp-auto-modal-grid">
+      <div className="pp-onboard-field">
+        <label className="pp-onboard-label" htmlFor="auto-adv-agent">{tr("负责伙伴", "Assigned Partner")}</label>
+        <CapsuleSelect
+          id="auto-adv-agent"
+          className="pp-onboard-select"
+          variant="compact"
+          selectedLabel={selectedAgent ? selectedAgent.name : noAgent}
+          value={ownerAgentId}
+          onChange={(e) => setOwnerAgentId(e.target.value)}
+        >
+          <option value="">{noAgent}</option>
+          {activeAgents.map((a) => (
+            <option key={a.id} value={a.id}>{a.name}</option>
+          ))}
+        </CapsuleSelect>
+      </div>
+
+      <div className="pp-onboard-field">
+        <label className="pp-onboard-label" htmlFor="auto-adv-project">{tr("所属项目", "Project")}</label>
+        <CapsuleSelect
+          id="auto-adv-project"
+          className="pp-onboard-select"
+          variant="compact"
+          selectedLabel={selectedProject ? selectedProject.name : noProject}
+          value={projectId}
+          onChange={(e) => setProjectId(e.target.value)}
+        >
+          <option value="">{noProject}</option>
+          {activeProjects.map((p) => (
+            <option key={p.id} value={p.id}>{p.name}</option>
+          ))}
+        </CapsuleSelect>
+      </div>
+    </div>
+  );
+
+  if (open && unavailable && setupPage) {
+    const plugin = setupPage === "plugins";
+    return (
+      <Modal open className="pp-org-modal pp-auto-form-modal"
+        title={title || selectedSourceLabel}
+        onCancel={onClose}
+        actions={<div className="pp-org-modal-footer">
+          <Button variant="glass" onClick={onClose}>{tr("稍后配置", "Set up later")}</Button>
+          {onSetupSource && <Button variant="filled" onClick={() => { onClose(); onSetupSource(setupPage); }}>
+            {plugin ? tr("去管理插件", "Manage plugins") : tr("去配置连接", "Set up connection")}
+          </Button>}
+        </div>}>
+        <div className="pp-org-modal-form">
+          <div>{plugin
+            ? tr("请在设置的插件管理中安装或启用「{name}」所需插件。", "Install or enable the provider for {name} in plugin settings.", {name:selectedSourceLabel})
+            : tr("请先添加或启用一个「{name}」账号，才能读取本机表格字段。", "Add or enable a {name} connection to read its fields.", {name:sourceEditor?.name() || selectedSourceLabel})}</div>
+          <div className="pp-auto-readonly-note">{tr("设置后回到「自动化」打开这条规则，再绑定自己的来源。", "After setup, return to this rule under Automations and bind your source.")}</div>
+        </div>
+      </Modal>
+    );
+  }
 
   return (
     <Modal
@@ -972,8 +1231,8 @@ export function SignalFlowEditorModal({
               disabled={nlDrafting || nlApplying || nlDelegating}
               value={nlPrompt}
               placeholder={tr(
-                "直接写触发时机和想做的事，可粘贴飞书表格链接、定时时间、仓库或群名…\n例如：盯住飞书表格 https://xxx.feishu.cn/base/... 里状态为「待排查」的记录，自动排查并修复，提 PR 和回写表格先存草稿等我确认",
-                "Describe when to trigger and what to do—paste a Feishu table URL, schedule, repo, or group name…\nExample: Watch Feishu table https://xxx.feishu.cn/base/... for records marked \"Pending Investigation\", fix them automatically, and stage the PR and table update as drafts for my review",
+                "直接写触发时机和想做的事，可粘贴表格链接、定时时间、仓库或群名…\n例如：盯住表格 里状态为「待排查」的记录，自动排查并修复，提 PR 和回写表格先存草稿等我确认",
+                "Describe when to trigger and what to do—paste a table URL, schedule, repo, or group name…\nExample: Watch table for records marked \"Pending Investigation\", fix them automatically, and stage the PR and table update as drafts for my review",
               )}
               onChange={(e) => {
                 setNlPrompt(e.target.value);
@@ -1131,7 +1390,7 @@ export function SignalFlowEditorModal({
           className="pp-org-modal-form"
           onSubmit={(e) => {
             e.preventDefault();
-            void handleManualSave();
+            void (needsPreview ? handleManualDryRun() : handleManualSave());
           }}
         >
           {/* 1. Name */}
@@ -1145,7 +1404,7 @@ export function SignalFlowEditorModal({
               type="text"
               className="pp-onboard-input"
               value={title}
-              placeholder={tr("例如：飞书缺陷自动排查", "e.g. Auto-investigate Feishu bugs")}
+              placeholder={tr("例如：缺陷自动排查", "e.g. Auto-investigate bugs")}
               onChange={(e) => setTitle(e.target.value)}
             />
           </div>
@@ -1154,8 +1413,9 @@ export function SignalFlowEditorModal({
           <div className="pp-onboard-field">
             <div className="pp-auto-label-row">
               <label className="pp-onboard-label" htmlFor="auto-trigger-kind">
-                {tr("触发器", "Trigger")}
-                <span className="pp-onboard-optional">{tr("什么时候触发", "When to trigger")}</span>
+                {binding ? selectedSourceLabel : tr("触发器", "Trigger")}
+                <span className="pp-onboard-optional">{binding
+                  ? tr("本机来源", "Local source") : tr("什么时候触发", "When to trigger")}</span>
               </label>
               {!isEditingExisting && onSwitchToSchedule && (
                 <button
@@ -1171,8 +1431,9 @@ export function SignalFlowEditorModal({
               )}
             </div>
 
-            <CapsuleSelect
+            {!binding && <CapsuleSelect
               id="auto-trigger-kind"
+              disabled={localProcessing}
               className="pp-onboard-select"
               variant="compact"
               selectedLabel={selectedSourceLabel}
@@ -1186,67 +1447,9 @@ export function SignalFlowEditorModal({
               {sourceOptions.map((opt) => (
                 <option key={opt.value} value={opt.value}>{opt.label}</option>
               ))}
-            </CapsuleSelect>
+            </CapsuleSelect>}
 
-            {sourceKind === "feishu_bitable" && (
-              <>
-                <div className="pp-auto-trigger-input-row">
-                  <input
-                    type="text"
-                    className="pp-onboard-input"
-                    value={feishuUrl}
-                    placeholder={tr(
-                      "粘贴飞书多维表格或知识库表格链接（https://xxx.feishu.cn/base/...）",
-                      "Paste a Feishu Bitable or Wiki table URL (https://xxx.feishu.cn/base/...)",
-                    )}
-                    onChange={(e) => setFeishuUrl(e.target.value)}
-                  />
-                  <Button
-                    type="button"
-                    variant="glass"
-                    size="small"
-                    disabled={inspecting || !feishuUrl.trim()}
-                    onClick={() => { void handleInspectFeishu(); }}
-                  >
-                    {inspecting ? tr("探测中…", "Inspecting…") : tr("探测表头", "Inspect Fields")}
-                  </Button>
-                </div>
-
-                {feishuEndpoints.length > 1 && (
-                  <CapsuleSelect
-                    aria-label={tr("飞书连接", "Feishu connection")}
-                    className="pp-onboard-select"
-                    variant="compact"
-                    selectedLabel={selectedFeishuEndpoint
-                      ? tr("飞书 · {label}", "Feishu · {label}", { label: selectedFeishuEndpoint.label })
-                      : tr("自动选择飞书连接", "Auto-select Feishu connection")}
-                    value={feishuEndpointId}
-                    onChange={(e) => setFeishuEndpointId(e.target.value)}
-                  >
-                    <option value="">{tr("自动选择飞书连接", "Auto-select Feishu connection")}</option>
-                    {feishuEndpoints.map((ep) => (
-                      <option key={ep.id} value={ep.id}>{tr("飞书 · {label}", "Feishu · {label}", { label: ep.label })}</option>
-                    ))}
-                  </CapsuleSelect>
-                )}
-
-                {inspectedFields.length > 0 && (
-                  <div className="pp-auto-field-chips">
-                    <span className="pp-auto-field-chips-label">{tr("点击字段添加筛选：", "Click a field to add filter:")}</span>
-                    {inspectedFields.slice(0, 10).map((f) => (
-                      <button
-                        key={f.fieldName}
-                        type="button"
-                        className="pp-auto-field-chip"
-                        onClick={() => setFieldPredicates((prev) => [...prev, { field: f.fieldName, op: "eq", value: "" }])}
-                      >
-                        + {f.fieldName}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </>
-            )}
+            {sourceEditor && <AutomationFields key={sourceKind} editor={sourceEditor} {...fieldProps} />}
 
             {sourceKind === "connector_event" && (
               <div className="pp-auto-modal-grid">
@@ -1258,7 +1461,10 @@ export function SignalFlowEditorModal({
                     ? `${selectedConnectorEndpoint.platform} · ${selectedConnectorEndpoint.label}`
                     : tr("全部已连接渠道", "All connected channels")}
                   value={connectorEndpointId}
-                  onChange={(e) => setConnectorEndpointId(e.target.value)}
+                  onChange={(e) => {
+                    setConnectorEndpointId(e.target.value);
+                    if (e.target.value !== connectorEndpointId) setConnectorChatId("");
+                  }}
                 >
                   <option value="">{tr("全部已连接渠道", "All connected channels")}</option>
                   {endpoints.filter((ep) => ep.enabled).map((ep) => (
@@ -1275,50 +1481,41 @@ export function SignalFlowEditorModal({
               </div>
             )}
 
-            {sourceKind === "github_repo" && (
-              <div className={githubEndpoints.length > 1 ? "pp-auto-modal-grid" : undefined}>
-                <input
-                  type="text"
-                  className="pp-onboard-input"
-                  value={githubRepo}
-                  placeholder={tr("仓库地址，例如 owner/repo", "Repository, e.g. owner/repo")}
-                  onChange={(e) => setGithubRepo(e.target.value)}
-                />
-                {githubEndpoints.length > 1 && (
-                  <CapsuleSelect
-                    aria-label={tr("GitHub 账号", "GitHub account")}
-                    className="pp-onboard-select"
-                    variant="compact"
-                    selectedLabel={selectedGithubEndpoint ? selectedGithubEndpoint.label : tr("选择 GitHub 连接", "Select GitHub connection")}
-                    value={githubEndpointId}
-                    onChange={(e) => setGithubEndpointId(e.target.value)}
-                  >
-                    {githubEndpoints.map((ep) => (
-                      <option key={ep.id} value={ep.id}>{ep.label}</option>
-                    ))}
-                  </CapsuleSelect>
-                )}
-              </div>
-            )}
-
             {sourceKind === "web_url" && (
               <input
                 type="url"
                 className="pp-onboard-input"
                 value={webUrl}
                 placeholder="https://example.com/status"
+                id={binding ? "auto-trigger-kind" : undefined}
                 onChange={(e) => setWebUrl(e.target.value)}
               />
             )}
 
             {sourceKind === "folder" && (
-              <input
-                type="text"
-                className="pp-onboard-input"
-                value={folderPath}
-                placeholder={tr("本地文件夹绝对路径，例如 /Users/you/Downloads", "Absolute local folder path, e.g. /Users/you/Downloads")}
-                onChange={(e) => setFolderPath(e.target.value)}
-              />
+              <>
+                <div className="pp-auto-trigger-input-row">
+                  <input
+                    id={binding ? "auto-trigger-kind" : undefined}
+                    type="text"
+                    aria-label={tr("本地文件夹路径", "Local folder path")}
+                    className="pp-onboard-input"
+                    value={folderPath}
+                    placeholder={tr("本地文件夹绝对路径，例如 /Users/you/Downloads", "Absolute local folder path, e.g. /Users/you/Downloads")}
+                    disabled={pickingFolder}
+                    onChange={(e) => setFolderPath(e.target.value)}
+                  />
+                  {isTauri() && <Button type="button" variant="glass" size="small" disabled={saving || pickingFolder || dryRunning}
+                    onClick={() => void pickFolder()}>{tr("选择文件夹", "Choose folder")}</Button>}
+                </div>
+                {initialFlow?.source.kind === "folder" && <small className="pp-onboard-optional">
+                  {initialFlow.source.extensions?.length
+                    ? tr("仅监听 {extensions} 文件", "Watch {extensions} files only", { extensions: initialFlow.source.extensions.join(", ").toUpperCase() })
+                    : tr("监听所有文件类型", "Watch all file types")}
+                  {initialFlow.source.recursive ? tr(" · 包含子文件夹", " · Includes subfolders") : tr(" · 不含子文件夹", " · Excludes subfolders")}
+                  {initialFlow.source.globPattern && " · " + initialFlow.source.globPattern}
+                </small>}
+              </>
             )}
 
             {sourceKind === "micro_tool" && (
@@ -1329,7 +1526,10 @@ export function SignalFlowEditorModal({
                   variant="compact"
                   selectedLabel={selectedSourceTool ? selectedSourceTool.title : tr("选择小工具", "Select Micro-Tool")}
                   value={sourceToolId}
-                  onChange={(e) => setSourceToolId(e.target.value)}
+                  onChange={(e) => {
+                    setSourceToolId(e.target.value);
+                    if (e.target.value !== sourceToolId) setLocalToolInput("");
+                  }}
                 >
                   <option value="">{tr("选择小工具…", "Select Micro-Tool…")}</option>
                   {enabledMicroTools.map((t) => (
@@ -1360,6 +1560,61 @@ export function SignalFlowEditorModal({
               </div>
             )}
 
+            {binding && sourceKind === "micro_tool" && (
+              <div className="pp-onboard-field">
+                <label className="pp-onboard-label" htmlFor="event-local-tool-input">
+                  {binding.needsInput ? tr("本机输入参数（必填）", "Local input (required)") : tr("本机输入参数（选填）", "Local input (optional)")}
+                </label>
+                <textarea className="pp-onboard-textarea" rows={3} id="event-local-tool-input" placeholder="{}"
+                  value={localToolInput} onChange={e => setLocalToolInput(e.target.value)} />
+              </div>
+            )}
+
+            {mappedFields.length > 0 && (
+              <div className="pp-onboard-field">
+                <div className="pp-onboard-label">{tr("字段映射 · 同步调整筛选和回写草稿", "Map fields in filters and draft updates")}</div>
+                {!sampleFields.length && <small className="pp-onboard-optional">{tr("先探测表头，再选择本机对应的列。", "Inspect the header, then select the corresponding local columns.")}</small>}
+                {mappedFields.map(field => {
+                  const found = sampleFields.includes(field);
+                  const label = tr("「{name}」对应的本机列", "Local column for {name}", {name:field});
+                  return <div key={field} className="pp-auto-modal-grid">
+                    <span>{field}{sampleFields.length > 0 && !found
+                      ? tr("（未找到）", " (not found)") : ""}</span>
+                    {sampleFields.length > 0 ? (
+                      <CapsuleSelect className="pp-onboard-select" aria-label={label} variant="compact"
+                        selectedLabel={found ? field : tr("选择对应列", "Select column")}
+                        value={found ? field : ""}
+                        onChange={e => applyMapping(field, e.target.value)}>
+                        {!found && <option disabled value="">{tr("选择对应列", "Select column")}</option>}
+                        {sampleFields.map(name => <option key={name} value={name}>{name}</option>)}
+                      </CapsuleSelect>
+                    ) : (
+                      <input className="pp-onboard-input" aria-label={label} defaultValue={field}
+                        onBlur={e => { if (!e.target.value.trim()) e.target.value = field; else applyMapping(field, e.target.value); }}
+                        onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); } }} />
+                    )}
+                  </div>;
+                })}
+                {stagedTemplates.map((t, i) => <div key={i} className="pp-auto-readonly-note">
+                  {Object.entries(t.paramsTemplate.fields ?? {}).map(([name, value]) => name + " → " + String(value)).join(" · ")}
+                </div>)}
+                {!!stagedTemplates.length && <button className="pp-auto-inline-link" type="button" onClick={() => setStagedTemplates([])}>
+                  {tr("移除回写建议", "Remove draft updates")}
+                </button>}
+              </div>
+            )}
+
+            {binding && manualError && <div ref={errorRef} className="pp-auto-inline-error" role="alert">{manualError}</div>}
+            {binding?.pending && !preview && !manualError && (
+              <div className="pp-auto-readonly-note">
+                {sourceKind === "micro_tool"
+                  ? tr("请核对本机小工具和参数。预检会运行脚本，此处只保存配置。", "Review the local tool and inputs. Preview would execute code, so only setup is available.")
+                  : tr("先只读预检，不建任务、不回写。保存后仍需手动开启。", "Preview without creating tasks or writing back. Enable manually after saving.")}
+                {binding.needsProject && !selectedProject && tr(" 请在更多设置中选择项目。", " Choose a project under More Settings.")}
+                {binding.needsAgent && !selectedAgent && tr(" 请在更多设置中选择伙伴。", " Choose a partner under More Settings.")}
+              </div>
+            )}
+            {binding && !manualError && preview}
             {/* Lightweight optional field filters */}
             {fieldPredicates.length > 0 && (
               <div className="pp-auto-predicate-list">
@@ -1425,6 +1680,15 @@ export function SignalFlowEditorModal({
             </div>
           </div>
 
+          {existingDeliveryFlow && <IssueDeliveryStatus control={delivery} site={issueSite(storedEndpoint)}
+            onOpenMatter={onOpenMatter && (id => { onClose(); onOpenMatter(id); })} />}
+          {showDelivery && !delivery.blocked && <IssueDeliveryFields control={delivery} project={selectedProject}>
+            {assignmentFields}
+          </IssueDeliveryFields>}
+          {!localProcessing && delivery.inspection?.policy && <div className="pp-auto-readonly-note">
+            {tr("保存后将撤销本机自动处理授权。", "Saving will revoke automatic processing on this computer.")}
+          </div>}
+
           {/* 3. Task instruction */}
           {targetKind !== "run_micro_tool" && targetKind !== "execute_action" && (
             <div className="pp-onboard-field">
@@ -1437,9 +1701,11 @@ export function SignalFlowEditorModal({
                 rows={4}
                 className="pp-onboard-textarea"
                 value={promptTemplate}
-                placeholder={tr(
-                  "像平时派活一样自然描述，例如：先排查问题根因，在隔离工作区修复并跑通测试；完成后整理修复结论，把提 PR 和更新飞书表格状态暂存到草稿箱等我确认。",
-                  "Describe the work naturally, e.g. Investigate the root cause, fix it in an isolated workspace, and verify tests; then summarize the fix and stage the PR and Feishu table update as drafts for my approval.",
+                placeholder={localProcessing
+                  ? tr("可选，补充分类依据或项目约定。", "Optional classification criteria or project conventions.")
+                  : tr(
+                  "像平时派活一样自然描述，例如：先排查问题根因，在隔离工作区修复并跑通测试；完成后整理修复结论，把提 PR 和更新表格状态暂存到草稿箱等我确认。",
+                  "Describe the work naturally, e.g. Investigate the root cause, fix it in an isolated workspace, and verify tests; then summarize the fix and stage the PR and table update as drafts for my approval.",
                 )}
                 onChange={(e) => setPromptTemplate(e.target.value)}
               />
@@ -1447,22 +1713,23 @@ export function SignalFlowEditorModal({
           )}
 
           {/* 4. Single clean review switch */}
-          <div className="pp-auto-flat-switch">
+          {!localProcessing && <div className="pp-auto-flat-switch">
             <div className="pp-auto-flat-switch-copy">
               <span className="pp-auto-flat-switch-title">{tr("对外写操作先存草稿，等我确认收尾", "Stage external writes as drafts for review")}</span>
               <span className="pp-auto-flat-switch-sub">
                 {tr(
-                  "提 PR、改飞书表格、发群回复等会打包到收尾清单里，不中途打断也不盲目外发",
-                  "PRs, Feishu table edits, and group replies are bundled into a review checklist—no mid-run interruptions or unintended sends",
+                  "提 PR、改表格、发群回复等会打包到收尾清单里，不中途打断也不盲目外发",
+                  "PRs, table edits, and group replies are bundled into a review checklist—no mid-run interruptions or unintended sends",
                 )}
               </span>
             </div>
             <Switch
               checked={writeMode === "stage_for_review"}
+              disabled={!!binding?.pending}
               aria-label={tr("对外写操作先存草稿", "Stage external writes as drafts")}
               onChange={(e) => setWriteMode(e.target.checked ? "stage_for_review" : "auto")}
             />
-          </div>
+          </div>}
 
           {/* 5. Collapsed Advanced Settings */}
           <div className="pp-project-advanced-wrap">
@@ -1496,41 +1763,7 @@ export function SignalFlowEditorModal({
 
             {showAdvanced && (
               <div className="pp-project-advanced-body">
-                <div className="pp-auto-modal-grid">
-                  <div className="pp-onboard-field">
-                    <label className="pp-onboard-label" htmlFor="auto-adv-agent">{tr("负责伙伴", "Assigned Partner")}</label>
-                    <CapsuleSelect
-                      id="auto-adv-agent"
-                      className="pp-onboard-select"
-                      variant="compact"
-                      selectedLabel={selectedAgent ? selectedAgent.name : tr("自动指派", "Auto-assign")}
-                      value={ownerAgentId}
-                      onChange={(e) => setOwnerAgentId(e.target.value)}
-                    >
-                      <option value="">{tr("自动指派", "Auto-assign")}</option>
-                      {activeAgents.map((a) => (
-                        <option key={a.id} value={a.id}>{a.name}</option>
-                      ))}
-                    </CapsuleSelect>
-                  </div>
-
-                  <div className="pp-onboard-field">
-                    <label className="pp-onboard-label" htmlFor="auto-adv-project">{tr("所属项目", "Project")}</label>
-                    <CapsuleSelect
-                      id="auto-adv-project"
-                      className="pp-onboard-select"
-                      variant="compact"
-                      selectedLabel={selectedProject ? selectedProject.name : tr("不归属项目", "No project")}
-                      value={projectId}
-                      onChange={(e) => setProjectId(e.target.value)}
-                    >
-                      <option value="">{tr("不归属项目", "No project")}</option>
-                      {activeProjects.map((p) => (
-                        <option key={p.id} value={p.id}>{p.name}</option>
-                      ))}
-                    </CapsuleSelect>
-                  </div>
-                </div>
+                {!localProcessing && assignmentFields}
 
                 <div className="pp-auto-modal-grid">
                   <div className="pp-onboard-field">
@@ -1558,7 +1791,7 @@ export function SignalFlowEditorModal({
                 </div>
 
                 <div className="pp-auto-modal-grid">
-                  {canManualDryRun && (
+                  {(canManualDryRun || (binding && sourceKind === "micro_tool")) && sourceKind !== "folder" && (
                     <div className="pp-onboard-field">
                       <label className="pp-onboard-label" htmlFor="auto-adv-interval">{tr("检查间隔（秒）", "Check Interval (sec)")}</label>
                       <input
@@ -1579,7 +1812,8 @@ export function SignalFlowEditorModal({
                       className="pp-onboard-select"
                       variant="compact"
                       selectedLabel={selectedDedupLabel}
-                      value={dedupMode}
+                      value={effectiveDedup}
+                      disabled={localProcessing}
                       onChange={(e) => setDedupMode(e.target.value as SignalDedupMode)}
                     >
                       {dedupOptions.map((opt) => (
@@ -1620,6 +1854,7 @@ export function SignalFlowEditorModal({
                   <label className="pp-onboard-label" htmlFor="auto-adv-target-mode">{tr("执行方式", "Execution Mode")}</label>
                   <CapsuleSelect
                     id="auto-adv-target-mode"
+                    disabled={!!binding || localProcessing}
                     className="pp-onboard-select"
                     variant="compact"
                     selectedLabel={selectedTargetModeLabel}
@@ -1686,38 +1921,7 @@ export function SignalFlowEditorModal({
                   </div>
                 )}
 
-                {sourceKind === "feishu_bitable" && (
-                  <div className="pp-auto-modal-grid">
-                    <div className="pp-onboard-field">
-                      <label className="pp-onboard-label" htmlFor="auto-adv-table-id">
-                        {tr("指定数据表 ID", "Table ID")}
-                        <span className="pp-onboard-optional">{tr("选填", "Optional")}</span>
-                      </label>
-                      <input
-                        id="auto-adv-table-id"
-                        type="text"
-                        className="pp-onboard-input"
-                        value={feishuTableId}
-                        placeholder={tr("留空自动识别", "Auto-detect if empty")}
-                        onChange={(e) => setFeishuTableId(e.target.value)}
-                      />
-                    </div>
-                    <div className="pp-onboard-field">
-                      <label className="pp-onboard-label" htmlFor="auto-adv-view-id">
-                        {tr("指定视图 ID", "View ID")}
-                        <span className="pp-onboard-optional">{tr("选填", "Optional")}</span>
-                      </label>
-                      <input
-                        id="auto-adv-view-id"
-                        type="text"
-                        className="pp-onboard-input"
-                        value={feishuViewId}
-                        placeholder={tr("留空拉取全表", "Fetch entire table if empty")}
-                        onChange={(e) => setFeishuViewId(e.target.value)}
-                      />
-                    </div>
-                  </div>
-                )}
+                {sourceEditor && <AutomationFields key={sourceKind} editor={sourceEditor} {...fieldProps} advanced />}
 
                 {sourceKind === "webhook" && (
                   <div className="pp-auto-modal-grid">
@@ -1759,14 +1963,15 @@ export function SignalFlowEditorModal({
                   </div>
                 )}
 
-                {canManualDryRun && sourceKind !== "web_url" && (
+                {(binding || (canManualDryRun && sourceKind !== "web_url")) && (
                   <div className="pp-auto-flat-switch">
                     <div className="pp-auto-flat-switch-copy">
                       <span className="pp-auto-flat-switch-title">{tr("首次启用不追溯历史旧数据", "Skip existing history on first enable")}</span>
                       <span className="pp-auto-flat-switch-sub">{tr("开启后先记住当前内容，只处理后续新增或变化", "Snapshots current items first and only processes future additions or updates")}</span>
                     </div>
                     <Switch
-                      checked={seedExisting}
+                      checked={localProcessing || seedExisting}
+                      disabled={localProcessing}
                       aria-label={tr("首次启用不追溯历史旧数据", "Skip existing history on first enable")}
                       onChange={(e) => setSeedExisting(e.target.checked)}
                     />
@@ -1795,7 +2000,7 @@ export function SignalFlowEditorModal({
                   />
                 )}
 
-                {stagedTemplates.length > 0 && (
+                {!localProcessing && stagedTemplates.length > 0 && (
                   <div className="pp-auto-readonly-link">
                     <span className="pp-auto-readonly-link-copy">
                       {tr(
@@ -1820,47 +2025,11 @@ export function SignalFlowEditorModal({
             )}
           </div>
 
-          {manualError && (
-            <div className="pp-auto-inline-error" role="alert">{manualError}</div>
+          {manualError && !binding && (
+            <div ref={errorRef} className="pp-auto-inline-error" role="alert">{manualError}</div>
           )}
 
-          {dryRunResult && (
-            <div className="pp-auto-dryrun-box">
-              <div className="pp-auto-dryrun-summary">
-                {isEn ? (
-                  <>
-                    Dry run: fetched <strong>{dryRunResult.totalFetched}</strong> · matched <strong>{dryRunResult.matchedCount}</strong> · would trigger <strong>{dryRunResult.wouldDispatchCount}</strong> (no tasks created)
-                  </>
-                ) : (
-                  <>
-                    试跑结果：读取 <strong>{dryRunResult.totalFetched}</strong> 条 · 命中 <strong>{dryRunResult.matchedCount}</strong> 条 · 将触发 <strong>{dryRunResult.wouldDispatchCount}</strong> 条（未建任务）
-                  </>
-                )}
-              </div>
-              {dryRunResult.samples.length > 0 && (
-                <div className="pp-auto-dryrun-samples">
-                  {dryRunResult.samples.map((s, idx) => (
-                    <div key={idx} className="pp-auto-dryrun-item">
-                      <div className="pp-auto-dryrun-item-head">
-                        <span className="pp-auto-dryrun-item-title">{s.signal.title || s.signal.entityKey}</span>
-                        <span
-                          className="pp-auto-dryrun-item-status"
-                          data-matched={(s.matched && (s.dedupAction === "new" || s.dedupAction === "update_linked")) || undefined}
-                        >
-                          {s.matched && (s.dedupAction === "new" || s.dedupAction === "update_linked")
-                            ? tr("将触发（{target}）", "Will trigger ({target})", { target: s.resolvedTargetPreview || tr("任务", "Task") })
-                            : (s.skipReason || tr("跳过", "Skipped"))}
-                        </span>
-                      </div>
-                      {s.signal.summary && (
-                        <div className="pp-auto-dryrun-item-sub">{s.signal.summary.slice(0, 140)}</div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
+          {!binding && preview}
         </form>
       )}
     </Modal>

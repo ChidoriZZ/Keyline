@@ -39,7 +39,9 @@ const MICRO_TOOL_PERMISSION_EN: Record<string, string> = {
   "keyline:memory:write": "Update and delete Keyline unified memory",
   "keyline:automations:read": "Read Keyline schedules and watchers",
   "keyline:automations:write": "Manage or trigger Keyline schedules and watchers",
-  "keyline:connectors:read": "Read authorized Connections (Feishu / GitHub / Apple Calendar & Reminders)",
+  "keyline:bitable:read": "List Feishu accounts and read authorized Bitable records",
+  "keyline:sources:read": "Read the selected report or the latest report in a chosen folder",
+  "keyline:connectors:read": "Read authorized Connections",
   "keyline:connectors:write": "Write external content via authorized Connections (GitHub / Apple / channel messages)",
   "keyline:tools:call": "Invoke other Keyline Micro-Tools",
 };
@@ -149,6 +151,15 @@ export function KtoolInstallReviewModal({
             <div className="ktool-review-tags">
               <span className="ktool-review-tag">{formatLabel}</span>
               <span className="ktool-review-tag">{preview.ui === "a2ui" ? t("A2UI 交互面板", "A2UI Interactive Panel") : t("A2UI / 表单", "A2UI / Form")}</span>
+              {preview.materialInput && (
+                <span className="ktool-review-tag">
+                  {t("仅按选择接收 {types}，最多 {n} 项", "Only selected {types}, up to {n} items", {
+                    types: [...preview.materialInput.extensions.map(ext => "." + ext),
+                      ...(preview.materialInput.acceptsText ? [t("选中文本", "text")] : [])].join(" / "),
+                    n: preview.materialInput.maxFiles,
+                  })}
+                </span>
+              )}
               {preview.checksumVerified && (
                 <span className="ktool-review-tag" data-tone="ok">{t("SHA-256 校验通过", "SHA-256 Verified")}</span>
               )}

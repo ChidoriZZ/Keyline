@@ -88,6 +88,12 @@ export function canMarkMatterComplete(state: MatterInteractionState): boolean {
   return state === "needs_review" || state === "waiting";
 }
 
+// After confirmation, the card is a receipt. Subsequent turns use the ordinary task controls.
+export function isPartnerSetupPending(matter: MatterSummary): boolean {
+  const creation = matter.task.partnerCreation;
+  return Boolean(creation && !creation.replyRunId && creation.phase !== "saved");
+}
+
 /**
  * Only post-turn reviewable matters (`needs_review`) can be shelved into `waiting`;
  * already-shelved matters edit wait conditions instead of re-shelving.
@@ -120,6 +126,30 @@ export function isMatterUnseen(matter: MatterSummary): boolean {
 export function isMatterViewedPending(matter: MatterSummary): boolean {
   if (resolveMatterInteractionState(matter) !== "needs_review") return false;
   return !isMatterUnseen(matter);
+}
+
+/** Apply the host's schedule projection to cached workspace entities. */
+export function selectTaskRailMatters(matters: readonly MatterSummary[]): MatterSummary[] {
+  const latestByRule = new Map<string, { id: string; at: number }>();
+  const candidates = new Map<string, string>();
+  for (const matter of matters) {
+    const { task } = matter;
+    if (!task.scheduleListMode || !task.scheduleId || task.scheduledAt === undefined) continue;
+    if (matter.matterPhase !== "completed" || task.status !== "completed" || matter.pendingStagedActionCount) continue;
+    const state = resolveMatterInteractionState(matter);
+    if (state !== "needs_review" && state !== "closed") continue;
+    const key = JSON.stringify([task.orgId, task.scheduleId]);
+    candidates.set(task.id, key);
+    if (task.scheduleListMode === "quiet") continue;
+    const latest = latestByRule.get(key);
+    if (!latest || task.scheduledAt > latest.at || (task.scheduledAt === latest.at && task.id > latest.id)) {
+      latestByRule.set(key, { id: task.id, at: task.scheduledAt });
+    }
+  }
+  return matters.filter(({ task }) => {
+    const key = candidates.get(task.id);
+    return key === undefined || latestByRule.get(key)?.id === task.id;
+  });
 }
 
 export function partitionMyTurnMatters(matters: readonly MatterSummary[]): {
@@ -220,7 +250,7 @@ export function isActionableUrgentInboxItem(
 
 /**
  * Pending inbox items (approvals or plan reviews) that originate outside a top-level Matter
- * (e.g. Feishu/WeChat outbound approval or partner direct chat approval/plan).
+ * (e.g. external outbound approval or partner direct chat approval/plan).
  */
 export function selectExternalPendingInboxItems(
   inboxItems: readonly InboxItem[],
@@ -251,6 +281,8 @@ export function computeTasksNavBadgeSummary(
   inboxItems: readonly InboxItem[],
 ): {
   total: number;
+  decisionCount: number;
+  newReplyCount: number;
   awaitingApprovalCount: number;
   unseenCount: number;
   viewedPendingCount: number;
@@ -263,14 +295,33 @@ export function computeTasksNavBadgeSummary(
     || awaitingApproval.length > 0
     || unseen.some((m) => m.matterPhase === "needs_boss" || m.matterPhase === "interrupted")
     || viewedPending.some((m) => m.matterPhase === "needs_boss");
+  const decisionCount = externalPending.length + awaitingApproval.length
+    + unseen.filter((m) => m.matterPhase === "needs_boss").length
+    + viewedPending.filter((m) => m.matterPhase === "needs_boss").length;
+  const newReplyCount = unseen.filter((m) => m.matterPhase === "completed").length;
   return {
     total: awaitingApproval.length + unseen.length + viewedPending.length + externalPending.length,
+    decisionCount,
+    newReplyCount,
     awaitingApprovalCount: awaitingApproval.length,
     unseenCount: awaitingApproval.length + unseen.length + externalPending.length,
     viewedPendingCount: viewedPending.length,
     externalPendingCount: externalPending.length,
     hasUrgent,
   };
+}
+
+/** Show actionable counts first. A read result still stays in the list until handled. */
+export function formatTasksAttentionCounts(
+  { total, decisionCount, newReplyCount }: ReturnType<typeof computeTasksNavBadgeSummary>,
+  compact = false,
+): string {
+  const labels: string[] = [];
+  if (decisionCount) labels.push(tr("{n} 待确认", "{n} to confirm", { n: decisionCount }));
+  if (newReplyCount) labels.push(tr("{n} 新回复", "{n} new", { n: newReplyCount }));
+  const rest = total - decisionCount - newReplyCount;
+  if (rest > 0 && (!compact || !labels.length)) labels.push(tr("{n} 待处理", "{n} pending", { n: rest }));
+  return labels.join(" · ");
 }
 
 export type ProjectNavActivityState = "idle" | "running" | "pending";
@@ -438,6 +489,7 @@ export type MatterStatusIconKind =
   | "interrupted"
   | "unseen_reply"
   | "seen_pending"
+  | "shelved"
   | "waiting"
   | "in_progress";
 
@@ -455,7 +507,8 @@ export function resolveMatterStatusIconKind(
     return matter.matterPhase === "cancelled" ? "cancelled" : "closed";
   }
   if (state === "waiting") {
-    return "waiting";
+    // The waiting disposition is a user pause. Keep the clock for queue receipts.
+    return "shelved";
   }
   if (state === "in_progress") {
     return "in_progress";
@@ -488,7 +541,7 @@ export interface MatterSidebarStatusPresentation {
 /**
  * Resolves the canonical sidebar status presentation (icon, tone, tag, label) shared across
  * the Tasks left rail, Partner right Tasks sidebar, and Task header badge from `MatterInteractionState`:
- * - `awaiting_approval` -> bright amber ("warn", 「待拍板」) — mid-run permission/input/decision pause
+ * - `awaiting_approval` -> bright amber ("warn", 「待确认」) — mid-run permission/input/decision pause
  * - `needs_review`:
  *   - interrupted -> bright amber ("warn", 「已中断」)
  *   - blocked (`needs_boss` with no live approval) -> bright amber ("warn", 「待确认」)
@@ -503,6 +556,13 @@ export function resolveMatterSidebarStatus(
   phaseLabel: string,
   ctx?: MatterInteractionContext,
 ): MatterSidebarStatusPresentation {
+  if (matter.task.cloudQueued) {
+    const label = tr("等待电脑上线", "Waiting for computer");
+    return {
+      iconKind: "waiting", iconTone: "muted", railTag: { label, tone: "muted" },
+      statusLabel: label, statusTone: "muted",
+    };
+  }
   const state = resolveMatterInteractionState(matter, ctx);
   const iconKind = resolveMatterStatusIconKind(matter, ctx);
 
@@ -561,7 +621,10 @@ export function resolveMatterSidebarStatus(
     };
   }
   if (state === "awaiting_approval") {
-    const decisionLabel = tr("待拍板", "Needs Decision");
+    const count = ctx?.pendingApprovalCount ?? matter.pendingDecisionCount;
+    const decisionLabel = count > 1
+      ? tr("待确认 {count} 项", "{count} to confirm", { count })
+      : tr("待确认", "To confirm");
     return {
       iconKind,
       iconTone: "warn",

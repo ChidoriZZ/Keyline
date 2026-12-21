@@ -24,6 +24,8 @@ import { formatExternalChannelBadge, type ExternalOriginScopeKind } from "./exte
 import { tr } from "./i18n.ts";
 
 export interface ApprovalResolveExtra {
+  /** The submitting surface renders a retryable error beside the draft. UI only. */
+  inlineError?: boolean;
   rememberPreference?: boolean;
   preferenceText?: string;
 }
@@ -292,6 +294,7 @@ export interface ApprovalDetailSummary {
   takeoverReasonLabel?: string;
   isConnectorExternalSend: boolean;
   initialDraftText: string;
+  outboundFileNames?: string[];
   questionKind?: DecisionQuestionKind;
   questionKindLabel?: string;
   recommendation?: string;
@@ -552,6 +555,10 @@ export function extractApprovalDetailSummary(approval: ApprovalRequest): Approva
     ...(takeoverReasonLabel ? { takeoverReasonLabel } : {}),
     isConnectorExternalSend,
     initialDraftText,
+    ...(isConnectorExternalSend && Array.isArray(d.attachments) ? {
+      outboundFileNames: d.attachments.flatMap(file =>
+        typeof file?.name === "string" && file.name.trim() ? [file.name.trim()] : []),
+    } : {}),
     ...(questionKind ? { questionKind } : {}),
     ...(questionKindLabel ? { questionKindLabel } : {}),
     ...(recommendation ? { recommendation } : {}),
@@ -563,6 +570,21 @@ export function extractApprovalDetailSummary(approval: ApprovalRequest): Approva
     shouldRenderChoiceList,
     ...(secretInput ? { secretInput } : {}),
     ...(capabilityGrant ? { capabilityGrant } : {}),
+  };
+}
+
+// The desktop RPC treats a connector approval note as the outgoing message.
+// Closing the editor changes the presentation only. Never fall back to a deleted message.
+export function approvalDraftState(
+  meta: Pick<ApprovalDetailSummary, "isConnectorExternalSend" | "initialDraftText">,
+  draftText: string,
+  note: string,
+) {
+  if (!meta.isConnectorExternalSend) return { empty: false, note: note.trim() || undefined };
+  const text = draftText.trim();
+  return {
+    empty: Boolean(meta.initialDraftText && !text),
+    note: text && text !== meta.initialDraftText ? text : undefined,
   };
 }
 

@@ -1,4 +1,5 @@
 import type { ConnectorPlatform, ConnectorSourceKind, ConnectorTrustScope } from "./connectors/types.ts";
+import type { PartnerArchitectDraft } from "./partner-architect.ts";
 
 export const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 export const MAX_TEXT_BYTES = 32 * 1024;
@@ -20,6 +21,7 @@ export type ExecutionSafetyMode =
   | "auto_approve"
   | "full_auto";
 export type RuntimePreset =
+  | "keyline"
   | "codex"
   | "claude"
   | "gemini"
@@ -342,6 +344,7 @@ export interface BrowserActionLogEntry {
 
 export interface BrowserTabSnapshot {
   tabId: string;
+  preview?: boolean;
   profileId?: string;
   url: string;
   title: string;
@@ -423,18 +426,15 @@ export interface MicroToolProjectContext {
 }
 
 export interface ToolRegistryRecord {
+  materialInput?: import("./material-input.ts").MaterialInput;
+  recommendation?: import("./tool-recommendation.ts").ToolRecommendation;
   id: string;
   slug: string;
   title: string;
   description: string;
   sourceKind: ToolSourceKind;
   version: string;
-  /**
-   * Scope mode:
-   * - "global": everyday general-purpose tool (default)
-   * - "project": dedicated to one specific project (`projectId`)
-   * - "project_bound": reusable across all projects, with per-project isolated data & runtime `ctx.project`
-   */
+  /** Legacy wire fields. Installed tools are independent of projects. */
   scopeMode?: ToolScopeMode;
   projectId?: string;
   authorAgentId?: string;
@@ -472,12 +472,15 @@ export interface ToolEmbedRecord {
 }
 
 export interface ToolRegistryInput {
+  materialInput?: import("./material-input.ts").MaterialInput;
+  recommendation?: import("./tool-recommendation.ts").ToolRecommendation;
   id?: string;
   slug: string;
   title: string;
   description?: string;
   sourceKind: ToolSourceKind;
   version?: string;
+  /** Old clients may send scope fields. The registry ignores them. */
   scopeMode?: ToolScopeMode;
   projectId?: string | null;
   authorAgentId?: string;
@@ -549,6 +552,8 @@ export interface ToolExportResult {
 }
 
 export interface KtoolImportPreview {
+  materialInput?: import("./material-input.ts").MaterialInput;
+  recommendation?: import("./tool-recommendation.ts").ToolRecommendation;
   format: "ktool-zip-v2" | "ktool-json-v1" | "directory";
   id: string;
   slug: string;
@@ -1064,8 +1069,19 @@ export interface RuntimePresetPoolPolicy {
   defaultCooldownMinutes: number;
 }
 
+export interface RuntimeEngineFailoverPolicy {
+  backupEngineKeys: string[];
+  /** Model IDs keyed by backup engine. Missing entries use that engine's default. */
+  backupModels?: Record<string, string>;
+  /** Prefer backups at or below this remaining percentage. Zero disables early switching. */
+  reservePercent: number;
+  /** Manually route new runs to this backup until automatic routing is restored. */
+  preferredEngineKey?: string;
+}
+
 export interface RuntimePoolSettings {
   byPreset: Record<string, RuntimePresetPoolPolicy>;
+  failoverByEngine?: Record<string, RuntimeEngineFailoverPolicy>;
 }
 
 export interface RuntimePoolSlotRuntimeState {
@@ -1138,6 +1154,10 @@ export type RuntimeQuotaCoverage = "live_quota" | "stream_quota" | "official_pla
 export type RuntimeBillingMode = "subscription" | "api_key" | "enterprise" | "free" | "mixed" | "unknown";
 
 export interface RuntimeQuotaWindow {
+  /** Native units for providers that publish exact counters. */
+  limit?: number;
+  remaining?: number;
+  used?: number;
   id: string;
   group?: string;
   label: string;
@@ -1167,7 +1187,12 @@ export interface RuntimeRateLimitAlert {
   resetsAt?: number;
 }
 
+export type CodexQuotaAccess = "credits" | "included_only" | "blocked";
+
 export interface RuntimeQuotaSnapshot {
+  /** Account usage only. Never included in quota or backup thresholds. */
+  todayModelRequests?: number;
+  modelCatalog?: RuntimeModelCatalog;
   providerId: string;
   preset?: RuntimePreset;
   coverage: RuntimeQuotaCoverage;
@@ -1177,6 +1202,7 @@ export interface RuntimeQuotaSnapshot {
   accountLabel?: string;
   windows: RuntimeQuotaWindow[];
   creditsBalance?: string;
+  codexQuotaAccess?: CodexQuotaAccess;
   limitReached?: boolean;
   rateLimitAlert?: RuntimeRateLimitAlert;
   usagePageUrl?: string;
@@ -1467,6 +1493,8 @@ export interface ActivityFeedItem {
 }
 
 export interface RuntimeModelOption {
+  supportsImages?: boolean;
+  supportsReasoning?: boolean;
   id: string;
   displayName: string;
   description?: string;
@@ -1474,6 +1502,8 @@ export interface RuntimeModelOption {
 }
 
 export interface RuntimeModelCatalog {
+  cloudDefault?: string;
+  preferredModel?: string;
   providerId: string;
   source: "live_cli" | "local_config" | "builtin_catalog" | "preset" | "none";
   configuredDefault?: string;
@@ -1492,6 +1522,7 @@ export interface AgentProfile {
   avatar: AgentAvatar;
   runtimeProviderId: string;
   /** Ordered backup runtime provider IDs used for automatic failover on rate-limit/unavailability. */
+  /** @deprecated Read for legacy protocol compatibility. Configure failover on the engine. */
   fallbackRuntimeProviderIds?: string[];
   runtimeOverride?: Record<string, unknown>;
   systemPrompt: string;
@@ -1523,6 +1554,7 @@ export interface AgentProfileInput {
   description?: string;
   avatar?: AgentAvatar;
   runtimeProviderId?: string;
+  /** @deprecated Read for legacy protocol compatibility. Configure failover on the engine. */
   fallbackRuntimeProviderIds?: string[];
   runtimeOverride?: Record<string, unknown>;
   systemPrompt?: string;
@@ -2141,7 +2173,45 @@ export interface Snapshot {
 
 export type MatterTitleSource = "auto_pending" | "auto" | "user" | "explicit";
 
+/** Editable data for a partner_creation reply. Saving still requires explicit confirmation. */
+export interface PartnerCreationState {
+  /** Normal task run that emitted this card. Older host-created drafts have no run. */
+  replyRunId?: string;
+  phase: "analyzing" | "checking_engine" | "generating" | "checking_draft" | "blocked" | "failed" | "draft" | "saving" | "saved" | "cancelled";
+  revision: number;
+  startedAt: number;
+  finishedAt?: number;
+  runtimeProviderId?: string;
+  model?: string;
+  pinProviderSlot?: boolean;
+  runtimeSource?: "explicit" | "manual" | "recommended";
+  generatorName?: string;
+  goal?: string;
+  issue?: string;
+  canUseLocal?: boolean;
+  draft?: PartnerArchitectDraft;
+  savedAgentId?: string;
+  isFirstPartner: boolean;
+  /** Accepted refinements in the original task thread, including engine-only changes. */
+  instructions?: Array<{ id: string; text: string; at: number }>;
+  instruction?: string;
+}
+
+export interface PartnerCreationAction {
+  taskId: string;
+  revision: number;
+  action: "retry" | "cancel" | "use_local" | "update" | "confirm" | "refine";
+  draft?: Partial<PartnerArchitectDraft>;
+  runtimeProviderId?: string;
+  model?: string;
+  pinProviderSlot?: boolean;
+  instruction?: string;
+}
+
 export interface BackgroundTask {
+  /** Cloud queue receipt only. A local queued task already belongs to the execution engine. */
+  cloudQueued?: boolean;
+  partnerCreation?: PartnerCreationState;
   id: string;
   orgId?: string;
   projectId?: string;
@@ -2191,6 +2261,8 @@ export interface BackgroundTask {
   topicReplyCount?: number;
   scheduleId?: string;
   scheduledAt?: number;
+  /** Task list projection for ordinary timer results. Historic records retain their own disposition. */
+  scheduleListMode?: "routine" | "quiet";
   automationSource?: AutomationTaskSource;
   finishedAt?: number;
   error?: string;
@@ -2226,7 +2298,22 @@ export interface MatterSubtaskPreview {
   assigneeAgentId?: string;
 }
 
+/** Channel acceptance is not a read receipt. Uncertain delivery requires explicit reconciliation. */
+export interface AutomationDelivery {
+  taskId: string;
+  status: "sending" | "accepted" | "failed" | "unknown" | "unchanged";
+  attempts: number;
+  updatedAt: number;
+  reason?: string;
+  destination?: string;
+  externalMessageId?: string;
+  canRetry: boolean;
+  manuallyConfirmed?: boolean;
+  action?: "reconnect" | "check_target" | "verify";
+}
+
 export interface MatterSummary {
+  automationDelivery?: AutomationDelivery;
   task: BackgroundTask;
   ownerAgentId: string;
   collaboratorIds: string[];
@@ -2245,6 +2332,10 @@ export interface MatterSummary {
   pendingDecisionCount: number;
   subtaskCount: number;
   artifactCount: number;
+  /** Latest output of the current delivery only. Never includes document content or input paths. */
+  latestDeliverable?:
+    | { kind: "artifact"; id: string; name: string }
+    | { kind: "document"; id: string; title: string; revision: number };
   subtasksPreview?: MatterSubtaskPreview[];
   /** Live runtime hint: currently running host background commands associated with this Matter. */
   activeAsyncCommands?: ActiveAsyncCommandSummary[];
@@ -2438,6 +2529,16 @@ export type TaskScheduleCadence = "once" | "hourly" | "daily" | "weekdays" | "we
 
 export type AutomationRuleKind = "schedule" | "watcher" | "github_watcher" | "signal_flow";
 
+export interface AutomationTaskCursor {
+  runAt: number;
+  taskId: string;
+}
+
+export interface AutomationTasksPage {
+  items: MatterSummary[];
+  nextCursor?: AutomationTaskCursor;
+}
+
 export interface MatterSignalOrigin {
   flowId?: string;
   flowTitle?: string;
@@ -2537,6 +2638,7 @@ export type SignalSourceConfig =
   | {
       kind: "web_url";
       url: string;
+      seedExisting?: boolean;
       selector?: string;
       extractMode?: "text" | "html" | "links" | "json";
       pollIntervalSec?: number;
@@ -2544,6 +2646,7 @@ export type SignalSourceConfig =
   | {
       kind: "folder";
       folderPath: string;
+      seedExisting?: boolean;
       extensions?: string[];
       globPattern?: string;
       recursive?: boolean;
@@ -2561,6 +2664,14 @@ export type SignalDedupMode =
   | "always";
 
 export interface SignalFilterConfig {
+  /** Local-only state for a paused event template. Never serialized into a shared pack. */
+  packBinding?: {
+    lineage: string;
+    pending: boolean;
+    needsProject?: boolean;
+    needsAgent?: boolean;
+    needsInput?: boolean;
+  };
   fieldPredicates?: SignalFieldPredicate[];
   textPattern?: string;
   excludePattern?: string;
@@ -2587,6 +2698,19 @@ export interface SignalProjectRouteRule {
 }
 
 export type SignalAutonomyLevel = "L1_readonly" | "L2_isolated_work" | "L3_draft_delivery";
+
+/** Static authority selected by a local user. Only paramsTemplate is interpolated. */
+export interface SignalPluginBinding {
+  /** Absent keeps the existing read/receipt-only behavior. */
+  delivery?: "summary" | "matter";
+  sourceId?: string;
+  filters?: Record<string, string>;
+  slug: string;
+  endpointId: string;
+  actionId: string;
+  agentId: string;
+  channelId: string;
+}
 
 export type SignalTargetConfig =
   | {
@@ -2627,6 +2751,13 @@ export type SignalTargetConfig =
       agentId?: string;
       promptTemplate?: string;
       stageForReview?: boolean;
+    }
+  | {
+      kind: "execute_action";
+      actionType: "plugin_action";
+      plugin: SignalPluginBinding;
+      paramsTemplate: Record<string, unknown>;
+      stageForReview: true;
     }
   | {
       kind: "execute_action";
@@ -2838,7 +2969,15 @@ export interface ScheduleRunHistoryItem {
 
 export type AutomationToolGateMode = "always" | "on_change" | "on_non_empty";
 
+export const SCHEDULE_SETUP_FIELDS = ["agent", "project", "tool", "input", "shortcut", "notification", "time"] as const;
+export type ScheduleSetupField = (typeof SCHEDULE_SETUP_FIELDS)[number];
+
 export interface TaskScheduleInput {
+  /** Imported schedules stay paused until the missing settings have been reviewed locally. */
+  setupRequired?: ScheduleSetupField[];
+  /** A saved prompt is a complete template. Do not prepend the live shortcut again. */
+  useSavedPrompt?: boolean;
+  variableValues?: Record<string, string>;
   orgId?: string;
   projectId?: string | null;
   title: string;
@@ -2860,6 +2999,8 @@ export interface TaskScheduleInput {
 }
 
 export interface TaskSchedule extends Omit<TaskScheduleInput, "projectId"> {
+  /** Host-generated lineage for matching installed copies. Never exported in packs. */
+  packRuleId?: string;
   id: string;
   projectId?: string;
   enabled: boolean;
@@ -3227,6 +3368,9 @@ export interface DetachedBrokerRunState {
   timeoutMs: number;
   idleTimeoutMs?: number;
   mcpGrant?: BrokerMcpGrantSnapshot;
+  /** A files-only provider may have an owner skill mount without an MCP token. */
+  externalTrustScope?: ConnectorTrustScope;
+  pluginToolDigest?: string;
   adapterState: BrokerAdapterAttachState;
 }
 

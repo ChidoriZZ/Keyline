@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { Button, Card, Modal, Tooltip } from "../../packages/ui/index.js";
 import type {
   RuntimeAuthStateInfo,
+  RuntimeEngineFailoverPolicy,
   RuntimeKind,
   RuntimeLoginJob,
   RuntimeModelCatalog,
@@ -18,6 +19,8 @@ import type {
 } from "../../packages/agent/protocol.ts";
 import { formatCompactTokens } from "../../packages/agent/execution-trace.ts";
 import {
+  canAutoInstallRuntime,
+  KEYLINE_RUNTIME_ID,
   RUNTIME_CATALOG_BY_PRESET,
   RUNTIME_ENGINE_CATALOG,
   getRuntimeMultiSlotSpec,
@@ -26,6 +29,7 @@ import {
 import {
   groupRuntimeProvidersByEngine,
   isBindOnlyOAuthSlot,
+  isKeylineRuntime,
   providerDisplayLabel,
   readProviderAuthMode,
   readProviderSlotLabel,
@@ -33,8 +37,10 @@ import {
   runtimeProviderReadinessRank,
   sortRuntimeProvidersByReadiness,
 } from "../panels/runtime-provider-picker";
+import { KeylineRuntimePanel } from "./KeylineRuntimePanel";
 import { RuntimeEngineIcon } from "../panels/RuntimeEngineIcon";
 import { tr, useI18n } from "../shared/i18n";
+import { usePlatformCapabilities } from "../shared/platform-capabilities";
 import { SettingsGroup, SettingsInput, SettingsRow, SettingsSelect, SettingsSwitch } from "./controls";
 import { errorMessage } from "./Preferences";
 import { BudgetRoutingGuardrailSection } from "./UsageBackupSettings";
@@ -56,10 +62,12 @@ import {
 } from "./runtime-install-presentation";
 import {
   buildLocalUsageMetrics,
+  formatQuotaPercent,
   groupQuotaWindows,
   shouldShowPlanBadge,
 } from "./runtime-quota-presentation";
 import "../../packages/ui/modal.css";
+import { RuntimeEngineFailoverModal } from "./RuntimeEngineFailoverModal";
 import "./agent-runtime-settings.css";
 
 type ExternalRuntimeKind = RuntimeKind;
@@ -94,19 +102,6 @@ function findCatalogForProvider(provider: RuntimeProviderRecord): RuntimeCatalog
   return RUNTIME_ENGINE_CATALOG.find(
     (entry) => entry.id === provider.id || (provider.preset && entry.preset === provider.preset),
   );
-}
-
-function isAutoInstallable(entry: RuntimeCatalogEntry): boolean {
-  const manager = entry.packageSpec?.manager;
-  return manager === "npm"
-    || manager === "pypi"
-    || manager === "homebrew"
-    || (manager === "script" && Boolean(entry.packageSpec?.scriptUrl));
-}
-
-function formatQuotaPercent(value: number): string {
-  const safe = Math.max(0, Math.min(100, value));
-  return Number.isInteger(safe) ? `${safe}%` : `${safe.toFixed(1).replace(/\.0$/, "")}%`;
 }
 
 function formatQuotaResetTime(resetsAt?: number): string {
@@ -267,7 +262,9 @@ export default function AgentRuntimeSettings({
   onConsumePendingLogin,
 }: AgentRuntimeSettingsProps = {}) {
   const { tr } = useI18n();
+  const windows = usePlatformCapabilities().platform === "windows";
   const [providers, setProviders] = useState<RuntimeProviderRecord[]>([]);
+  const [failoverTargetKey, setFailoverTargetKey] = useState<string | null>(null);
   const [poolState, setPoolState] = useState<RuntimePoolStateResponse | null>(null);
   const [poolSavingPreset, setPoolSavingPreset] = useState<string | null>(null);
   const [updatesById, setUpdatesById] = useState<Record<string, RuntimeUpdateInfo>>({});
@@ -364,6 +361,11 @@ export default function AgentRuntimeSettings({
         const nextAuth: Record<string, RuntimeAuthStateInfo> = {};
         for (const item of auths) nextAuth[item.providerId] = item;
         setAuthById(nextAuth);
+        const builtin = nextAuth[KEYLINE_RUNTIME_ID];
+        if (builtin) {
+          const available = builtin.status === "authenticated";
+          setProviders((list) => list.map((p) => isKeylineRuntime(p) && p.available !== available ? { ...p, available } : p));
+        }
         return auths;
       })
       .catch(() => [] as RuntimeAuthStateInfo[]);
@@ -435,6 +437,26 @@ export default function AgentRuntimeSettings({
     }
   }, [refreshMetadata]);
 
+  const refreshBuiltin = useCallback(async () => {
+    const providerId = KEYLINE_RUNTIME_ID;
+    setRefreshingQuotaId(providerId);
+    setError("");
+    try {
+      const args = { providerId, force: true };
+      const [[auth], [quota]] = await Promise.all([
+        workspaceRpc<RuntimeAuthStateInfo[]>("runtime_auth_status", args),
+        workspaceRpc<RuntimeQuotaSnapshot[]>("runtime_quota_status", args),
+      ]);
+      setAuthById(prev => ({ ...prev, [providerId]: auth }));
+      setQuotaById(prev => ({ ...prev, [providerId]: quota }));
+      await load();
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setRefreshingQuotaId(prev => prev === providerId ? null : prev);
+    }
+  }, [load]);
+
   const selectedAuxProviderId = systemAssistant?.settings.providerId ?? "";
   const selectedAuxModel = systemAssistant?.settings.model ?? "";
   const selectedAuxProvider = useMemo(
@@ -443,7 +465,7 @@ export default function AgentRuntimeSettings({
   );
 
   useEffect(() => {
-    if (!selectedAuxProvider || !selectedAuxProvider.available) {
+    if (!selectedAuxProvider || !selectedAuxProvider.available || isKeylineRuntime(selectedAuxProvider)) {
       setSystemAuxCatalog(null);
       setSystemAuxCatalogLoading(false);
       return;
@@ -560,9 +582,19 @@ export default function AgentRuntimeSettings({
         const bestRank = Math.min(...group.slots.map((s) => runtimeProviderReadinessRank(s, authById)));
         return { group, index, bestRank };
       })
-      .sort((a, b) => (a.bestRank - b.bestRank) || (a.index - b.index))
+      .sort((a, b) => Number(isKeylineRuntime(b.group.primary)) - Number(isKeylineRuntime(a.group.primary))
+        || (a.bestRank - b.bestRank) || (a.index - b.index))
       .map((item) => item.group);
   }, [providers, authById]);
+
+  const failoverTarget = engineGroups.find((group) => group.key === failoverTargetKey);
+  const backupChoices = engineGroups
+    .filter((group) => group.key !== failoverTargetKey && group.poolEligibleSlots.length > 0)
+    .map((group) => ({
+      key: group.key,
+      name: findCatalogForProvider(group.primary)?.shortName ?? providerDisplayLabel(group.primary),
+      provider: group.poolEligibleSlots.find((slot) => slot.available) ?? group.poolEligibleSlots[0]!,
+    }));
 
   const outdatedEntries = useMemo(() => {
     const list: RuntimeCatalogEntry[] = [];
@@ -589,6 +621,7 @@ export default function AgentRuntimeSettings({
   // Section 2 strictly shows engines NOT yet installed & available in Section 1
   const availableToAddCatalog = useMemo(() => (
     RUNTIME_ENGINE_CATALOG.filter((entry) => {
+      if (isKeylineRuntime(entry)) return false;
       const installed = configuredByKey.get(entry.id) ?? configuredByKey.get(`preset:${entry.preset}`);
       return !installed?.available;
     })
@@ -1088,9 +1121,10 @@ export default function AgentRuntimeSettings({
   const auxResolvedSummary = useMemo(() => {
     const resolved = systemAssistant?.resolved;
     if (!resolved || resolved.source === "none" || !resolved.providerName) {
-      return tr("当前暂无可用引擎，请先在下方接入至少一个本地引擎。", "No runtime available yet. Add at least one local runtime below.");
+      return tr("未启用辅助引擎", "No assistant runtime enabled");
     }
-    const modelPart = resolved.model ? ` · ${resolved.model}` : tr("（默认模型）", " (default model)");
+    const modelPart = resolved.providerId === KEYLINE_RUNTIME_ID ? ""
+      : resolved.model ? ` · ${resolved.model}` : tr("（默认模型）", " (default model)");
     const sourceTag = resolved.source === "configured"
       ? tr("已手动指定", "Manual")
       : resolved.source === "economy_policy"
@@ -1107,7 +1141,7 @@ export default function AgentRuntimeSettings({
   return (
     <div className="settings-form">
       {systemAssistant && (
-        <SettingsGroup title={tr("系统辅助模型", "System Assistant Model")} className="rt-group-card">
+        <SettingsGroup data-settings-target="assistant-model" title={tr("系统辅助模型", "System Assistant Model")} className="rt-group-card">
           <SettingsRow
             label={tr("辅助执行引擎", "Assistant Runtime")}
             description={tr(
@@ -1139,7 +1173,9 @@ export default function AgentRuntimeSettings({
               <option value="">{tr("自动选择（优先轻量档）", "Auto (prefer lightweight tier)")}</option>
               {availableAuxiliaryProviders.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {providerDisplayLabel(p)}
+                  {isKeylineRuntime(p)
+                    ? tr("Keyline AI", "Keyline AI")
+                    : providerDisplayLabel(p)}
                 </option>
               ))}
               {selectedAuxProviderId && !availableAuxiliaryProviders.some((p) => p.id === selectedAuxProviderId) && (
@@ -1152,7 +1188,7 @@ export default function AgentRuntimeSettings({
             </SettingsSelect>
           </SettingsRow>
 
-          {selectedAuxProvider && selectedAuxProvider.available && (
+          {selectedAuxProvider && selectedAuxProvider.available && !isKeylineRuntime(selectedAuxProvider) && (
             <SettingsRow
               label={tr("指定轻量模型", "Lightweight Model")}
               description={
@@ -1293,7 +1329,7 @@ export default function AgentRuntimeSettings({
         </SettingsGroup>
       )}
 
-      <section className="settings-section">
+      <section className="settings-section" data-settings-target="engines">
         <div className="settings-section-heading">
           <h2>
             {providers.length > engineGroups.length
@@ -1366,6 +1402,38 @@ export default function AgentRuntimeSettings({
           const isQueuedThis = Boolean(catalogEntry && isPresetQueued(installState, catalogEntry.preset));
           const failedResultThis = catalogEntry ? findFailedResultForPreset(installState, catalogEntry.preset) : undefined;
           const canAddSlot = Boolean(catalogEntry && multiSlotSpec.supported && group.slots.some((s) => s.available));
+
+          const failover = poolState?.settings.failoverByEngine?.[group.key];
+          const backupName = (key: string) => backupChoices.find((choice) => choice.key === key)?.name
+            ?? tr("已停用或移除", "Disabled or removed");
+          const backupOrder = failover?.backupEngineKeys.map((key) => {
+            const model = failover.backupModels?.[key];
+            return model ? `${backupName(key)} (${model})` : backupName(key);
+          }).join(" → ");
+          const failoverStatus = failover?.preferredEngineKey
+            ? tr("已手动切换至 {name}", "Manually switched to {name}", { name: backupName(failover.preferredEngineKey) })
+            : failover?.reservePercent
+              ? tr("剩余 ≤ {percent}% 时切换", "Switch at ≤ {percent}% remaining", { percent: failover.reservePercent })
+              : null;
+          const failoverRow = (
+            <div className="rt-engine-failover-row">
+              <div className="rt-engine-failover-copy">
+                <span className="rt-slot-row-label">{tr("备用引擎", "Backup Engines")}</span>
+                <span className="rt-slot-row-sub">
+                  {[backupOrder || tr("未配置", "Not configured"), failoverStatus].filter(Boolean).join(" · ")}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="rt-pill-btn"
+                aria-label={tr("配置 {name} 的备用引擎", "Configure backup engines for {name}", { name: displayTitle })}
+                disabled={!poolState}
+                onClick={() => setFailoverTargetKey(group.key)}
+              >
+                {tr("配置", "Configure")}
+              </button>
+            </div>
+          );
 
           const renderQuotaAndNote = (slot: RuntimeProviderRecord, slotDisplayTitle: string, compact = false) => {
             const quota = quotaById[slot.id];
@@ -1549,6 +1617,25 @@ export default function AgentRuntimeSettings({
               </>
             );
           };
+
+          if (isKeylineRuntime(provider)) {
+            const quota = quotaById[provider.id];
+            const refreshing = refreshingQuotaId === provider.id;
+            return (
+              <Card key={group.key} className="settings-group rt-engine-card">
+                <KeylineRuntimePanel
+                  provider={provider}
+                  quota={quota}
+                  auth={authById[provider.id]}
+                  busy={refreshing || scanning || quotaLoading}
+                  onRefresh={refreshBuiltin}
+                  resetText={formatQuotaResetTime(quota?.windows[0]?.resetsAt)}
+                  refreshIcon={<RefreshIcon spinning={refreshing || quotaLoading} />}
+                />
+                {failoverRow}
+              </Card>
+            );
+          }
 
           // ---- Single-slot engine card (clean original layout + optional multi-slot trigger) ----
           if (!group.hasMultiSlots) {
@@ -1848,6 +1935,7 @@ export default function AgentRuntimeSettings({
 
                   {renderQuotaAndNote(provider, displayTitle, false)}
                 </div>
+                {failoverRow}
               </Card>
             );
           }
@@ -2042,6 +2130,8 @@ export default function AgentRuntimeSettings({
                     </div>
                   </div>
                 </div>
+
+                {failoverRow}
 
                 {/* Slot rows */}
                 <div className="rt-slots-list">
@@ -2379,7 +2469,7 @@ export default function AgentRuntimeSettings({
             <div className="rt-catalog-grid">
               {visibleCatalog.map((entry) => {
                 const existing = configuredByKey.get(entry.id) ?? configuredByKey.get(`preset:${entry.preset}`);
-                const autoInstall = isAutoInstallable(entry);
+                const autoInstall = canAutoInstallRuntime(entry, windows);
                 const isInstallingThis = isPresetRunning(installState, entry.preset);
                 const isQueuedThis = isPresetQueued(installState, entry.preset);
                 const failedResultThis = findFailedResultForPreset(installState, entry.preset);
@@ -2449,46 +2539,48 @@ export default function AgentRuntimeSettings({
                             {tr("指定路径", "Set Path")}
                           </button>
                         )}
-                        <div className="rt-menu-anchor" data-rt-menu-root>
-                          <Tooltip content={tr("更多选项", "More options")} placement="down" renderAnchor={(props) => (
-                            <button
-                              {...props}
-                              type="button"
-                              className="rt-icon-btn"
-                              aria-label={tr("{name} 更多选项", "{name} more options", { name: entry.shortName })}
-                              aria-haspopup="menu"
-                              aria-expanded={menuOpen}
-                              onClick={() => setOpenMenuKey(menuOpen ? null : menuKey)}
-                            >
-                              <MoreDotsIcon />
-                            </button>
-                          )} />
-                          {menuOpen && (
-                            <div className="rt-menu-popover" role="menu">
-                              {autoInstall && (
+                        {(!windows || autoInstall) && (
+                          <div className="rt-menu-anchor" data-rt-menu-root>
+                            <Tooltip content={tr("更多选项", "More options")} placement="down" renderAnchor={(props) => (
+                              <button
+                                {...props}
+                                type="button"
+                                className="rt-icon-btn"
+                                aria-label={tr("{name} 更多选项", "{name} more options", { name: entry.shortName })}
+                                aria-haspopup="menu"
+                                aria-expanded={menuOpen}
+                                onClick={() => setOpenMenuKey(menuOpen ? null : menuKey)}
+                              >
+                                <MoreDotsIcon />
+                              </button>
+                            )} />
+                            {menuOpen && (
+                              <div className="rt-menu-popover" role="menu">
+                                {autoInstall && (
+                                  <button
+                                    type="button"
+                                    className="rt-menu-item"
+                                    role="menuitem"
+                                    onClick={() => openCatalogPathModal(entry, existing)}
+                                  >
+                                    {tr("指定已有路径…", "Set Existing Path…")}
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   className="rt-menu-item"
                                   role="menuitem"
-                                  onClick={() => openCatalogPathModal(entry, existing)}
+                                  onClick={() => {
+                                    setOpenMenuKey(null);
+                                    copyText(`install:${entry.id}`, entry.installHint, tr("已复制 {name} 安装命令。", "Copied install command for {name}.", { name: entry.shortName }));
+                                  }}
                                 >
-                                  {tr("指定已有路径…", "Set Existing Path…")}
+                                  {tr("复制安装命令", "Copy Install Command")}
                                 </button>
-                              )}
-                              <button
-                                type="button"
-                                className="rt-menu-item"
-                                role="menuitem"
-                                onClick={() => {
-                                  setOpenMenuKey(null);
-                                  copyText(`install:${entry.id}`, entry.installHint, tr("已复制 {name} 安装命令。", "Copied install command for {name}.", { name: entry.shortName }));
-                                }}
-                              >
-                                {tr("复制安装命令", "Copy Install Command")}
-                              </button>
-                            </div>
-                          )}
-                        </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
                     <p className="rt-catalog-item-desc" title={entry.description}>
@@ -2585,9 +2677,9 @@ export default function AgentRuntimeSettings({
                 type="text"
                 className="rt-path-modal-input"
                 value={pathInput}
-                placeholder={tr("例如：/opt/homebrew/bin/{cmd}", "e.g. /opt/homebrew/bin/{cmd}", {
-                  cmd: pathTarget.defaultCommand || "cli",
-                })}
+                placeholder={windows
+                  ? tr("例如 C:\\Tools\\{cmd}.exe", "e.g. C:\\Tools\\{cmd}.exe", { cmd: pathTarget.defaultCommand || "cli" })
+                  : tr("例如：/opt/homebrew/bin/{cmd}", "e.g. /opt/homebrew/bin/{cmd}", { cmd: pathTarget.defaultCommand || "cli" })}
                 autoFocus
                 disabled={pathSaving || pathPicking}
                 onChange={(e) => {
@@ -2605,7 +2697,10 @@ export default function AgentRuntimeSettings({
               </Button>
             </div>
             <p className="rt-path-modal-hint">
-              {tr(
+              {windows ? tr(
+                "请先安装该引擎的 Windows 版本，再选择 .exe、.cmd 或 Node.js 入口文件。",
+                "Install the Windows version of this runtime, then select its .exe, .cmd, or Node.js entry.",
+              ) : tr(
                 "适用于安装在 nvm、conda、uv 等自定义环境目录中、自动扫描未命中的本机程序。",
                 "Use this for binaries installed in custom environments like nvm, conda, or uv that auto-discovery missed.",
               )}
@@ -2652,12 +2747,12 @@ export default function AgentRuntimeSettings({
           if (isTui) {
             return (
               <>
-                <Button
-                  variant="text"
-                  onClick={() => copyText("login-cmd", tuiCmdDisplay)}
-                >
-                  {copiedKey === "login-cmd" ? tr("已复制命令", "Command Copied") : tr("复制命令", "Copy Command")}
-                </Button>
+                {(!windows || (loginTerminalCmd && !loginTerminalCmd.env)) && (
+                  <Button variant="text" onClick={() => copyText("login-cmd", tuiCmdDisplay)}>
+                    {copiedKey === "login-cmd" ? tr("已复制命令", "Command Copied")
+                      : windows ? tr("复制 PowerShell 命令", "Copy PowerShell Command") : tr("复制命令", "Copy Command")}
+                  </Button>
+                )}
                 <div className="rt-path-modal-spacer" />
                 <Button variant="text" disabled={loginBusy} onClick={() => { void verifyLoginStatusAfterManual(); }}>
                   {loginBusy ? tr("检测中…", "Checking…") : tr("已完成，刷新状态", "Done, Refresh Status")}
@@ -2698,7 +2793,9 @@ export default function AgentRuntimeSettings({
             {loginTarget.entry.authSpec?.mode === "tui_fallback" ? (
               <div className="rt-login-tui-box">
                 <span className="rt-login-tui-label">{tr("交互式站点 / 账号选择命令", "Interactive Region / Account Selection Command")}</span>
-                <code className="rt-login-tui-cmd">{loginTerminalCmd?.display || loginTarget.entry.authSpec.terminalCommand}</code>
+                {windows && loginTerminalCmd?.env
+                  ? <p>{tr("此账号使用独立环境，请通过下方按钮登录。", "Use the button below to sign in with this account’s environment.")}</p>
+                  : <code className="rt-login-tui-cmd">{loginTerminalCmd?.display || loginTarget.entry.authSpec.terminalCommand}</code>}
                 <p className="rt-path-modal-hint">
                   {tr(
                     "该引擎首次登录需要在交互菜单中选择账号类型或站点，点击下方「打开终端登录」会自动使用精确可执行文件路径与隔离环境变量启动，无需手动配置 PATH。",
@@ -2797,6 +2894,28 @@ export default function AgentRuntimeSettings({
           }
         }}
       />
+
+      {failoverTarget && (
+        <RuntimeEngineFailoverModal
+          key={failoverTarget.key}
+          engineName={findCatalogForProvider(failoverTarget.primary)?.shortName ?? providerDisplayLabel(failoverTarget.primary)}
+          policy={poolState?.settings.failoverByEngine?.[failoverTarget.key]}
+          quotaReadable={failoverTarget.slots.some((slot) =>
+            poolState?.slotStates[slot.id]?.maxUsedPercent !== undefined
+            || Boolean(quotaById[slot.id]?.windows.length),
+          )}
+          choices={backupChoices}
+          onClose={() => setFailoverTargetKey(null)}
+          onSave={async (policy: RuntimeEngineFailoverPolicy) => {
+            const updated = await workspaceRpc<RuntimePoolStateResponse>("runtime_pool_settings_update", {
+              engineKey: failoverTarget.key,
+              failoverPolicy: policy,
+            });
+            setPoolState(updated);
+            setStatus(tr("已更新备用引擎配置。", "Backup engines updated."));
+          }}
+        />
+      )}
 
       {/* 4. Pool Rotation & Cooldown Policy Modal */}
       <RuntimePoolPolicyModal

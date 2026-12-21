@@ -1,9 +1,11 @@
+import { localProcessEnv, redactCommandOutput } from "./pi-process.ts";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
   createWriteStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -23,9 +25,11 @@ export type AsyncCommandStatus =
   | "completed"
   | "failed"
   | "timed_out"
+  | "unknown"
   | "cancelled";
 
 export interface AsyncCommandStartInput {
+  restrictedEnv?: boolean;
   command: string;
   label?: string;
   cwd: string;
@@ -70,6 +74,7 @@ export interface AsyncCommandJobSnapshot {
 }
 
 interface PersistedAsyncCommandJob {
+  restrictedEnv?: boolean;
   jobId: string;
   label: string;
   command: string;
@@ -88,7 +93,13 @@ interface PersistedAsyncCommandJob {
   wakeNote?: string;
 }
 
+type WindowsPendingJob = Pick<PersistedAsyncCommandJob,
+  "jobId" | "label" | "cwd" | "runId" | "channelId" | "agentId" | "taskId" | "rootTaskId" | "startedAt" | "timeoutSec"
+>;
+
 interface AsyncCommandJobInternal {
+  foreground?: () => void;
+  restrictedEnv?: boolean;
   jobId: string;
   label: string;
   command: string;
@@ -109,6 +120,7 @@ interface AsyncCommandJobInternal {
   logPath: string;
   exitPath?: string;
   usesDirectLogFile: boolean;
+  lastObservedAt?: number;
   outputBytes: number;
   tailBuffer: string;
   wakeOnComplete: boolean;
@@ -137,6 +149,7 @@ export interface AsyncCommandReattachResult {
   reattachedRunning: number;
   finalizedOnReattach: number;
   jobIds: string[];
+  unknownJobIds?: string[];
 }
 
 const DEFAULT_TIMEOUT_SEC = 1_800;
@@ -150,6 +163,8 @@ const MAX_DISK_TAIL_BYTES = 128 * 1024;
 const DEFAULT_TAIL_CHARS = 3_000;
 const MAX_TAIL_CHARS = 12_000;
 const ACTIVE_JOBS_MANIFEST_NAME = "active-jobs.json";
+const WINDOWS_PENDING_MANIFEST_NAME = "windows-pending-jobs.json";
+const UNKNOWN_WINDOWS_RESULT = "Keyline 重启后无法确认此后台命令的执行结果。进程可能仍在运行，请先核对日志、进程和实际产物，避免重复执行。";
 const REATTACH_POLL_INTERVAL_MS = 350;
 
 // eslint-disable-next-line no-control-regex
@@ -268,6 +283,8 @@ function terminateChildTree(pid: number | undefined, child: ChildProcess | undef
   if (!pid && !child) return;
   const effectivePid = pid ?? child?.pid;
   signalTree(effectivePid, child, "SIGTERM");
+  // taskkill already forces termination. A second kill could target a reused PID.
+  if (process.platform === "win32") return;
   const force = setTimeout(() => {
     signalTree(effectivePid, child, "SIGKILL");
   }, 1_200);
@@ -275,6 +292,7 @@ function terminateChildTree(pid: number | undefined, child: ChildProcess | undef
 }
 
 export function buildAsyncCommandTriggerLabel(job: AsyncCommandJobSnapshot): string {
+  if (job.status === "unknown") return `后台命令结果待核实（${job.label}）`;
   const dur = formatAsyncCommandDuration(job.durationMs);
   if (job.status === "completed") {
     return `后台命令已完成（${job.label}，退出码 0，耗时 ${dur}），已自动续跑`;
@@ -289,6 +307,7 @@ export function buildAsyncCommandTriggerLabel(job: AsyncCommandJobSnapshot): str
 }
 
 export function buildAsyncCommandWakeupPrompt(job: AsyncCommandJobSnapshot): string {
+  if (job.status === "unknown") return UNKNOWN_WINDOWS_RESULT;
   const dur = formatAsyncCommandDuration(job.durationMs);
   const statusLabel = job.status === "completed"
     ? "成功完成（exitCode=0）"
@@ -336,16 +355,34 @@ export class AsyncCommandManager {
   }
 
   private manifestPath(): string {
-    return join(this.logDir, ACTIVE_JOBS_MANIFEST_NAME);
+    return join(this.logDir, process.platform === "win32" ? WINDOWS_PENDING_MANIFEST_NAME : ACTIVE_JOBS_MANIFEST_NAME);
   }
 
   private persistActiveJobs(): void {
-    if (process.platform === "win32") return;
     try {
-      const running: PersistedAsyncCommandJob[] = [];
+      const running: (PersistedAsyncCommandJob | WindowsPendingJob)[] = [];
       for (const job of this.jobs.values()) {
-        if (job.status !== "running" || !job.usesDirectLogFile || !job.pid || !job.exitPath) continue;
+        if (job.status !== "running") continue;
+        if (process.platform === "win32") {
+          // Pipe handles cannot be recovered after restart. Persist only scope
+          // metadata, never the command, its environment, or a reusable PID.
+          running.push({
+            jobId: job.jobId,
+            label: job.label === deriveLabel(job.command) ? "后台命令" : job.label,
+            cwd: job.cwd,
+            runId: job.runId,
+            channelId: job.channelId,
+            agentId: job.agentId,
+            taskId: job.taskId,
+            rootTaskId: job.rootTaskId,
+            startedAt: job.startedAt,
+            timeoutSec: job.timeoutSec,
+          });
+          continue;
+        }
+        if (!job.usesDirectLogFile || !job.pid || !job.exitPath) continue;
         running.push({
+          ...(job.restrictedEnv ? { restrictedEnv: true } : {}),
           jobId: job.jobId,
           label: job.label,
           command: job.command,
@@ -421,12 +458,13 @@ export class AsyncCommandManager {
     const label = deriveLabel(command, input.label);
     const now = Date.now();
 
-    const env = buildEnhancedShellEnv({
+    const baseEnv = buildEnhancedShellEnv({
       ...(input.extraEnv ?? {}),
       CI: process.env.CI ?? "1",
       KEYLINE_ASYNC_COMMAND_ID: jobId,
     });
 
+    const env = input.restrictedEnv ? localProcessEnv(baseEnv) : baseEnv;
     const useDirectPosixFile = process.platform !== "win32";
     let child: ChildProcess;
     let logStream: WriteStream | undefined;
@@ -452,9 +490,12 @@ export class AsyncCommandManager {
       logStream.on("error", () => {
         // Never crash host engine on disk write issues.
       });
-      child = spawn(process.env.COMSPEC || "cmd.exe", ["/d", "/s", "/c", command], {
+      // cmd /s /c removes exactly the outer quotes. Let the command's own
+      // quoted paths pass through intact instead of applying C argv escaping.
+      child = spawn(process.env.COMSPEC || "cmd.exe", ["/d", "/s", "/c", `"${command}"`], {
         cwd,
         env,
+        windowsVerbatimArguments: true,
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -474,6 +515,7 @@ export class AsyncCommandManager {
       ...(typeof child.pid === "number" ? { pid: child.pid } : {}),
       startedAt: now,
       timeoutSec,
+      restrictedEnv: input.restrictedEnv,
       logPath,
       ...(useDirectPosixFile ? { exitPath } : {}),
       usesDirectLogFile: useDirectPosixFile,
@@ -535,6 +577,30 @@ export class AsyncCommandManager {
     return this.toSnapshot(job, DEFAULT_TAIL_CHARS);
   }
 
+  /** Finish inline if possible. After the wait budget, keep the same job and its normal wakeup. */
+  waitForResult(jobId: string, waitMs: number, signal: AbortSignal): Promise<AsyncCommandJobSnapshot> {
+    const job = this.jobs.get(jobId);
+    if (!job || job.foreground) throw new Error("后台命令不可用。");
+    return new Promise((resolve, reject) => {
+      const finish = () => {
+        clearTimeout(timer);
+        delete job.foreground;
+        signal.removeEventListener("abort", finish);
+        if (signal.aborted) {
+          this.cancel(jobId, { suppressWakeup: true, reason: "当前运行已取消" });
+          reject(new Error("当前运行已取消。"));
+          return;
+        }
+        if (job.status !== "running") job.wakeAcknowledged = true;
+        resolve(this.toSnapshot(job, 8_000));
+      };
+      const timer = setTimeout(finish, waitMs);
+      job.foreground = finish;
+      signal.addEventListener("abort", finish, { once: true });
+      if (job.finalized || signal.aborted) finish();
+    });
+  }
+
   private armTimeoutTimer(job: AsyncCommandJobInternal, remainingMs: number): void {
     if (job.timer) clearTimeout(job.timer);
     job.timer = setTimeout(() => {
@@ -583,6 +649,44 @@ export class AsyncCommandManager {
     return preserved;
   }
 
+  // Recover a read-only record for status queries. No process probing,
+  // cancellation, completion event, or automatic continuation is safe here.
+  private restoreWindowsStatus(records: unknown[]): string[] {
+    const unknownJobIds: string[] = [];
+    for (const raw of records.slice(0, this.maxHistoryEntries)) {
+      if (!raw || typeof raw !== "object") continue;
+      const job = raw as WindowsPendingJob;
+      if (typeof job.jobId !== "string" || !/^acmd_[a-f0-9]{10}$/.test(job.jobId)
+        || this.jobs.has(job.jobId) || ![job.label, job.cwd, job.runId, job.channelId, job.agentId].every(v => typeof v === "string")
+        || (job.rootTaskId !== undefined && typeof job.rootTaskId !== "string")
+        || (job.taskId !== undefined && typeof job.taskId !== "string")
+        || !Number.isFinite(job.startedAt) || !Number.isFinite(job.timeoutSec)) continue;
+      const logPath = join(this.logDir, job.jobId + ".log");
+      let disk = { outputBytes: 0, tailText: "" };
+      let lastObservedAt = job.startedAt;
+      try {
+        const log = lstatSync(logPath);
+        if (log.isFile()) {
+          disk = readDiskLogTail(logPath);
+          lastObservedAt = log.mtimeMs;
+        }
+      } catch { /* Missing logs do not imply success or failure. */ }
+      this.jobs.set(job.jobId, {
+        jobId: job.jobId, label: job.label, command: "", cwd: job.cwd, status: "unknown",
+        runId: job.runId, channelId: job.channelId, agentId: job.agentId,
+        taskId: job.taskId, rootTaskId: job.rootTaskId, startedAt: job.startedAt, timeoutSec: job.timeoutSec,
+        error: UNKNOWN_WINDOWS_RESULT, logPath, usesDirectLogFile: false, lastObservedAt,
+        outputBytes: disk.outputBytes, tailBuffer: disk.tailText,
+        wakeOnComplete: false, wakeTriggered: false, wakeAcknowledged: true,
+        suppressWakeup: true, reattached: false, finalized: true,
+      });
+      unknownJobIds.push(job.jobId);
+    }
+    this.pruneHistory();
+    this.persistActiveJobs();
+    return unknownJobIds;
+  }
+
   /**
    * Reattaches to any persisted POSIX async commands that survived a planned restart
    * (or picks up their completion result if they finished while Keyline was restarting).
@@ -593,7 +697,7 @@ export class AsyncCommandManager {
       finalizedOnReattach: 0,
       jobIds: [],
     };
-    if (process.platform === "win32" || this.closed) return empty;
+    if (this.closed) return empty;
     const manifest = this.manifestPath();
     if (!existsSync(manifest)) return empty;
 
@@ -601,6 +705,9 @@ export class AsyncCommandManager {
     try {
       const parsed = JSON.parse(readFileSync(manifest, "utf8")) as { jobs?: unknown };
       if (Array.isArray(parsed.jobs)) {
+        if (process.platform === "win32") {
+          return { ...empty, unknownJobIds: this.restoreWindowsStatus(parsed.jobs) };
+        }
         persisted = parsed.jobs.filter((item): item is PersistedAsyncCommandJob => (
           Boolean(item)
           && typeof item === "object"
@@ -633,6 +740,7 @@ export class AsyncCommandManager {
         pid: entry.pid,
         startedAt: entry.startedAt,
         timeoutSec: entry.timeoutSec,
+        restrictedEnv: entry.restrictedEnv,
         logPath: entry.logPath,
         exitPath: entry.exitPath,
         usesDirectLogFile: true,
@@ -748,6 +856,15 @@ export class AsyncCommandManager {
     return result.sort((a, b) => b.startedAt - a.startedAt);
   }
 
+  hasUnknownResult(runIds: readonly string[], taskId?: string): boolean {
+    for (const job of this.jobs.values()) {
+      if (job.status === "unknown" && (runIds.includes(job.runId) || (taskId && job.taskId === taskId))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   listActiveForMatter(rootTaskId: string): Array<{ jobId: string; runId: string; label: string; startedAt: number }> {
     const active: Array<{ jobId: string; runId: string; label: string; startedAt: number }> = [];
     for (const job of this.jobs.values()) {
@@ -826,6 +943,9 @@ export class AsyncCommandManager {
   ): { ok: boolean; alreadyFinished: boolean; job?: AsyncCommandJobSnapshot } {
     const job = this.jobs.get(jobId);
     if (!job) return { ok: false, alreadyFinished: false };
+    if (job.status === "unknown") {
+      return { ok: false, alreadyFinished: false, job: this.toSnapshot(job, DEFAULT_TAIL_CHARS) };
+    }
     if (job.status !== "running") {
       return { ok: true, alreadyFinished: true, job: this.toSnapshot(job, DEFAULT_TAIL_CHARS) };
     }
@@ -933,6 +1053,7 @@ export class AsyncCommandManager {
     job.logStream = undefined;
 
     const notify = () => {
+      job.foreground?.();
       if (this.closed) return;
       const snap = this.toSnapshot(job, 4_000);
       if (!job.suppressWakeup && job.wakeOnComplete && job.status !== "cancelled" && !job.wakeAcknowledged) {
@@ -981,11 +1102,11 @@ export class AsyncCommandManager {
       outputBytes = disk.outputBytes;
       rawTail = disk.tailText;
     }
-    const cleaned = stripAnsi(rawTail);
+    const cleaned = job.restrictedEnv ? redactCommandOutput(stripAnsi(rawTail)) : stripAnsi(rawTail);
     const tailOutput = tailChars === 0
       ? ""
       : (cleaned.length > tailChars ? cleaned.slice(cleaned.length - tailChars) : cleaned);
-    const endAt = job.finishedAt ?? Date.now();
+    const endAt = job.finishedAt ?? job.lastObservedAt ?? Date.now();
     return {
       jobId: job.jobId,
       label: job.label,

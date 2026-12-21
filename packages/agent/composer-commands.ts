@@ -1,3 +1,5 @@
+import { formatBrowserReference, type BrowserReference } from "./browser/references.ts";
+import { matchComposerSkill, pluginSkillParts } from "./skill-names.ts";
 import { agentNamePinyinKeys } from "./agent-mention.ts";
 
 export type ComposerTriggerChar = "/" | "@" | "$";
@@ -30,6 +32,7 @@ export interface ComposerSlashCommand {
   title: string;
   description: string;
   kind: SlashCommandKind;
+  manualOnly?: boolean;
   allowEmptyBody?: boolean;
   placeholderHint?: string;
   aliases: readonly string[];
@@ -40,8 +43,22 @@ export interface ComposerSkillItem {
   id: string;
   name: string;
   description: string;
+  pluginName?: string;
+  summary?: string;
   enabled?: boolean;
   bound?: boolean;
+}
+
+/** Keep display copy out of the invocation token and serialized prompt. */
+export function composerSkillDisplay(skill: Pick<ComposerSkillItem, "id" | "name"> & Partial<ComposerSkillItem>) {
+  const plugin = pluginSkillParts(skill.id);
+  const source = skill.pluginName || plugin?.slug;
+  const name = skill.name && skill.name !== skill.id ? skill.name : plugin?.key ?? skill.id;
+  const prefix = plugin && plugin.slug + " · ";
+  const detail = skill.summary || (prefix && skill.description?.startsWith(prefix)
+    ? skill.description.slice(prefix.length) : skill.description);
+  const chip = source && !name.toLowerCase().startsWith(source.toLowerCase()) ? source + " · " + name : name;
+  return { source, name, detail, chip };
 }
 
 export interface ComposerDocumentItem {
@@ -51,14 +68,14 @@ export interface ComposerDocumentItem {
   summary?: string;
 }
 
-export interface ComposerContextRefInput {
+export type ComposerContextRefInput = BrowserReference | {
   id: string;
   kind: "file" | "dir" | "doc";
   label: string;
   path?: string;
   docId?: string;
   docKind?: string;
-}
+};
 
 export const BUILTIN_SLASH_COMMANDS: readonly ComposerSlashCommand[] = [
   {
@@ -77,10 +94,11 @@ export const BUILTIN_SLASH_COMMANDS: readonly ComposerSlashCommand[] = [
     name: "review",
     label: "/review",
     title: "独立复核",
-    description: "邀请伙伴在全新无污染上下文中独立复核方案、文档、代码或产出",
+    description: "对照原始要求和提供的材料检查成果，列出问题与依据",
     kind: "mode",
+    manualOnly: true,
     allowEmptyBody: true,
-    placeholderHint: "可选 @指定复核伙伴 或补充检查重点，直接回车邀请伙伴进群独立复核…",
+    placeholderHint: "可补充要检查的内容和重点…",
     aliases: ["audit", "复核", "审查", "检查", "复盘"],
     keywords: ["检查", "复核", "核验", "排查", "挑刺", "审查"],
   },
@@ -148,9 +166,12 @@ export const BUILTIN_SLASH_COMMANDS: readonly ComposerSlashCommand[] = [
   },
 ];
 
+// Keep the full registry for typed commands, saved drafts, and message history.
+export const SUGGESTED_SLASH_COMMANDS: readonly ComposerSlashCommand[] = BUILTIN_SLASH_COMMANDS.filter((cmd) => !cmd.manualOnly);
+
 const SLASH_LINE_TRIGGER_RE = /(?:^|\n)[ \t]*\/([^\s/]*)$/u;
 const AT_TRIGGER_RE = /(?:^|[\s(（[【,，。！？!?:：;；])@([^\s@,，。！？!?:：;；()（）[\]【】]*)$/u;
-const DOLLAR_TRIGGER_RE = /(?:^|[\s(（[【,，。！？!?:：;；])\$([a-zA-Z_\u4e00-\u9fff][a-zA-Z0-9_\-\u4e00-\u9fff]*)?$/u;
+const DOLLAR_TRIGGER_RE = /(?:^|[\s(（[【,，。！？!?:：;；])\$(plugin:[a-z0-9_.-]*(?::[a-z0-9-]*)?|[a-zA-Z_\u4e00-\u9fff][a-zA-Z0-9_\-\u4e00-\u9fff]*)?$/u;
 
 /**
  * Detects an active composer trigger (`/`, `@`, or `$`) immediately before the caret.
@@ -171,6 +192,11 @@ export function findActiveComposerTrigger(
     const query = slashMatch[1] ?? "";
     const start = safeCaret - query.length - 1;
     if (start >= 0 && before[start] === "/") {
+      // Let Enter submit a complete typed command instead of picking a fuzzy skill match.
+      if (safeCaret === text.length && !before.slice(0, start).trim()) {
+        const parsed = parseLeadingSlashInput(before);
+        if (parsed?.kind === "builtin" && parsed.command.manualOnly) return null;
+      }
       return { trigger: "/", query, start, end: safeCaret };
     }
   }
@@ -268,25 +294,54 @@ export function matchSkillQuery(skill: ComposerSkillItem, rawQuery: string): num
   const q = rawQuery.trim().toLowerCase().replace(/^[/\$]+/, "");
   if (!q) return skill.bound ? 5 : 10;
   const compact = normalizeCompact(q);
+  const plugin = pluginSkillParts(skill.id);
+  // Keep qualified IDs usable, without fuzzy matches across "plugin", slug and key.
+  const fullId = skill.id.toLowerCase();
+  if (fullId === q) return 0;
+  if (q.includes(":")) return fullId.startsWith(q) ? 1 : Infinity;
+  if (!compact) return Infinity;
+  const key = normalizeCompact(plugin?.key ?? skill.id);
+  const name = normalizeCompact(skill.name);
+  if (key === compact || name === compact) return 0;
+  if (name.startsWith(compact) || (!plugin && key.startsWith(compact))) return 1;
 
-  const idLower = skill.id.trim().toLowerCase();
-  const idCompact = normalizeCompact(skill.id);
-  const nameLower = skill.name.trim().toLowerCase();
-  const nameCompact = normalizeCompact(skill.name);
-
-  if (idLower === q || nameLower === q || (compact && (idCompact === compact || nameCompact === compact))) return 0;
-  if (idLower.startsWith(q) || nameLower.startsWith(q) || (compact && (idCompact.startsWith(compact) || nameCompact.startsWith(compact)))) return 1;
-
-  const namePinyin = matchPinyinScore(skill.name, compact);
+  const source = normalizeCompact(skill.pluginName ?? "");
+  const slug = normalizeCompact(plugin?.slug ?? "");
+  if (source === compact || slug === compact || key.startsWith(compact)) return 2;
+  if (source.startsWith(compact) || slug.startsWith(compact)) return 3;
+  const namePinyin = Math.min(matchPinyinScore(skill.name, compact),
+    skill.pluginName ? matchPinyinScore(skill.pluginName, compact) : Infinity);
   if (namePinyin === 0) return 2;
   if (namePinyin === 1) return 3;
-
-  if (idLower.includes(q) || nameLower.includes(q)) return 4;
+  if ([key, name, source, slug].some(part => part.includes(compact))) return 4;
   if (namePinyin === 2) return 5;
-  if (q.length >= 2 && skill.description.toLowerCase().includes(q)) return 6;
-  if (compact.length >= 2 && (isSubsequence(compact, idCompact) || isSubsequence(compact, nameCompact))) return 7;
+  if (q.length >= 2 && (skill.summary?.toLowerCase().includes(q) || skill.description.toLowerCase().includes(q))) return 6;
+  if (compact.length >= 2 && (isSubsequence(compact, key) || isSubsequence(compact, name))) return 7;
 
   return Infinity;
+}
+
+/** Match only the caller's authorized catalog. A plugin name narrows the result to
+ * its skills, even if an unrelated guide mentions it. Keep exact shortcuts usable. */
+export function searchComposerSkills(skills: readonly ComposerSkillItem[], query: string) {
+  const [first, ...rest] = query.trim().toLowerCase().replace(/^[/\$]+/, "").split(/\s+/);
+  const source = normalizeCompact(first);
+  const fromSource = (s: ComposerSkillItem) => normalizeCompact(s.pluginName ?? "") === source
+    || normalizeCompact(pluginSkillParts(s.id)?.slug ?? "") === source;
+  const scoped = !!source && skills.some(fromSource);
+  return skills
+    .map(skill => {
+      let rank = matchSkillQuery(skill, first);
+      if (scoped && rank !== 0 && !fromSource(skill)) rank = Infinity;
+      for (const term of rest) {
+        if (!Number.isFinite(rank)) break;
+        rank += matchSkillQuery(skill, term);
+      }
+      return { skill, rank, exact: skill.id.toLowerCase() === first };
+    })
+    .filter(item => item.rank < Infinity)
+    .sort((a, b) => a.rank - b.rank || Number(b.exact) - Number(a.exact) || Number(!!b.skill.bound) - Number(!!a.skill.bound))
+    .map(item => item.skill);
 }
 
 export function matchDocumentQuery(doc: ComposerDocumentItem, rawQuery: string): number {
@@ -334,11 +389,7 @@ export function parseLeadingSlashInput(
     return { kind: "builtin", command: builtin, body };
   }
 
-  const skill = skills.find(
-    (item) =>
-      item.id.trim().toLowerCase() === token
-      || item.name.trim().toLowerCase() === token,
-  );
+  const skill = matchComposerSkill(skills, token);
   if (skill) {
     return { kind: "skill", skill, body };
   }
@@ -351,6 +402,7 @@ export function composeComposerPrompt(input: {
   command?: Pick<ComposerSlashCommand, "id" | "label" | "title"> | null;
   skills?: readonly Pick<ComposerSkillItem, "id" | "name">[];
   contextRefs?: readonly ComposerContextRefInput[];
+  browserSources?: readonly (string | undefined)[];
 }): string {
   const body = input.text.trim();
   const headers: string[] = [];
@@ -361,11 +413,7 @@ export function composeComposerPrompt(input: {
         headers.push("[指令 /plan：请先调研分析并输出清晰的分步实施计划，待我确认后再执行修改或操作]");
         break;
       case "review":
-        if (!body) {
-          headers.push("[指令 /review：请调用 `independent_verify` 在全新、无当前对话污染的独立上下文中，对照原始目标客观复核当前成果（方案、文档、数据、结论或代码），按优先级列出问题与改进建议]");
-        } else {
-          headers.push("[指令 /review：请调用 `independent_verify` 在全新、无当前对话污染的独立上下文中，围绕以下范围与重点客观复核当前成果，按优先级列出问题与改进建议]");
-        }
+        headers.push("[指令 /review：请调用 `independent_verify` 在新会话中对照原始要求和所给材料检查当前成果，优先核实用户指定的重点，按影响列出问题、依据和建议。只做检查，不修改成果或转派修改任务。]");
         break;
       case "summarize":
         if (!body) {
@@ -388,8 +436,13 @@ export function composeComposerPrompt(input: {
   }
 
   const refLines: string[] = [];
+  for (const source of input.browserSources ?? []) {
+    if (source) refLines.push("[网页引用 · " + source + "]");
+  }
   for (const ref of input.contextRefs ?? []) {
-    if (ref.kind === "doc") {
+    if (ref.kind === "browser") {
+      refLines.push(formatBrowserReference(ref));
+    } else if (ref.kind === "doc") {
       const tag = ref.docKind === "plan" ? "参考计划" : "参考文档";
       refLines.push(`[${tag}：${ref.label}${ref.docId ? ` (docId: ${ref.docId})` : ""}]`);
     } else if (ref.path) {

@@ -3,19 +3,18 @@ import { formatCloudRegionLabel, formatCloudWsStatusLabel } from "../../shared/c
 import { useI18n } from "../../shared/i18n.ts";
 import type { MobilePwaInstallGuideState } from "./MobileInstallGuide.tsx";
 import { ChevronRightIcon, MobileBottomSheet, MobileNavBar, MobileUserAvatar } from "./MobilePrimitives.tsx";
+import { personalFilesPage, type MobileMePage } from "./mobile-navigation.ts";
 import type { MobileWorkspaceStore } from "./mobile-workspace-store.ts";
-
-export type MobileMePage = "appearance" | "devices";
 
 export function MobileMeTab({
   store,
+  teamCount,
   installGuide,
-  onOpenOrgSwitcher,
   onOpenPage,
 }: {
   store: MobileWorkspaceStore;
+  teamCount: number;
   installGuide: MobilePwaInstallGuideState;
-  onOpenOrgSwitcher: () => void;
   onOpenPage: (page: MobileMePage) => void;
 }) {
   const { tr } = useI18n();
@@ -24,6 +23,7 @@ export function MobileMeTab({
   const session = store.bridge.session;
   const wsStatus = store.bridge.wsStatus;
   const displayName = session?.user.displayName || session?.user.email;
+  const files = personalFilesPage(store.bridge.meta?.capabilities);
 
   const handleConfirmLogout = async () => {
     setBusyAction(true);
@@ -59,30 +59,42 @@ export function MobileMeTab({
         )}
 
         <div className="m-list-group">
-          <button type="button" className="m-list-cell" onClick={onOpenOrgSwitcher}>
+          <button type="button" className="m-list-cell" onClick={() => onOpenPage({ kind: "services" })}>
             <span className="m-cell-body">
-              <span className="m-cell-title">{tr("工作空间", "Workspace")}</span>
-            </span>
-            <span className="m-cell-value">
-              {store.activeOrg?.name || (store.loading ? tr("正在同步…", "Syncing…") : tr("默认工作空间", "Default Workspace"))}
+              <span className="m-cell-title">{tr("套餐与用量", "Plans & Usage")}</span>
             </span>
             <ChevronRightIcon />
           </button>
-          <button type="button" className="m-list-cell" onClick={() => onOpenPage("devices")}>
+          {files && (
+            <button type="button" className="m-list-cell" onClick={() => onOpenPage(files)}>
+              <span className="m-cell-body">
+                <span className="m-cell-title">{tr("我的共享资源", "My Shared Resources")}</span>
+              </span>
+              <ChevronRightIcon />
+            </button>
+          )}
+          <button type="button" className="m-list-cell" onClick={() => onOpenPage({ kind: "teams" })}>
+            <span className="m-cell-body">
+              <span className="m-cell-title">{tr("团队管理", "Manage teams")}</span>
+            </span>
+            {teamCount > 0 && <span className="m-cell-value">{teamCount}</span>}
+            <ChevronRightIcon />
+          </button>
+          <button type="button" className="m-list-cell" onClick={() => onOpenPage({ kind: "devices" })}>
             <span className="m-cell-body">
               <span className="m-cell-title">{tr("设备管理", "Devices")}</span>
             </span>
             <span className="m-cell-value">
               {store.workstations.length > 0
-                ? tr("{online}/{total} 台工位在线", "{online}/{total} workstations online", {
+                ? tr("{online}/{total} 台电脑在线", "{online}/{total} workstations online", {
                     online: store.onlineWorkstations.length,
                     total: store.workstations.length,
                   })
-                : tr("未连接工位", "No workstation")}
+                : tr("未连接电脑", "No workstation")}
             </span>
             <ChevronRightIcon />
           </button>
-          <button type="button" className="m-list-cell" onClick={() => onOpenPage("appearance")}>
+          <button type="button" className="m-list-cell" onClick={() => onOpenPage({ kind: "appearance" })}>
             <span className="m-cell-body">
               <span className="m-cell-title">{tr("外观与语言", "Appearance & Language")}</span>
             </span>

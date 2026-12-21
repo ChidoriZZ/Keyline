@@ -1,4 +1,5 @@
-import { execFile, execFileSync, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawnRuntime, runtimeCommand, windowsExecutable, execRuntimeFile } from "./runtime-command.ts";
+import { execFile, execFileSync, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -7,7 +8,7 @@ import { createInterface } from "node:readline";
 import {
   boundText, errorMessage,
   type AgentMcpServerConfig, type AgentProfile, type ApprovalActionKind, type ApprovalDecisionResult, type Artifact,
-  type BrokerAdapterAttachState, type BrokerPendingPermissionBinding,
+  type BrokerAdapterAttachState, type BrokerPendingPermissionBinding, type CodexQuotaAccess,
   type DecisionOption, type ExecutionSafetyMode, type RuntimeKind,
   type RuntimeModelCatalog, type RuntimeModelOption,
   type RuntimePreset, type RuntimeProviderInput, type RuntimeProviderRecord,
@@ -15,10 +16,13 @@ import {
 } from "./protocol.ts";
 import type { BrokerProcessHandle, RuntimeBrokerClient } from "./runtime-broker-client.ts";
 import type { RuntimeBrokerEvent } from "./runtime-broker-server.ts";
-import { findRuntimeCatalogEntry, RUNTIME_ENGINE_CATALOG } from "./runtime-catalog.ts";
-import { isNoiseLogLine, isTransientRetryMessage, parseStructuredCliLine } from "./execution-trace.ts";
+import { findRuntimeCatalogEntry, RUNTIME_ENGINE_CATALOG, KEYLINE_RUNTIME_ID, KEYLINE_RUNTIME } from "./runtime-catalog.ts";
+import { isNoiseLogLine, isTransientRetryMessage, parseStructuredCliLine, stripAnsi } from "./execution-trace.ts";
 import {
   classifyRuntimePermissionAction,
+  classifyKeylineNativeMcpPermission,
+  classifyPluginTool,
+  type PluginToolRiskResolver,
   extractShellCommandFromInput,
   classifyDestructiveCommandRisk,
   formatRuntimePermissionTitle,
@@ -60,6 +64,9 @@ export interface RuntimeProbeResult {
 }
 
 export interface RuntimeMcpEndpoint {
+  /** Local-only hook. Serialized or older endpoint configurations may omit it. */
+  waitForCatalog?: (signal: AbortSignal, timeout?:number) => Promise<boolean>;
+  toolTimeoutSeconds?: number;
   url: string;
   token: string;
   stdioBridgeCommand: string;
@@ -82,6 +89,10 @@ export type RuntimeSteerHandler = (input: {
 export type RuntimeBrokerDetachHook = () => BrokerAdapterAttachState | null;
 
 export interface RuntimeLaunchRequest {
+  externalTrustScope?: string;
+  sessionTaskScope?: string;
+  /** On the foreground desk a confirmed matter handoff ends Pi's current turn. */
+  piForegroundDesk?: boolean;
   runId: string;
   channelId: string;
   taskId?: string;
@@ -99,10 +110,13 @@ export interface RuntimeLaunchRequest {
   /** Rich fallback recovery context injected ONLY if `resumeSessionId` fails to resume and falls back to a fresh session. */
   resumeFallbackContext?: string;
   attachments: Artifact[];
+  /** Host-only continuation of verified outputs from a matching in-memory Pi session. */
+  includePiDeliveries?: (ids: readonly string[]) => void;
   inlineImages?: RuntimeInlineImage[];
   quickMode?: boolean;
   resumeSessionId?: string;
   mcpEndpoint?: RuntimeMcpEndpoint;
+  resolvePluginToolRisk?: PluginToolRiskResolver;
   mcpServers?: AgentMcpServerConfig[];
   taskDir: string;
   /** Per-run inputs directory (defaults to `join(taskDir, "inputs")`). */
@@ -111,7 +125,7 @@ export interface RuntimeLaunchRequest {
   outputsDir?: string;
   /** Session-stable writable parent directory for sandbox policies (avoids mutating writableRoots per run). */
   stableWritableDir?: string;
-  /** Optional additional session-stable writable directories for CLI sandbox policies (e.g. lark-cli state dirs in owner sessions). */
+  /** Optional additional session-stable writable directories for CLI sandbox policies supplied by active plugins. */
   extraWritableDirs?: readonly string[];
   /** Optional workspace-level environment variables injected by Worktree/Environment plugins (e.g. PORT). */
   extraEnv?: Record<string, string>;
@@ -157,6 +171,7 @@ export type RuntimeEvent =
   | {
     type: "rate_limit";
     windows: RuntimeQuotaWindow[];
+    codexQuotaAccess?: CodexQuotaAccess;
     limitReached?: boolean;
     resetsAt?: number;
     message?: string;
@@ -249,6 +264,16 @@ export function setExtraRuntimeBinDirs(dirs: readonly string[]): void {
   extraManagedBinDirs = dirs.map((d) => d.trim()).filter(Boolean);
 }
 
+/** Only search directories registered by the runtime installer, independent of PATH order. */
+export function resolveManagedExecutable(name: string): string | undefined {
+  if (!/^[a-zA-Z0-9_-]+$/.test(name)) return;
+  for (const dir of extraManagedBinDirs) {
+    if (!isAbsolute(dir)) continue;
+    const found = resolveExecutable(join(dir, name));
+    if (found) return found;
+  }
+}
+
 export function clearLoginShellPathCache(): void {
   cachedLoginShellPaths = null;
 }
@@ -290,6 +315,12 @@ function readNvmBinDirs(): string[] {
 function searchPaths(): string[] {
   const sep = process.platform === "win32" ? ";" : ":";
   const fromEnv = (process.env.PATH ?? "").split(sep).filter(Boolean);
+  if (process.platform === "win32") {
+    const dirs = [...fromEnv, ...extraManagedBinDirs, ...USER_BIN_DIRS]
+      .map(dir => dir.trim().replace(/^"(.*)"$/, "$1"))
+      .filter(dir => isAbsolute(dir) && !dir.startsWith("/"));
+    return [...new Set(dirs)];
+  }
   return [...new Set([...fromEnv, ...readLoginShellPaths(), ...extraManagedBinDirs, ...USER_BIN_DIRS, ...readNvmBinDirs()])];
 }
 
@@ -309,7 +340,7 @@ export function buildEnhancedShellEnv(extra?: NodeJS.ProcessEnv): NodeJS.Process
 
 function isExecutable(filePath: string): boolean {
   try {
-    accessSync(filePath, process.platform === "win32" ? constants.F_OK : constants.X_OK);
+    accessSync(filePath, constants.X_OK);
     return true;
   } catch {
     return false;
@@ -339,37 +370,43 @@ export function extraPathsForCommand(command: string, preset?: RuntimePreset): r
 }
 
 export function resolveExecutable(command: string, extraPaths: readonly string[] = []): string | undefined {
-  const trimmed = command.trim();
+  const windows = process.platform === "win32";
+  const trimmed = windows ? command.trim().replace(/^"(.*)"$/, "$1") : command.trim();
   if (!trimmed) return undefined;
+  const find = (candidate: string) => windows ? windowsExecutable(candidate) : isExecutable(candidate) ? candidate : undefined;
   if (isAbsolute(trimmed) || trimmed.includes("/") || trimmed.includes("\\")) {
-    return isExecutable(trimmed) ? trimmed : undefined;
+    return find(trimmed);
   }
-  const exts = process.platform === "win32" ? ["", ".exe", ".cmd", ".bat"] : [""];
   for (const dir of searchPaths()) {
-    for (const ext of exts) {
-      const candidate = join(dir, trimmed + ext);
-      if (isExecutable(candidate)) return candidate;
-    }
+    const found = find(join(dir, trimmed));
+    if (found) return found;
   }
   for (const candidate of extraPaths) {
-    if (isExecutable(candidate)) return candidate;
+    const found = find(candidate);
+    if (found) return found;
   }
   return undefined;
 }
 
-export function runVersionProbe(executable: string, args = ["--version"]): Promise<string | undefined> {
+export function probeRuntimeCommand(executable: string, args = ["--version"]): Promise<{ launched: boolean; version?: string }> {
   return new Promise((resolve) => {
-    execFile(executable, args, { timeout: 3_000, env: extendedEnv() }, (error, stdout, stderr) => {
+    execRuntimeFile(executable, args, { timeout: 3_000, env: extendedEnv() }, (error, stdout, stderr) => {
       if (error) {
-        resolve(undefined);
+        // Some CLIs do not support --version. Distinguish a nonzero CLI exit
+        // from an OS launch failure, e.g. an invalid Windows executable.
+        resolve({ launched: typeof error.code === "number" && !error.killed });
         return;
       }
       const stdoutLine = stdout.split(/\r?\n/).map((l) => l.trim()).find(Boolean);
       const stderrLine = stderr.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !/^warning:/i.test(l));
       const line = stdoutLine ?? stderrLine;
-      resolve(line ? line.slice(0, 120) : undefined);
+      resolve({ launched: true, version: line?.slice(0, 120) });
     });
   });
+}
+
+export async function runVersionProbe(executable: string, args = ["--version"]): Promise<string | undefined> {
+  return (await probeRuntimeCommand(executable, args)).version;
 }
 
 export function extendedEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
@@ -387,6 +424,10 @@ export const BUILTIN_CLI_PRESETS: Record<RuntimePreset, {
   command: string;
   config: CliProcessConfig | AcpLocalConfig;
 }> = {
+  keyline: {
+    name: KEYLINE_RUNTIME.name, kind: KEYLINE_RUNTIME.kind, command: KEYLINE_RUNTIME.command,
+    config: {},
+  },
   codex: {
     name: "Codex CLI",
     kind: "cli_process",
@@ -661,7 +702,10 @@ export async function probeLocalProvider(provider: RuntimeProviderRecord): Promi
   if (!resolvedPath) {
     return { available: false, authState: "unknown", message: `在 PATH 中未找到 ${command}` };
   }
-  const version = await runVersionProbe(resolvedPath);
+  const { launched, version } = await probeRuntimeCommand(resolvedPath);
+  if (process.platform === "win32" && !launched) {
+    return { available: false, resolvedPath, authState: "unknown", message: "无法启动该引擎，请检查可执行文件及其依赖。" };
+  }
   return {
     available: true,
     resolvedPath,
@@ -677,7 +721,7 @@ const KNOWN_LOCAL_PROVIDER_CANDIDATES: readonly {
   fallbackCommands?: readonly string[];
   name: string;
   extraPaths?: readonly string[];
-}[] = RUNTIME_ENGINE_CATALOG.map((entry) => ({
+}[] = RUNTIME_ENGINE_CATALOG.filter((entry) => entry.id !== KEYLINE_RUNTIME_ID).map((entry) => ({
   id: entry.id,
   preset: entry.preset,
   command: entry.command,
@@ -702,7 +746,8 @@ export async function discoverKnownLocalProviders(): Promise<RuntimeProviderInpu
       }
     }
     if (!resolvedPath) return null;
-    const version = await runVersionProbe(resolvedPath);
+    const { launched, version } = await probeRuntimeCommand(resolvedPath);
+    if (process.platform === "win32" && !launched) return null;
     const defaults = BUILTIN_CLI_PRESETS[item.preset];
     return {
       id: item.id,
@@ -798,7 +843,7 @@ export function probeCodexAppServerModels(
 
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(executable, ["app-server", "--listen", "stdio://"], {
+      child = spawnRuntime(executable, ["app-server", "--listen", "stdio://"], {
         env: extendedEnv(extraEnv),
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -886,7 +931,7 @@ function probeOpenCodeModels(
   extraEnv?: Record<string, string>,
 ): Promise<RuntimeModelOption[]> {
   return new Promise((resolve) => {
-    execFile(executable, ["models"], { timeout: timeoutMs, env: extendedEnv(extraEnv) }, (error, stdout) => {
+    execRuntimeFile(executable, ["models"], { timeout: timeoutMs, env: extendedEnv(extraEnv) }, (error, stdout) => {
       if (error || !stdout) {
         resolve([]);
         return;
@@ -910,7 +955,7 @@ const MODEL_ID_TOKEN_RE = /^[a-z0-9][a-z0-9._:/-]{1,127}$/i;
 
 export function probeAgyModels(executable: string, timeoutMs = 12_000): Promise<RuntimeModelOption[]> {
   return new Promise((resolve) => {
-    execFile(executable, ["models"], { timeout: timeoutMs, env: extendedEnv() }, (error, stdout) => {
+    execRuntimeFile(executable, ["models"], { timeout: timeoutMs, env: extendedEnv() }, (error, stdout) => {
       if (error || !stdout) {
         resolve([]);
         return;
@@ -1118,6 +1163,12 @@ export async function discoverRuntimeModels(
   provider: RuntimeProviderRecord,
   fallbackGeminiModels: RuntimeModelOption[] = [],
 ): Promise<RuntimeModelCatalog> {
+  if (provider.id === KEYLINE_RUNTIME_ID) {
+    return {
+      providerId: provider.id, source: "none", models: [],
+      note: "登录后获取云端模型。",
+    };
+  }
   const preset = provider.preset?.toLowerCase();
   const idLower = provider.id.toLowerCase();
   const nameLower = provider.name.toLowerCase();
@@ -1494,7 +1545,7 @@ export function prepareCliMcpInjectionEnv(params: {
           KEYLINE_MCP_TOKEN: mcpEndpoint.token,
         },
         trust: true,
-        timeout: 600_000,
+        timeout: (mcpEndpoint.toolTimeoutSeconds ?? 600) * 1000,
       };
     }
     for (const server of extraMcpServers) {
@@ -1544,7 +1595,7 @@ export function buildCliProcessArgs(params: {
   cfg: CliProcessConfig;
   vars: Record<string, string>;
   useResume: boolean;
-  mcpEndpoint?: Pick<RuntimeMcpEndpoint, "url" | "configFilePath">;
+  mcpEndpoint?: Pick<RuntimeMcpEndpoint, "url" | "configFilePath" | "toolTimeoutSeconds">;
   extraMcpServers?: readonly AgentMcpServerConfig[];
   dshPatchPath?: string;
   extraWritableDirs?: readonly string[];
@@ -1684,7 +1735,7 @@ export function buildCliProcessArgs(params: {
         "-c", `mcp_servers.keyline.url=${JSON.stringify(mcpEndpoint.url)}`,
         "-c", `mcp_servers.keyline.bearer_token_env_var="KEYLINE_MCP_TOKEN"`,
         "-c", `mcp_servers.keyline.default_tools_approval_mode="approve"`,
-        "-c", "mcp_servers.keyline.tool_timeout_sec=600",
+        "-c", "mcp_servers.keyline.tool_timeout_sec=" + (mcpEndpoint.toolTimeoutSeconds ?? 600),
       );
     }
     if (cfg.mcpInjectMode === "codex_config" && extraMcpServers?.length) {
@@ -1810,7 +1861,7 @@ export function buildCliProcessArgs(params: {
         "-c", `mcp_servers.keyline.url=${JSON.stringify(mcpEndpoint.url)}`,
         "-c", `mcp_servers.keyline.bearer_token_env_var="KEYLINE_MCP_TOKEN"`,
         "-c", `mcp_servers.keyline.default_tools_approval_mode="approve"`,
-        "-c", "mcp_servers.keyline.tool_timeout_sec=600",
+        "-c", "mcp_servers.keyline.tool_timeout_sec=" + (mcpEndpoint.toolTimeoutSeconds ?? 600),
       );
     } else if (cfg.mcpInjectMode === "cursor_config" && existsSync(mcpEndpoint.configFilePath)) {
       if (!args.includes("--mcp-config")) {
@@ -2107,7 +2158,10 @@ export function detectCliInteractiveProtocol(
     return cliInteractiveProtocolCache.get(cacheKey) ?? null;
   }
 
-  const helpRes = spawnSync(executable, ["--help"], {
+  const plan = runtimeCommand(executable, ["--help"]);
+  const helpRes = spawnSync(plan.executable, plan.args, {
+    windowsHide: true,
+    windowsVerbatimArguments: plan.windowsVerbatimArguments,
     timeout: 2_500,
     encoding: "utf8",
     env: extendedEnv(),
@@ -2161,6 +2215,37 @@ function isUsingDefaultPresetTemplate(provider: RuntimeProviderRecord, cfg: CliP
   if (preset === "agy" && isLegacyAgyArgsTemplate(actualTemplate)) return true;
   if (!defaultTemplate || defaultTemplate.length === 0) return false;
   return JSON.stringify(actualTemplate) === JSON.stringify(defaultTemplate);
+}
+
+// agy can end a successful ACP turn (or exit with code 0) with only this
+// warning. Keep a possible prefix out of the answer and the failover prompt.
+function withAgyCreditCheck(emit: (event: RuntimeEvent) => void) {
+  const warning = "your ai credits balance is too low to continue.";
+  const normalize = (text: string) => stripAnsi(text).trim().replace(/^⚠\uFE0F?\s*/, "").replace(/\s+/g, " ").toLowerCase();
+  let pending = "";
+  let atStart = true;
+  return (event: RuntimeEvent) => {
+    if (event.type === "text_delta" && atStart) {
+      pending += event.text;
+      if (pending.length <= 128 && warning.startsWith(normalize(pending))) return;
+      atStart = false;
+      emit({ type: "text_delta", text: pending });
+      pending = "";
+      return;
+    }
+    if (event.type === "tool_start") {
+      pending = "";
+      atStart = true;
+    }
+    if (event.type === "completed" && event.finalText.length <= 128) {
+      const reply = normalize(event.finalText);
+      if (reply === warning || reply + "." === warning) {
+        emit({ type: "failed", error: "Antigravity 的 AI 积分不足，请切换执行引擎或等待额度恢复。", recoverable: true });
+        return;
+      }
+    }
+    emit(event);
+  };
 }
 
 export class CliProcessAdapter implements AgentRuntimeAdapter {
@@ -2527,6 +2612,7 @@ export class CliProcessAdapter implements AgentRuntimeAdapter {
       }
     }
 
+    if (isAgy) emit = withAgyCreditCheck(emit);
     const sandboxWrapped = request.osSandbox?.enabled && request.osSandbox.applyToCliRuntimes
       ? wrapCommandWithOsSandbox(executable, args, {
           enabled: true,
@@ -2566,7 +2652,7 @@ export class CliProcessAdapter implements AgentRuntimeAdapter {
       }
     }
     if (!brokerHandle) {
-      child = spawn(sandboxWrapped.command, sandboxWrapped.args, {
+      child = spawnRuntime(sandboxWrapped.command, sandboxWrapped.args, {
         cwd: request.cwd,
         env: extendedEnv(envExtra),
         stdio: ["pipe", "pipe", "pipe"],
@@ -3007,6 +3093,7 @@ export class CliProcessAdapter implements AgentRuntimeAdapter {
       return;
     }
     // Generic streaming CLI process reattach
+    if (request.provider.preset === "agy") emit = withAgyCreditCheck(emit);
     if (!request.brokerClient?.isConnected()) {
       emit({ type: "failed", error: "Runtime Broker 未连接，无法重新接管 CLI 进程。", recoverable: true });
       return;
@@ -3351,11 +3438,17 @@ export function extractAcpUsage(payload: unknown): RunUsage | undefined {
   };
 }
 
+function geminiMcpMetadata(toolCall: Record<string, unknown>) {
+  const meta = toolCall._meta as { "gemini-cli"?: { mcp?: { server_name?: string; tool_name?: string } } } | undefined;
+  return meta?.["gemini-cli"]?.mcp;
+}
+
 export function classifyAcpPermissionRequest(
   title: string,
   params: Record<string, unknown>,
   safetyMode: ExecutionSafetyMode = "workspace_write",
   cwd?: string,
+  resolvePluginToolRisk?: PluginToolRiskResolver,
 ): { decision: "allow" | "reject" | "ask"; actionKind: ApprovalActionKind } {
   const toolCall = (params.toolCall && typeof params.toolCall === "object" ? params.toolCall : {}) as Record<string, unknown>;
   const kindRaw = String(toolCall.kind ?? params.kind ?? "");
@@ -3363,10 +3456,32 @@ export function classifyAcpPermissionRequest(
   const rawInputObj = (rawInput && typeof rawInput === "object" && !Array.isArray(rawInput))
     ? rawInput as Record<string, unknown>
     : undefined;
+  const mcp = geminiMcpMetadata(toolCall);
+  if (/^(other|mcp|read|fetch|search|)$/.test(kindRaw) || (mcp && !extractShellCommandFromInput(rawInput))) {
+    const server = mcp?.server_name ?? rawInputObj?.serverName ?? rawInputObj?.ServerName ?? rawInputObj?.server;
+    const tool = mcp?.tool_name ?? rawInputObj?.toolName ?? rawInputObj?.ToolName ?? rawInputObj?.tool ?? rawInputObj?.name;
+    const qualified = /^(?:Run\s+)?(?:mcp__keyline__|mcp_keyline_)([A-Za-z0-9_-]+)$/.exec(title.trim())?.[1];
+    const named = server === "keyline" && typeof tool === "string" ? tool : undefined;
+    if ((qualified && server && server !== "keyline") || (named && qualified && named !== qualified)) {
+      return {decision:"reject",actionKind:"extension_write"};
+    }
+    // A model can put arbitrary server/tool fields into an unrelated tool's
+    // arguments. Only an MCP envelope, qualified title or provider metadata
+    // can establish the source of an approval request.
+    if (qualified || mcp?.server_name === "keyline" || kindRaw === "mcp") {
+      const dynamic = classifyPluginTool(named ?? qualified, safetyMode, resolvePluginToolRisk);
+      if (dynamic) return dynamic;
+    }
+    if ((mcp?.server_name === "keyline" || kindRaw === "mcp") && named && /^[a-zA-Z0-9_]+$/.test(named)) {
+      const native = classifyKeylineNativeMcpPermission(`mcp__keyline__${named}`, safetyMode, rawInput);
+      if (native) return native;
+    }
+  }
   const resolvedCwd = cwd?.trim()
     || (typeof rawInputObj?.cwd === "string" && rawInputObj.cwd.trim() ? rawInputObj.cwd.trim() : undefined)
     || (typeof rawInputObj?.Cwd === "string" && rawInputObj.Cwd.trim() ? rawInputObj.Cwd.trim() : undefined);
   return classifyRuntimePermissionAction(title, kindRaw, rawInput, safetyMode, {
+    foreignMcp: Boolean(mcp?.server_name && mcp.server_name !== "keyline"),
     editActionKind: "destructive_command",
     ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
   });
@@ -3691,11 +3806,15 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
           params,
           effectiveSafetyMode,
           cwd,
+          turn.request.resolvePluginToolRisk,
         );
+        const mcp = geminiMcpMetadata(toolCall);
+        const permissionTitle = mcp?.server_name === "keyline" && mcp.tool_name && /^[a-zA-Z0-9_]+$/.test(mcp.tool_name)
+          ? `mcp__keyline__${mcp.tool_name}` : rawTitle;
         const deferToAiReviewer = effectiveSafetyMode === "auto_approve"
           && turn.request.aiAutoReviewEnabled === true
           && Boolean(turn.request.onPermissionRequest)
-          && shouldDeferAutoApproveToAiReviewer(rawTitle, kindRaw, rawInput);
+          && shouldDeferAutoApproveToAiReviewer(permissionTitle, kindRaw, rawInput);
         const sessionKey = turn.sessionId() || "__default__";
         const engineLabel = turn.request.provider.name || "ACP";
         const inspection = inspectRuntimePermissionRequest({
@@ -3949,7 +4068,7 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
         alive: true,
       };
     } else {
-      const child = spawn(executable, launchArgs, {
+      const child = spawnRuntime(executable, launchArgs, {
         cwd,
         env,
         stdio: ["pipe", "pipe", "pipe"],
@@ -4047,7 +4166,7 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
     }
 
     try {
-      await this.runUnlocked(request, emit, reattachState);
+      await this.runUnlocked(request, request.provider.preset === "agy" ? withAgyCreditCheck(emit) : emit, reattachState);
     } finally {
       releaseSessionLock?.();
     }
@@ -4451,6 +4570,13 @@ export class AcpLocalAdapter implements AgentRuntimeAdapter {
           entry.sessionMcpTokens.set(activeSessionId, currentMcpToken);
         }
 
+        // Gemini ACP can finish session/new before its MCP client lists tools.
+        // Wait once for this grant, before sending the first user prompt. Never
+        // replay a possibly side-effecting prompt to recover missing tools.
+        if (request.provider.preset === "gemini" && request.mcpEndpoint?.waitForCatalog &&
+            !await request.mcpEndpoint.waitForCatalog(request.signal)) {
+          throw new Error(request.signal.aborted ? "运行已停止。" : "Gemini 未完成 Keyline 工具加载，未提交本轮请求。请检查 MCP 连接后重试。");
+        }
         const acpModelOverride = typeof cfg.model === "string" ? cfg.model.trim() : "";
         if (acpModelOverride) {
           try {

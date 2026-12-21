@@ -278,6 +278,13 @@ export type A2UIComponentProps =
     }
   | {
       type: "FileDrop";
+      /** Text drops can opt into one ordered action.context.files batch. */
+      multiple?: boolean;
+      maxFiles?: number;
+      maxBytes?: number;
+      /** Text batch only. Extract local XLSX/PDF/image tables for explicit review. */
+      extractTables?: boolean;
+      extensions?: string[];
       accept?: "image" | "text" | "any";
       label?: A2UIValue<string>;
       hint?: A2UIValue<string>;
@@ -391,14 +398,35 @@ export interface A2UIUserAction {
   dataModel: Record<string, unknown>;
 }
 
+/** A request to show the host's save dialog. The tool never chooses a task or artifact ID. */
+export interface SaveWorkEffect {
+  type: "save_work";
+  title: string;
+  summary: string;
+  data?: Record<string, unknown>;
+  materials: {
+    name: string;
+    index?: number;
+    dropId?: string;
+    text?: string;
+    base64?: string;
+    mime?: string;
+    keys?: string[];
+    batch?: string;
+  }[];
+}
+
 export type A2UIEffect =
+  | SaveWorkEffect
   | { type: "toast"; tone?: "ok" | "info" | "warn" | "error"; text: string }
   | { type: "copy_text"; text: string }
   | { type: "copy_image"; base64: string }
   | { type: "save_file"; filename: string; text?: string; base64?: string }
   | { type: "open_tool"; toolId: string; initialInput?: Record<string, unknown>; pinned?: boolean }
   | { type: "open_url"; url: string }
-  | { type: "open_new_task"; text?: string; projectId?: string; agentId?: string }
+  | { type: "open_new_task"; text?: string; projectId?: string; agentId?: string; materialIndices?: number[] }
+  | { type: "pick_data_source"; kind: "file" | "folder" }
+  | { type: "configure_schedule"; input: Record<string, unknown> }
   | { type: "send_to_partner"; text?: string; imageBase64?: string; imageName?: string }
   | {
       type: "prompt_secret";

@@ -1,8 +1,10 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawnRuntime, windowsExecutable } from "../runtime-command.ts";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { delimiter, dirname, extname, join, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { redactSecretText } from "../micro-tool-runner.ts";
+import { resourceId as canonicalResourceId } from "../plugins/resource-id.ts";
 import { wrapCommandWithOsSandbox, type OsSandboxNetworkPolicy, type WrappedSandboxSpawn } from "../os-sandbox.ts";
 import { extendedEnv, resolveExecutable } from "../runtime-adapter.ts";
 import type {
@@ -47,7 +49,7 @@ const SAFE_COMMAND_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 
 export const FORBIDDEN_SIDECAR_COMMANDS = new Set([
   "sh", "bash", "zsh", "dash", "fish", "csh", "tcsh", "ksh",
-  "cmd", "cmd.exe", "powershell", "pwsh",
+  "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
   "sudo", "su", "doas", "osascript", "eval", "exec",
 ]);
 
@@ -223,17 +225,18 @@ export function resolveSidecarExecutable(
       return { found: false, command: trimmed, argsPrefix: [] };
     }
   }
-  if (!SAFE_COMMAND_NAME_RE.test(trimmed) || FORBIDDEN_SIDECAR_COMMANDS.has(trimmed.toLowerCase())) {
+  const base = trimmed.toLowerCase().replace(/\.(cmd|bat|exe)$/i, "");
+  if (!SAFE_COMMAND_NAME_RE.test(trimmed) || FORBIDDEN_SIDECAR_COMMANDS.has(base)) {
     throw new Error(`安全策略拒绝托管 Sidecar 命令：${trimmed}`);
   }
   // 1. Prefer Keyline-managed isolated sidecar tool installation under <dataDir>/sidecar-tools
   const managedBin = sidecarManagedBinDir(dataDir);
-  const exts = process.platform === "win32" ? [".cmd", ".exe", ".bat", ""] : [""];
-  for (const ext of exts) {
-    const candidate = join(managedBin, `${trimmed}${ext}`);
-    if (isExecutableFile(candidate)) {
-      return { found: true, command: candidate, argsPrefix: [], source: "managed", resolvedPath: candidate };
-    }
+  const stem = join(managedBin, trimmed);
+  const candidate = process.platform === "win32"
+    ? windowsExecutable(stem, isExecutableFile)
+    : isExecutableFile(stem) ? stem : undefined;
+  if (candidate) {
+    return { found: true, command: candidate, argsPrefix: [], source: "managed", resolvedPath: candidate };
   }
   // 2. Fallback to host login-shell PATH / standard developer bin directories
   const onHost = resolveExecutable(trimmed);
@@ -288,6 +291,18 @@ function sanitizeInboundEvent(
   const mentions = Array.isArray(obj.mentions) ? (obj.mentions as NormalizedInboundEvent["mentions"]) : [];
 
   return {
+    ...(sourceKind === "feed" && typeof obj.sourceId === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(obj.sourceId)
+      ? {
+          sourceId: obj.sourceId,
+          ...(typeof obj.resourceId === "string" && obj.resourceId.length <= 240 ? { resourceId: obj.resourceId } : {}),
+          ...(typeof obj.resourceVersion === "number" && Number.isSafeInteger(obj.resourceVersion)
+            ? { resourceVersion: obj.resourceVersion } : {}),
+          ...(obj.filters && typeof obj.filters === "object" && !Array.isArray(obj.filters) ? {
+            filters: Object.fromEntries(Object.entries(obj.filters).slice(0,32).filter(([key, value]) =>
+              /^[A-Za-z0-9._-]{1,64}$/.test(key) && (Array.isArray(value) ? value : [value]).length <= 100 &&
+              (Array.isArray(value) ? value : [value]).every(item => typeof item === "string" && item.length <= 512))),
+          } : {}),
+        } : {}),
     externalEventId: externalEventId.slice(0, 240),
     ...(typeof obj.externalMessageId === "string" && obj.externalMessageId.trim()
       ? { externalMessageId: obj.externalMessageId.trim().slice(0, 240) }
@@ -412,7 +427,7 @@ export class ManagedSidecarSupervisor {
       installed: probe.found,
       ...(probe.source ? { source: probe.source } : {}),
       ...(probe.resolvedPath ? { resolvedPath: probe.resolvedPath } : {}),
-      canAutoInstall: Boolean(this.spec.install),
+      canAutoInstall: Boolean(this.spec.install && !(process.platform === "win32" && this.spec.install.manager === "homebrew")),
       ...(this.spec.install ? {
         installManager: this.spec.install.manager,
         installPackage: this.spec.install.packageName,
@@ -521,7 +536,7 @@ export class ManagedSidecarSupervisor {
       networkPolicy: resolveNetworkPolicy(this.permissions),
     });
 
-    const child = spawn(sandbox.command, sandbox.args, {
+    const child = spawnRuntime(sandbox.command, sandbox.args, {
       cwd: this.dataDir,
       env,
       shell: false,
@@ -704,7 +719,7 @@ class StdioJsonRpcWorker {
     });
 
     this.sandbox = sandbox;
-    this.child = spawn(sandbox.command, sandbox.args, {
+    this.child = spawnRuntime(sandbox.command, sandbox.args, {
       cwd: options.packageDir,
       env,
       shell: false,
@@ -950,8 +965,10 @@ export class ExternalConnectorPluginAdapter implements ConnectorPlugin {
   readonly platform: ExternalConnectorPlatform;
   label: string;
   readonly capabilities: ConnectorCapabilities;
+  readonly remoteCards?: ConnectorPlugin["remoteCards"];
 
   private readonly manifest: KeylinePluginManifest;
+  private readonly connectorId: string;
   private readonly packageDir: string;
   private readonly dataDir: string;
   private readonly nodePath: string;
@@ -964,6 +981,7 @@ export class ExternalConnectorPluginAdapter implements ConnectorPlugin {
 
   constructor(options: ExternalConnectorAdapterOptions) {
     this.manifest = options.manifest;
+    this.connectorId = options.connector.id ?? "default";
     this.platform = options.platform;
     this.label = options.manifest.name;
     this.capabilities = {
@@ -977,12 +995,25 @@ export class ExternalConnectorPluginAdapter implements ConnectorPlugin {
     this.locale = options.locale ?? "zh-CN";
     this.onLog = options.onLog;
 
+    if (this.capabilities.supportsRemoteApproval && this.capabilities.outbound.supportsInteractiveCard) {
+      // Give the provider enough to render its native buttons, never the approval detail.
+      this.remoteCards = {
+        approval: ({ approval, shortCode, state }) => ({
+          kind: "approval", approvalId: approval.id, shortCode, state,
+          options: (approval.options ?? []).map(({ id, label, tone }) => ({ id, label, tone })),
+        }),
+      };
+    }
+
     // Bind optional ConnectorPlugin hooks dynamically according to declared capabilities
     if (this.capabilities.ingestion.includes("push_ws")) {
       this.startStream = this.startStreamImpl.bind(this);
     }
     if (this.capabilities.ingestion.includes("pull_poll")) {
       this.poll = this.pollImpl.bind(this);
+    } else if (this.eventSources().some(e => e.delivery.includes("webhook"))) {
+      // Run the inbox scheduler even for push-only connectors. No poll RPC is sent.
+      this.poll = async () => [];
     }
     if (this.capabilities.outbound.canReply || this.capabilities.outbound.canSendProactive) {
       this.send = this.sendImpl.bind(this);
@@ -1148,8 +1179,59 @@ export class ExternalConnectorPluginAdapter implements ConnectorPlugin {
     }
   }
 
+  // Only reachable through a host-approved action. Unlike the generic plugin
+  // process, this worker already holds the endpoint's credentials.
+  async invokeCapability(ctx: ConnectorPluginContext, params: Record<string, unknown>): Promise<unknown> {
+    return this.callOnEndpoint(ctx, "capability.invoke", { ...params, ...this.serializeContext(ctx) }, 30_000);
+  }
+
+  private eventSources() {
+    const declarations = this.manifest.contributes;
+    return (declarations.eventSources ?? []).filter(event => {
+      const resource = declarations.resources?.find(r => r.id === event.resource);
+      return declarations.accounts?.some(a => a.id === resource?.account && a.connectorId === this.connectorId);
+    });
+  }
+
+  supportsWebhook(slug: string, sourceId: string): boolean {
+    return this.manifest.slug === slug &&
+      Boolean(this.eventSources().some((source) =>
+        source.id === sourceId && source.delivery.includes("webhook")));
+  }
+
+  get usesCapabilityAccounts() { return this.manifest.schemaVersion >= 2; }
+
+  async readWebhookEvent(ctx: ConnectorPluginContext, sourceId: string, resourceId: string, onUnavailable?:()=>void) {
+    const source = this.eventSources().find(e => e.id === sourceId);
+    if (!source?.delivery.includes("webhook")) throw new Error("未声明的事件来源。");
+    const resource = this.manifest.contributes.resources?.find(r => r.id === source.resource);
+    if (resource?.idFormat) resourceId = canonicalResourceId(resourceId, resource);
+    // Older v2 packages expect the action's declared resource key on event.read.
+    const legacyKey = !source.actionId && this.manifest.contributes.actions?.find(a =>
+      a.resource === source.resource && a.risk === "read" && a.expose.includes("automation"))?.resourceKey;
+    const response = await this.callOnEndpoint<{ event?: unknown; unavailable?: boolean }>(ctx, "event.read", {
+      ...(legacyKey ? { [legacyKey]: resourceId } : {}), sourceId, resourceId,
+    }, 30_000);
+    if (response?.event === null) {
+      if (response.unavailable !== false) onUnavailable?.();
+      return null;
+    }
+    const event = sanitizeInboundEvent(response?.event, this.platform, ctx.endpoint.id);
+    if (!event || event.sourceKind !== "feed" || (event.sourceId && event.sourceId !== sourceId)
+        || (event.resourceId && canonicalResourceId(event.resourceId, resource) !== resourceId)) throw new Error("业务事件的来源或对象不匹配。");
+    return { ...event, sourceId, resourceId };
+  }
+
   async verify(ctx: ConnectorPluginContext): Promise<ConnectorVerifyResult> {
     const raw = await this.callOnEndpoint<Record<string, unknown>>(ctx, "verify", {}, 20_000);
+    // Older personal-device manifests express the selected device as accountId.
+    // Never accept a worker silently resolving a different logged-in account.
+    const requested = ctx.endpoint.config.accountId;
+    if (!this.usesCapabilityAccounts && this.capabilities.role === "im_chat" &&
+        this.capabilities.identities.includes("user_oauth") && typeof requested === "string" &&
+        requested.trim() && raw?.ok && raw.externalAppId !== requested.trim()) {
+      return {ok:false, message:"插件返回的账号与所选账号不匹配。"};
+    }
     return {
       ok: Boolean(raw?.ok),
       message: typeof raw?.message === "string" && raw.message.trim()
@@ -1230,6 +1312,7 @@ export class ExternalConnectorPluginAdapter implements ConnectorPlugin {
             ...(typeof params.operatorOpenId === "string" ? { operatorOpenId: params.operatorOpenId } : {}),
             ...(typeof params.externalChatId === "string" ? { externalChatId: params.externalChatId } : {}),
             ...(typeof params.externalMessageId === "string" ? { externalMessageId: params.externalMessageId } : {}),
+            ...(typeof params.externalThreadId === "string" ? { externalThreadId: params.externalThreadId } : {}),
             timestamp: typeof params.timestamp === "number" ? params.timestamp : Date.now(),
           };
           await ctx.onCardAction(action);
@@ -1294,10 +1377,42 @@ export class ExternalConnectorPluginAdapter implements ConnectorPlugin {
     if (signal.aborted) return [];
     const res = await this.callOnEndpoint<{
       events?: unknown[];
+      cardActions?: unknown[];
       cursors?: Record<string, string>;
+      warnings?: unknown[];
     }>(ctx, "poll", {
       cursor: ctx.getCursor("poll_cursor"),
+      pageCursor: ctx.getCursor("poll_page") ?? null,
     }, 30_000);
+    if (signal.aborted) return [];
+    if (this.remoteCards && ctx.onCardAction && Array.isArray(res?.cardActions)) {
+      for (const raw of res.cardActions) {
+        if (signal.aborted) return [];
+        if (!raw || typeof raw !== "object") continue;
+        const entry = raw as Record<string, unknown>;
+        const value = entry.actionValue as Record<string, unknown> | undefined;
+        if (value?.kl_action !== "approval_resolve" || typeof value.approval_id !== "string" ||
+            (value.status !== "approved" && value.status !== "rejected") ||
+            typeof entry.operatorOpenId !== "string" || !entry.operatorOpenId ||
+            typeof entry.externalChatId !== "string" || !entry.externalChatId ||
+            typeof entry.externalMessageId !== "string" || !entry.externalMessageId) continue;
+        await ctx.onCardAction({
+          platform: this.platform, endpointId: ctx.endpoint.id, timestamp: Date.now(), actionTag: "button",
+          operatorOpenId: entry.operatorOpenId, externalChatId: entry.externalChatId,
+          externalMessageId: entry.externalMessageId,
+          ...(typeof entry.externalThreadId === "string" ? { externalThreadId: entry.externalThreadId } : {}),
+          ...(typeof entry.eventId === "string" ? { eventId: entry.eventId } : {}),
+          actionValue: {
+            kl_action: value.kl_action, approval_id: value.approval_id, status: value.status,
+            ...(typeof value.option_id === "string" ? { option_id: value.option_id } : {}),
+          },
+        });
+      }
+    }
+    if (Array.isArray(res?.warnings) && res.warnings.length) {
+      const warnings = res.warnings.filter((w): w is string => typeof w === "string").slice(0, 5);
+      if (warnings.length) ctx.onPollWarning?.(warnings.join(" · ").slice(0, 400));
+    }
     if (res?.cursors && typeof res.cursors === "object") {
       for (const [k, v] of Object.entries(res.cursors)) {
         if (typeof v === "string") ctx.setCursor(k, v);
@@ -1307,7 +1422,15 @@ export class ExternalConnectorPluginAdapter implements ConnectorPlugin {
     const events: NormalizedInboundEvent[] = [];
     for (const raw of rawEvents) {
       const sanitized = sanitizeInboundEvent(raw, this.platform, ctx.endpoint.id);
+      if (sanitized && sanitized.sourceKind === "feed" && this.manifest.schemaVersion >= 2) {
+        const eligible = this.eventSources().filter(e => e.delivery.includes("poll"));
+        if (!sanitized.sourceId && eligible.length === 1) sanitized.sourceId = eligible[0].id;
+        if ((sanitized.sourceId || eligible.length) && !eligible.some(e => e.id === sanitized.sourceId)) {
+          throw new Error("未声明或无法确定轮询事件来源。");
+        }
+      }
       if (sanitized) events.push(sanitized);
+      else if (this.manifest.schemaVersion >= 2) throw new Error("连接器返回无效的轮询事件，未推进游标。");
     }
     return events;
   }
@@ -1317,18 +1440,22 @@ export class ExternalConnectorPluginAdapter implements ConnectorPlugin {
     target: OutboundTarget,
     message: OutboundMessage,
   ): Promise<{ externalMessageId: string; chunksSent: number }> {
-    const res = await this.callOnEndpoint<{ externalMessageId?: string; chunksSent?: number }>(
+    const res = await this.callOnEndpoint<{ ok?: boolean; externalMessageId?: string; chunksSent?: number }>(
       ctx,
       "send",
       { target, message },
       30_000,
     );
-    return {
-      externalMessageId: typeof res?.externalMessageId === "string" && res.externalMessageId.trim()
-        ? res.externalMessageId.trim()
-        : `ext-msg-${Date.now()}`,
-      chunksSent: typeof res?.chunksSent === "number" && res.chunksSent > 0 ? Math.floor(res.chunksSent) : 1,
-    };
+    const id = typeof res?.externalMessageId === "string" ? res.externalMessageId.trim() : "";
+    const count = res?.chunksSent;
+    if (res?.ok === false || (count !== undefined && (!Number.isSafeInteger(count) || count < 1))) {
+      throw new Error("插件未确认发出消息，请核对发送记录。");
+    }
+    if (!id && res?.ok !== true && count === undefined) {
+      throw new Error("缺少发送回执，结果未知，请先核对原会话。");
+    }
+    // Legacy workers may acknowledge a send without returning a remote ID.
+    return { externalMessageId: id, chunksSent: count ?? 1 };
   }
 
   private async updateMessageImpl(
@@ -1589,7 +1716,7 @@ export class ExternalConnectorPluginAdapter implements ConnectorPlugin {
       installed: probe.found,
       ...(probe.source ? { source: probe.source } : {}),
       ...(probe.resolvedPath ? { resolvedPath: probe.resolvedPath } : {}),
-      canAutoInstall: Boolean(spec.install),
+      canAutoInstall: Boolean(spec.install && !(process.platform === "win32" && spec.install.manager === "homebrew")),
       ...(spec.install ? {
         installManager: spec.install.manager,
         installPackage: spec.install.packageName,

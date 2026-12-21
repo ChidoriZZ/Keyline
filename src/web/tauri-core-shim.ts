@@ -1,3 +1,4 @@
+import { normalizeTeamCode, teamFilesRpc } from "../../packages/agent/team-relay.ts";
 import { cloudBridge } from "./cloud-bridge.ts";
 import {
   applyLocaleSnapshot,
@@ -259,6 +260,9 @@ export async function invoke<T = unknown>(
     if (method === "cloud_status_get") {
       return cloudBridge.buildCloudStatusSnapshot() as T;
     }
+    if (method === "cloud_entitlements_get") {
+      return await cloudBridge.getEntitlements() as T;
+    }
     if (method === "cloud_devices_refresh") {
       const status = await cloudBridge.refreshDevices();
       return { ok: true, status } as T;
@@ -267,16 +271,59 @@ export async function invoke<T = unknown>(
       await cloudBridge.logout();
       return cloudBridge.buildCloudStatusSnapshot() as T;
     }
+    if (method === "cloud_device_remark") {
+      if (typeof rpcArgs.deviceId !== "string" || typeof rpcArgs.remark !== "string") {
+        throw new Error(tr("设备备注参数无效。", "Invalid device label."));
+      }
+      await cloudBridge.setDeviceRemark(rpcArgs.deviceId, rpcArgs.remark);
+      return { ok: true, status: cloudBridge.buildCloudStatusSnapshot() } as T;
+    }
     if (method === "cloud_device_kick") {
       const deviceId = typeof rpcArgs.deviceId === "string" ? rpcArgs.deviceId : "";
       if (deviceId) await cloudBridge.kickDevice(deviceId);
       return { ok: true, status: cloudBridge.buildCloudStatusSnapshot() } as T;
     }
     // Direct browser-to-cloud Space & Space Hub calls (work even when desktops are offline)
-    if (method === "space_invite_preview") {
-      const code = encodeURIComponent(String(rpcArgs.code ?? "").trim());
+    if (method === "team_list") return cloudBridge.authedJson<T>("/v1/spaces");
+    if (method === "team_create") return cloudBridge.authedJson<T>("/v1/spaces", {
+      method: "POST", body: JSON.stringify({name: rpcArgs.name}),
+    });
+    if (method === "team_join" || method === "space_invite_preview") {
+      const code = normalizeTeamCode(String(rpcArgs.code ?? ""));
+      if (!code) throw new Error(tr("请检查团队邀请链接或邀请码。", "Check the team invitation link or code."));
+      if (method === "team_join") {
+        return cloudBridge.authedJson<T>(`/v1/spaces/invites/${code}/accept`, { method: "POST", body: "{}" });
+      }
       const res = await fetch(`/v1/spaces/invites/${code}/preview`);
       return (await res.json()) as T;
+    }
+    if (method === "team_files" || method.startsWith("team_file_") ||
+        method.startsWith("personal_file") || method.startsWith("personal_resource")) {
+      const { session, meta } = cloudBridge.getSnapshot();
+      const capability = method === "team_files" || method === "team_file_download" ? "team_relay.v1" : "personal_sharing.v1";
+      if (!meta?.capabilities?.includes(capability)) {
+        if (method === "personal_resources") return { unsupported: true, items: [] } as T;
+        throw new Error(tr("请先升级云端服务后再分享。", "Update the cloud service before sharing."));
+      }
+      return await teamFilesRpc(method, rpcArgs, (path, init) => {
+        if (!session || session.user.id !== cloudBridge.getSnapshot().session?.user.id) {
+          throw new Error(tr("请重新登录。", "Sign in again."));
+        }
+        return cloudBridge.authedJson(path, {method: init?.method, body: JSON.stringify(init?.body)});
+      }, () => {
+        if (!(rpcArgs.file instanceof Blob)) throw new Error(tr("请选择文件。", "Choose a file."));
+        return rpcArgs.file;
+      }) as T;
+    }
+    if (typeof rpcArgs.spaceId === "string") {
+      const teamUrl = "/v1/spaces/" + encodeURIComponent(rpcArgs.spaceId);
+      if (method === "space_leave") return cloudBridge.authedJson<T>(teamUrl + "/leave", {method:"POST",body:"{}"});
+      if (method === "space_invite_create") {
+        const data = await cloudBridge.authedJson<{invite: unknown}>(teamUrl + "/invites", {
+          method:"POST", body: JSON.stringify({role:rpcArgs.role ?? "member"}),
+        });
+        return {...data, spaceId:rpcArgs.spaceId} as T;
+      }
     }
     if (method === "space_detail_get" && typeof rpcArgs.spaceId === "string") {
       return cloudBridge.authedJson<T>(`/v1/spaces/${encodeURIComponent(rpcArgs.spaceId)}`);
@@ -311,6 +358,7 @@ export async function invoke<T = unknown>(
       if (typeof rpcArgs.kind === "string" && rpcArgs.kind !== "all") qs.set("kind", rpcArgs.kind);
       if (typeof rpcArgs.category === "string" && rpcArgs.category !== "all") qs.set("category", rpcArgs.category);
       if (typeof rpcArgs.sort === "string") qs.set("sort", rpcArgs.sort);
+      if (typeof rpcArgs.limit === "number") qs.set("limit", String(rpcArgs.limit));
       const res = await cloudBridge.authedJson<{ ok: boolean; items: Array<Record<string, unknown>>; total: number }>(
         `/v1/spaces/${encodeURIComponent(rpcArgs.spaceId.trim())}/templates?${qs.toString()}`,
       );
@@ -341,7 +389,9 @@ export async function invoke<T = unknown>(
     }
 
     if ((method === "matter_create" || method === "matter_instruct") && rpcArgs.attachments) {
+      const assertCurrent = cloudBridge.captureWorkstation();
       rpcArgs.attachments = await prepareWebAttachments(rpcArgs.attachments);
+      assertCurrent();
     }
     return cloudBridge.invokeCloudWorkspaceRpc<T>(method, rpcArgs);
   }
@@ -351,7 +401,9 @@ export async function invoke<T = unknown>(
       ? { ...(payload.request as Record<string, unknown>) }
       : { ...payload };
     if (req.attachments) {
+      const assertCurrent = cloudBridge.captureWorkstation();
       req.attachments = await prepareWebAttachments(req.attachments);
+      assertCurrent();
     }
     return cloudBridge.invokeCloudWorkspaceRpc<T>("send", req);
   }
@@ -363,7 +415,9 @@ export async function invoke<T = unknown>(
     const message = req.message && typeof req.message === "object"
       ? (req.message as Record<string, unknown>)
       : req;
+    const assertCurrent = cloudBridge.captureWorkstation();
     const attachments = message.attachments ? await prepareWebAttachments(message.attachments) : [];
+    assertCurrent();
     return cloudBridge.invokeCloudWorkspaceRpc<T>("matter_create", {
       requestId: message.requestId || crypto.randomUUID(),
       text: message.text || "",

@@ -9,7 +9,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 #[cfg(not(unix))]
@@ -664,6 +664,8 @@ pub(crate) fn notify_browser_native_event(app: &AppHandle, event: Value) {
 
 fn rpc_timeout_for_method(method: &str) -> Duration {
     match method {
+        // A revision trial runs two isolated versions with the same input.
+        "proactive_revision" => Duration::from_secs(135),
         // Long-running remote installs/sync, runtime discovery/quota/updates,
         // LLM sandbox & quick-run (up to 95s), micro-tool execution (up to 60s),
         // browser creation/navigation, and full v2 backup/snapshot/git-sync archives.
@@ -677,9 +679,16 @@ fn rpc_timeout_for_method(method: &str) -> Duration {
         | "runtime_quota_status"
         | "runtime_discover"
         | "browser_tab_create"
+        | "plugin_capability_invoke"
+        | "plugin_capability_decide"
+        | "plugin_capability_open"
+        | "plugin_capability_refresh"
+        | "plugin_capability_reference"
         | "browser_tab_navigate"
         | "context_quick_run"
         | "partner_sandbox_test"
+        | "proactive_draft_preview"
+        | "proactive_tool"
         | "tool_run"
         | "tool_chain_run"
         | "micro_tool_test"
@@ -689,12 +698,17 @@ fn rpc_timeout_for_method(method: &str) -> Duration {
         | "workspace_snapshot_create"
         | "workspace_snapshot_restore"
         | "workspace_sync_run"
+        | "personal_file_upload"
+        | "personal_resource_download"
+        | "team_file_upload"
+        | "cloud_remote_workspace"
         | "cloud_workstation_dispatch" => LONG_RPC_TIMEOUT,
 
         // External CLI/network/git/AppleScript/draft RPCs whose internal timeouts
         // sit around 10–30s or perform multi-step disk/git/network I/O.
         "runtime_probe"
         | "runtime_models"
+        | "runtime_keyline_model_set"
         | "runtime_slot_create"
         | "runtime_slot_update"
         | "runtime_terminal_login_command"
@@ -711,6 +725,10 @@ fn rpc_timeout_for_method(method: &str) -> Duration {
         | "connector_channel_history_search"
         | "plugin_inspect"
         | "plugin_import"
+        | "plugin_capability_auth"
+        | "plugin_capability_subscription"
+        | "feishu_oauth_poll"
+        | "feishu_oauth_begin"
         | "plugin_toggle"
         | "plugin_uninstall"
         | "plugin_sidecar_install"
@@ -735,6 +753,7 @@ fn rpc_timeout_for_method(method: &str) -> Duration {
         | "feishu_doc_comment"
         | "signal_flow_poll_now"
         | "signal_flow_dry_run"
+        | "automation_delivery_retry"
         | "staged_action_execute"
         | "staged_actions_execute_batch"
         | "workspace_sync_test_connection"
@@ -743,11 +762,15 @@ fn rpc_timeout_for_method(method: &str) -> Duration {
         | "cloud_auth_verify_code"
         | "cloud_auth_oauth_start"
         | "cloud_auth_oauth_complete"
+        | "cloud_entitlements_get"
         | "cloud_devices_refresh"
+        | "cloud_device_remark"
         | "cloud_device_kick"
         | "matter_create"
         | "project_bootstrap_task"
         | "partner_architect_draft"
+        | "partner_creation_start"
+        | "partner_creation_action"
         | "automation_draft_from_text"
         | "micro_tool_draft"
         | "tool_a2ui_init"
@@ -764,11 +787,16 @@ fn rpc_timeout_for_method(method: &str) -> Duration {
         | "channel_rewind_to_run"
         | "workspace_files_search"
         | "workspace_backup_export"
+        | "first_use_account"
+        | "first_use_begin"
         | "workspace_backup_restore"
         | "browser_tab_activate"
+        | "browser_tab_keep"
+        | "browser_reference_create"
         | "browser_tab_close"
         | "browser_tabs_close_scope"
         | "browser_tabs_close_all"
+        | "browser_capture_view"
         | "browser_extract_context"
         | "browser_element_picker_start"
         | "browser_element_picker_poll"
@@ -1022,7 +1050,7 @@ fn connect_and_handshake_daemon(
     socket_path: &str,
     token: &str,
     client_role: &str,
-) -> Result<(UnixStream, Value), String> {
+) -> Result<BufReader<UnixStream>, String> {
     let mut stream = UnixStream::connect(socket_path).map_err(|e| e.to_string())?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
@@ -1036,7 +1064,9 @@ fn connect_and_handshake_daemon(
     stream.write_all(&line).map_err(|e| e.to_string())?;
     let _ = stream.flush();
 
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    // The host may receive an RPC immediately after welcome. Keep any buffered
+    // bytes for the worker reader.
+    let mut reader = BufReader::new(stream);
     let mut response_line = String::new();
     let bytes = reader.read_line(&mut response_line).map_err(|e| e.to_string())?;
     if bytes == 0 {
@@ -1046,16 +1076,17 @@ fn connect_and_handshake_daemon(
     if welcome.get("type").and_then(Value::as_str) != Some("welcome") {
         return Err("Daemon handshake rejected.".into());
     }
-    let _ = stream.set_read_timeout(None);
-    let _ = stream.set_write_timeout(None);
-    Ok((stream, welcome))
+    let _ = reader.get_ref().set_read_timeout(None);
+    let _ = reader.get_ref().set_write_timeout(None);
+    Ok(reader)
 }
 
 #[cfg(unix)]
 fn shutdown_mismatched_daemon(manifest: &DaemonManifestFile) {
-    if let Ok((mut stream, _)) =
+    if let Ok(mut reader) =
         connect_and_handshake_daemon(&manifest.socket_path, &manifest.token, "control")
     {
+        let stream = reader.get_mut();
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let req = json!({
             "id": 1,
@@ -1098,10 +1129,10 @@ impl Worker {
             if manifest.protocol_version == DAEMON_PROTOCOL_VERSION && is_unix_pid_alive(manifest.pid)
             {
                 if manifest.runtime_hash == staged.runtime_hash {
-                    if let Ok((stream, _welcome)) =
+                    if let Ok(reader) =
                         connect_and_handshake_daemon(&manifest.socket_path, &manifest.token, "host")
                     {
-                        return Self::from_unix_stream(app, manifest.pid, stream);
+                        return Self::from_unix_stream(app, manifest.pid, reader);
                     }
                 } else {
                     shutdown_mismatched_daemon(&manifest);
@@ -1159,7 +1190,7 @@ impl Worker {
         let spawned_pid = child.id();
 
         let deadline = Instant::now() + Duration::from_secs(8);
-        let mut connected: Option<UnixStream> = None;
+        let mut connected = None;
         while Instant::now() < deadline {
             if let Ok(Some(_)) = child.try_wait() {
                 if let Some(detail) = read_daemon_startup_error(&data_dir) {
@@ -1171,10 +1202,10 @@ impl Worker {
                 if manifest.pid == spawned_pid
                     && manifest.protocol_version == DAEMON_PROTOCOL_VERSION
                 {
-                    if let Ok((stream, _welcome)) =
+                    if let Ok(reader) =
                         connect_and_handshake_daemon(&manifest.socket_path, &manifest.token, "host")
                     {
-                        connected = Some(stream);
+                        connected = Some(reader);
                         break;
                     }
                 }
@@ -1182,7 +1213,7 @@ impl Worker {
             thread::sleep(Duration::from_millis(30));
         }
 
-        let Some(stream) = connected else {
+        let Some(reader) = connected else {
             let _ = child.kill();
             let _ = child.wait();
             return Err(start_error().into());
@@ -1196,10 +1227,15 @@ impl Worker {
                 let _ = child.wait();
             });
 
-        Self::from_unix_stream(app, spawned_pid, stream)
+        Self::from_unix_stream(app, spawned_pid, reader)
     }
 
-    fn from_unix_stream(app: &AppHandle, daemon_pid: u32, stream: UnixStream) -> Result<Self, String> {
+    fn from_unix_stream(
+        app: &AppHandle,
+        daemon_pid: u32,
+        mut reader_buf: BufReader<UnixStream>,
+    ) -> Result<Self, String> {
+        let stream = reader_buf.get_ref();
         let mut write_stream = stream.try_clone().map_err(|_| start_error())?;
         let shutdown_handle = stream.try_clone().map_err(|_| start_error())?;
         let (input, frames) = bounded::<Vec<u8>>(RPC_WRITE_QUEUE_CAPACITY);
@@ -1242,7 +1278,6 @@ impl Worker {
         thread::Builder::new()
             .name("keyline-agent-read".into())
             .spawn(move || {
-                let mut reader_buf = BufReader::new(stream);
                 while reader.is_live() {
                     let mut line = Vec::new();
                     let valid_size = reader_buf
@@ -1577,6 +1612,14 @@ impl Client {
             }
             return true;
         }
+        if frame.get("event").and_then(Value::as_str) == Some("connector-status-changed") {
+            let _ = self.app.emit_to(
+                crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL,
+                "connector-status-changed",
+                frame["payload"].take(),
+            );
+            return true;
+        }
         if frame.get("event").and_then(Value::as_str) == Some("a2ui-session-update") {
             let payload = frame["payload"].take();
             let _ = self.app.emit_to(
@@ -1600,6 +1643,7 @@ impl Client {
             Some("agent-update-resumed") => Some("agent-update-resumed"),
             Some("cloud-state-update") => Some("cloud-state-update"),
             Some("plugin-event") => Some("plugin-event"),
+            Some("plugin-capabilities-changed") => Some("plugin-capabilities-changed"),
             _ => None,
         };
         if let Some(event_name) = update_event_name {
@@ -1615,6 +1659,8 @@ impl Client {
                     event_name,
                     payload.clone(),
                 );
+            }
+            if settings_receives_plugin_event(event_name) {
                 let _ = self.app.emit_to("settings", event_name, payload.clone());
             }
             let _ = self.app.emit_to("launcher", event_name, payload);
@@ -1816,6 +1862,7 @@ impl Client {
                 | "browser_tab_screenshot"
                 | "browser_tab_close"
                 | "browser_tab_close_all"
+                | "browser_tab_list"
                 | "browser_reveal_tab"
         ) {
             let client = self.clone();
@@ -1846,6 +1893,7 @@ impl Client {
                                 url,
                                 wait_for_settle,
                                 profile_id,
+                                args.get("preview").and_then(Value::as_bool).unwrap_or(false),
                             )
                         }
                         "browser_tab_navigate" => {
@@ -1896,6 +1944,8 @@ impl Client {
                             crate::browser::tab_close(&client.app, tab_id)
                         }
                         "browser_tab_close_all" => crate::browser::tab_close_all(&client.app),
+                        #[cfg(target_os = "macos")]
+                        "browser_tab_list" => crate::browser::tab_list(),
                         "browser_reveal_tab" => crate::browser::reveal_tab(&client.app, args),
                         _ => Err(crate::i18n::tr(
                             "未知内置浏览器宿主操作。",
@@ -2135,6 +2185,7 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "runtime_login_cancel",
     "runtime_terminal_login_command",
     "runtime_models",
+    "runtime_keyline_model_set",
     "agents_list",
     "agent_get",
     "agent_workspace_info",
@@ -2179,7 +2230,23 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "endpoint_delete",
     "endpoint_sync_now",
     "connector_platforms_list",
+    "connector_provider_ui_list",
     "plugins_list",
+    "plugin_capability_list",
+    "plugin_capability_dismiss_reminders",
+    "plugin_capability_skill",
+    "plugin_capability_grant",
+    "plugin_capability_invoke",
+    "plugin_capability_decide",
+    "plugin_capability_refresh",
+    "plugin_capability_open",
+    "plugin_capability_reference",
+    "plugin_capability_auth",
+    "plugin_capability_subscription",
+    "plugin_capability_flow_status",
+    "plugin_capability_flow_upsert",
+    "feishu_oauth_begin",
+    "feishu_oauth_poll",
     "plugin_inspect",
     "plugin_import",
     "plugin_toggle",
@@ -2216,6 +2283,7 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "connector_delete",
     "connector_test",
     "connector_qr_begin",
+    "connector_qr_image",
     "connector_qr_poll",
     "connector_qr_cancel",
     "connector_sync_now",
@@ -2323,6 +2391,7 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "tool_source_resolve_dir",
     "tool_run",
     "tool_embed_get",
+    "tool_extract_table",
     "tool_a2ui_init",
     "tool_a2ui_action",
     "tool_a2ui_close",
@@ -2346,10 +2415,15 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "schedule_run_now",
     "schedule_history",
     "automation_tasks_list",
+    "automation_delivery_get",
+    "automation_delivery_retry",
+    "automation_delivery_confirm",
     "memory_list",
     "memory_update",
     "memory_delete",
     "partner_architect_draft",
+    "partner_creation_start",
+    "partner_creation_action",
     "partner_sandbox_test",
     "matter_workspace_diff",
     "matter_workspace_apply",
@@ -2369,6 +2443,8 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "remote_approval_settings_update",
     "workspace_fulltext_search",
     "workspace_backup_export",
+    "first_use_account",
+    "first_use_begin",
     "workspace_backup_inspect",
     "workspace_backup_restore",
     "workspace_backup_export_v2",
@@ -2390,6 +2466,9 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "workspace_sync_conflicts_list",
     "workspace_sync_conflict_resolve",
     "cloud_status_get",
+    "cloud_remote_workspace",
+    "cloud_projection_set",
+    "cloud_entitlements_get",
     "cloud_server_url_set",
     "cloud_auth_send_code",
     "cloud_auth_verify_code",
@@ -2397,11 +2476,29 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "cloud_auth_oauth_complete",
     "cloud_auth_logout",
     "cloud_devices_refresh",
+    "cloud_device_remark",
     "cloud_device_kick",
     "cloud_workstation_dispatch",
     "cloud_workstation_stop",
     "cloud_approval_resolve",
     "cloud_engine_consistency",
+    "team_list",
+    "team_create",
+    "team_join",
+    "personal_files",
+    "personal_file_upload",
+    "personal_file_download",
+    "personal_file_remove",
+    "personal_file_share",
+    "personal_resources",
+    "personal_resource_download",
+    "personal_resource_remove",
+    "personal_resource_share",
+    "personal_resource_unshare",
+    "team_files",
+    "team_file_upload",
+    "team_file_download",
+    "team_file_remove",
     "space_sync_memberships",
     "space_bind_cloud",
     "space_detail_get",
@@ -2416,6 +2513,22 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "space_invite_revoke",
     "space_invite_preview",
     "space_invite_accept",
+    "proactive_help",
+    "proactive_revision",
+    "schedule_revision",
+    "trigger_revision",
+    "proactive_settings",
+    "proactive_tool",
+    "proactive_draft_save",
+    "proactive_draft_preview",
+    "work_history_scope",
+    "work_history_search",
+    "work_history_get",
+    "work_history_read",
+    "work_history_document",
+    "work_history_save",
+    "recommendation_catalog",
+    "official_kit_archive",
     "marketplace_catalog_list",
     "marketplace_template_detail",
     "marketplace_mine_list",
@@ -2485,6 +2598,9 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "feishu_doc_comment",
     "signal_flows_list",
     "signal_flow_upsert",
+    "signal_flow_delivery_save",
+    "signal_flow_delivery_inspect",
+    "signal_flow_delivery_retry",
     "signal_flow_set_enabled",
     "signal_flow_delete",
     "signal_flow_poll_now",
@@ -2504,12 +2620,16 @@ const WORKSPACE_RPC_METHODS: &[&str] = &[
     "browser_status",
     "browser_tab_create",
     "browser_tab_activate",
+    "browser_tab_keep",
+    "browser_reference_create",
     "browser_tab_navigate",
     "browser_tab_close",
     "browser_tabs_close_scope",
     "browser_tabs_close_all",
     "browser_takeover_begin",
     "browser_takeover_resume",
+    "browser_visible_tab",
+    "browser_capture_view",
     "browser_extract_context",
     "browser_element_picker_start",
     "browser_element_picker_poll",
@@ -2651,7 +2771,20 @@ fn extract_quick_context_media(snapshot: &ContextSnapshot) -> (Vec<Value>, Vec<V
     (images, files, folders)
 }
 
+// The settings window also renders the live provider catalogue. Removing a
+// package must invalidate its open form even when the window retains focus.
+fn settings_receives_plugin_event(event: &str) -> bool {
+    matches!(event, "plugin-event" | "plugin-capabilities-changed")
+}
+
 fn is_allowed_workspace_rpc_window(label: &str, method: &str) -> bool {
+    if method.starts_with("signal_flow_delivery_") {
+        return label == crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL;
+    }
+    if method.starts_with("proactive_") || matches!(method, "schedule_revision" | "trigger_revision") {
+        return label == crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL
+            || (label == "settings" && method == "proactive_settings");
+    }
     matches!(
         label,
         "launcher"
@@ -2671,6 +2804,12 @@ fn is_allowed_workspace_rpc_window(label: &str, method: &str) -> bool {
                 | "context_quick_run"
                 | "context_quick_abort"
                 | "matter_create"
+                | "work_history_search"
+                | "work_history_get"
+                | "work_history_document"
+                | "work_history_read"
+                | "tool_extract_table"
+                | "recommendation_catalog"
                 | "tools_list"
                 | "tool_run"
         ))
@@ -2679,7 +2818,13 @@ fn is_allowed_workspace_rpc_window(label: &str, method: &str) -> bool {
                 method,
                 "tools_list"
                     | "tool_run"
+                    | "work_history_scope"
+                    | "work_history_search"
+                    | "work_history_get"
+                    | "work_history_read"
+                    | "work_history_save"
                     | "tool_embed_get"
+                    | "tool_extract_table"
                     | "tool_a2ui_init"
                     | "tool_a2ui_action"
                     | "tool_a2ui_close"
@@ -2690,6 +2835,35 @@ fn is_allowed_workspace_rpc_window(label: &str, method: &str) -> bool {
                     | "plugin_micro_tool_html"
                     | "plugin_rpc"
             ))
+}
+
+// Only return the active workspace's fields needed for desktop matching.
+fn context_project_choices(mut projects: Value, org_id: &str) -> Value {
+    let Some(items) = projects.as_array_mut() else {
+        return json!([]);
+    };
+    items.retain(|p| {
+        p.get("orgId").and_then(Value::as_str) == Some(org_id)
+            && p.get("archived").and_then(Value::as_bool) != Some(true)
+    });
+    for project in items {
+        if let Some(fields) = project.as_object_mut() {
+            fields.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "id" | "name"
+                        | "orgId"
+                        | "slug"
+                        | "defaultAgentId"
+                        | "defaultCwd"
+                        | "referencePaths"
+                        | "contextUrls"
+                        | "sortOrder"
+                )
+            });
+        }
+    }
+    projects
 }
 
 #[tauri::command]
@@ -2722,6 +2896,17 @@ pub(crate) async fn agent_workspace_rpc(
             "Workspace request parameters must be an object.",
         )
         .into());
+    }
+    if label == "context" && static_method == "quick_action_routing_get" {
+        let app = window.app_handle();
+        let mut routing = invoke(app.clone(), static_method, json!({})).await?;
+        if let Some(org_id) = routing.get("orgId").and_then(Value::as_str) {
+            let projects = invoke(app.clone(), "projects_list", json!({ "orgId": org_id }))
+                .await
+                .unwrap_or_else(|_| json!([]));
+            routing["projects"] = context_project_choices(projects, org_id);
+        }
+        return Ok(routing);
     }
     if label == "context" && static_method == "matter_create" {
         if let Some(ctx_id) = payload.get("contextId").and_then(Value::as_str) {
@@ -3050,27 +3235,45 @@ pub(crate) async fn agent_upload_abort(
 pub(crate) async fn read_dropped_files(
     window: WebviewWindow,
     paths: Vec<String>,
+    material_only: Option<bool>,
 ) -> Result<Vec<DroppedFilePayload>, String> {
     let app = check_attachment_window(&window)?;
     if paths.is_empty() {
         return Ok(Vec::new());
     }
-    let limited: Vec<String> = paths.into_iter().take(MAX_ATTACHMENTS).collect();
+    let material_only = material_only.unwrap_or(false);
+    // Material-only requests come from the launcher's explicit selection dialog.
+    // These are never dispatched as chat attachments, nor eagerly previewed.
+    let max_files = if material_only && window.label() == "launcher" {
+        crate::context::MAX_MATERIAL_FILES
+    } else {
+        MAX_ATTACHMENTS
+    };
+    if paths.len() > max_files {
+        return Err(format!(
+            "{} {max_files}",
+            crate::i18n::tr("超出单次附件数量上限", "Attachment count exceeds the limit of")
+        ));
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let mut seen = std::collections::HashSet::new();
         let mut opened_files: Vec<ContextFile> = Vec::new();
-        for raw in limited {
-            let path = PathBuf::from(raw.trim());
-            if !path.is_absolute() || !seen.insert(path.clone()) {
-                continue;
-            }
-            let Some(file) = ContextFile::open(&path) else {
-                continue;
+        for raw in paths {
+            let path = PathBuf::from(raw);
+            let invalid = || {
+                format!(
+                    "{} · {}",
+                    path.file_name().unwrap_or_default().to_string_lossy(),
+                    crate::i18n::tr(
+                        "请移除目录、重复或不可读的文件后重试。",
+                        "Remove folders, duplicates or unreadable files and try again.",
+                    )
+                )
             };
-            opened_files.push(file);
-        }
-        if opened_files.is_empty() {
-            return Ok(Vec::new());
+            if !path.is_absolute() || !seen.insert(path.clone()) {
+                return Err(invalid());
+            }
+            opened_files.push(ContextFile::open(&path).ok_or_else(invalid)?);
         }
         let context_id = uuid::Uuid::new_v4().to_string();
         let mut out = Vec::with_capacity(opened_files.len());
@@ -3079,7 +3282,7 @@ pub(crate) async fn read_dropped_files(
                 file.mime.as_str(),
                 "image/png" | "image/jpeg" | "image/gif" | "image/webp"
             );
-            let base64 = if is_image && file.size <= MAX_DROPPED_IMAGE_PREVIEW_BYTES {
+            let base64 = if !material_only && is_image && file.size <= MAX_DROPPED_IMAGE_PREVIEW_BYTES {
                 file.read(MAX_DROPPED_IMAGE_PREVIEW_BYTES as usize)
                     .ok()
                     .map(|bytes| STANDARD.encode(&bytes))
@@ -3088,7 +3291,7 @@ pub(crate) async fn read_dropped_files(
             };
             let mut text_excerpt = None;
             let mut truncated = false;
-            if !is_image {
+            if !material_only && !is_image {
                 if let Ok(prefix) = file.read_prefix(MAX_DROPPED_TEXT_EXCERPT_READ_BYTES) {
                     if !prefix.iter().take(4096).any(|&b| b == 0) {
                         let utf8_text = match std::str::from_utf8(&prefix) {
@@ -3422,6 +3625,38 @@ pub(crate) async fn agent_pick_files(
     })?
 }
 
+// Keep paths in the trusted host. A tool can request a picker but cannot pass
+// a path, and cancellation never registers a source.
+#[tauri::command]
+pub(crate) async fn tool_pick_data_source(
+    window: WebviewWindow,
+    session_id: String,
+    tool_id: String,
+    kind: String,
+) -> Reply {
+    if !is_allowed_workspace_rpc_window(window.label(), "tool_a2ui_action")
+        || !matches!(kind.as_str(), "file" | "folder")
+    {
+        return Err("当前窗口不能选择报表来源。".into());
+    }
+    let app = window.app_handle().clone();
+    let folder = kind == "folder";
+    let selected = tauri::async_runtime::spawn_blocking(move || -> Result<_, String> {
+        let _dialog = window.state::<files::FileSaveState>().begin(window.label())?;
+        if folder {
+            return files::pick_folder(&window, crate::i18n::tr(
+                "授权持续读取此文件夹中最新的报表（不含子目录）",
+                "Allow ongoing access to the latest report in this folder only",
+            ));
+        }
+        files::pick_report(&window)
+    }).await.map_err(|_| worker_error())??;
+    let Some(path) = selected else { return Ok(Value::Null); };
+    invoke(app, "tool_source_from_picker", json!({
+        "sessionId": session_id, "toolId": tool_id, "kind": kind, "path": path,
+    })).await
+}
+
 #[tauri::command]
 pub(crate) async fn agent_pick_directory(
     window: WebviewWindow,
@@ -3538,6 +3773,7 @@ pub(crate) async fn agent_runtime_open_url(
     })?
 }
 
+#[cfg(target_os = "macos")]
 fn posix_shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -3567,7 +3803,9 @@ pub(crate) async fn agent_runtime_open_terminal_login(
         )
         .into());
     }
-    if args.len() > 8 || args.iter().any(|a| a.len() > 200 || a.chars().any(|c| c.is_control())) {
+    // npm shims may resolve to node.exe with an absolute JS entry in argv[0].
+    let max_arg_bytes = if cfg!(target_os = "windows") { 4096 } else { 200 };
+    if args.len() > 8 || args.iter().any(|a| a.len() > max_arg_bytes || a.chars().any(|c| c.is_control())) {
         return Err(crate::i18n::tr("无效的登录参数。", "Invalid login arguments.").into());
     }
     let mut validated_env: Vec<(String, String)> = Vec::new();
@@ -3614,7 +3852,7 @@ pub(crate) async fn agent_runtime_open_terminal_login(
         #[cfg(target_os = "macos")]
         {
             use std::os::unix::fs::PermissionsExt;
-            let nonce = SystemTime::now()
+            let nonce = std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
@@ -3662,7 +3900,47 @@ pub(crate) async fn agent_runtime_open_terminal_login(
             }
             Ok(())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+
+            let ext = exe_path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !exe_path.is_absolute() || !matches!(ext.as_str(), "exe" | "cmd" | "bat") {
+                return Err(crate::i18n::tr(
+                    "请指定 Windows 可执行文件的完整路径。",
+                    "Select a Windows executable using its full path.",
+                ).to_owned());
+            }
+            // Rust invokes batch files via cmd. Only simple login arguments are
+            // allowed for this fallback. Standard npm shims use node.exe directly.
+            if ext != "exe" && std::iter::once(&exe_trimmed).chain(args.iter()).any(|value| {
+                value.contains(['"', '%', '!', '^', '&', '|', '<', '>'])
+            }) {
+                return Err(crate::i18n::tr(
+                    "此批处理文件无法安全启动，请指定 .exe 或 Node.js 入口。",
+                    "This batch file cannot be launched safely. Select an .exe or Node.js entry.",
+                ).to_owned());
+            }
+            // Pass arguments and environment as process data. In particular, do
+            // not write account credentials into a temporary script or argv.
+            let mut child = Command::new(&exe_path)
+                .args(args)
+                .envs(validated_env)
+                .creation_flags(CREATE_NEW_CONSOLE)
+                .spawn()
+                .map_err(|error| format!("{} ({error})", crate::i18n::tr(
+                    "无法启动登录终端。", "Unable to launch the sign-in terminal.",
+                )))?;
+            if let Ok(Some(status)) = child.try_wait() {
+                if !status.success() {
+                    return Err(crate::i18n::tr(
+                        "登录命令启动失败，请检查引擎路径。", "Sign-in failed to start. Check the runtime path.",
+                    ).to_owned());
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = (&exe_trimmed, &args, &validated_env);
             Err(crate::i18n::tr(
@@ -5083,8 +5361,34 @@ pub(crate) async fn agent_draft_attachment_read(
     let max_len = length
         .unwrap_or(256 * 1024)
         .clamp(1, MAX_DRAFT_ATTACHMENT_READ_CHUNK);
+    // Before a handoff, the context panel owns a live selection, not a draft grant.
+    // Resolve only the checked item on that snapshot, without registering unrelated files.
+    let attachment = if window.label() == "context" {
+        crate::launcher::active_context_for_id(&window, &context_id)
+            .and_then(|snapshot| {
+                snapshot
+                    .selected_image
+                    .filter(|image| image.id == id)
+                    .map(NativeAttachment::Image)
+                    .or_else(|| {
+                        snapshot
+                            .selected_files
+                            .into_iter()
+                            .find(|file| file.id == id)
+                            .map(NativeAttachment::File)
+                    })
+            })
+            .ok_or_else(|| {
+                crate::i18n::tr(
+                    "随境附件已失效，请重新选择。",
+                    "Context attachment has expired. Please select it again.",
+                )
+                .to_owned()
+            })?
+    } else {
+        app.state::<AgentState>().attachment(&context_id, &id)?
+    };
     tauri::async_runtime::spawn_blocking(move || {
-        let attachment = app.state::<AgentState>().attachment(&context_id, &id)?;
         match attachment {
             NativeAttachment::Image(image) => {
                 let total_len = image.bytes.len() as u64;
@@ -5253,6 +5557,7 @@ const SAFE_OPEN_ARTIFACT_EXTENSIONS: &[&str] = &[
 ];
 
 const LEGACY_HTML_PREVIEW_MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(target_os = "macos")]
 const LEGACY_HTML_PREVIEW_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 fn convert_legacy_doc_to_html_blocking(path: &std::path::Path, ext: &str) -> Result<String, String> {
@@ -6683,6 +6988,103 @@ mod tests {
     use super::*;
 
     #[test]
+    fn daemon_handshake_preserves_the_first_browser_host_call() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut hello = String::new();
+            reader.read_line(&mut hello).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["type"], "hello");
+            reader.get_mut().write_all(
+                b"{\"type\":\"welcome\"}\n{\"hostCall\":\"inventory\",\"method\":\"browser_tab_list\"}\n",
+            ).unwrap();
+        });
+        let mut reader = connect_and_handshake_daemon(socket.to_str().unwrap(), "test-token", "host").unwrap();
+        let mut next = String::new();
+        reader.read_line(&mut next).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&next).unwrap()["method"], "browser_tab_list");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn context_menu_only_gets_project_routing_fields() {
+        assert!(is_allowed_workspace_rpc_window(
+            "context",
+            "quick_action_routing_get"
+        ));
+        assert!(!is_allowed_workspace_rpc_window("context", "projects_list"));
+        assert!(!is_allowed_workspace_rpc_window(
+            "context",
+            "project_upsert"
+        ));
+        assert!(!is_allowed_workspace_rpc_window("context", "matter_list"));
+        assert!(is_allowed_workspace_rpc_window(
+            "settings",
+            "proactive_settings"
+        ));
+        for method in [
+            "signal_flow_delivery_save",
+            "signal_flow_delivery_inspect",
+            "signal_flow_delivery_retry",
+            "proactive_tool",
+            "proactive_revision",
+            "schedule_revision",
+            "trigger_revision",
+            "proactive_draft_save",
+            "proactive_draft_preview",
+            "proactive_help",
+        ] {
+            assert!(is_allowed_workspace_rpc_window(
+                crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL,
+                method
+            ));
+            for surface in [
+                "launcher",
+                "settings",
+                "context",
+                "pinned-tool-test",
+                crate::launcher::SCREENSHOT_WINDOW_LABEL,
+                crate::launcher::DESKTOP_PET_WINDOW_LABEL,
+                crate::launcher::DYNAMIC_ISLAND_WINDOW_LABEL,
+            ] {
+                assert!(!is_allowed_workspace_rpc_window(surface, method));
+            }
+        }
+        assert!(is_allowed_workspace_rpc_window("context", "work_history_read"));
+        assert!(!is_allowed_workspace_rpc_window("context", "work_history_save"));
+        assert!(!is_allowed_workspace_rpc_window("context", "artifact_read"));
+        let projects = context_project_choices(
+            json!([
+                {"orgId": "org", "id": "p", "defaultCwd": "/docs", "defaultAgentId": "editor",
+                 "instructions": "private", "pinnedDocIds": ["d"], "summary": "private"},
+                {"orgId": "org", "id": "old", "archived": true, "referencePaths": ["/old"]},
+                {"orgId": "other", "id": "private"}
+            ]),
+            "org",
+        );
+        assert_eq!(
+            projects,
+            json!([{"orgId": "org", "id": "p", "defaultCwd": "/docs", "defaultAgentId": "editor"}])
+        );
+    }
+
+    #[test]
+    fn connector_settings_can_refresh_without_a_focus_change() {
+        assert!(settings_receives_plugin_event("plugin-event"));
+        assert!(settings_receives_plugin_event("plugin-capabilities-changed"));
+        assert!(!settings_receives_plugin_event("agent-update-state"));
+        for method in ["connector_platforms_list", "connector_provider_ui_list", "endpoints_list"] {
+            assert!(WORKSPACE_RPC_METHODS.contains(&method));
+            assert!(is_allowed_workspace_rpc_window("settings", method));
+        }
+    }
+
+    #[test]
     fn byte_range_parser_handles_avfoundation_probes_suffixes_and_bounds() {
         assert_eq!(parse_byte_range(None, 1000), Ok(None));
         assert_eq!(parse_byte_range(Some("bytes=0-1"), 1000), Ok(Some((0, 1))));
@@ -7060,6 +7462,8 @@ mod tests {
         assert_eq!(rpc_timeout_for_method("runtime_probe"), IO_RPC_TIMEOUT);
         assert_eq!(rpc_timeout_for_method("context_quick_run"), LONG_RPC_TIMEOUT);
         assert_eq!(rpc_timeout_for_method("partner_sandbox_test"), LONG_RPC_TIMEOUT);
+        assert!(rpc_timeout_for_method("proactive_revision") > LONG_RPC_TIMEOUT);
+        assert_eq!(rpc_timeout_for_method("proactive_draft_preview"), LONG_RPC_TIMEOUT);
         assert_eq!(rpc_timeout_for_method("tool_run"), LONG_RPC_TIMEOUT);
         assert_eq!(rpc_timeout_for_method("workspace_sync_run"), LONG_RPC_TIMEOUT);
 

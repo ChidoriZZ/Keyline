@@ -1,7 +1,7 @@
 import type { BrowserTabSnapshot } from "../../packages/agent/protocol.ts";
 import { getIntlLocale, tr } from "./i18n.ts";
 
-export type QuickSitePreset = "github" | "feishu" | "google" | "bing" | "notion";
+export type QuickSitePreset = "github" | "google" | "bing";
 
 export type BrowserSearchEngine = "bing" | "google" | "baidu" | "duckduckgo";
 
@@ -228,10 +228,8 @@ export const MAX_HISTORY_ENTRIES = 3000;
 
 export const DEFAULT_QUICK_SITES: QuickSiteItem[] = [
   { id: "preset:github", label: "GitHub", url: "https://github.com", preset: "github" },
-  { id: "preset:feishu", get label() { return tr("飞书", "Feishu"); }, url: "https://www.feishu.cn", preset: "feishu" },
   { id: "preset:google", label: "Google", url: "https://www.google.com", preset: "google" },
   { id: "preset:bing", label: "Bing", url: "https://www.bing.com", preset: "bing" },
-  { id: "preset:notion", label: "Notion", url: "https://www.notion.so", preset: "notion" },
 ];
 
 const LOCAL_HOST_PORT_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i;
@@ -376,10 +374,8 @@ export function deriveLabelFromUrl(url: string): string {
 export function inferPresetFromUrl(url: string): QuickSitePreset | undefined {
   const host = displayBrowserHost(url).toLowerCase();
   if (host === "github.com" || host.endsWith(".github.com")) return "github";
-  if (host === "feishu.cn" || host.endsWith(".feishu.cn") || host === "larkoffice.com" || host.endsWith(".larkoffice.com")) return "feishu";
   if (host === "google.com" || host.endsWith(".google.com")) return "google";
   if (host === "bing.com" || host.endsWith(".bing.com")) return "bing";
-  if (host === "notion.so" || host.endsWith(".notion.so") || host === "notion.site") return "notion";
   return undefined;
 }
 

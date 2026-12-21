@@ -1,4 +1,5 @@
-import { randomBytes } from "node:crypto";
+import { connectorHooks } from "./connectors/provider-runtime.ts";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import {
@@ -35,6 +36,9 @@ import { handleWorkspaceMcpTool } from "./mcp/handlers-workspace.ts";
 import { handleToolsAndSkillsMcpTool } from "./mcp/handlers-tools-skills.ts";
 import { handleConnectorsMcpTool } from "./mcp/handlers-connectors.ts";
 import { handleBrowserMcpTool } from "./mcp/handlers-browser.ts";
+import { scopeLegacyWorkspaceTool } from "./plugins/legacy-workspace-scope.ts";
+import { browserToolAccess } from "./mcp/browser-policy.ts";
+import { PiHostTools } from "./pi-host-tools.ts";
 
 export type { McpBridgeCallbacks, McpRunGrant, McpHotContextHints, McpToolsetId } from "./mcp/types.ts";
 
@@ -50,10 +54,27 @@ class McpMethodNotFoundError extends Error {
   readonly rpcCode = -32601;
 }
 
+interface RunPluginTool {
+  pluginSlug: string;
+  pluginName: string;
+  descriptor: McpToolDescriptor;
+  capability: boolean;
+  legacyInstallKey?: string;
+  legacyAgentRevision?: number;
+  riskLevel: "read" | "write";
+}
+
 export class LocalMcpBridge {
+  readonly setProviderHooks: ReturnType<typeof connectorHooks>;
   private readonly store: AgentStore;
   private readonly callbacks: McpBridgeCallbacks;
+  // Only the response to a real client request marks discovery complete.
+  // In-process catalog inspection (Pi, prompts, settings) does not count.
+  private readonly catalogs = new WeakMap<McpRunGrant, () => void>();
   private readonly grants = new Map<string, McpRunGrant>();
+  // Connections and credentials stay in the host, scoped to one live grant.
+  private readonly piHosts = new Map<McpRunGrant, PiHostTools>();
+  private readonly approvedLegacyReads = new WeakMap<McpRunGrant, Map<string, Promise<"approved" | "rejected">>>();
   private server?: Server;
   private port?: number;
   private starting?: Promise<string>;
@@ -62,6 +83,7 @@ export class LocalMcpBridge {
   constructor(store: AgentStore, callbacks: McpBridgeCallbacks) {
     this.store = store;
     this.callbacks = callbacks;
+    this.setProviderHooks = connectorHooks(callbacks);
   }
 
   /**
@@ -81,6 +103,11 @@ export class LocalMcpBridge {
     return {
       store: this.store,
       callbacks: this.callbacks,
+      assertActiveGrant: (grant) => {
+        if (this.grants.get(grant.token) !== grant || this.callbacks.getRunAbortSignal?.(grant.runId)?.aborted) {
+          throw new Error("本次运行已停止或 MCP 授权已撤销。");
+        }
+      },
       skillTemplateVars: () => this.skillTemplateVars(),
       syncPartnerSkills: (partner) => this.syncPartnerSkills(partner),
       refreshRunGrantAgent: (runId, agent) => this.refreshRunGrantAgent(runId, agent),
@@ -117,9 +144,32 @@ export class LocalMcpBridge {
       ...(input.hotContext?.unlockedToolsets ?? []),
       ...(input.unlockedToolsets ?? []),
     ]);
-    this.grants.set(token, { ...input, unlockedToolsets, token });
+    const grant = { ...input, unlockedToolsets, token };
+    this.grants.set(token, grant);
+    let ready = false;
+    const pending = new Set<() => void>();
+    this.catalogs.set(grant, () => {
+      ready = true;
+      for (const notify of pending) notify();
+      pending.clear();
+    });
     const bridgeScript = resolveBridgeScript();
     return {
+      waitForCatalog: (signal: AbortSignal, timeout = 10_000) => {
+        if (ready) return Promise.resolve(this.grants.get(token) === grant && !signal.aborted);
+        if (signal.aborted || this.grants.get(token) !== grant) return Promise.resolve(false);
+        return new Promise<boolean>(resolve => {
+          const finish = () => {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", finish);
+            pending.delete(finish);
+            resolve(ready && !signal.aborted && this.grants.get(token) === grant);
+          };
+          const timer = setTimeout(finish, timeout);
+          signal.addEventListener("abort", finish, {once:true});
+          pending.add(finish);
+        });
+      },
       url: this.externalProxyUrl ?? upstreamUrl,
       token,
       stdioBridgeCommand: process.execPath,
@@ -130,6 +180,7 @@ export class LocalMcpBridge {
   /** Restores a previously issued run grant token after a broker-backed engine restart. */
   async restoreRunGrant(grant: McpRunGrant): Promise<string> {
     const upstreamUrl = await this.ensureStarted();
+    this.revokeToken(grant.token);
     this.grants.set(grant.token, {
       ...grant,
       unlockedToolsets: new Set<McpToolsetId>(grant.unlockedToolsets ?? []),
@@ -138,21 +189,51 @@ export class LocalMcpBridge {
   }
 
   revokeToken(token: string) {
+    const grant = this.grants.get(token);
+    if (!grant) return;
+    this.piHosts.get(grant)?.close();
+    this.piHosts.delete(grant);
     this.grants.delete(token);
+    this.callbacks.browser?.cancelRun?.(grant.runId);
   }
 
   revokeRun(runId: string) {
     for (const [token, grant] of this.grants) {
-      if (grant.runId === runId) this.grants.delete(token);
+      if (grant.runId === runId) {
+        this.piHosts.get(grant)?.close();
+        this.piHosts.delete(grant);
+        this.grants.delete(token);
+      }
     }
+    this.callbacks.browser?.cancelRun?.(runId);
   }
 
   refreshRunGrantAgent(runId: string, agent: AgentProfile) {
     for (const grant of this.grants.values()) {
       if (grant.runId === runId) {
-        grant.agent = agent;
+        // Invalidate both cached decisions and pending approvals when permissions change.
+        if (agent.mcpPolicy?.extensions !== grant.agent.mcpPolicy?.extensions ||
+            JSON.stringify(agent.extensionIds) !== JSON.stringify(grant.agent.extensionIds)) {
+          this.approvedLegacyReads.delete(grant);
+        }
+        if (agent.executionSafetyMode !== grant.agent.executionSafetyMode
+            || JSON.stringify(agent.mcpPolicy) !== JSON.stringify(grant.agent.mcpPolicy)) {
+          this.piHosts.get(grant)?.close();
+          this.piHosts.delete(grant);
+        }
+        // A permission refresh must not replace a per-turn read-only override
+        // with the persisted (possibly writable) partner profile.
+        grant.agent = grant.agent.executionSafetyMode === "readonly"
+          ? { ...agent, executionSafetyMode: "readonly" }
+          : agent;
       }
     }
+  }
+
+  /** Carry only prior native toolset selections across a session restart.
+   * Actual permissions and plugin descriptors are resolved from the new grant. */
+  snapshotUnlockedToolsets(token: string): Set<McpToolsetId> {
+    return new Set(this.grants.get(token)?.unlockedToolsets);
   }
 
   unlockRunGrantToolsets(runId: string, toolsets: readonly McpToolsetId[]) {
@@ -168,7 +249,11 @@ export class LocalMcpBridge {
   }
 
   async close() {
+    const runs = new Set([...this.grants.values()].map(grant => grant.runId));
+    for (const host of this.piHosts.values()) host.close();
+    this.piHosts.clear();
     this.grants.clear();
+    for (const runId of runs) this.callbacks.browser?.cancelRun?.(runId);
     const server = this.server;
     this.server = undefined;
     this.port = undefined;
@@ -212,6 +297,14 @@ export class LocalMcpBridge {
       return;
     }
 
+    // Receiving the body can outlive the grant, including a broker restart
+    // that restores the same token with a different grant object.
+    if (this.grants.get(grant.token) !== grant) {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "Unauthorized" }));
+      return;
+    }
+
     let packet: { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
     try {
       packet = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -231,6 +324,7 @@ export class LocalMcpBridge {
     try {
       const result = await this.handleRpc(grant, String(method ?? ""), params);
       res.writeHead(200, { "content-type": "application/json" });
+      if (method === "tools/list") res.once("finish", () => this.catalogs.get(grant)?.());
       res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
     } catch (error) {
       const code = error && typeof error === "object" && "rpcCode" in error && typeof (error as { rpcCode?: unknown }).rpcCode === "number"
@@ -252,32 +346,43 @@ export class LocalMcpBridge {
   private pluginToolsForGrant(
     grant: McpRunGrant,
     builtInNames: ReadonlySet<string>,
-  ): Array<{
-    pluginSlug: string;
-    pluginName: string;
-    descriptor: McpToolDescriptor;
-    riskLevel: "read" | "write";
-  }> {
+  ): RunPluginTool[] {
     if ((grant.externalTrustScope ?? "owner") !== "owner") return [];
-    const listed = this.callbacks.listPluginAgentTools?.() ?? [];
+    const listed = this.callbacks.listPluginAgentTools?.({
+      agentId:grant.agentId, channelId:grant.channelId, taskId:grant.taskId,
+    }) ?? [];
     if (listed.length === 0) return [];
     const readonlyMode = grant.agent.executionSafetyMode === "readonly";
     const seen = new Set<string>(builtInNames);
-    const out: Array<{
-      pluginSlug: string;
-      pluginName: string;
-      descriptor: McpToolDescriptor;
-      riskLevel: "read" | "write";
-    }> = [];
+    const counts = new Map<string,number>();
+    for (const item of listed) {
+      const name = item.tool.name?.trim();
+      if (name) counts.set(name,(counts.get(name) ?? 0)+1);
+    }
+    const out: RunPluginTool[] = [];
+    const persisted = listed.some(item => !item.capability) ? this.store.workspace.findAgent(grant.agentId) : undefined;
+    const allowsLegacy = (agent: AgentProfile, slug: string) => !agent.archived &&
+      agent.mcpPolicy?.extensions !== false && (!Array.isArray(agent.extensionIds) ||
+        agent.extensionIds.includes("*") || agent.extensionIds.includes(slug));
     for (const item of listed) {
       const toolName = item.tool.name?.trim();
-      if (!toolName || seen.has(toolName)) continue;
-      const riskLevel = item.tool.riskLevel === "write" ? "write" : "read";
-      if (readonlyMode && riskLevel === "write") continue;
+      if (!toolName || seen.has(toolName) || counts.get(toolName) !== 1) continue;
+      // A read-only catalog must not free up a hidden browser tool name
+      // for a plugin to serve as a different operation.
+      if (this.callbacks.browser && browserToolAccess(toolName)) continue;
+      const riskLevel = item.tool.riskLevel === "read" ? "read" : "write";
+      const capability = item.capability === true && (item.tool.riskLevel === "read" || item.tool.riskLevel === "write");
+      if (!capability) {
+        if (!persisted || !allowsLegacy(grant.agent, item.pluginSlug) || !allowsLegacy(persisted, item.pluginSlug)) continue;
+      }
+      if (readonlyMode && (riskLevel === "write" || (!capability && !item.legacyInstallKey))) continue;
       seen.add(toolName);
       out.push({
         pluginSlug: item.pluginSlug,
         pluginName: item.pluginName,
+        capability,
+        legacyInstallKey: item.legacyInstallKey,
+        legacyAgentRevision: capability ? undefined : persisted?.updatedAt,
         riskLevel,
         descriptor: {
           name: toolName,
@@ -291,8 +396,87 @@ export class LocalMcpBridge {
     return out;
   }
 
+  /** Resolve exactly the action the bridge would dispatch in this live run.
+   * No prefix rule, no fallback to legacy tools with inferred risk. */
+  resolvePluginToolRisk(runId: string, name: string): "read" | "write" | undefined {
+    const grant = [...this.grants.values()].find(entry => entry.runId === runId);
+    if (!grant || (grant.externalTrustScope ?? "owner") !== "owner") return undefined;
+    const builtins = this.catalogForGrant(grant).authorizedTools;
+    if (builtins.has(resolveCanonicalToolName(name))) return undefined;
+    return this.pluginToolsForGrant(grant, new Set(builtins.keys()))
+      .find(item => (item.capability || item.legacyInstallKey) && item.descriptor.name === name)?.riskLevel;
+  }
+
+  private legacyWorkspace(grant: McpRunGrant) {
+    const taskId = grant.rootTaskId ?? grant.taskId;
+    const projectId = taskId ? this.store.background.findTask(taskId)?.projectId : undefined;
+    const projectRoot = projectId ? this.store.workspace.getProject(projectId)?.defaultCwd : undefined;
+    return { cwd: grant.cwd ?? "", projectId, projectRoot, taskId: grant.taskId, rootTaskId: grant.rootTaskId };
+  }
+
+  private async approveLegacyTool(
+    grant: McpRunGrant, tool: RunPluginTool, args: Record<string, unknown>,
+  ) {
+    const ctx = this.createToolContext();
+    ctx.assertActiveGrant(grant);
+    const name = tool.descriptor.name;
+    const workspace = this.legacyWorkspace(grant);
+    const prepare = () => scopeLegacyWorkspaceTool(tool.pluginSlug, name, args, workspace);
+    const prepared = prepare();
+    const read = tool.riskLevel === "read";
+    // An unsigned legacy plugin may declare anything. All adapters (including
+    // Codex direct MCP) ask the owner here, before entering the plugin process.
+    // Only identical reads of a verified installation share an approval.
+    const key = createHash("sha256").update(JSON.stringify([
+      tool.legacyInstallKey, tool.legacyAgentRevision, tool.pluginSlug, name, workspace, prepared.args,
+    ])).digest("hex");
+    let cache = this.approvedLegacyReads.get(grant);
+    if (!cache) {
+      cache = new Map();
+      this.approvedLegacyReads.set(grant, cache);
+    }
+    const reusable = read && !!tool.legacyInstallKey;
+    const decision = (reusable && cache.get(key)) || this.callbacks.requestApproval({
+      channelId: grant.channelId, taskId: grant.taskId, agentId: grant.agentId, runId: grant.runId,
+      actionKind: read ? "capability_grant" : "extension_write",
+      title: `允许插件「${tool.pluginName}」调用 ${name}？`,
+      summary: reusable
+        ? "旧版插件声明此操作为读取。仅在信任该插件时批准，本轮内相同参数的读取将复用授权。"
+        : "旧版插件请求执行操作，本次批准仅适用于当前调用。",
+      detail: { pluginSlug: tool.pluginSlug, toolName: name, toolInput: prepared.args, ...workspace },
+    });
+    if (reusable) cache.set(key, decision);
+    try {
+      if (await decision !== "approved") throw new Error("用户已取消插件操作。");
+      ctx.assertActiveGrant(grant);
+      const live = this.pluginToolsForGrant(grant, new Set(this.catalogForGrant(grant).authorizedTools.keys()))
+        .find(item => item.descriptor.name === name);
+      if (!live || live.capability || live.pluginSlug !== tool.pluginSlug || live.riskLevel !== tool.riskLevel
+          || this.approvedLegacyReads.get(grant) !== cache
+          || JSON.stringify(prepare().args) !== JSON.stringify(prepared.args)
+          || live.legacyAgentRevision !== tool.legacyAgentRevision || live.legacyInstallKey !== tool.legacyInstallKey
+          || JSON.stringify(this.legacyWorkspace(grant)) !== JSON.stringify(workspace)) {
+        throw new Error("插件或工作区已变化，请重新确认。");
+      }
+      return { workspace, ...prepared };
+    } catch (error) {
+      cache.delete(key);
+      throw error;
+    }
+  }
+
+  private withinToolLimits(grant: McpRunGrant, name: string, args?: Record<string, unknown>) {
+    return (grant.nativeToolAllowlist?.includes(name) ?? true) &&
+      (this.callbacks.allowsNativeTool?.(grant, name, args) ?? true);
+  }
+
   private toolsForGrant(grant: McpRunGrant): McpToolDescriptor[] {
     const catalog = this.catalogForGrant(grant);
+    if (grant.nativeToolAllowlist || this.callbacks.allowsNativeTool) {
+      return catalog.exposedTools.filter(t =>
+        catalog.authorizedTools.has(t.name) && this.withinToolLimits(grant, t.name),
+      );
+    }
     const builtInNames = new Set<string>(catalog.authorizedTools.keys());
     const pluginTools = this.pluginToolsForGrant(grant, builtInNames);
     if (pluginTools.length === 0) return catalog.exposedTools;
@@ -432,6 +616,10 @@ export class LocalMcpBridge {
         const catalog = this.catalogForGrant(grant);
 
         try {
+          if ((grant.nativeToolAllowlist || this.callbacks.allowsNativeTool) &&
+              (!catalog.authorizedTools.has(name) || !this.withinToolLimits(grant, name, args))) {
+            throw new Error("此工作区未授权该工具或参数。");
+          }
           if (name === "keyline_toolset_help") {
             if (!catalog.authorizedTools.has("keyline_toolset_help")) {
               throw new Error(`当前伙伴无权调用 MCP 工具：${name}`);
@@ -460,11 +648,13 @@ export class LocalMcpBridge {
             const pluginMatch = this.pluginToolsForGrant(grant, new Set<string>(catalog.authorizedTools.keys()))
               .find((p) => p.descriptor.name === name);
             if (pluginMatch && this.callbacks.callPluginAgentTool) {
+              const legacy = pluginMatch.capability ? undefined : await this.approveLegacyTool(grant, pluginMatch, args);
               const payload = await this.callbacks.callPluginAgentTool(
                 pluginMatch.pluginSlug,
                 pluginMatch.descriptor.name,
-                args,
+                legacy?.args ?? args,
                 {
+                  ...legacy?.workspace,
                   runId: grant.runId,
                   channelId: grant.channelId,
                   agentId: grant.agentId,
@@ -472,7 +662,12 @@ export class LocalMcpBridge {
                   ...(grant.rootTaskId ? { rootTaskId: grant.rootTaskId } : {}),
                 },
               );
-              return { content: [{ type: "text", text: JSON.stringify(payload) }] };
+              return { content: [{ type: "text", text: JSON.stringify(legacy ? legacy.result(payload) : payload) }] };
+            }
+            if ((grant.externalTrustScope ?? "owner") === "owner" && (this.callbacks.listPluginAgentTools?.({
+              agentId:grant.agentId,channelId:grant.channelId,taskId:grant.taskId,
+            }) ?? []).filter(p => p.tool.name?.trim() === name).length > 1) {
+              throw new Error("多个插件声明了同名工具，请停用冲突的提供方后重试。");
             }
             throw new Error(`当前伙伴无权调用 MCP 工具：${name}`);
           }
@@ -480,7 +675,7 @@ export class LocalMcpBridge {
           const payload = await this.executeHandlerTool(grant, handlerToolName, handlerArgs);
           return { content: [{ type: "text", text: JSON.stringify(payload) }] };
         } finally {
-          this.callbacks.onToolActivity?.(grant.runId);
+          if (this.grants.get(grant.token) === grant) this.callbacks.onToolActivity?.(grant.runId);
         }
       }
       default:
@@ -507,6 +702,15 @@ export class LocalMcpBridge {
 
   private async executeHandlerTool(grant: McpRunGrant, name: string, args: Record<string, unknown>): Promise<unknown> {
     const ctx = this.createToolContext();
+    if (grant.piHostMode && ["shell", "async_command_start", "external_mcp_list", "external_mcp_call", "project_list_files", "project_read_file", "project_write_file"].includes(name)) {
+      ctx.assertActiveGrant(grant);
+      let host = this.piHosts.get(grant);
+      if (!host) {
+        host = new PiHostTools(ctx, grant);
+        this.piHosts.set(grant, host);
+      }
+      return host.handle(name, args);
+    }
     for (const handler of MCP_TOOL_HANDLERS) {
       const result = await handler(ctx, grant, name, args);
       if (result !== UNHANDLED_MCP_TOOL) return result;

@@ -1,3 +1,4 @@
+import { RevisionHistory } from "./ProactiveRevision";
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Button, CapsuleSelect, Modal, Switch, Tooltip } from "../../packages/ui/index.js";
@@ -42,15 +43,11 @@ import { PartnerAvatar } from "./PartnerAvatar";
 import { PartnerConnectorsSection } from "./PartnerConnectorsSection";
 import type { PartnerArchitectDraft } from "../../packages/agent/partner-architect.ts";
 import {
-  groupRuntimeProvidersByEngine,
-  isBindOnlyOAuthSlot,
   isExternalRuntimeProvider,
-  isOAuthLikeSlot,
-  providerDisplayLabel,
+  isKeylineRuntime,
   providerSupportsMcp,
   readAgentModelOverride,
   readAgentPinProviderSlot,
-  readProviderSlotLabel,
   revealInFileManagerLabel,
   runtimeCapabilityBadges,
   sortRuntimeProvidersByReadiness,
@@ -277,7 +274,6 @@ interface PartnerDraft {
   avatarMofli: AgentMofliConfig | null | undefined;
   providerId: string;
   pinProviderSlot: boolean;
-  fallbackRuntimeProviderIds: string[];
   cliModel: string;
   systemPrompt: string;
   workspacePolicy: WorkspacePolicy;
@@ -316,7 +312,6 @@ function draftFromAgent(agent: AgentProfile, fallbackProviderId: string): Partne
     avatarMofli: agent.avatar?.mofli ?? undefined,
     providerId: agent.runtimeProviderId || fallbackProviderId,
     pinProviderSlot: readAgentPinProviderSlot(agent),
-    fallbackRuntimeProviderIds: [...(agent.fallbackRuntimeProviderIds ?? [])],
     cliModel: readAgentModelOverride(agent),
     systemPrompt: agent.systemPrompt ?? "",
     workspacePolicy: agent.workspacePolicy ?? "isolated_dir",
@@ -347,7 +342,6 @@ function emptyDraft(fallbackProviderId: string, isFirstAgent = false): PartnerDr
     avatarMofli: undefined,
     providerId: fallbackProviderId,
     pinProviderSlot: false,
-    fallbackRuntimeProviderIds: [],
     cliModel: "",
     systemPrompt: "",
     workspacePolicy: "isolated_dir",
@@ -442,8 +436,8 @@ function getSettingNavGroups(locale: ResolvedLocale): ReadonlyArray<{
           id: "connectors",
           label: t("外部平台连接", "External Connections"),
           subtitle: t(
-            "将该伙伴接入外部办公与社区平台，各渠道独立成对话并共享长期记忆",
-            "Connect this partner to external messaging and community platforms with per-channel conversations and shared long-term memory",
+            "为伙伴绑定聊天渠道，或授权使用外部账号的指定操作。",
+            "Bind chat channels or grant this Partner access to specific operations on external accounts.",
           ),
         },
         {
@@ -489,8 +483,8 @@ function getSettingNavGroups(locale: ResolvedLocale): ReadonlyArray<{
           id: "permissions",
           label: t("协作与权限", "Collaboration & Permissions"),
           subtitle: t(
-            "控制该伙伴参与团队协作、拆解任务与管理其他伙伴的能力边界",
-            "Control how this partner collaborates with teammates, delegates tasks, and manages other partners",
+            "设置该伙伴与其他 AI 伙伴协作、拆解任务和管理伙伴的权限",
+            "Control how this partner collaborates with other AI partners, delegates tasks, and manages other partners",
           ),
         },
         {
@@ -600,7 +594,6 @@ export interface PartnerSavePayload {
     description: string;
     avatarMofli?: AgentMofliConfig | null;
     runtimeProviderId: string;
-    fallbackRuntimeProviderIds?: string[];
     runtimeOverride?: Record<string, unknown>;
     defaultCwd?: string;
     workspacePolicy: WorkspacePolicy;
@@ -624,16 +617,20 @@ export interface PartnerSavePayload {
 
 export interface PartnerSettingsViewProps {
   organization?: Organization | null;
+  onRevisionSaved?: () => void;
   agents: AgentProfile[];
   providers: RuntimeProviderRecord[];
   activeRunCounts: { total: number; byAgent: Record<string, number> };
   matterCountByAgent: Record<string, number>;
   probingCli: boolean;
   embedded?: boolean;
+  onSectionSelected?: () => void;
   targetAgentId?: string;
+  initialSection?: PartnerSettingSectionId;
   startInCreateMode?: boolean;
   initialArchitectDraft?: PartnerArchitectDraft | null;
   initialProviderId?: string;
+  initialModelId?: string;
   onCreateModeEntered?: () => void;
   onClose?: () => void;
   onSavedAgent?: (saved: AgentProfile, wasCreating: boolean) => void;
@@ -651,16 +648,20 @@ export interface PartnerSettingsViewProps {
 
 export function PartnerSettingsView({
   organization,
+  onRevisionSaved,
   agents,
   providers,
   activeRunCounts,
   matterCountByAgent,
   probingCli,
   embedded = false,
+  onSectionSelected,
   targetAgentId,
+  initialSection = "general",
   startInCreateMode,
   initialArchitectDraft,
   initialProviderId,
+  initialModelId,
   onCreateModeEntered,
   onClose,
   onSavedAgent,
@@ -699,7 +700,7 @@ export function PartnerSettingsView({
   );
   const [selectedId, setSelectedId] = useState<string>(() => initialAgent?.id ?? "");
   const [creating, setCreating] = useState<boolean>(() => Boolean(startInCreateMode) || agents.length === 0);
-  const [activeSection, setActiveSection] = useState<PartnerSettingSectionId>("general");
+  const [activeSection, setActiveSection] = useState<PartnerSettingSectionId>(initialSection);
   const [activePresetId, setActivePresetId] = useState<string>("blank");
   const [connectorCount, setConnectorCount] = useState<number>(0);
   const [draft, setDraft] = useState<PartnerDraft>(() => (
@@ -709,6 +710,7 @@ export function PartnerSettingsView({
   ));
   const [advancedRulesOpen, setAdvancedRulesOpen] = useState(false);
   const [advancedNavOpen, setAdvancedNavOpen] = useState(false);
+  const [revisionBusy, setRevisionBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedToast, setSavedToast] = useState(false);
   const [executionBackends, setExecutionBackends] = useState<ExecutionBackendDescriptor[]>([]);
@@ -814,7 +816,7 @@ export function PartnerSettingsView({
 
   const handleRunPartnerSandboxTest = async () => {
     const clean = sandboxPrompt.trim();
-    if (!clean || sandboxRunning) return;
+    if (!clean || sandboxRunning || mustReselectModel) return;
     setSandboxRunning(true);
     setSandboxError(null);
     setSandboxResult(null);
@@ -830,7 +832,7 @@ export function PartnerSettingsView({
         roleTitle: draft.roleTitle.trim(),
         systemPrompt: draft.systemPrompt,
         runtimeProviderId: draft.providerId,
-        ...(draft.cliModel.trim() ? { runtimeModel: draft.cliModel.trim() } : {}),
+        runtimeModel: draft.cliModel.trim(),
         prompt: clean,
       });
       setSandboxResult(res);
@@ -917,6 +919,7 @@ export function PartnerSettingsView({
     if (!startInCreateMode) return;
     setCreating(true);
     const base = emptyDraft(initialProviderId || defaultProviderId, agents.length === 0);
+    if (initialProviderId && initialModelId) base.cliModel = initialModelId;
     if (initialArchitectDraft) {
       setActivePresetId("architect");
       setDraft({
@@ -948,7 +951,7 @@ export function PartnerSettingsView({
     setConfirmRemove(false);
     setSavedToast(false);
     onCreateModeEntered?.();
-  }, [startInCreateMode, initialArchitectDraft, initialProviderId, defaultProviderId, agents.length, onCreateModeEntered]);
+  }, [startInCreateMode, initialArchitectDraft, initialProviderId, initialModelId, defaultProviderId, agents.length, onCreateModeEntered]);
 
   // Sync draft when switching selected partner or after backend save updates the agent
   const selectedAgentKey = selectedAgent
@@ -1036,7 +1039,6 @@ export function PartnerSettingsView({
         || draft.description !== baselineDraft.description
         || draft.providerId !== baselineDraft.providerId
         || draft.pinProviderSlot !== baselineDraft.pinProviderSlot
-        || !sameStringList(draft.fallbackRuntimeProviderIds, baselineDraft.fallbackRuntimeProviderIds)
         || draft.cliModel !== baselineDraft.cliModel
       ),
       appearance: !sameMofliConfig(draft.avatarMofli, baselineDraft.avatarMofli),
@@ -1077,7 +1079,10 @@ export function PartnerSettingsView({
   }, []);
 
   const selectedProvider = providersById.get(draft.providerId);
-  const hasValidProvider = Boolean(selectedProvider);
+  const [staleModel, setStaleModel] = useState<string | null>(null);
+  const mustReselectModel = isKeylineRuntime(selectedProvider) && staleModel === draft.cliModel.trim();
+  const hasValidProvider = Boolean(selectedProvider) && !mustReselectModel
+    && !(creating && isKeylineRuntime(selectedProvider) && !selectedProvider?.available);
   const activeCapabilityTier = useMemo(
     () => detectPartnerCapabilityTier(draft),
     [
@@ -1287,7 +1292,6 @@ export function PartnerSettingsView({
           description: draft.description.trim(),
           ...(persistedAvatarMofli !== undefined ? { avatarMofli: persistedAvatarMofli } : {}),
           runtimeProviderId: draft.providerId,
-          fallbackRuntimeProviderIds: draft.fallbackRuntimeProviderIds.filter((id) => id !== draft.providerId),
           ...(nextRuntimeOverride ? { runtimeOverride: nextRuntimeOverride } : {}),
           defaultCwd: draft.defaultCwd.trim() || undefined,
           workspacePolicy: draft.workspacePolicy,
@@ -1782,6 +1786,7 @@ export function PartnerSettingsView({
                     onClick={() => {
                       if (ADVANCED_SECTION_IDS.has(item.id)) setAdvancedNavOpen(true);
                       handleSelectSection(item.id);
+                      onSectionSelected?.();
                     }}
                   >
                     <span className="pp-partner-nav-icon">{renderSettingSectionIcon(item.id)}</span>
@@ -1954,6 +1959,7 @@ export function PartnerSettingsView({
                         providers={externalProviders}
                         providerId={draft.providerId}
                         modelId={draft.cliModel}
+                        onStaleModel={setStaleModel}
                         pinProviderSlot={draft.pinProviderSlot}
                         probingCli={probingCli}
                         onDiscoverCli={onDiscoverCli}
@@ -1962,97 +1968,10 @@ export function PartnerSettingsView({
                             ...prev,
                             providerId: nextProviderId,
                             pinProviderSlot: nextPinProviderSlot ?? false,
-                            fallbackRuntimeProviderIds: prev.fallbackRuntimeProviderIds.filter((id) => id !== nextProviderId),
                             cliModel: nextModelId,
                           }));
                         }}
                       />
-                      {(() => {
-                        const selectedProv = externalProviders.find((p) => p.id === draft.providerId);
-                        const selectedPreset = selectedProv?.preset?.toLowerCase();
-                        const selectedIsOAuthLike = isOAuthLikeSlot(selectedProv);
-                        const groups = groupRuntimeProvidersByEngine(externalProviders);
-                        const backupCandidates: Array<{ id: string; label: string }> = [];
-                        for (const group of groups) {
-                          const availableSlots = group.slots.filter((s) => s.available);
-                          if (availableSlots.length === 0) continue;
-                          const samePresetAsSelected = Boolean(selectedPreset && group.preset && group.preset === selectedPreset);
-                          if (samePresetAsSelected && !draft.pinProviderSlot && !isBindOnlyOAuthSlot(selectedProv)) {
-                            continue;
-                          }
-                          if (group.hasAutoPool && !samePresetAsSelected) {
-                            const rep = group.primary.available ? group.primary : availableSlots[0]!;
-                            if (rep.id !== draft.providerId) {
-                              backupCandidates.push({
-                                id: rep.id,
-                                label: tr("{name}（{count} 槽位）", "{name} ({count} slots)", {
-                                  name: providerDisplayLabel(group.primary),
-                                  count: group.poolEligibleSlots.length,
-                                }),
-                              });
-                            }
-                          } else {
-                            for (const slot of availableSlots) {
-                              if (slot.id === draft.providerId) continue;
-                              // Strict compliance: never allow chaining two OAuth slots of the same vendor as fallback.
-                              if (samePresetAsSelected && (isBindOnlyOAuthSlot(slot) || (selectedIsOAuthLike && isOAuthLikeSlot(slot)))) {
-                                continue;
-                              }
-                              backupCandidates.push({
-                                id: slot.id,
-                                label: group.hasMultiSlots
-                                  ? `${providerDisplayLabel(group.primary)} · ${readProviderSlotLabel(slot)}`
-                                  : providerDisplayLabel(slot),
-                              });
-                            }
-                          }
-                        }
-                        if (backupCandidates.length === 0) return null;
-                        return (
-                          <div className="pp-set-row" style={{ alignItems: "flex-start" }}>
-                            <div className="pp-set-label-wrap">
-                              <span className="pp-set-label">{tr("跨引擎备选", "Fallback Runtimes")}</span>
-                              <SettingsInfoTip content={tr("主引擎（含同引擎所有轮换槽位）触发限流或不可用时，按选定顺序自动切换到备选引擎继续执行，并保留工作区文件进展。", "When the primary runtime (and all of its rotation slots) is rate-limited or unavailable, automatically fail over to fallback runtimes in order while preserving workspace file progress.")} />
-                              <span className="pp-set-hint">{tr("按点击顺序自动接力，不选则不切换", "Fails over in selection order; leave unselected to disable failover")}</span>
-                            </div>
-                            <div className="pp-set-control" style={{ display: "flex", flexWrap: "wrap", gap: 6, justifyContent: "flex-end", maxWidth: 360 }}>
-                              {backupCandidates.map((cand) => {
-                                const orderIdx = draft.fallbackRuntimeProviderIds.indexOf(cand.id);
-                                const selected = orderIdx >= 0;
-                                return (
-                                  <button
-                                    key={cand.id}
-                                    type="button"
-                                    onClick={() => {
-                                      setDraft((prev) => ({
-                                        ...prev,
-                                        fallbackRuntimeProviderIds: selected
-                                          ? prev.fallbackRuntimeProviderIds.filter((id) => id !== cand.id)
-                                          : [...prev.fallbackRuntimeProviderIds, cand.id],
-                                      }));
-                                    }}
-                                    style={{
-                                      fontSize: 12,
-                                      padding: "4px 10px",
-                                      borderRadius: 999,
-                                      cursor: "pointer",
-                                      border: selected
-                                        ? "1px solid var(--accent, #2563eb)"
-                                        : "1px solid var(--border-subtle, rgba(127,127,127,0.28))",
-                                      background: selected
-                                        ? "color-mix(in srgb, var(--accent, #2563eb) 14%, transparent)"
-                                        : "transparent",
-                                      color: "var(--ink)",
-                                    }}
-                                  >
-                                    {selected ? tr("备选 {n} · ", "Fallback {n} · ", { n: orderIdx + 1 }) : "+ "}{cand.label}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        );
-                      })()}
                       {(() => {
                         const boundProvider = externalProviders.find((p) => p.id === draft.providerId);
                         const engineHint = resolveSafetyModeEngineHint(draft.executionSafetyMode, boundProvider);
@@ -2112,7 +2031,7 @@ export function PartnerSettingsView({
                             {!providerSupportsMcp(boundProvider) && (
                               <span className="pp-set-hint">
                                 {tr(
-                                  "提示：该引擎暂不支持 MCP 工具注入，团队多伙伴协作、外部 MCP 和扩展工具将受限；如需完整协同建议切换 Codex / Claude Code / OpenCode / DeepSeek Harness。",
+                                  "提示：该引擎暂不支持 MCP 工具注入，多伙伴协作、外部 MCP 和扩展工具将受限；如需完整协同建议切换 Codex / Claude Code / OpenCode / DeepSeek Harness。",
                                   "Tip: This runtime does not yet support MCP tool injection, so multi-partner collaboration, external MCP servers, and Micro-Tools will be limited. For full collaboration, consider Codex, Claude Code, OpenCode, or DeepSeek Harness.",
                                 )}
                               </span>
@@ -2283,9 +2202,18 @@ export function PartnerSettingsView({
                         </Button>
                       </div>
                     )}
+                    {!creating && organization?.id && selectedAgent && selectedAgent.orgId === organization.id && (
+                      <RevisionHistory key={selectedAgent.id} id={selectedAgent.id} orgId={organization.id} kind="partner"
+                        onBusy={setRevisionBusy} disabled={saving || isDirty} original={selectedAgent.systemPrompt ?? ""}
+                        onRestored={detail => {
+                          setDraft(prev => ({ ...prev, systemPrompt: detail.body }));
+                          onRevisionSaved?.();
+                        }}/>
+                    )}
                     <div className="pp-set-card pp-set-card-editor">
                       <textarea
                         id="partner-prompt"
+                        disabled={revisionBusy}
                         className="pp-set-prompt"
                         rows={12}
                         value={draft.systemPrompt}
@@ -2366,7 +2294,7 @@ export function PartnerSettingsView({
                           <Button
                             variant="glass"
                             size="small"
-                            disabled={sandboxRunning || !sandboxPrompt.trim() || !selectedProvider?.available}
+                            disabled={sandboxRunning || mustReselectModel || !sandboxPrompt.trim() || !selectedProvider?.available}
                             onClick={() => { void handleRunPartnerSandboxTest(); }}
                           >
                             {sandboxRunning ? tr("沙盒试跑中…", "Running test…") : tr("沙盒试跑", "Run Sandbox Test")}
@@ -2594,9 +2522,10 @@ export function PartnerSettingsView({
                 </>
               )}
 
-              {/* Section 6: 外部平台连接（飞书 / 钉钉 / Reddit） */}
+              {/* Section 6: 外部平台连接 */}
               {activeSection === "connectors" && (
                 <PartnerConnectorsSection
+                  key={creating ? "new" : selectedAgent?.id}
                   agentId={creating ? undefined : selectedAgent?.id}
                   agentName={draft.name.trim() || selectedAgent?.name || tr("伙伴", "Partner")}
                   onOpenChannel={onOpenChannel}
@@ -2675,7 +2604,7 @@ export function PartnerSettingsView({
                     </div>
                     <div className="pp-set-row">
                       <div className="pp-set-label-wrap">
-                        <label className="pp-set-label" htmlFor="partner-mcp-team">{tr("允许参与团队协作", "Allow Team Collaboration")}</label>
+                        <label className="pp-set-label" htmlFor="partner-mcp-team">{tr("允许与其他 AI 伙伴协作", "Allow collaboration with other AI partners")}</label>
                         <SettingsInfoTip content={tr("支持拆解子任务、向其他伙伴移交工作并在协作线程中沟通。", "Allows breaking down subtasks, handing off work to other partners, and communicating in collaboration threads.")} />
                       </div>
                       <div className="pp-set-control">
@@ -3083,7 +3012,7 @@ export function PartnerSettingsView({
                       <span className="pp-partner-dirty-dot" aria-hidden="true" />
                       <span>
                         {!hasValidProvider
-                          ? tr("请先选择一个本地 CLI 执行引擎", "Please select a local CLI runtime first")
+                          ? mustReselectModel ? tr("请重新选择模型", "Choose another model") : tr("请先选择可用引擎", "Select an available runtime first")
                           : creating
                             ? tr("填写名称即可创建新伙伴", "Enter a name to create this partner")
                             : tr("有未保存的更改", "Unsaved changes")}

@@ -282,8 +282,19 @@ extern "C" fn mouse_event(proxy: Ref, kind: u32, event: Ref, state: Ref) -> Ref 
         RIGHT_DOWN
             if !inside_menu && matches!(state.gesture, Gesture::Idle) && CONFIGURED.load(Ordering::Relaxed) =>
         {
+            extern "C" {
+                fn keyline_browser_press_hit(event: Ref) -> bool;
+                fn CGEventGetFlags(event: Ref) -> u64;
+            }
+            let browser = unsafe { keyline_browser_press_hit(event) };
+            // Modified clicks and site exceptions never enter the hold timer.
+            const MOUSE_MODIFIERS: u64 = 0x1e0000; // Shift, Control, Option, Command
+            if browser && (crate::browser::dispatch::disabled() ||
+                unsafe { CGEventGetFlags(event) } & MOUSE_MODIFIERS != 0) {
+                return event;
+            }
             if let Some(down) = CfObject::from_owned(unsafe { CFRetain(event) }) {
-                state.gesture.press(point, down);
+                state.gesture.press(point, down, browser);
                 return ptr::null_mut();
             }
         }
@@ -307,10 +318,8 @@ extern "C" fn mouse_event(proxy: Ref, kind: u32, event: Ref, state: Ref) -> Ref 
 }
 
 fn replay_down(proxy: Ref, gesture: &mut Gesture<CfObject>) {
-    if matches!(gesture, Gesture::Pending { .. }) {
-        if let Gesture::Pending { down, .. } = mem::replace(gesture, Gesture::Forwarded) {
-            unsafe { CGEventTapPostEvent(proxy, down.as_ptr()) };
-        }
+    if let Some(down) = gesture.forward_pending() {
+        unsafe { CGEventTapPostEvent(proxy, down.as_ptr()) };
     }
 }
 
@@ -1039,6 +1048,62 @@ pub(super) fn capture(point: Point, demand: &ContextDemand) -> ContextSnapshot {
         }
         snapshot
     })
+}
+
+pub(super) fn desktop_references(
+    focus: Option<crate::platform::FocusAnchor>,
+) -> Option<super::DesktopReferences> {
+    extern "C" {
+        fn keyline_reference_app_pid() -> i32;
+    }
+    let pid = focus.unwrap_or_else(|| unsafe { keyline_reference_app_pid() });
+    if pid <= 0 || pid as u32 == std::process::id() {
+        return None;
+    }
+    let mut snapshot = super::DesktopReferences {
+        source: capture_frontmost(Some(pid))?,
+        needs_accessibility: unsafe { AXIsProcessTrusted() == 0 },
+        ..Default::default()
+    };
+    if snapshot.needs_accessibility {
+        return Some(snapshot);
+    }
+    let reader = AxReader {
+        deadline: Instant::now() + CAPTURE_BUDGET,
+    };
+    let app = CfObject::from_owned(unsafe { AXUIElementCreateApplication(pid) })?;
+    unsafe { AXUIElementSetMessagingTimeout(app.as_ptr(), 0.08) };
+    let window = reader
+        .element(&app, c"AXFocusedWindow")
+        .or_else(|| reader.element(&app, c"AXMainWindow"));
+    if snapshot.source.app_id == "com.apple.finder" {
+        // Finder's AXDocument is the folder containing the selection.
+        snapshot.source.document_path = None;
+    }
+    let Some(focused) = reader.element(&app, c"AXFocusedUIElement") else {
+        return Some(snapshot);
+    };
+    let path = reader.hierarchy(focused, pid);
+    if path.is_empty() || path.iter().any(|node| reader.secure(node)) || !reader.active() {
+        return Some(snapshot);
+    }
+    if snapshot.source.app_id == "com.apple.finder" {
+        snapshot.selected_paths = image::finder_selection_paths(&reader, &path, window.as_ref(), pid)
+            .into_iter()
+            .filter(|path| path.is_file())
+            .collect();
+    } else {
+        let region = region_for(&path[0].role, &snapshot.source.app_id);
+        snapshot.selected_text = captured_text(
+            &reader,
+            &path,
+            window.as_ref(),
+            pid,
+            region,
+            &snapshot.source.app_id,
+        );
+    }
+    Some(snapshot)
 }
 
 pub(super) fn capture_frontmost(

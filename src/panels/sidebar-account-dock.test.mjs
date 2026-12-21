@@ -95,6 +95,18 @@ test("describeSidebarAccountDock hides guest/incomplete states and formats onlin
   assert.equal(onlineSolo.presenceTone, "online");
   assert.equal(onlineSolo.subtitle, "云端已连接");
   assert.equal(onlineSolo.regionLabel, "国内 · 杭州");
+  assert.equal(onlineSolo.deviceName, "Mac Studio");
+
+  const renamed = describeSidebarAccountDock({
+    ...baseSignedIn,
+    devices: [
+      { ...baseSignedIn.devices[0], remark: "  家中  " },
+      { ...baseSignedIn.devices[0], deviceId: "dev-2", isCurrentDevice: false, remark: "办公室" },
+      { ...baseSignedIn.devices[0], deviceId: "dev-3", isCurrentDevice: false, remark: "   " },
+    ],
+  });
+  assert.equal(renamed.deviceName, "家中");
+  assert.deepEqual(renamed.onlinePeerNames, ["办公室", "Mac Studio"]);
 
   const withPeers = describeSidebarAccountDock({
     ...baseSignedIn,
@@ -116,7 +128,7 @@ test("describeSidebarAccountDock hides guest/incomplete states and formats onlin
   assert.equal(withPeers.signedIn, true);
   assert.equal(withPeers.onlinePeerCount, 1);
   assert.deepEqual(withPeers.onlinePeerNames, ["随身 MacBook Air"]);
-  assert.equal(withPeers.subtitle, "在线 · 1 台同事工位");
+  assert.equal(withPeers.subtitle, "在线 · 1 台其他电脑");
   assert.equal(withPeers.subtitleTone, "online");
 
   const withApprovals = describeSidebarAccountDock({
@@ -178,8 +190,13 @@ test("SidebarAccountDock hides cleanly when signed out and renders signed-in pop
   // Signed-in popover and layout invariants remain intact
   assert.match(src, /className="pp-account-popover"/);
   assert.match(src, /className="pp-account-dock-anchor"/);
-  assert.match(src, /账号与在线设备/);
-  assert.match(src, /云同步设置/);
+  assert.match(src, /账号与我的设备/);
+  assert.match(src, /备份与恢复/);
+  assert.doesNotMatch(src, /云同步设置|增值服务/);
+  assert.doesNotMatch(windowSrc, /<CloudNavigation|servicesActive/);
+  assert.match(windowSrc, /onOpenServices=.*setSettingsPage\("services"\)/);
+  assert.match(windowSrc, /onOpenResources=.*setSettingsPage\("services", "personal-files"\)/);
+  assert.match(src, /套餐与用量.*supportsPersonalSharing === true.*我的共享资源.*团队管理/s);
   assert.match(src, /刷新在线状态/);
   assert.match(src, /再次点击确认退出/);
   assert.match(windowSrc, /className="pp-sidebar-foot-utilities"/);

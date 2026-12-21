@@ -1,14 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Button, Modal } from "../../packages/ui/index.js";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Button, ConfirmModal, Modal } from "../../packages/ui/index.js";
 import type { CloudSpaceRole, Organization } from "../../packages/agent/protocol.ts";
 import type {
   CloudSpaceDetail,
+  CloudSpaceSummary,
   CloudSpaceInvite,
   CloudSpaceInvitePreview,
   CloudSpaceMember,
 } from "../../packages/agent/space-client.ts";
 import { copyTextToClipboard } from "../shared/clipboard-text";
+import { sharingChanged } from "./PersonalResources";
 import { useI18n } from "../shared/i18n";
 import "./space-collab.css";
 
@@ -31,10 +33,14 @@ function spaceMonogram(name: string): string {
 export function SpaceMembersSection({
   organization,
   cloudSignedIn,
+  personalSharing,
   onOpenCloudSignIn,
   onSpaceChanged,
+  onLeft,
 }: {
-  organization: Organization;
+  organization: Pick<Organization, "id" | "cloudSpaceId" | "cloudSpaceDetached" | "cloudSpaceRole" | "cloudMemberCount">;
+  onLeft?: () => void;
+  personalSharing?: boolean;
   cloudSignedIn: boolean;
   onOpenCloudSignIn?: () => void;
   onSpaceChanged?: () => void;
@@ -48,6 +54,9 @@ export function SpaceMembersSection({
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const [confirmLeave, setConfirmLeave] = useState(false);
+  const [removing, setRemoving] = useState<CloudSpaceMember>();
+  const [transferring, setTransferring] = useState<CloudSpaceMember>();
   const cloudSpaceId = organization.cloudSpaceId;
   const isDetached = Boolean(organization.cloudSpaceDetached);
   const isBound = Boolean(cloudSpaceId && !isDetached);
@@ -93,6 +102,7 @@ export function SpaceMembersSection({
       onOpenCloudSignIn?.();
       return;
     }
+    if (!isBound || !cloudSpaceId) return;
     setBusyAction("invite");
     setError(null);
     try {
@@ -101,7 +111,7 @@ export function SpaceMembersSection({
         spaceId: string;
         organization?: Organization;
       }>("space_invite_create", {
-        ...(isBound && cloudSpaceId ? { spaceId: cloudSpaceId } : { orgId: organization.id }),
+        spaceId: cloudSpaceId,
         role: "member",
       });
       setLatestInvite(res.invite);
@@ -139,6 +149,7 @@ export function SpaceMembersSection({
   const handleRoleChange = async (member: CloudSpaceMember, nextRole: CloudSpaceRole) => {
     if (!cloudSpaceId || member.role === nextRole) return;
     setBusyAction(`role:${member.userId}`);
+    setTransferring(undefined);
     setError(null);
     try {
       const res = await workspaceRpc<{ members: CloudSpaceMember[] }>("space_member_update_role", {
@@ -148,6 +159,7 @@ export function SpaceMembersSection({
       });
       setDetail((prev) => (prev ? { ...prev, members: res.members } : prev));
       onSpaceChanged?.();
+      sharingChanged();
       void loadSpaceData();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -159,6 +171,7 @@ export function SpaceMembersSection({
   const handleRemoveMember = async (member: CloudSpaceMember) => {
     if (!cloudSpaceId) return;
     setBusyAction(`remove:${member.userId}`);
+    setRemoving(undefined);
     setError(null);
     try {
       await workspaceRpc("space_member_remove", { spaceId: cloudSpaceId, userId: member.userId });
@@ -172,6 +185,7 @@ export function SpaceMembersSection({
           : prev,
       );
       onSpaceChanged?.();
+      sharingChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -184,11 +198,13 @@ export function SpaceMembersSection({
     setBusyAction("leave");
     setError(null);
     try {
+      setConfirmLeave(false);
       await workspaceRpc("space_leave", { spaceId: cloudSpaceId });
       setDetail(null);
       setInvites([]);
       setLatestInvite(null);
-      onSpaceChanged?.();
+      onLeft?.();
+      sharingChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -204,52 +220,42 @@ export function SpaceMembersSection({
     <div className="kl-space-section">
       <div className="kl-space-section-head">
         <div className="kl-space-section-title">
-          <span>{tr("成员与空间协作", "Members & Space Collaboration")}</span>
+          <span>{tr("团队成员", "Team members")}</span>
           {isBound ? (
             <span className="kl-space-badge" data-tone="accent">
               {tr("{n} 位成员", "{n} members", { n: detail?.memberCount ?? organization.cloudMemberCount ?? 1 })}
             </span>
           ) : isDetached ? (
             <span className="kl-space-badge" data-tone="warn">
-              {tr("已断开云端协作", "Disconnected")}
+              {tr("已离开团队", "Left team")}
             </span>
           ) : (
             <span className="kl-space-badge">{tr("仅本机 / 个人", "Local / Personal")}</span>
           )}
         </div>
 
-        {(!isBound || canManageInvites) && (
+        {(isBound && canManageInvites) && (
           <Button
             size="small"
-            variant={isBound ? "glass" : "filled"}
+            variant="glass"
             disabled={busyAction === "invite"}
             onClick={() => void handleCreateInvite()}
           >
             {busyAction === "invite"
               ? tr("生成中…", "Creating…")
-              : isBound
-                ? tr("+ 生成邀请链接", "+ Invite Link")
-                : tr("邀请成员协作", "Invite Members")}
+              : tr("+ 生成邀请链接", "+ Invite Link")}
           </Button>
         )}
       </div>
 
       {!isBound ? (
         <p className="kl-space-note">
-          {isDetached
-            ? tr(
-                "你已退出或失去了原云端空间的成员权限。本机空间与所有已安装资料仍完好保留，可随时重新开启新的协作邀请。",
-                "You left or lost access to the previous cloud space. Your local space and installed assets remain intact.",
-              )
-            : tr(
-                "当前为个人空间。点击「邀请成员协作」或向本空间发布资料时才会绑定云端空间；仅共享空间名片与你主动发布的脱敏资料，本地对话、事项与密钥绝不会上传。",
-                "This space is currently personal. Clicking Invite Members or publishing to this space binds a cloud space lazily—only space info and explicitly published sanitized assets are shared.",
-              )}
+          {tr("请在「团队管理」中选择团队。", "Select a team in Manage teams.")}
         </p>
       ) : !cloudSignedIn ? (
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
           <p className="kl-space-note">
-            {tr("登录后可查看空间成员、生成邀请链接或同步空间资料库更新。", "Sign in to view space members, create invite links, and check space hub updates.")}
+            {tr("登录后可查看团队成员、生成邀请链接。", "Sign in to view members and create invite links.")}
           </p>
           {onOpenCloudSignIn && (
             <Button size="small" variant="filled" onClick={onOpenCloudSignIn}>
@@ -259,10 +265,15 @@ export function SpaceMembersSection({
         </div>
       ) : (
         <>
+          {personalSharing && (
+            <p className="kl-space-note">
+              {tr("资源和文件归分享者。管理员可管理成员、邀请和本团队的访问权限。", "Members own what they share. Admins manage members, invitations and this team’s access.")}
+            </p>
+          )}
           {latestInvite && (
             <div className="kl-space-invite-banner">
               <div style={{ fontSize: 12, fontWeight: 600 }}>
-                {tr("邀请链接已生成（已自动复制，发给同事即可加入本空间）", "Invite link created & copied — share with teammates to join")}
+                {tr("邀请链接已生成，分享给想邀请的团队成员。", "Invite link created. Share it with your teammates.")}
               </div>
               <div className="kl-space-invite-link-row">
                 <span className="kl-space-invite-code" title={latestInvite.inviteUrl}>
@@ -287,7 +298,7 @@ export function SpaceMembersSection({
           )}
 
           {loading && members.length === 0 ? (
-            <p className="kl-space-note">{tr("正在加载空间成员…", "Loading space members…")}</p>
+            <p className="kl-space-note">{tr("正在加载团队成员…", "Loading team members…")}</p>
           ) : members.length > 0 ? (
             <div className="kl-space-member-list">
               {members.map((m) => (
@@ -304,12 +315,16 @@ export function SpaceMembersSection({
                       <select
                         className="kl-space-role-select"
                         value={m.role}
-                        disabled={busyAction === `role:${m.userId}`}
-                        onChange={(e) => void handleRoleChange(m, e.target.value as CloudSpaceRole)}
+                        aria-label={tr("「{name}」的角色", "Role of {name}", { name: m.displayName })}
+                        disabled={!!busyAction}
+                        onChange={(e) => {
+                          if (e.target.value === "owner") setTransferring(m);
+                          else void handleRoleChange(m, e.target.value as CloudSpaceRole);
+                        }}
                       >
                         <option value="member">{tr("成员", "Member")}</option>
                         <option value="admin">{tr("管理员", "Admin")}</option>
-                        <option value="owner">{tr("移交所有者", "Transfer Owner")}</option>
+                        <option value="owner">{tr("移交团队所有权", "Transfer team ownership")}</option>
                       </select>
                     ) : (
                       <span className="kl-space-badge">{roleLabel(m.role, tr)}</span>
@@ -319,8 +334,8 @@ export function SpaceMembersSection({
                         <Button
                           size="small"
                           variant="text"
-                          disabled={busyAction === `remove:${m.userId}`}
-                          onClick={() => void handleRemoveMember(m)}
+                          disabled={!!busyAction}
+                          onClick={() => setRemoving(m)}
                         >
                           {tr("移除", "Remove")}
                         </Button>
@@ -363,21 +378,36 @@ export function SpaceMembersSection({
 
           <div className="kl-space-footer-actions">
             <span className="kl-space-note">
-              {tr("退出空间不会删除本机已安装的伙伴、技能或工具。", "Leaving a space never deletes your locally installed assets.")}
+              {myRole === "owner" && members.length > 1
+                ? tr("如需退出，请先移交所有者。", "Transfer ownership before leaving.")
+                : tr("已安装的资源保留在本机。", "Installed resources stay on your device.")}
             </span>
-            <Button
-              size="small"
-              variant="text"
-              disabled={busyAction === "leave"}
-              onClick={() => void handleLeaveSpace()}
-            >
-              {busyAction === "leave"
-                ? tr("处理中…", "Leaving…")
-                : myRole === "owner" && members.length <= 1
-                  ? tr("解除云端协作", "Disconnect Cloud Space")
-                  : tr("退出此空间", "Leave Space")}
+            <Button size="small" variant="text" disabled={!detail || Boolean(busyAction) || (myRole === "owner" && members.length > 1)}
+              onClick={() => setConfirmLeave(true)}>
+              {myRole === "owner" && members.length === 1 ? tr("解散团队", "Dissolve team") : tr("退出团队", "Leave team")}
             </Button>
           </div>
+          <ConfirmModal open={!!transferring} busy={!!busyAction}
+            title={tr("将团队交给「{name}」管理？", "Transfer team ownership to {name}?", { name: transferring?.displayName ?? "" })}
+            description={tr("对方将成为团队所有者，你将成为管理员。每位成员的个人资源和额度保持不变。", "They will become the owner and you will become an admin. Members keep their own resources and allowances.")}
+            confirmLabel={tr("移交团队", "Transfer team")} cancelLabel={tr("取消", "Cancel")}
+            onCancel={() => setTransferring(undefined)} onConfirm={() => { if (transferring) void handleRoleChange(transferring, "owner"); }} />
+          <ConfirmModal open={!!removing} destructive busy={!!busyAction}
+            title={tr("移除「{name}」？", "Remove {name}?", { name: removing?.displayName ?? "" })}
+            description={personalSharing
+              ? tr("对方将无法再访问团队分享，向本团队提供的分享也会撤销。个人资源仍归本人。", "They will lose access to team shares, and their shares with this team will be revoked. They keep their resources.")
+              : tr("对方将无法再访问此团队。", "They will lose access to this team.")}
+            confirmLabel={tr("移除", "Remove")} cancelLabel={tr("取消", "Cancel")}
+            onCancel={() => setRemoving(undefined)} onConfirm={() => { if (removing) void handleRemoveMember(removing); }} />
+          <ConfirmModal open={confirmLeave} destructive busy={busyAction === "leave"}
+            title={myRole === "owner" ? tr("解散这个团队？", "Dissolve this team?") : tr("退出这个团队？", "Leave this team?")}
+            description={!personalSharing
+              ? tr("将无法再访问此团队。请先保存需要的文件。", "Team access will end. Save any files you need first.")
+              : myRole === "owner"
+                ? tr("本团队的分享权限将全部撤销。个人资源和文件保留，文件仍按原期限到期。", "All shares with this team will end. You keep your resources. Files retain their original expiry dates.")
+                : tr("你将无法再访问团队分享，你向本团队的分享也会撤销。个人资源保留，文件到期或删除前仍占用个人容量。", "You will lose access to team shares. Your shares with this team will end. You keep your resources and files use your storage until deleted or expired.")}
+            confirmLabel={myRole === "owner" ? tr("解散", "Dissolve") : tr("退出", "Leave")}
+            cancelLabel={tr("取消", "Cancel")} onCancel={() => setConfirmLeave(false)} onConfirm={() => void handleLeaveSpace()} />
         </>
       )}
 
@@ -386,22 +416,36 @@ export function SpaceMembersSection({
   );
 }
 
-export function JoinSpaceModal({
+export type JoinedTeam = { space: CloudSpaceSummary; alreadyMember: boolean };
+
+type InviteProps = {
+  open: boolean;
+  initialCode?: string;
+  cloudSignedIn: boolean;
+  onOpenCloudSignIn?: (onSuccess?: () => void) => void;
+  onJoined: (result: JoinedTeam) => void;
+};
+
+export function JoinSpaceModal(props: InviteProps & { onClose: () => void }) {
+  return <TeamInvite {...props} />;
+}
+
+export function InlineTeamInvite(props: Pick<InviteProps, "onJoined"> & { onBusyChange: (busy: boolean) => void }) {
+  return <TeamInvite {...props} open cloudSignedIn />;
+}
+
+function TeamInvite({
   open,
   initialCode = "",
   cloudSignedIn,
   onClose,
   onOpenCloudSignIn,
   onJoined,
-}: {
-  open: boolean;
-  initialCode?: string;
-  cloudSignedIn: boolean;
-  onClose: () => void;
-  onOpenCloudSignIn?: (onSuccess?: () => void) => void;
-  onJoined: (result: { organization: Organization; alreadyMember: boolean }) => void;
-}) {
+  onBusyChange,
+}: InviteProps & { onClose?: () => void; onBusyChange?: (busy: boolean) => void }) {
+  const inline = !onClose;
   const { tr } = useI18n();
+  const codeRef = useRef<HTMLInputElement>(null);
   const [codeInput, setCodeInput] = useState(initialCode);
   const [preview, setPreview] = useState<CloudSpaceInvitePreview | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -410,13 +454,19 @@ export function JoinSpaceModal({
 
   useEffect(() => {
     if (!open) return;
+    const frame = requestAnimationFrame(() => {
+      if (!inline || window.matchMedia("(pointer: fine)").matches) codeRef.current?.focus();
+    });
     setCodeInput(initialCode);
     setPreview(null);
     setError(null);
-  }, [open, initialCode]);
+    return () => cancelAnimationFrame(frame);
+  }, [open, initialCode, inline]);
 
   useEffect(() => {
     if (!open) return;
+    setPreview(null);
+    setPreviewLoading(false);
     const trimmed = codeInput.trim();
     if (trimmed.length < 4) {
       setPreview(null);
@@ -453,24 +503,24 @@ export function JoinSpaceModal({
     const trimmed = codeInput.trim();
     if (!trimmed || joining) return;
     setJoining(true);
+    onBusyChange?.(true);
     setError(null);
     try {
-      const res = await workspaceRpc<{
-        organization: Organization;
-        alreadyMember: boolean;
-      }>("space_invite_accept", { code: trimmed, activate: true });
+      const res = await workspaceRpc<JoinedTeam>("team_join", { code: trimmed });
       onJoined(res);
-      onClose();
+      if (!res.alreadyMember) sharingChanged();
+      onClose?.();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setJoining(false);
+      onBusyChange?.(false);
     }
   };
 
   const handleSubmit = (event?: FormEvent) => {
     event?.preventDefault();
-    if (!codeInput.trim()) return;
+    if (!codeInput.trim() || !preview?.valid || joining) return;
     if (!cloudSignedIn) {
       onOpenCloudSignIn?.(() => {
         void doAccept();
@@ -488,93 +538,104 @@ export function JoinSpaceModal({
           ? tr("该邀请链接已过期。", "This invite link has expired.")
           : preview.reason === "exhausted"
             ? tr("该邀请链接已达使用次数上限。", "This invite link has reached its usage limit.")
-            : tr("未找到对应的空间邀请，请检查邀请码。", "Invite not found. Please check the code.")
+            : tr("未找到对应的团队邀请，请检查邀请码。", "Invite not found. Please check the code.")
       : null;
+
+  const disabled = !preview?.valid || joining || previewLoading;
+  const submitLabel = joining ? tr("正在加入…", "Joining…")
+    : !cloudSignedIn ? tr("登录后加入团队", "Sign in & join team")
+    : inline && !preview?.valid ? tr("加入团队", "Join team")
+    : tr("确认加入团队", "Confirm and join");
+  const inputId = inline ? "kl-team-invite" : "kl-join-space-code";
+  const form = (
+    <form className={inline ? "kl-team-invite" : "pp-org-modal-form"} onSubmit={handleSubmit}>
+      <div className={inline ? undefined : "pp-onboard-field"}>
+        {!inline && (
+          <label className="pp-onboard-label" htmlFor={inputId}>
+            {tr("邀请链接或邀请码", "Invite link or code")}
+          </label>
+        )}
+        <input
+          id={inputId}
+          type="text"
+          className={inline ? undefined : "pp-onboard-input"}
+          ref={codeRef}
+          value={codeInput}
+          aria-label={tr("邀请码或邀请链接", "Invite code or link")}
+          aria-invalid={Boolean(invalidReason || error)}
+          placeholder={tr("输入邀请码或粘贴邀请链接", "Enter an invite code or paste a link")}
+          autoCapitalize="none"
+          autoComplete="off"
+          spellCheck={false}
+          disabled={joining}
+          onChange={(e) => {
+            setPreview(null);
+            setError(null);
+            setCodeInput(e.target.value);
+          }}
+        />
+      </div>
+      {previewLoading && (
+        <p className="kl-space-note" role="status">{tr("正在校验邀请信息…", "Checking invite…")}</p>
+      )}
+
+      {preview?.valid && preview.space && (
+        <div className="kl-join-preview-card" role="status">
+          <span
+            className="kl-join-preview-avatar"
+            style={{ background: preview.space.color || "#18191c" }}
+            aria-hidden="true"
+          >
+            {spaceMonogram(preview.space.name)}
+          </span>
+          <div className="kl-join-preview-copy">
+            <div className="kl-join-preview-name">{preview.space.name}</div>
+            {preview.space.mission && (
+              <div className="kl-join-preview-mission">{preview.space.mission}</div>
+            )}
+            <div className="kl-join-preview-meta">
+              {tr("{inviter} 邀请 · 当前 {count} 位成员", "Invited by {inviter} · {count} members", {
+                inviter: preview.inviterName || tr("团队成员", "A teammate"),
+                count: preview.space.memberCount,
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {invalidReason && <div className="kl-space-error" role="alert">{invalidReason}</div>}
+      {error && <div className="kl-space-error" role="alert">{error}</div>}
+      {inline && (
+        <button type="submit" className="kl-team-join" disabled={disabled}>{submitLabel}</button>
+      )}
+    </form>
+  );
+  if (inline) return form;
 
   return (
     <Modal
       open={open}
-      className="pp-org-modal"
-      title={tr("加入协作空间", "Join a Space")}
+      className="pp-org-modal kl-join-team"
+      title={tr("加入团队", "Join a team")}
       description={tr(
-        "粘贴同事发来的邀请链接或邀请码，加入后即可在侧边栏切换该空间并浏览空间内发布的伙伴、技能与工具。",
-        "Paste an invite link or code from a teammate to add the space to your sidebar and browse its private hub.",
+        "加入后可查看成员分享的伙伴配置、工具和文件。你仍使用自己的 AI，个人对话和任务保持私密。",
+        "View the partner configurations, tools and files that members share. You use your own AI. Your chats and tasks stay private.",
       )}
       onCancel={() => {
         if (!joining) onClose();
       }}
       actions={(
-        <div className="pp-org-modal-footer">
-          <button
-            type="button"
-            className="pp-org-ghost-btn"
-            disabled={joining}
-            onClick={onClose}
-          >
+        <>
+          <Button variant="text" disabled={joining} onClick={onClose}>
             {tr("取消", "Cancel")}
-          </button>
-          <button
-            type="button"
-            className="pp-onboard-primary-btn pp-org-save-btn"
-            disabled={!codeInput.trim() || joining || Boolean(preview && !preview.valid)}
-            onClick={() => handleSubmit()}
-          >
-            {joining
-              ? tr("正在加入…", "Joining…")
-              : !cloudSignedIn
-                ? tr("登录后加入空间", "Sign in & Join Space")
-                : tr("确认加入空间", "Join Space")}
-          </button>
-        </div>
+          </Button>
+          <Button variant="filled" disabled={disabled} onClick={() => handleSubmit()}>
+            {submitLabel}
+          </Button>
+        </>
       )}
     >
-      <form className="pp-org-modal-form" onSubmit={handleSubmit}>
-        <div className="pp-onboard-field">
-          <label className="pp-onboard-label" htmlFor="kl-join-space-code">
-            {tr("邀请链接或邀请码", "Invite link or code")}
-          </label>
-          <input
-            id="kl-join-space-code"
-            type="text"
-            className="pp-onboard-input"
-            autoFocus
-            value={codeInput}
-            placeholder={tr("例如：https://…/join/abc123 或直接输入邀请码", "e.g. https://…/join/abc123 or invite code")}
-            onChange={(e) => setCodeInput(e.target.value)}
-          />
-        </div>
-
-        {previewLoading && (
-          <p className="kl-space-note">{tr("正在校验邀请信息…", "Checking invite…")}</p>
-        )}
-
-        {preview?.valid && preview.space && (
-          <div className="kl-join-preview-card">
-            <span
-              className="kl-join-preview-avatar"
-              style={{ background: preview.space.color || "#18191c" }}
-              aria-hidden="true"
-            >
-              {spaceMonogram(preview.space.name)}
-            </span>
-            <div className="kl-join-preview-copy">
-              <div className="kl-join-preview-name">{preview.space.name}</div>
-              {preview.space.mission && (
-                <div className="kl-join-preview-mission">{preview.space.mission}</div>
-              )}
-              <div className="kl-join-preview-meta">
-                {tr("{inviter} 邀请 · 当前 {count} 位成员", "Invited by {inviter} · {count} members", {
-                  inviter: preview.inviterName || tr("空间成员", "A teammate"),
-                  count: preview.space.memberCount,
-                })}
-              </div>
-            </div>
-          </div>
-        )}
-
-        {invalidReason && <div className="kl-space-error">{invalidReason}</div>}
-        {error && <div className="kl-space-error" role="alert">{error}</div>}
-      </form>
+      {form}
     </Modal>
   );
 }

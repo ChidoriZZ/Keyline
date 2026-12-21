@@ -842,11 +842,69 @@
 
 /* ── Inline Background Task Composer ───────────────────────────────────────── */
 
+/* Match the native context window limit. Keep actions reachable with a long error. */
+.context-bg-form {
+  max-height: 440px;
+}
+
 .context-bg-body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  overflow-y: auto;
   padding: 10px 12px 12px;
+}
+
+.context-bg-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ctx-ink-secondary);
+}
+
+.context-bg-summary button {
+  flex: none;
+  border: 0;
+  padding: 2px 4px;
+  background: transparent;
+  border-radius: 5px;
+  color: var(--ctx-live);
+  cursor: pointer;
+}
+
+.context-bg-summary button:hover {
+  background: var(--ctx-row-hover);
+}
+
+.context-bg-materials {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: 26px;
+  gap: 3px;
+  min-height: 26px;
+  max-height: 171px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.context-bg-materials .context-bg-context {
+  cursor: pointer;
+  padding-block: 0;
+  min-height: 26px;
+  box-sizing: border-box;
+}
+
+.context-bg-materials input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--ctx-live);
+}
+
+.context-bg-context:has(input:not(:checked)) .context-bg-context-label {
+  color: var(--ctx-ink-faint);
+  text-decoration: line-through;
 }
 
 .context-bg-context {
@@ -933,8 +991,18 @@
   text-overflow: ellipsis;
 }
 
+.context-bg-project .context-bg-owner-select {
+  flex: 1;
+  max-width: none;
+  min-width: 0;
+}
+
 .context-bg-owner-select:hover:not(:disabled) {
   background-color: var(--ctx-tile-hover);
+}
+
+.context-bg-owner-select:focus-visible, .context-bg-materials input:focus-visible {
+  outline: 2px solid var(--ctx-live);
 }
 
 .context-bg-owner-select:disabled {

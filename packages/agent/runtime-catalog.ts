@@ -70,7 +70,30 @@ export interface RuntimeCatalogEntry {
   modelHint: string;
 }
 
+export const KEYLINE_RUNTIME_ID = "rt:keyline";
+export const KEYLINE_AI_MODEL = "deepseek-flash";
+export const KEYLINE_RUNTIME = {
+  id: KEYLINE_RUNTIME_ID,
+  preset: "keyline",
+  name: "Keyline AI",
+  shortName: "Keyline AI",
+  vendor: "Keyline",
+  region: "china",
+  // Reuse the existing local adapter storage kind. The built-in adapter never spawns a command.
+  kind: "acp_local",
+  command: "builtin:keyline",
+  description: "内置引擎，使用 Keyline 账号额度。",
+  installHint: "已内置，登录 Keyline 账号即可使用已开通的服务。",
+  multiSlotSpec: { supported: false, unsupportedReason: "使用当前 Keyline 账号的额度。" },
+  supportsResume: true,
+  supportsMcp: true,
+  modelPlaceholder: "云端默认",
+  modelSuggestions: [],
+  modelHint: "选择账号可用的模型。",
+} as const satisfies RuntimeCatalogEntry;
+
 export const ALL_RUNTIME_PRESETS: readonly RuntimePreset[] = [
+  "keyline",
   "codex",
   "claude",
   "gemini",
@@ -102,6 +125,7 @@ export const ALL_RUNTIME_PRESETS: readonly RuntimePreset[] = [
 ];
 
 export const RUNTIME_ENGINE_CATALOG: readonly RuntimeCatalogEntry[] = [
+  KEYLINE_RUNTIME,
   // ---- International Mainstream ----
   {
     id: "rt:codex",
@@ -995,6 +1019,16 @@ export const RUNTIME_ENGINE_CATALOG: readonly RuntimeCatalogEntry[] = [
   },
 ];
 
+/** Shared by the runtime service and settings so they offer the same install channels. */
+export function canAutoInstallRuntime(entry: RuntimeCatalogEntry, windows: boolean): boolean {
+  const spec = entry.packageSpec;
+  if (!spec) return false;
+  if (spec.manager === "npm" || spec.manager === "pypi") return true;
+  if (windows) return false;
+  return spec.manager === "homebrew"
+    || (spec.manager === "script" && Boolean(spec.scriptUrl?.startsWith("https://")));
+}
+
 export const RUNTIME_CATALOG_BY_PRESET: ReadonlyMap<string, RuntimeCatalogEntry> = new Map(
   RUNTIME_ENGINE_CATALOG.map((entry) => [entry.preset, entry]),
 );
@@ -1045,7 +1079,7 @@ export function findRuntimeCatalogEntry(provider?: {
   if (nameLower) {
     return RUNTIME_ENGINE_CATALOG.find(
       (entry) =>
-        nameLower.includes(entry.preset)
+        (entry.preset !== "keyline" && nameLower.includes(entry.preset))
         || nameLower.includes(entry.shortName.toLowerCase())
         || (entry.preset === "dsh" && nameLower.includes("deepseek"))
         || (entry.preset === "agy" && nameLower.includes("antigravity"))
@@ -1054,4 +1088,10 @@ export function findRuntimeCatalogEntry(provider?: {
     );
   }
   return undefined;
+}
+
+/** A vendor preset groups its credential slots; custom and ACP records are configured independently. */
+export function runtimeEngineKey(provider: Pick<RuntimeProviderRecord, "id" | "preset" | "name" | "command">): string {
+  const preset = (provider.preset ?? findRuntimeCatalogEntry(provider)?.preset)?.toLowerCase();
+  return preset && preset !== "custom" && preset !== "acp" ? `preset:${preset}` : `id:${provider.id}`;
 }

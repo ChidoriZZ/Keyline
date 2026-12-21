@@ -1,17 +1,21 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Button, Modal, Tooltip } from "../../packages/ui/index.js";
-import { SpaceMembersSection } from "./SpaceCollaborationModal";
 import { agentMonogram } from "../../packages/agent/agent-mention.ts";
 import { RUNTIME_CATALOG_BY_PRESET, findRuntimeCatalogEntry } from "../../packages/agent/runtime-catalog.ts";
+import { KeylineAiAccess } from "./KeylineAiAccess";
+import type { WorkspaceComputerMenu } from "../shared/workstation-presentation";
 import { RuntimeEngineIcon } from "./RuntimeEngineIcon";
 import { RuntimeModelSelect } from "./RuntimeModelSelect";
+import { deviceDisplayName, formatCloudWsStatusLabel } from "../shared/cloud-presentation";
 import { useImeCompositionGuard } from "../shared/useImeGuard";
 import { useI18n, tr, type ResolvedLocale } from "../shared/i18n";
 import {
   MAX_INLINE_RUNTIME_SLOTS,
   filterRuntimeProviders,
   isExternalRuntimeProvider,
+  isKeylineRuntime,
+  onboardingRuntimeId,
   isRuntimeProviderReady,
   providerDisplayLabel,
   providerSupportsMcp,
@@ -196,11 +200,13 @@ function formatPartnerCount(count: number, trFn: typeof tr): string {
 }
 
 function runtimeTileSubtext(provider: RuntimeProviderRecord, trFn: typeof tr = tr): string {
+  if (isKeylineRuntime(provider)) return provider.available ? trFn("内置 · 已就绪", "Built-in · Ready") : trFn("内置 · 查看状态", "Built-in · Check access");
   if (!provider.available) return trFn("未安装", "Not installed");
   return compactVersion(provider.detectedVersion) || trFn("已就绪", "Ready");
 }
 
 function runtimePickerSubtext(provider: RuntimeProviderRecord, trFn: typeof tr = tr): string {
+  if (isKeylineRuntime(provider)) return runtimeTileSubtext(provider, trFn);
   const version = compactVersion(provider.detectedVersion);
   if (provider.available) {
     return version
@@ -581,7 +587,7 @@ function RuntimeEnginePickerModal({
               type="button"
               className="pp-onboard-link-btn pp-runtime-refresh-btn"
               disabled={discoveringRuntimes}
-              title={tr("重新扫描本机已安装的执行引擎", "Rescan runtimes installed on this machine")}
+              title={tr("检查内置 AI 和本机引擎", "Check built-in AI and local runtimes")}
               onClick={() => { void onDiscoverRuntimes(); }}
             >
               <svg
@@ -618,7 +624,7 @@ function RuntimeEnginePickerModal({
                   className="pp-runtime-tile pp-engine-picker-tile"
                   data-selected={selected || undefined}
                   data-unavailable={!ready || undefined}
-                  title={p.command ? `${p.name} · ${p.command}` : p.name}
+                  title={isKeylineRuntime(p) ? providerDisplayLabel(p) : p.command ? `${p.name} · ${p.command}` : p.name}
                   onClick={() => {
                     onSelect(p.id);
                     onClose();
@@ -663,6 +669,8 @@ function RuntimeEnginePickerModal({
 
 export function FirstAgentOnboardingStage({
   organization,
+  onQuickCreate,
+  onResumeCreation,
   organizations = [],
   providers,
   discoveringRuntimes,
@@ -675,6 +683,8 @@ export function FirstAgentOnboardingStage({
   onCreateAgent,
 }: {
   organization: Organization;
+  onQuickCreate?: () => void;
+  onResumeCreation?: () => void;
   organizations?: Organization[];
   providers: RuntimeProviderRecord[];
   discoveringRuntimes: boolean;
@@ -703,11 +713,12 @@ export function FirstAgentOnboardingStage({
   const [systemPrompt, setSystemPrompt] = useState<string>(() => initialPreset.systemPrompt);
   const [color, setColor] = useState<string>(initialPreset.color);
   const [providerId, setProviderId] = useState<string>(() => (
-    externalProviders.find((p) => p.available)?.id ?? externalProviders[0]?.id ?? ""
+    onboardingRuntimeId(externalProviders)
   ));
   const [orgMenuOpen, setOrgMenuOpen] = useState(false);
   const [enginePickerOpen, setEnginePickerOpen] = useState(false);
   const [modelByProvider, setModelByProvider] = useState<Record<string, string>>({});
+  const [staleModel, setStaleModel] = useState<string | null>(null);
   const [installJob, setInstallJob] = useState<RuntimeInstallJob | null>(null);
   const [loginJob, setLoginJob] = useState<RuntimeLoginJob | null>(null);
   const [lifecycleError, setLifecycleError] = useState("");
@@ -819,7 +830,7 @@ export function FirstAgentOnboardingStage({
 
   useEffect(() => {
     if (providerId && externalProviders.some((p) => p.id === providerId)) return;
-    const preferred = externalProviders.find((p) => p.available)?.id ?? externalProviders[0]?.id ?? "";
+    const preferred = onboardingRuntimeId(externalProviders);
     if (preferred) setProviderId(preferred);
   }, [externalProviders, providerId]);
 
@@ -892,7 +903,8 @@ export function FirstAgentOnboardingStage({
     () => runtimeCapabilityBadges(selectedProvider),
     [selectedProvider, locale],
   );
-  const selectedReady = Boolean(selectedProvider?.available);
+  const mustReselectModel = isKeylineRuntime(selectedProvider) && staleModel === activeModel;
+  const selectedReady = Boolean(selectedProvider?.available) && !mustReselectModel;
 
   const submit = () => {
     if (!name.trim() || !selectedProvider || !selectedReady || submitting) return;
@@ -1022,6 +1034,16 @@ export function FirstAgentOnboardingStage({
           <div className="pp-onboard-presets" role="group" aria-label={tr("总管角色起点", "Lead role presets")}>
             <span className="pp-onboard-presets-label">{tr("角色起点", "Role presets")}</span>
             <div className="pp-onboard-chip-row">
+              {onQuickCreate && (
+                <button type="button" className="pp-onboard-chip" onClick={onQuickCreate} disabled={submitting}>
+                  {tr("一句话创建", "Describe a Partner")}
+                </button>
+              )}
+              {onResumeCreation && (
+                <button type="button" className="pp-onboard-chip" onClick={onResumeCreation} disabled={submitting}>
+                  {tr("继续创建任务", "Resume setup")}
+                </button>
+              )}
               {agentPresets.map((preset) => (
                 <button
                   key={preset.key}
@@ -1132,7 +1154,7 @@ export function FirstAgentOnboardingStage({
                   type="button"
                   className="pp-onboard-link-btn pp-runtime-refresh-btn"
                   disabled={discoveringRuntimes}
-                  title={tr("实时重新扫描本机已安装的 CLI 与执行引擎", "Rescan locally installed CLI tools and runtimes")}
+                  title={tr("检查内置 AI 和本机引擎", "Check built-in AI and local runtimes")}
                   onClick={() => { void onDiscoverRuntimes(); }}
                 >
                   <svg
@@ -1153,51 +1175,7 @@ export function FirstAgentOnboardingStage({
                   <span>{discoveringRuntimes ? tr("检测中…", "Scanning…") : tr("重新检测", "Rescan")}</span>
                 </button>
               </div>
-              {visibleProviders.length === 0 ? (
-                <div className="pp-runtime-caption-text" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <span>
-                    {tr(
-                      "尚未检测到本地 CLI / ACP 引擎。可直接点下方一键安装推荐引擎，装好后自动亮灯可用：",
-                      "No local CLI / ACP runtime detected yet. Click below to one-click install a recommended runtime—it will activate automatically once ready:",
-                    )}
-                  </span>
-                  <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>
-                    {recommendedStarters.map((entry) => {
-                      const installingThis = installJob?.status === "running" && installJob.preset === entry.preset;
-                      return (
-                        <div
-                          key={entry.id}
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                            padding: "8px 10px",
-                            borderRadius: 10,
-                            border: "1px solid var(--border-subtle, rgba(127,127,127,0.18))",
-                          }}
-                        >
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>{entry.shortName}</div>
-                            <div style={{ fontSize: 11, color: "var(--muted)" }}>
-                              {entry.vendor} · {entry.supportsMcp ? tr("支持 MCP", "MCP supported") : tr("基础模式", "Basic mode")}
-                            </div>
-                          </div>
-                          <Button
-                            variant="glass"
-                            size="small"
-                            type="button"
-                            disabled={installJob?.status === "running"}
-                            onClick={() => { void startQuickInstall(entry.preset); }}
-                          >
-                            {installingThis ? tr("安装中…", "Installing…") : tr("一键安装", "Install")}
-                          </Button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              ) : (
+              {visibleProviders.length > 0 && (
                 <div
                   className="pp-runtime-grid"
                   data-cols={externalProviders.length <= 2 ? String(Math.max(1, externalProviders.length)) : "3"}
@@ -1216,7 +1194,7 @@ export function FirstAgentOnboardingStage({
                         className="pp-runtime-tile"
                         data-selected={selected || undefined}
                         data-unavailable={!p.available || undefined}
-                        title={p.command ? `${p.name} · ${p.command}` : p.name}
+                        title={isKeylineRuntime(p) ? providerDisplayLabel(p) : p.command ? `${p.name} · ${p.command}` : p.name}
                         onClick={() => setProviderId(p.id)}
                       >
                         <span className="pp-runtime-tile-icon" aria-hidden="true">
@@ -1260,7 +1238,14 @@ export function FirstAgentOnboardingStage({
                   )}
                 </div>
               )}
-              {selectedProvider && (
+              {selectedProvider && isKeylineRuntime(selectedProvider) && (
+                <KeylineAiAccess
+                  provider={selectedProvider}
+                  refreshing={discoveringRuntimes}
+                  onRefresh={onDiscoverRuntimes}
+                />
+              )}
+              {selectedProvider && !isKeylineRuntime(selectedProvider) && (
                 <>
                   <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 8 }}>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
@@ -1311,22 +1296,65 @@ export function FirstAgentOnboardingStage({
                   {!providerSupportsMcp(selectedProvider) && (
                     <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
                       {tr(
-                        "提示：{provider} 暂不支持 MCP 注入，团队多伙伴协作、外部 MCP 和扩展工具会受限；如需完整协同建议选 Codex / Claude Code / OpenCode / DeepSeek Harness。",
+                        "提示：{provider} 暂不支持 MCP 注入，多伙伴协作、外部 MCP 和扩展工具会受限；如需完整协同建议选 Codex / Claude Code / OpenCode / DeepSeek Harness。",
                         "Note: {provider} does not yet support MCP injection, which limits multi-Partner collaboration, external MCP servers, and Micro-Tools. For full collaboration, consider Codex, Claude Code, OpenCode, or DeepSeek Harness.",
                         { provider: providerDisplayLabel(selectedProvider) },
                       )}
                     </div>
                   )}
-                  <RuntimeModelSelect
-                    provider={selectedProvider}
-                    value={activeModel}
-                    statusHint={!selectedProvider.available ? tr("未安装 — 请先一键安装或切换已就绪引擎", "Not installed — install it first or switch to a ready runtime") : undefined}
-                    statusTone={!selectedProvider.available ? "warn" : undefined}
-                    onChange={(nextModel) => {
-                      setModelByProvider((prev) => ({ ...prev, [selectedProvider.id]: nextModel }));
-                    }}
-                  />
                 </>
+              )}
+              {selectedProvider && (
+                <RuntimeModelSelect
+                  provider={selectedProvider}
+                  value={activeModel}
+                  onStaleModel={setStaleModel}
+                  statusHint={!selectedProvider.available ? tr("未安装 — 请先一键安装或切换已就绪引擎", "Not installed — install it first or switch to a ready runtime") : undefined}
+                  statusTone={!selectedProvider.available ? "warn" : undefined}
+                  onChange={(nextModel) => {
+                    setModelByProvider((prev) => ({ ...prev, [selectedProvider.id]: nextModel }));
+                  }}
+                />
+              )}
+              {externalProviders.every(isKeylineRuntime) && (
+                <details className="kl-ai-other-engines" open={externalProviders.length === 0}>
+                  <summary>{tr("安装其他引擎", "Install other runtimes")}</summary>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>
+                    {recommendedStarters.map((entry) => {
+                      const installingThis = installJob?.status === "running" && installJob.preset === entry.preset;
+                      return (
+                        <div
+                          key={entry.id}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            padding: "8px 10px",
+                            borderRadius: 10,
+                            border: "1px solid var(--border-subtle, rgba(127,127,127,0.18))",
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>{entry.shortName}</div>
+                            <div style={{ fontSize: 11, color: "var(--muted)" }}>
+                              {entry.vendor} · {entry.supportsMcp ? tr("支持 MCP", "MCP supported") : tr("基础模式", "Basic mode")}
+                            </div>
+                          </div>
+                          <Button
+                            variant="glass"
+                            size="small"
+                            type="button"
+                            disabled={installJob?.status === "running"}
+                            onClick={() => { void startQuickInstall(entry.preset); }}
+                          >
+                            {installingThis ? tr("安装中…", "Installing…") : tr("一键安装", "Install")}
+                          </Button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </details>
               )}
               {installJob && (
                 <div style={{ marginTop: 8, padding: "8px 10px", borderRadius: 10, fontSize: 12, background: "var(--surface-soft, rgba(127,127,127,0.08))" }}>
@@ -1377,7 +1405,7 @@ export function FirstAgentOnboardingStage({
                 {submitting
                   ? tr("正在创建…", "Creating…")
                   : !selectedReady
-                    ? tr("请先安装并选择可用引擎", "Install and select an available runtime first")
+                    ? mustReselectModel ? tr("请重新选择模型", "Choose another model") : tr("请先选择可用引擎", "Select an available runtime first")
                     : tr("创建并开始对话 →", "Create & start chatting →")}
               </button>
             </div>
@@ -1404,26 +1432,83 @@ export function FirstAgentOnboardingStage({
    3. Sidebar Organization Switcher (Paperclip / Linear Minimalist Popover)
    ============================================================================ */
 
+function ComputerMenuItems({ menu, onClose }: { menu: WorkspaceComputerMenu; onClose: () => void }) {
+  const { tr, formatDateTime } = useI18n();
+  return (
+    <>
+      <div className="pp-org-popover-head">{tr("我的电脑", "My computers")}</div>
+      <div className="pp-org-popover-list">
+        {menu.options.map(device => {
+          const selected = device.deviceId === menu.activeId;
+          const displayName = deviceDisplayName(device);
+          const duplicate = menu.options.some(other => other.deviceId !== device.deviceId && deviceDisplayName(other) === displayName);
+          const local = selected && menu.localStatus;
+          const status = [
+            local && tr("本机", "This computer"),
+            local === "signed-out" ? tr("未登录", "Signed out")
+              : local === "local" ? null
+              : local ? formatCloudWsStatusLabel(local)
+              : device.online ? tr("在线", "Online") : tr("离线", "Offline"),
+            duplicate && device.deviceId.slice(-4),
+            device.remark && device.name,
+            !device.online && device.lastSeenAt > 0 && tr("最后在线 {time}", "Last online {time}", {
+              time: formatDateTime(device.lastSeenAt, { dateStyle: "short", timeStyle: "short" }),
+            }),
+            menu.approvalDeviceIds.has(device.deviceId) && tr("有待审批", "Pending approval"),
+          ].filter(Boolean).join(" · ");
+          return (
+            <button
+              type="button" key={device.deviceId} role="menuitemradio"
+              className="pp-org-popover-item" data-computer-id={device.deviceId}
+              data-active={selected || undefined} aria-checked={selected} title={device.remark ? `${displayName} · ${device.name}` : displayName}
+              onClick={() => {
+                onClose();
+                if (!selected) menu.select(device.deviceId);
+              }}
+            >
+              <span className="kl-workstation-dot" data-online={device.online} aria-hidden="true" />
+              <span className="pp-org-popover-copy">
+                <span className="pp-org-popover-name">{displayName}</span>
+                <span className="pp-org-popover-meta">{status}</span>
+              </span>
+              {selected && <span className="pp-org-check" aria-hidden="true">✓</span>}
+            </button>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
 export function OrgSwitcher({
+  computerMenu,
+  onManageComputers,
   organizations,
   activeOrg,
   open,
   onOpenChange,
   onSelectOrg,
-  onCreateNewOrg,
-  onJoinSpace,
-  onEditCurrentOrg,
+  onWorkspaceSettings,
 }: {
+  computerMenu: WorkspaceComputerMenu;
+  onManageComputers?: () => void;
   organizations: Organization[];
   activeOrg?: Organization;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSelectOrg: (orgId: string) => void;
-  onCreateNewOrg: () => void;
-  onJoinSpace?: () => void;
-  onEditCurrentOrg: (org: Organization) => void;
+  onWorkspaceSettings: () => void;
 }) {
   const { tr } = useI18n();
+  const current = computerMenu.options.find(d => d.deviceId === computerMenu.activeId);
+  const showWorkspaces = organizations.length > 1 && Boolean(computerMenu.localStatus || current?.online);
+  const hasOtherRequests = computerMenu.options.some(device =>
+    device.deviceId !== current?.deviceId && computerMenu.approvalDeviceIds.has(device.deviceId));
+  const computerLabel = current
+    ? computerMenu.options.length === 1
+      ? tr("当前电脑 · {name}", "Current computer · {name}", { name: deviceDisplayName(current) })
+      : tr("切换电脑 · {name}", "Switch computer · {name}", { name: deviceDisplayName(current) })
+    : tr("选择电脑", "Choose a computer");
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -1451,23 +1536,21 @@ export function OrgSwitcher({
         className="pp-org-switcher-btn"
         aria-haspopup="menu"
         aria-expanded={open}
-        title={
-          activeOrg
-            ? tr("{name} · 切换或管理组织 (⌘⇧O)", "{name} · Switch or manage organization (⌘⇧O)", { name: activeOrg.name })
-            : tr("切换组织", "Switch organization")
-        }
+        data-computer-switcher="true"
+        aria-label={[
+          computerLabel,
+          showWorkspaces && activeOrg?.name,
+          hasOtherRequests && tr("其他电脑有待审批请求", "Pending requests on other computers"),
+        ].filter(Boolean).join(" · ")}
+        title={computerLabel}
         onClick={() => onOpenChange(!open)}
       >
-        <span
-          className="pp-org-avatar"
-          style={{ background: activeOrg?.color || "#18191c" }}
-          aria-hidden="true"
-        >
-          {orgMonogram(activeOrg?.name || "K")}
-        </span>
+        {current && <span className="kl-workstation-dot" data-online={current.online} aria-hidden="true" />}
         <span className="pp-org-switcher-name">
-          {activeOrg?.name || tr("选择组织", "Select organization")}
+          {computerMenu.shortName || computerLabel}
+          {showWorkspaces && activeOrg && <span className="kl-workstation-org"> · {activeOrg.name}</span>}
         </span>
+        {hasOtherRequests && <span className="kl-workstation-request" aria-hidden="true" />}
         <svg
           className="pp-org-switcher-chevron"
           width="12"
@@ -1486,88 +1569,74 @@ export function OrgSwitcher({
       </button>
 
       {open && (
-        <div className="pp-org-popover" role="menu" aria-label={tr("组织列表", "Organizations")}>
-          <div className="pp-org-popover-head">{tr("组织空间", "Organizations")}</div>
-          <div className="pp-org-popover-list">
-            {organizations.map((org) => {
-              const isActive = org.id === activeOrg?.id;
-              return (
-                <button
-                  key={org.id}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={isActive}
-                  className="pp-org-popover-item"
-                  data-active={isActive || undefined}
-                  onClick={() => {
-                    onOpenChange(false);
-                    if (!isActive) onSelectOrg(org.id);
-                  }}
-                >
-                  <span
-                    className="pp-org-avatar"
-                    style={{ background: org.color || "#18191c" }}
-                    aria-hidden="true"
+        <div className="pp-org-popover" role="menu" aria-label={computerLabel}>
+          <ComputerMenuItems menu={computerMenu} onClose={() => onOpenChange(false)} />
+          {showWorkspaces && <>
+            <div className="pp-org-popover-sep" />
+            <div className="pp-org-popover-head">{current && !computerMenu.localStatus
+              ? tr("「{name}」的工作区", "Workspaces on {name}", { name: deviceDisplayName(current) })
+              : tr("本机工作区", "Local workspaces")}</div>
+            <div className="pp-org-popover-list">
+              {organizations.map((org) => {
+                const isActive = org.id === activeOrg?.id;
+                return (
+                  <button
+                    key={org.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isActive}
+                    className="pp-org-popover-item"
+                    data-active={isActive || undefined}
+                    onClick={() => {
+                      onOpenChange(false);
+                      if (!isActive) onSelectOrg(org.id);
+                    }}
                   >
-                    {orgMonogram(org.name)}
-                  </span>
-                  <span className="pp-org-popover-copy">
-                    <span className="pp-org-popover-name">{org.name}</span>
-                    <span className="pp-org-popover-meta">
-                      {org.cloudSpaceId && !org.cloudSpaceDetached && (org.cloudMemberCount ?? 0) > 1
-                        ? tr("{count} 成员 · ", "{count} members · ", { count: org.cloudMemberCount })
-                        : ""}
-                      {formatPartnerCount(org.memberCount ?? 0, tr)}
-                      {(org.activeMatterCount ?? 0) > 0
-                        ? tr(" · {count} 进行中", " · {count} in progress", { count: org.activeMatterCount })
-                        : ""}
+                    <span
+                      className="pp-org-avatar"
+                      style={{ background: org.color || "#18191c" }}
+                      aria-hidden="true"
+                    >
+                      {orgMonogram(org.name)}
                     </span>
-                  </span>
-                  {isActive && (
-                    <span className="pp-org-check" aria-hidden="true">✓</span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-          <div className="pp-org-popover-sep" />
-          {activeOrg && (
-            <button
-              type="button"
-              role="menuitem"
-              className="pp-org-popover-action"
-              onClick={() => {
-                onOpenChange(false);
-                onEditCurrentOrg(activeOrg);
-              }}
-            >
-              {tr("管理 / 删除当前组织…", "Manage / Delete organization…")}
+                    <span className="pp-org-popover-copy">
+                      <span className="pp-org-popover-name">{org.name}</span>
+                      <span className="pp-org-popover-meta">
+                        {formatPartnerCount(org.memberCount ?? 0, tr)}
+                        {(org.activeMatterCount ?? 0) > 0
+                          ? tr(" · {count} 进行中", " · {count} in progress", { count: org.activeMatterCount })
+                          : ""}
+                      </span>
+                    </span>
+                    {isActive && (
+                      <span className="pp-org-check" aria-hidden="true">✓</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="pp-org-popover-sep" />
+            {activeOrg && (
+              <button
+                type="button"
+                role="menuitem"
+                className="pp-org-popover-action"
+                onClick={() => {
+                  onOpenChange(false);
+                  onWorkspaceSettings();
+                }}
+              >
+                {tr("工作区设置", "Workspace settings")}
+              </button>
+            )}
+          </>}
+          {onManageComputers && <>
+            <div className="pp-org-popover-sep" />
+            <button type="button" role="menuitem" className="pp-org-popover-action"
+              onClick={() => { onOpenChange(false); onManageComputers(); }}>
+              {tr("管理设备", "Manage devices")}
             </button>
-          )}
-          <button
-            type="button"
-            role="menuitem"
-            className="pp-org-popover-action pp-org-popover-action-create"
-            onClick={() => {
-              onOpenChange(false);
-              onCreateNewOrg();
-            }}
-          >
-            {tr("+ 创建新组织", "+ New organization")}
-          </button>
-          {onJoinSpace && (
-            <button
-              type="button"
-              role="menuitem"
-              className="pp-org-popover-action"
-              onClick={() => {
-                onOpenChange(false);
-                onJoinSpace();
-              }}
-            >
-              {tr("加入协作空间…", "Join a space…")}
-            </button>
-          )}
+          </>}
         </div>
       )}
     </div>
@@ -1590,23 +1659,17 @@ function shortOrgDirLabel(fullPath: string): string {
 export function OrgEditModal({
   open,
   organization,
-  cloudSignedIn = false,
   onClose,
   onSave,
   onDelete,
   onOpenWorkspaceDir,
-  onOpenCloudSignIn,
-  onSpaceChanged,
 }: {
   open: boolean;
   organization: Organization | null;
-  cloudSignedIn?: boolean;
   onClose: () => void;
   onSave: (payload: { id: string; name: string; mission: string; color: string }) => Promise<void> | void;
   onDelete: (id: string) => Promise<void> | void;
   onOpenWorkspaceDir?: (dir: string) => void;
-  onOpenCloudSignIn?: () => void;
-  onSpaceChanged?: () => void;
 }) {
   const { tr, isEn } = useI18n();
   const [name, setName] = useState("");
@@ -1669,10 +1732,10 @@ export function OrgEditModal({
       <Modal
         open={open}
         className="pp-org-modal"
-        title={tr("管理组织", "Manage organization")}
+        title={tr("管理工作区", "Manage workspace")}
         description={tr(
-          "编辑组织名称与使命，查看工作空间目录，或永久删除该组织。",
-          "Edit organization name and mission, inspect its workspace folder, or permanently delete it.",
+          "编辑工作区名称与使命，查看工作空间目录，或永久删除该工作区。",
+          "Edit workspace name and mission, inspect its workspace folder, or permanently delete it.",
         )}
         onCancel={() => {
           if (!confirmDelete && !saving) onClose();
@@ -1703,7 +1766,7 @@ export function OrgEditModal({
       >
         <form className="pp-org-modal-form" onSubmit={(e) => { void handleSubmit(e); }}>
           <div className="pp-onboard-field">
-            <label className="pp-onboard-label" htmlFor="pp-edit-org-name">{tr("组织名称", "Organization name")}</label>
+            <label className="pp-onboard-label" htmlFor="pp-edit-org-name">{tr("工作区名称", "Workspace name")}</label>
             <div className="pp-onboard-identity-row">
               <span
                 className="pp-org-badge-picker"
@@ -1729,12 +1792,12 @@ export function OrgEditModal({
                   </>
                 ) : (
                   <>
-                    保存后，组织内伙伴提示词中的 <code>{"{{org_name}}"}</code> 及原组织名「{organization.name}」引用将自动保持同步。
+                    保存后，工作区内伙伴提示词中的 <code>{"{{org_name}}"}</code> 及原工作区名「{organization.name}」引用将自动保持同步。
                   </>
                 )}
               </span>
             )}
-            <div className="pp-onboard-swatches" role="radiogroup" aria-label={tr("组织色标", "Organization color")}>
+            <div className="pp-onboard-swatches" role="radiogroup" aria-label={tr("工作区色标", "Workspace color")}>
               {ORG_COLORS.map((swatch) => {
                 const swatchLabel = tr(swatch.label, swatch.labelEn);
                 return (
@@ -1758,7 +1821,7 @@ export function OrgEditModal({
           </div>
 
           <div className="pp-onboard-field">
-            <label className="pp-onboard-label" htmlFor="pp-edit-org-mission">{tr("组织使命与目标", "Mission & goals")}</label>
+            <label className="pp-onboard-label" htmlFor="pp-edit-org-mission">{tr("工作区使命与目标", "Mission & goals")}</label>
             <textarea
               id="pp-edit-org-mission"
               className="pp-onboard-textarea"
@@ -1766,8 +1829,8 @@ export function OrgEditModal({
               value={mission}
               maxLength={2000}
               placeholder={tr(
-                "组织内所有伙伴都会将这段目标作为共同上下文…",
-                "All Partners in this organization will share these goals as common context…",
+                "工作区内所有伙伴都会将这段目标作为共同上下文…",
+                "All Partners in this workspace will share these goals as common context…",
               )}
               onChange={(e) => setMission(e.target.value)}
             />
@@ -1801,17 +1864,10 @@ export function OrgEditModal({
             </div>
           )}
 
-          <SpaceMembersSection
-            organization={organization}
-            cloudSignedIn={cloudSignedIn}
-            onOpenCloudSignIn={onOpenCloudSignIn}
-            onSpaceChanged={onSpaceChanged}
-          />
-
           <div className="pp-org-danger-zone">
             <div className="pp-org-danger-row">
               <div className="pp-org-danger-copy">
-                <span className="pp-org-danger-title">{tr("删除此组织", "Delete this organization")}</span>
+                <span className="pp-org-danger-title">{tr("删除此工作区", "Delete this workspace")}</span>
                 <span className="pp-org-danger-sub">
                   {tr("一并清空全部对话、任务、伙伴与本地目录", "Permanently removes all chats, tasks, Partners, and local files")}
                 </span>
@@ -1822,7 +1878,7 @@ export function OrgEditModal({
                 disabled={saving}
                 onClick={() => setConfirmDelete(true)}
               >
-                {tr("删除组织", "Delete organization")}
+                {tr("删除工作区", "Delete workspace")}
               </button>
             </div>
           </div>
@@ -1841,7 +1897,7 @@ export function OrgEditModal({
             </>
           ) : (
             <>
-              此操作不可撤销。该组织的全部伙伴、对话、任务、内部存储记录以及下方托管工作空间目录
+              此操作不可撤销。该工作区的全部伙伴、对话、任务、内部存储记录以及下方托管工作空间目录
               <span className="pp-org-danger-em">将一并永久删除</span>
               。
             </>
@@ -1897,7 +1953,7 @@ export function OrgEditModal({
 
           <div className="pp-onboard-field">
             <label className="pp-onboard-label pp-org-confirm-label" htmlFor="pp-delete-org-confirm-input">
-              <span>{tr("请输入组织名称", "Type the organization name")}</span>
+              <span>{tr("请输入工作区名称", "Type the workspace name")}</span>
               <span className="pp-org-confirm-target">{organization.name}</span>
               <span>{tr("以确认删除", "to confirm deletion")}</span>
             </label>

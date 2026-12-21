@@ -1,3 +1,5 @@
+import { HumanVerification } from "../shared/HumanVerification";
+import type { HumanAnswer, HumanChallenge } from "../../packages/agent/human-verification.ts";
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useI18n, type LocalePreference } from "../shared/i18n";
 import { CloudApiError, cloudBridge, type CloudMetaResponse } from "./cloud-bridge";
@@ -71,6 +73,7 @@ export function WebAuthGate({
   const [needsInvite, setNeedsInvite] = useState(false);
   const [isNewUser, setIsNewUser] = useState(false);
   const [cooldown, setCooldown] = useState(0);
+  const [challenge, setChallenge] = useState<HumanChallenge>();
   const [sendingCode, setSendingCode] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState("");
@@ -127,7 +130,7 @@ export function WebAuthGate({
     }
   };
 
-  const handleSendCode = async () => {
+  const handleSendCode = async (human?: HumanAnswer) => {
     const cleanEmail = email.trim();
     if (!cleanEmail || !cleanEmail.includes("@")) {
       setError(tr("请先输入有效的邮箱地址。", "Please enter a valid email address first."));
@@ -137,12 +140,19 @@ export function WebAuthGate({
     setError("");
     setNotice("");
     try {
-      const res = await cloudBridge.sendEmailOtp(cleanEmail, inviteCode);
+      const res = await cloudBridge.sendEmailOtp(cleanEmail, inviteCode, human);
+      setChallenge(undefined);
       setCooldown(res.cooldownSeconds ?? 60);
       if (res.isNewUser) setIsNewUser(true);
       if (res.devCode) setCode(res.devCode);
       setNotice(tr("6 位验证码已发送到你的邮箱，10 分钟内有效。", "A 6-digit verification code has been sent to your email. It expires in 10 minutes."));
     } catch (err) {
+      if (err instanceof CloudApiError && err.challenge) {
+        setChallenge(err.challenge);
+        if (human) setError(err.message);
+        return;
+      }
+      setChallenge(undefined);
       if (err instanceof CloudApiError) {
         if (err.inviteCodeRequired) {
           setNeedsInvite(true);
@@ -160,7 +170,7 @@ export function WebAuthGate({
 
   const handleEmailSubmit = async (ev: FormEvent) => {
     ev.preventDefault();
-    if (submitting) return;
+    if (submitting || sendingCode) return;
     const cleanEmail = email.trim();
     if (!cleanEmail || !cleanEmail.includes("@")) {
       setError(tr("请输入有效的邮箱地址。", "Please enter a valid email address."));
@@ -314,7 +324,7 @@ export function WebAuthGate({
           <div className="kl-web-auth-head">
             <img src="/icon.svg" alt="Keyline" className="kl-web-auth-emblem" />
             <h1>{tr("登录 Keyline 官方云工作台", "Sign in to Keyline Cloud Workspace")}</h1>
-            <p>{tr("统一账号，直连你电脑上的完整 Keyline 工作台、实时事项与跨设备审批", "One account to access your full Keyline workspace, live matters, and cross-device approvals.")}</p>
+            <p>{tr("登录后可免费接收团队分享。开通个人云服务，即可远程访问电脑和处理审批。", "Sign in to receive team shares for free. Activate personal cloud for remote access and approvals.")}</p>
             {inviteRequired && (
               <span className="kl-web-beta-pill">{tr("官方云内测中 · 新用户需邀请码，已注册账号直接登录", "Cloud Beta · Invite code required for new accounts; existing users sign in directly")}</span>
             )}
@@ -361,7 +371,9 @@ export function WebAuthGate({
               role="tab"
               aria-selected={authMode === "email"}
               className={`kl-web-auth-tab${authMode === "email" ? " is-active" : ""}`}
+              disabled={sendingCode || submitting}
               onClick={() => {
+                setChallenge(undefined);
                 setAuthMode("email");
                 setError("");
                 setNotice("");
@@ -374,7 +386,9 @@ export function WebAuthGate({
               role="tab"
               aria-selected={authMode === "handoff"}
               className={`kl-web-auth-tab${authMode === "handoff" ? " is-active" : ""}`}
+              disabled={sendingCode || submitting}
               onClick={() => {
+                setChallenge(undefined);
                 setAuthMode("handoff");
                 setError("");
                 setNotice("");
@@ -384,7 +398,10 @@ export function WebAuthGate({
             </button>
           </div>
 
-          {authMode === "email" ? (
+          {challenge ? (
+            <HumanVerification key={challenge.id} challenge={challenge} busy={sendingCode} error={error}
+              onVerify={handleSendCode} onBack={() => { setChallenge(undefined); setError(""); }} />
+          ) : authMode === "email" ? (
             <form className="kl-web-auth-form" onSubmit={(e) => { void handleEmailSubmit(e); }}>
               <label className="kl-web-field">
                 <span>{tr("邮箱地址", "Email Address")}</span>
@@ -393,8 +410,16 @@ export function WebAuthGate({
                   autoComplete="email"
                   placeholder="name@example.com"
                   value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  disabled={submitting}
+                  onChange={(e) => {
+                    setEmail(e.target.value);
+                    setNeedsInvite(false);
+                    setIsNewUser(false);
+                    setCode("");
+                    setInviteCode("");
+                    setNotice("");
+                    setError("");
+                  }}
+                  disabled={submitting || sendingCode}
                   required
                 />
               </label>
@@ -508,7 +533,7 @@ export function WebAuthGate({
           )}
 
           <div className="kl-web-auth-foot">
-            {tr("Keyline 桌面客户端可免费本地使用，无需登录官方云；同账号通用桌面端、网页端与手机 PWA。", "The Keyline desktop app is free to use locally without signing in. One account works across Desktop, Web, and Mobile PWA.")}
+            {tr("Keyline 桌面端可免费在本机使用，无需登录。一个账号通用桌面端、网页端与手机端。", "The Keyline desktop app is free to use locally without signing in. One account works across Desktop, Web, and Mobile PWA.")}
           </div>
         </div>
       </main>

@@ -1,3 +1,4 @@
+import { providerExports } from "./connectors/provider-test-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -7,8 +8,9 @@ import { describe, it } from "node:test";
 import { AgentEngine } from "./engine.ts";
 import { AgentStore } from "./store.ts";
 import { classifyAcpPermissionRequest } from "./runtime-adapter.ts";
-import { parseGitHubRepoSlug } from "./connectors/github-workspace.ts";
 import { QrOnboardingService } from "./connectors/qr-onboarding.ts";
+
+const { parseGitHubRepoSlug } = providerExports("github");
 
 function makeTempDir() {
   return mkdtempSync(join(tmpdir(), "keyline-unified-conn-"));
@@ -36,6 +38,48 @@ function createMockKeychainHost() {
 }
 
 describe("Unified Software Connections, Standalone Notifications & GitHub Watchers", () => {
+  it("publishes late stream status changes after endpoint_sync_now without repeating heartbeats", async () => {
+    const dir = makeTempDir();
+    const store = new AgentStore(dir);
+    const changes = [];
+    const engine = new AgentEngine(store, createMockKeychainHost().host, () => {}, (name, payload) => {
+      if (name === "connector-status-changed") changes.push(payload);
+    });
+    try {
+      const started = Promise.withResolvers();
+      engine.connectors.registerPlugin({
+        platform: "feishu",
+        verifySendsMessage: true,
+        async startStream(ctx, _emit, signal) {
+          ctx.onStatus("connecting");
+          started.resolve(ctx.onStatus);
+          await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+        },
+      });
+      const endpoint = store.connectors.upsertEndpoint({ platform: "feishu", label: "test", enabled: true });
+      const result = await engine.handle("endpoint_sync_now", { endpointId: endpoint.id });
+      assert.equal(result.ok, true);
+      const report = await started.promise;
+      const [snapshot] = await engine.handle("endpoints_list", {});
+      assert.equal(snapshot.endpoint.status, "connecting");
+      report("reconnecting", "offline");
+      report("reconnecting", "retrying");
+      report("connected");
+      const saved = store.connectors.getEndpoint(endpoint.id);
+      report("connected");
+      engine.connectors.stopEndpoint(endpoint.id);
+      report("error", "late callback from the stopped stream");
+      assert.equal(store.connectors.getEndpoint(endpoint.id).status, "connected");
+      assert.deepEqual(changes.map(change => change.status), ["connecting", "reconnecting", "reconnecting", "connected"]);
+      assert.equal(changes[2].lastError, "retrying");
+      assert.deepEqual(changes.at(-1), { id: endpoint.id, status: "connected", lastError: undefined, updatedAt: saved.updatedAt });
+    } finally {
+      engine.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("decouples software endpoints from partner bindings, supports standalone owner DM remote approvals, preserves secrets on unbind, and transfers IM endpoints cleanly", async () => {
     const dir = makeTempDir();
     const sentFeishu = [];

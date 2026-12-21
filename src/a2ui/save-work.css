@@ -1,0 +1,116 @@
+@import "../../packages/ui/segmented-capsule.css";
+
+.a2ui-secret-backdrop:has(> .work-save) {
+  container: save-surface / inline-size;
+  padding: 8px;
+}
+.a2ui-secret-sheet.work-save {
+  max-height: 100%;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  border-radius: var(--keyline-radius-overlay);
+  box-shadow: 0 6px 22px rgb(0 0 0 / 9%);
+}
+.work-save > * { flex: none; min-width: 0; }
+.work-save button:enabled { cursor: pointer; }
+.work-save-switch {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--keyline-radius-pill);
+  background: color-mix(in srgb, var(--keyline-text-primary) 4%, transparent);
+}
+.work-save-switch > .keyline-button[data-variant=capsule] {
+  flex: 1;
+  justify-content: center;
+  padding-inline: 6px;
+  font-size: var(--keyline-font-size-label);
+  color: var(--keyline-text-secondary);
+}
+.work-save-switch > .keyline-button[aria-pressed=true] {
+  color: var(--keyline-text-primary);
+  font-weight: 500;
+}
+@container save-surface (width < 255px) {
+  .a2ui-secret-sheet.work-save { padding: 12px 10px; gap: 8px; }
+  .work-save-switch > .keyline-button[data-variant=capsule] {
+    padding-inline: 3px;
+    white-space: normal;
+    min-width: 0;
+  }
+  .work-save-target { align-items: start; flex-wrap: wrap; }
+  .work-save-target button { padding: 0; }
+}
+.work-save .a2ui-secret-input { font-family: inherit; padding-inline: 10px; }
+.work-save-list button, .work-save-target button {
+  font: inherit;
+  background: none;
+  color: var(--keyline-text-primary);
+  border: 0;
+  border-radius: 6px;
+  text-align: left;
+  padding: 6px;
+}
+.work-save-list button:is(:hover, :focus-visible),
+.work-save-target button:is(:hover, :focus-visible) { background: var(--keyline-state-hover); }
+.work-save-target {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--keyline-font-size-body);
+}
+.work-save-target button { flex: none; color: var(--keyline-accent); font-size: var(--keyline-font-size-label); }
+.work-save-list, .work-save-details {
+  font-size: var(--keyline-font-size-label);
+  line-height: 1.55;
+  overflow: auto;
+  overscroll-behavior: contain;
+  max-height: min(28vh, 220px);
+  color: var(--keyline-text-secondary);
+  scrollbar-width: thin;
+}
+.work-save-list button { width: 100%; display: block; }
+.work-save-list small, .work-save-target small {
+  display: block;
+  margin-top: 2px;
+  color: var(--keyline-text-secondary);
+  font-size: var(--keyline-font-size-caption);
+}
+.work-save-details { border-block: 1px solid var(--keyline-surface-border); }
+.work-save-details summary { cursor: pointer; color: var(--keyline-text-primary); padding-block: 7px; }
+.work-save-details ul { padding-left: 18px; margin-top: 0; }
+.work-save-details p, .work-save-details pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
+.work-save [role=alert] { color: var(--keyline-status-error); }
+.work-save .a2ui-secret-actions { flex-wrap: wrap; }
+.work-pick .work-history-panel[data-open] { padding-block: 0; }
+.work-pick-button {
+  position: relative;
+  z-index: 1;
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  color: var(--keyline-accent);
+  font: inherit;
+  font-size: var(--keyline-font-size-label);
+  cursor: pointer;
+  padding: 4px 9px;
+}
+.work-pick-button:hover { background: var(--keyline-state-hover); }
+
+.a2ui-filedrop .work-local-button {
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  font-family: inherit;
+}
+.a2ui-filedrop :is(.work-local-button, .work-pick-button):focus-visible {
+  outline: 2px solid var(--keyline-accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}

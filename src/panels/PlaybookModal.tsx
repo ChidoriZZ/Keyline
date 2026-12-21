@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { RevisionHistory } from "./ProactiveRevision";
+import type { ProactiveRevisionDetail } from "../../packages/agent/proactive-revisions.ts";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { CapsuleSelect, Modal, Switch } from "../../packages/ui/index.js";
 import type {
@@ -23,19 +25,6 @@ import {
 import { tr, useI18n } from "../shared/i18n";
 
 const SHORTCUT_APP_PRESET_LABELS = APP_RULE_PRESETS.slice(0, 6).map((p) => p.label);
-
-function localizeAppPresetLabel(label: string): string {
-  switch (label) {
-    case "飞书": return tr("飞书", "Feishu");
-    case "微信": return tr("微信", "WeChat");
-    case "浏览器": return tr("浏览器", "Browser");
-    case "代码编辑器": return tr("代码编辑器", "Code Editor");
-    case "终端": return tr("终端", "Terminal");
-    case "邮件": return tr("邮件", "Mail");
-    case "钉钉": return tr("钉钉", "DingTalk");
-    default: return label;
-  }
-}
 
 function localizeFileExtPresetLabel(label: string): string {
   switch (label) {
@@ -81,6 +70,8 @@ export interface PlaybookInitialDraft {
   id?: string;
   projectId?: string | null;
   isBuiltin?: boolean;
+  pinned?: boolean;
+  autoSend?: boolean;
   title?: string;
   description?: string;
   slashSlug?: string;
@@ -104,6 +95,8 @@ function displayVarLabel(varName: string): string {
 }
 
 export function PlaybookEditorModal({
+  orgId,
+  onRevisionSaved,
   open,
   initial,
   agents,
@@ -114,6 +107,8 @@ export function PlaybookEditorModal({
 }: {
   open: boolean;
   initial?: PlaybookInitialDraft | null;
+  orgId?: string;
+  onRevisionSaved?: (detail: ProactiveRevisionDetail) => void;
   agents: AgentProfile[];
   projects?: readonly TaskProject[];
   onClose: () => void;
@@ -139,12 +134,20 @@ export function PlaybookEditorModal({
   const [showInContext, setShowInContext] = useState(true);
   const [showMore, setShowMore] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [revisionBusy, setRevisionBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState("");
 
+  const editingId = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      editingId.current = undefined;
+      return;
+    }
+    // Refreshing the workspace (including a restore) must not clear the user's other fields.
+    if (initial?.id && editingId.current === initial.id) return;
+    editingId.current = initial?.id;
     setTitle(initial?.title ?? "");
     const initialProjValid = Boolean(
       !initial?.isBuiltin
@@ -226,7 +229,7 @@ export function PlaybookEditorModal({
 
   const handleSubmit = async (e?: FormEvent) => {
     e?.preventDefault();
-    if (!title.trim() || !promptTemplate.trim() || saving) return;
+    if (!title.trim() || !promptTemplate.trim() || saving || revisionBusy) return;
     setSaving(true);
     setError("");
     try {
@@ -242,7 +245,7 @@ export function PlaybookEditorModal({
         defaultMode,
         ...(agentId ? { agentId } : {}),
         promptTemplate: promptTemplate.trim(),
-        autoSend: true,
+        autoSend: initial?.autoSend ?? true,
         showInLauncher: showInContext,
         showInContext,
         acceptsInput,
@@ -251,7 +254,7 @@ export function PlaybookEditorModal({
           matchApps: combinedMatchApps,
           matchUrlPatterns: parsedMatchUrls,
         }),
-        pinned: true,
+        pinned: initial?.pinned ?? true,
       });
       onSaved(saved);
       onClose();
@@ -283,7 +286,7 @@ export function PlaybookEditorModal({
       title={isEditing ? tr("编辑快捷指令", "Edit Quick Action") : tr("新建快捷指令", "New Quick Action")}
       description={tr("把常用提问存成一键指令，随时在对话和闪派中调用。", "Save frequent prompts as one-click actions to run anytime in chat or Quick Dispatch.")}
       onCancel={() => {
-        if (!saving && !deleting) onClose();
+        if (!saving && !deleting && !revisionBusy) onClose();
       }}
       className="pp-org-modal pp-playbook-modal"
       actions={(
@@ -294,7 +297,7 @@ export function PlaybookEditorModal({
                 <button
                   type="button"
                   className="pp-org-ghost-btn"
-                  disabled={deleting || saving}
+                  disabled={deleting || saving || revisionBusy}
                   onClick={() => setConfirmDelete(false)}
                 >
                   {tr("取消删除", "Cancel")}
@@ -302,7 +305,7 @@ export function PlaybookEditorModal({
                 <button
                   type="button"
                   className="pp-org-danger-btn"
-                  disabled={deleting || saving}
+                  disabled={deleting || saving || revisionBusy}
                   onClick={() => { void handleDelete(); }}
                 >
                   {deleting ? tr("删除中…", "Deleting…") : tr("确认删除", "Confirm Delete")}
@@ -313,7 +316,7 @@ export function PlaybookEditorModal({
                 type="button"
                 className="pp-text-link"
                 data-destructive="true"
-                disabled={deleting || saving}
+                disabled={deleting || saving || revisionBusy}
                 onClick={() => setConfirmDelete(true)}
               >
                 {tr("删除", "Delete")}
@@ -324,7 +327,7 @@ export function PlaybookEditorModal({
             <button
               type="button"
               className="pp-org-ghost-btn"
-              disabled={saving || deleting}
+              disabled={saving || deleting || revisionBusy}
               onClick={onClose}
             >
               {tr("取消", "Cancel")}
@@ -332,7 +335,7 @@ export function PlaybookEditorModal({
             <button
               type="button"
               className="pp-onboard-primary-btn pp-org-save-btn"
-              disabled={!title.trim() || !promptTemplate.trim() || saving || deleting}
+              disabled={!title.trim() || !promptTemplate.trim() || saving || deleting || revisionBusy}
               onClick={() => { void handleSubmit(); }}
             >
               {saving ? tr("保存中…", "Saving…") : isEditing ? tr("保存", "Save") : tr("创建", "Create")}
@@ -364,9 +367,19 @@ export function PlaybookEditorModal({
             rows={5}
             required
             value={promptTemplate}
+            disabled={revisionBusy}
             placeholder={tr("写清楚每次调用时想让伙伴做什么；如需每次临时填入内容，可用 {{input}} 占位", "Describe what you want your Partner to do each time; use {{input}} for text filled in at run time")}
             onChange={(e) => setPromptTemplate(e.target.value)}
           />
+          {orgId && initial?.id && !isBuiltinShortcut && (
+            <RevisionHistory key={initial.id} orgId={orgId} projectId={initial.projectId ?? undefined}
+              id={initial.id} kind="shortcut" onBusy={setRevisionBusy} original={initial.promptTemplate ?? ""}
+              disabled={saving || deleting || promptTemplate !== initial.promptTemplate || projectId !== (initial.projectId ?? "")}
+              onRestored={detail => {
+                setPromptTemplate(detail.body);
+                onRevisionSaved?.(detail);
+              }}/>
+          )}
           {detectedVars.length > 0 && (
             <span className="pp-playbook-var-hint">
               {tr("运行时会提示填写：{vars}", "Prompts for input when run: {vars}", {
@@ -555,7 +568,7 @@ export function PlaybookEditorModal({
                       <span className="pp-onboard-optional">{tr("选填 · 仅在指定软件里自动推荐，留空表示所有软件通用", "Optional · Auto-suggest only in these apps; leave blank for all apps")}</span>
                     </label>
                     <div className="pp-shortcut-ext-presets" role="group" aria-label={tr("常用应用预设", "Common app presets")}>
-                      {SHORTCUT_APP_PRESET_LABELS.map((label) => {
+                      {SHORTCUT_APP_PRESET_LABELS.map((label, index) => {
                         const active = matchApps.some((item) => item.toLowerCase() === label.toLowerCase());
                         return (
                           <button
@@ -571,7 +584,7 @@ export function PlaybookEditorModal({
                               );
                             }}
                           >
-                            {localizeAppPresetLabel(label)}
+                            {APP_RULE_PRESETS[index]?.label ?? label}
                           </button>
                         );
                       })}
@@ -606,7 +619,7 @@ export function PlaybookEditorModal({
                       type="text"
                       className="pp-onboard-input"
                       value={matchUrlsText}
-                      placeholder={tr("例如：github.com, feishu.cn（逗号分隔，留空不限）", "e.g., github.com, feishu.cn (comma separated, blank for any)")}
+                      placeholder={tr("例如：example.org, docs.example.com（逗号分隔，留空不限）", "e.g., example.org, docs.example.com (comma separated, blank for any)")}
                       onChange={(e) => setMatchUrlsText(e.target.value)}
                     />
                   </div>
@@ -643,11 +656,13 @@ export function PlaybookEditorModal({
 export function PlaybookRunParamsModal({
   playbook,
   trailingBody = "",
+  destination,
   onCancel,
   onRun,
 }: {
   playbook: QuickAction | null;
   trailingBody?: string;
+  destination?: { agent: string; project?: string };
   onCancel: () => void;
   onRun: (renderedText: string, mode: QuickActionRunMode, playbook: QuickAction) => void;
 }) {
@@ -671,7 +686,9 @@ export function PlaybookRunParamsModal({
 
   if (!playbook) return null;
 
+  const incomplete = !!destination && vars.some(name => !values[name]?.trim());
   const submitWithMode = (targetMode: QuickActionRunMode) => {
+    if (incomplete) return;
     const rendered = applyPlaybookVariables(
       playbook.promptTemplate ?? "",
       values,
@@ -702,6 +719,7 @@ export function PlaybookRunParamsModal({
           <button
             type="button"
             className="pp-org-ghost-btn"
+            disabled={incomplete}
             onClick={() => submitWithMode(mode === "task" ? "chat" : "task")}
           >
             {mode === "task" ? tr("对话发送", "Send in Chat") : tr("后台运行", "Run in Background")}
@@ -709,6 +727,7 @@ export function PlaybookRunParamsModal({
           <button
             type="button"
             className="pp-onboard-primary-btn pp-org-save-btn"
+            disabled={incomplete}
             onClick={() => handleRun()}
           >
             {mode === "task" ? tr("启动任务", "Start Task") : tr("发送", "Send")}
@@ -717,8 +736,17 @@ export function PlaybookRunParamsModal({
       )}
     >
       <form className="pp-org-modal-form" onSubmit={handleRun}>
+        {destination && <p className="pp-playbook-run-desc">
+          {tr("执行伙伴 · {name}", "Partner · {name}", { name: destination.agent })}
+          {destination.project && tr("　后台任务归入「{name}」", " · Background tasks in {name}", { name: destination.project })}
+        </p>}
         {playbook.description && (
           <p className="pp-playbook-run-desc">{playbook.description}</p>
+        )}
+        {!vars.length && (
+          <div className="pp-playbook-run-desc" style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>
+            {playbook.promptTemplate}
+          </div>
         )}
         {vars.map((varName, idx) => {
           const label = displayVarLabel(varName);

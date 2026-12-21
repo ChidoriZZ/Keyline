@@ -170,6 +170,36 @@ test("AgentDaemonServer authenticates via Bearer token, hot-swaps UI hosts, queu
   assert.equal(existsSync(socketPath), false);
 });
 
+test("a replacement host receives a fresh browser inventory call even when the old host never replied", async (t) => {
+  const dir = tempDir(t, "keyline-daemon-uds-");
+  const socketPath = join(dir, "d.sock");
+  const daemon = new AgentDaemonServer({
+    dataDir: dir, socketPath, runtimeHash: "test", version: "test", handleRpc: () => null,
+  });
+  t.after(() => daemon.shutdown());
+  const { token } = await daemon.start();
+  const oldHost = await connectUdsClient(socketPath);
+  t.after(() => oldHost.close());
+  oldHost.send({ type: "hello", token, clientRole: "host" });
+  await oldHost.nextMessage();
+
+  const cancelled = assert.rejects(daemon.callHost("browser_tab_list", {}), /已断开连接/);
+  assert.equal((await oldHost.nextMessage()).method, "browser_tab_list");
+  const newHost = await connectUdsClient(socketPath);
+  t.after(() => newHost.close());
+  newHost.send({ type: "hello", token, clientRole: "host" });
+  assert.equal((await newHost.nextMessage()).reattached, true);
+  await Promise.race([
+    cancelled,
+    waitUntil(() => false, 500).then(() => {}),
+  ]);
+
+  const pending = daemon.callHost("browser_tab_list", {});
+  const call = await newHost.nextMessage();
+  newHost.send({ hostReply: call.hostCall, ok: true, result: [] });
+  assert.deepEqual(await pending, []);
+});
+
 test("AsyncCommandManager preserves detached POSIX commands across restart and reattaches both running and already-finished jobs", async (t) => {
   if (process.platform === "win32") return;
   const dir = tempDir(t, "keyline-acmd-reattach-");
@@ -571,4 +601,55 @@ test("Staged update registration, runtime_work_status, Drain mode pause, and aut
   assert.equal(hostCalls[0]?.method, "app.apply_staged_update");
   assert.equal(hostCalls[0]?.args.preserveDaemon, true);
   assert.equal(engine.asyncCommands.getStatus(cmd2.jobId)?.status, "running", "UI-only swap must keep async commands running");
+});
+
+test("a direct host update must never also launch a previous staged update while exiting", async (t) => {
+  const dir = tempDir(t);
+  const stagedBundlePath = join(dir, ".Keyline Dev.staged.app");
+  const targetBundlePath = join(dir, "Keyline Dev.app");
+  mkdirSync(stagedBundlePath);
+  mkdirSync(targetBundlePath);
+  const store = new AgentStore(dir);
+  seedTestTeam(store.workspace);
+  const calls = [];
+  const engine = new AgentEngine(store, async method => {
+    calls.push(method);
+    return { ok: true };
+  }, () => {}, () => {}, { runtimeHash: "current", daemonMode: true });
+  t.after(() => { engine.close(); store.close(); });
+  engine.handle("staged_update_register", {
+    stagedBundlePath, targetBundlePath, bundleId: "dev.keyline.launcher.dev",
+    version: "0.4.0", revision: "old-staged", agentRuntimeHash: "old",
+  });
+  await engine.handle("host_prepare_exit", { mode: "full_update_idle" });
+  // Both the background timer and a run finishing may publish during shutdown.
+  engine.tickBackground();
+  engine.tickBackground();
+  assert.deepEqual(calls.filter(method => method.startsWith("app.")), ["app.request_exit"]);
+});
+
+test("a rejected swap allows later work and a single retry", async (t) => {
+  const dir = tempDir(t);
+  const stagedBundlePath = join(dir, ".Keyline Dev.staged.app");
+  const targetBundlePath = join(dir, "Keyline Dev.app");
+  mkdirSync(stagedBundlePath);
+  mkdirSync(targetBundlePath);
+  const store = new AgentStore(dir);
+  seedTestTeam(store.workspace);
+  const calls = [];
+  const engine = new AgentEngine(store, async method => {
+    calls.push(method);
+    if (calls.length === 1) throw new Error("busy");
+    return { ok: true };
+  }, () => {}, () => {}, { runtimeHash: "current", daemonMode: true });
+  t.after(() => { engine.close(); store.close(); });
+  engine.handle("staged_update_register", {
+    stagedBundlePath, targetBundlePath, bundleId: "dev.keyline.launcher.dev",
+    version: "0.4.0", revision: "old-staged", agentRuntimeHash: "old",
+  });
+  await assert.rejects(engine.handle("update_apply_now", {}), /busy/);
+  assert.equal(engine.getRuntimeWorkStatus().drainMode, false);
+  engine.setDrainMode(true);
+  await assert.rejects(engine.handle("update_apply_now", {}), /正在更新/);
+  assert.deepEqual(calls, ["app.apply_staged_update", "app.apply_staged_update"]);
 });

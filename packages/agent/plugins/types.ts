@@ -9,9 +9,12 @@ import type {
 } from "../connectors/types.ts";
 import type { ApplyWorkspaceChangesResult, WorkspaceDiffSummary } from "../workspace-diff.ts";
 import type { A2UISurfaceState } from "../a2ui.ts";
+import type { CapabilityDeclarations } from "./capability-types.ts";
 import type { MicroToolTriggerIntent, ToolRegistryRecord } from "../protocol.ts";
 
 export const KEYLINE_PLUGIN_SCHEMA_VERSION = 1 as const;
+export const MAX_SUPPORTED_PLUGIN_SCHEMA = 3 as const;
+export const KEYLINE_CAPABILITY_SCHEMA_VERSION = 2 as const;
 export const KEYLINE_PLUGIN_MANIFEST_FILE = "manifest.json";
 export const KEYLINE_PLUGIN_REGISTRY_FILE = "registry.json";
 export const KEYLINE_PLUGIN_BINDINGS_FILE = "project-bindings.json";
@@ -111,6 +114,8 @@ export interface KeylinePluginRuntimeSpec {
   /** Relative path to entry script (e.g. `plugin.mjs` / `bridge.mjs`). */
   entry: string;
   permissions: KeylinePluginPermission[];
+  /** Start the managed runtime when the plugin is loaded or enabled. */
+  startOnEnable?: boolean;
   sidecar?: KeylinePluginSidecarSpec;
 }
 
@@ -213,6 +218,7 @@ export interface PluginMicroToolContribution {
   description: string;
   entry: string;
   ui?: "a2ui" | "schema" | "webview";
+  /** Retained when reading legacy manifests. Tool launch remains independent of projects. */
   scopeMode?: "global" | "project_bound";
   keywords?: string[];
   triggers?: MicroToolTriggerIntent[];
@@ -406,7 +412,9 @@ export interface PluginIslandSnapshotResponse {
   updatedAt: number;
 }
 
-export interface KeylinePluginContributes {
+export interface KeylinePluginContributes extends Partial<CapabilityDeclarations> {
+  /** Privileged connector ABI. Installing requires a matching host trust pin. */
+  provider?: {id:string;entry:string};
   connectors?: readonly PluginConnectorContribution[];
   workspaceHooks?: readonly PluginWorkspaceHookContribution[];
   workspaceDiff?: readonly PluginWorkspaceDiffContribution[];
@@ -421,7 +429,7 @@ export interface KeylinePluginContributes {
 }
 
 export interface KeylinePluginManifest {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2 | 3;
   kind: "plugin";
   slug: string;
   name: string;
@@ -441,6 +449,12 @@ export interface KeylinePluginManifest {
 }
 
 export interface KeylinePluginImportPreview {
+  pluginSchema?: KeylinePluginManifest["schemaVersion"];
+  connectorProvider?: 1;
+  startOnEnable?: boolean;
+  upgradeImpact?: { grants:number; partners:number; pending:number };
+  addedPermissions?: KeylinePluginPermission[];
+  changeKey?: string;
   format: "kplugin-zip-v1" | "directory";
   slug: string;
   name: string;
@@ -456,6 +470,12 @@ export interface KeylinePluginImportPreview {
   riskLevel: "standard" | "elevated";
   riskNotice?: string;
   contributionSummary: {
+    accounts?: number;
+    actions?: number;
+    resources?: number;
+    eventSources?: number;
+    webApps?: number;
+    skills?: number;
     connectors: number;
     workspaceHooks: number;
     workspaceDiff?: number;
@@ -477,6 +497,7 @@ export interface KeylinePluginImportPreview {
   totalBytes: number;
   hasChecksums: boolean;
   checksumVerified: boolean;
+  publisherFingerprint?: string;
   iconDataUrl?: string;
   isUpgrade: boolean;
   existingVersion?: string;
@@ -504,11 +525,14 @@ export interface KeylinePluginSidecarStatus {
 export interface KeylinePluginRecord {
   slug: string;
   enabled: boolean;
+  /** Per package import, unchanged by toggles and restarts. Older installs have no ID. */
+  packageInstallId?: string;
   installedAt: number;
   updatedAt: number;
   packageDir: string;
   dataDir: string;
   checksumVerified: boolean;
+  publisherFingerprint?: string;
   fileCount: number;
   totalBytes: number;
   iconDataUrl?: string;

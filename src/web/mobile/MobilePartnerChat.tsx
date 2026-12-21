@@ -1,10 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ConversationMessage,
   Run,
   Snapshot,
 } from "../../../packages/agent/protocol.ts";
 import { PartnerAvatar } from "../../panels/PartnerAvatar.tsx";
+import { MobileCardInteraction } from "./mobile-card-context.ts";
+import type { MatterReplyInteractionState } from "../../panels/AgentSnippetCard";
+import { AI_ACCOUNT_LIMIT } from "../../../packages/agent/service-entitlements.ts";
+import { KEYLINE_RUNTIME_ID } from "../../../packages/agent/runtime-catalog.ts";
+import { LiveAiUpgrade } from "../../shared/PlanGuide";
 import { useConversationStreamScroll } from "../../panels/conversation-stream-scroll.ts";
 import { selectChannelPendingApprovals } from "../../shared/approval-presentation.ts";
 import { useI18n } from "../../shared/i18n.ts";
@@ -72,11 +77,13 @@ function RunTraceCollapsible({ run }: { run?: Run }) {
 export function MobilePartnerChat({
   target,
   store,
+  active,
   onBack,
   onOpenMatter,
 }: {
   target: MobileChatTarget;
   store: MobileWorkspaceStore;
+  active: boolean;
   onBack: () => void;
   onOpenMatter: (taskId: string) => void;
 }) {
@@ -85,6 +92,7 @@ export function MobilePartnerChat({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [optimisticMsgs, setOptimisticMsgs] = useState<ConversationMessage[]>([]);
+  const prefillRef = useRef<NonNullable<MatterReplyInteractionState["onPrefillPrompt"]>>(null);
 
   const agent = target.agentId ? store.agentsById.get(target.agentId) : undefined;
 
@@ -107,14 +115,22 @@ export function MobilePartnerChat({
     }
   }, [store, target.channelId, tr]);
 
+  const hasOpened = useRef(false);
+  const wasActive = useRef(false);
   useEffect(() => {
-    setLoading(true);
-    setSnapshot(null);
-    setOptimisticMsgs([]);
-    void loadSnapshot(true);
-  }, [target.channelId]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (active && !wasActive.current) {
+      if (hasOpened.current) {
+        cloudBridge.scheduleChannelSnapshotRefresh(target.channelId);
+      } else {
+        hasOpened.current = true;
+        void loadSnapshot(true);
+      }
+    }
+    wasActive.current = active;
+  }, [active, loadSnapshot, target.channelId]);
 
   useEffect(() => {
+    if (!active) return;
     const offAgent = cloudBridge.addEventListener("agent-event", (payload) => {
       if (!payload || typeof payload !== "object") return;
       const snap = payload as Snapshot;
@@ -134,7 +150,7 @@ export function MobilePartnerChat({
       offAgent();
       offWs();
     };
-  }, [target.channelId]);
+  }, [active, target.channelId]);
 
   const runsById = useMemo(() => {
     const map = new Map<string, Run>();
@@ -145,8 +161,8 @@ export function MobilePartnerChat({
   }, [snapshot?.runs]);
 
   const activeRuns = useMemo(
-    () => (snapshot?.runs ?? []).filter((r) => r.status === "running"),
-    [snapshot?.runs],
+    () => store.workstationOnline ? (snapshot?.runs ?? []).filter((r) => r.status === "running") : [],
+    [store.workstationOnline, snapshot?.runs],
   );
 
   const liveRuns = useMemo(
@@ -165,7 +181,7 @@ export function MobilePartnerChat({
     [target.channelId, liveRuns],
   );
 
-  const isRunning = activeRuns.length > 0 || Boolean(activeChatRun);
+  const isRunning = store.workstationOnline && (activeRuns.length > 0 || Boolean(activeChatRun));
 
   const channelApprovals = useMemo(
     () => selectChannelPendingApprovals(store.pendingApprovals, target.channelId),
@@ -180,6 +196,8 @@ export function MobilePartnerChat({
 
   const isChatReady = !loading;
   const lastMsg = messages.length > 0 ? messages[messages.length - 1] : undefined;
+  const latestRun = lastMsg?.runId ? runsById.get(lastMsg.runId) : undefined;
+  const latestRunId = snapshot?.runs?.at(-1)?.id ?? lastMsg?.runId;
   const activeRunScrollSignature = activeRuns
     .map((r) => `${r.id}:${r.phase ?? ""}:${r.draftText?.length ?? 0}:${r.tools?.length ?? 0}:${r.thinking?.length ?? 0}`)
     .join(",");
@@ -228,11 +246,15 @@ export function MobilePartnerChat({
       cloudBridge.scheduleChannelSnapshotRefresh(target.channelId);
     } catch (err) {
       setOptimisticMsgs((prev) => prev.filter((m) => m.id !== tempId));
-      store.showToast(
-        err instanceof Error ? err.message : tr("发送失败，请重试", "Failed to send message"),
-        "error",
-      );
+      throw err;
     }
+  };
+
+  const cardInteraction: MatterReplyInteractionState = {
+    busy: !active || !store.workstationOnline || isRunning
+      || refreshing || optimisticMsgs.length > 0 || channelApprovals.length > 0,
+    onSendPrompt: prompt => handleSend(prompt, []),
+    onPrefillPrompt: prompt => prefillRef.current?.(prompt),
   };
 
   const quickPrompts = [
@@ -257,18 +279,16 @@ export function MobilePartnerChat({
               className={`m-live-dot${
                 isRunning
                   ? " is-busy"
-                  : store.onlineWorkstations.length > 0
+                  : store.workstationOnline
                     ? ""
                     : " is-off"
               }`}
             />
             <span>
+              {isRunning || !store.workstationOnline ? `${store.computerLabel} · ` : ""}
               {isRunning
                 ? formatLiveChatPhaseLabel(activeChatRun?.phase ?? activeRuns[0]?.phase)
-                : target.subtitle
-                  || (store.onlineWorkstations.length > 0
-                    ? tr("在线就绪", "Ready")
-                    : tr("离线排队", "Queue Mode"))}
+                : store.workstationOnline ? store.workstationName : tr("离线排队", "Queue Mode")}
             </span>
           </>
         }
@@ -303,8 +323,9 @@ export function MobilePartnerChat({
             <p>
               {agent?.roleTitle || agent?.description
                 || tr(
-                  "直接发消息或上传照片，你电脑上的引擎将立即处理并实时回传。",
-                  "Send a message or photo—your desktop runtime will respond and stream live.",
+                  "给「{name}」上的伙伴发送消息或照片。",
+                  "Send a message or photo to your partner on {name}.",
+                  { name: store.workstationName },
                 )}
             </p>
             <div className="m-quick-prompts">
@@ -313,7 +334,9 @@ export function MobilePartnerChat({
                   key={sample}
                   type="button"
                   className="m-quick-prompt-btn"
-                  onClick={() => { void handleSend(sample, []); }}
+                  onClick={() => { void handleSend(sample, []).catch(err => {
+                    store.showToast(err instanceof Error ? err.message : tr("发送失败，请重试", "Failed to send message"), "error");
+                  }); }}
                 >
                   {sample}
                 </button>
@@ -321,7 +344,7 @@ export function MobilePartnerChat({
             </div>
           </div>
         ) : (
-          <>
+          <MobileCardInteraction.Provider value={cardInteraction}>
             {messages.map((msg) => {
               const isUser = msg.role === "user";
               const run = msg.runId ? runsById.get(msg.runId) : undefined;
@@ -360,7 +383,11 @@ export function MobilePartnerChat({
                   ) : (
                     <div className="m-bubble-assistant">
                       <RunTraceCollapsible run={run} />
-                      <MobileMarkdown text={msg.text} />
+                      <MobileMarkdown
+                        text={msg.text}
+                        streaming={run?.status === "running" && msg === lastMsg}
+                        superseded={msg.role !== "assistant" || msg !== lastMsg || msg.runId !== latestRunId}
+                      />
                       {(msg.attachments?.length ?? 0) > 0 && (
                         <div className="m-att-list">
                           {msg.attachments.map((att) => (
@@ -381,6 +408,13 @@ export function MobilePartnerChat({
               );
             })}
 
+            {!isRunning && latestRun?.status === "failed" && latestRun.error === AI_ACCOUNT_LIMIT &&
+              latestRun.runtimeProviderId === KEYLINE_RUNTIME_ID && (
+                <div className="m-bubble-system">
+                  <div>{tr("Keyline AI 剩余额度不足，请缩短上下文或等待额度重置。", "Insufficient Keyline AI allowance. Shorten the context or wait for a reset.")}</div>
+                  <LiveAiUpgrade />
+                </div>
+              )}
             {activeRuns.map((run) => {
               const activeTool = [...(run.tools ?? [])].reverse().find((t) => t.status === "running");
               return (
@@ -407,7 +441,7 @@ export function MobilePartnerChat({
                 </div>
               );
             })}
-          </>
+          </MobileCardInteraction.Provider>
         )}
             {channelApprovals.map((ap) => (
               <MobileApprovalCard
@@ -432,13 +466,15 @@ export function MobilePartnerChat({
       </div>
 
       <MobileComposer
+        prefillRef={prefillRef}
+        draftSlot={store.draftSlot("chat", target.channelId)}
         placeholder={tr("给 {name} 发消息…", "Message {name}…", { name: target.title })}
         running={isRunning}
         hintText={
           isRunning
             ? tr("伙伴正在回复中…", "Partner is responding…")
-            : store.onlineWorkstations.length === 0
-              ? tr("无在线电脑 · 消息将入队待上线自动回复", "No desktop online · Messages queue until online")
+            : !store.workstationOnline
+              ? tr("消息等待「{name}」上线后发送", "Messages wait for {name}", { name: store.workstationName })
               : undefined
         }
         onSend={handleSend}

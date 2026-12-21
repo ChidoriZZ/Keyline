@@ -6,6 +6,10 @@ import type {
   MessageExternalOrigin,
 } from "../../packages/agent/protocol";
 import { tr } from "./i18n.ts";
+import {
+  cleanExternalChannelTitle, isOpaqueExternalId, localizePlatformLabel, platformLabelFromId, resolvePlatformKey,
+} from "../plugins/legacy-message-origin.ts";
+export { cleanExternalChannelTitle, isOpaqueExternalId };
 
 export type ExternalOriginScopeKind = "group" | "dm" | "relay" | "forum";
 
@@ -13,7 +17,7 @@ export interface ExternalOriginBadge {
   platformKey: ConnectorPlatform | "external";
   platformLabel: string;
   scopeKind: ExternalOriginScopeKind;
-  /** Primary short badge label, e.g. "飞书群聊" / "飞书私聊" / "飞书群接力" */
+  /** Primary short badge label, e.g. "平台群聊" / "平台私聊" / "平台群接力" */
   scopeLabel: string;
   /** Meaningful group / thread name when distinct from generic fallback */
   chatName?: string;
@@ -28,141 +32,6 @@ export interface ExternalOriginBadge {
 export interface ResolvedExternalMessageDisplay {
   badge?: ExternalOriginBadge;
   bodyText: string;
-}
-
-const KNOWN_PLATFORMS: Record<string, ConnectorPlatform> = {
-  "飞书": "feishu",
-  feishu: "feishu",
-  lark: "feishu",
-  "钉钉": "dingtalk",
-  dingtalk: "dingtalk",
-  "微信": "wechat",
-  "个人微信": "wechat",
-  "微信插件": "ext:agent-wechat",
-  "wechat plugin": "ext:agent-wechat",
-  "agent-wechat": "ext:agent-wechat",
-  wechat: "wechat",
-  weixin: "wechat",
-  "企业微信": "wecom",
-  "企微": "wecom",
-  wecom: "wecom",
-  wework: "wecom",
-  github: "github",
-  slack: "ext:slack",
-  telegram: "ext:telegram",
-  reddit: "ext:reddit",
-  webhook: "webhook",
-  "通用 webhook": "webhook",
-};
-
-const OPAQUE_ID_RE = /^(?:ou_|on_|oc_|cli_|om_|union_|open_|user_|staff_|chat_|wxid_)[a-zA-Z0-9_-]{4,}$|^[0-9a-f]{16,}$|^[0-9a-f]{8}-[0-9a-f-]{12,}$|^[a-zA-Z0-9._-]+@im\.(?:wechat|bot)$/i;
-
-export function isOpaqueExternalId(value?: string | null): boolean {
-  const clean = value?.trim();
-  if (!clean) return true;
-  return OPAQUE_ID_RE.test(clean);
-}
-
-export function cleanExternalChannelTitle(rawTitle?: string | null, platformLabel?: string): string {
-  const trimmed = (rawTitle ?? "").trim();
-  if (!trimmed) return "";
-  let stripped = trimmed
-    .replace(/^\[(?:飞书|钉钉|微信(?:插件)?|企业微信|企微|Reddit|Lark|Feishu|DingTalk|WeChat(?:\s+Plugin)?|WeCom)\]\s*/i, "")
-    .trim();
-  const cleanPlat = platformLabel?.trim();
-  if (cleanPlat) {
-    if (stripped.startsWith(`[${cleanPlat}]`)) {
-      stripped = stripped.slice(cleanPlat.length + 2).trim();
-    }
-    if (stripped.startsWith(`${cleanPlat} · `)) {
-      stripped = stripped.slice(cleanPlat.length + 3).trim();
-    }
-  }
-  return stripped;
-}
-
-function formatExtPlatformLabel(extKey: string): string {
-  const clean = extKey.replace(/^ext:/, "").replace(/^keyline-connector-/, "");
-  if (clean === "agent-wechat") return tr("微信插件", "WeChat Plugin");
-  if (clean === "slack") return "Slack";
-  if (clean === "telegram") return "Telegram";
-  if (clean === "reddit") return "Reddit";
-  if (clean === "email") return "Email";
-  if (clean === "caldav") return "CalDAV";
-  if (clean === "notion") return "Notion";
-  if (clean === "linear") return "Linear";
-  return clean || tr("外部", "External");
-}
-
-function resolvePlatformKey(platform?: string, platformLabel?: string): ConnectorPlatform | "external" {
-  if (
-    platform === "feishu"
-    || platform === "dingtalk"
-    || platform === "wechat"
-    || platform === "wecom"
-    || platform === "github"
-    || platform === "webhook"
-    || (typeof platform === "string" && platform.startsWith("ext:"))
-  ) {
-    return platform as ConnectorPlatform;
-  }
-  if (platform === "slack" || platform === "telegram" || platform === "reddit" || platform === "email" || platform === "caldav" || platform === "notion" || platform === "linear") {
-    return `ext:${platform}` as ConnectorPlatform;
-  }
-  const key = (platformLabel ?? platform ?? "").trim().toLowerCase();
-  return KNOWN_PLATFORMS[key] ?? KNOWN_PLATFORMS[(platformLabel ?? "").trim()] ?? "external";
-}
-
-function localizePlatformLabel(
-  platformKey: ConnectorPlatform | "external",
-  rawLabel?: string,
-): string {
-  const canonical = platformKey === "feishu" ? tr("飞书", "Feishu")
-    : platformKey === "dingtalk" ? tr("钉钉", "DingTalk")
-      : platformKey === "wechat" ? tr("微信", "WeChat")
-        : platformKey === "wecom" ? tr("企业微信", "WeCom")
-          : platformKey === "webhook" ? "Webhook"
-            : typeof platformKey === "string" && platformKey.startsWith("ext:")
-              ? formatExtPlatformLabel(platformKey)
-              : tr("外部", "External");
-  const trimmed = rawLabel?.trim();
-  if (!trimmed) return canonical;
-  if (
-    trimmed === "飞书"
-    || trimmed === "钉钉"
-    || trimmed === "微信"
-    || trimmed === "个人微信"
-    || trimmed === "微信插件"
-    || trimmed === "企业微信"
-    || trimmed === "企微"
-    || trimmed === "外部"
-    || trimmed.toLowerCase() === "通用 webhook"
-    || trimmed.toLowerCase() === "wechat plugin"
-  ) {
-    return canonical;
-  }
-  return trimmed;
-}
-
-function platformLabelFromId(channelId?: string): { platformKey: ConnectorPlatform | "external"; platformLabel: string } {
-  if (channelId?.startsWith("ext:feishu:")) return { platformKey: "feishu", platformLabel: tr("飞书", "Feishu") };
-  if (channelId?.startsWith("ext:dingtalk:")) return { platformKey: "dingtalk", platformLabel: tr("钉钉", "DingTalk") };
-  if (channelId?.startsWith("ext:wechat:")) return { platformKey: "wechat", platformLabel: tr("微信", "WeChat") };
-  if (channelId?.startsWith("ext:wecom:")) return { platformKey: "wecom", platformLabel: tr("企业微信", "WeCom") };
-  if (channelId?.startsWith("ext:slack:")) return { platformKey: "ext:slack", platformLabel: "Slack" };
-  if (channelId?.startsWith("ext:telegram:")) return { platformKey: "ext:telegram", platformLabel: "Telegram" };
-  if (channelId?.startsWith("ext:reddit:")) return { platformKey: "ext:reddit", platformLabel: "Reddit" };
-  if (channelId?.startsWith("ext:webhook:")) return { platformKey: "webhook", platformLabel: "Webhook" };
-  if (channelId?.startsWith("ext:ext:")) {
-    const rest = channelId.slice("ext:".length);
-    const secondColon = rest.indexOf(":", 4);
-    const extPlatform = secondColon > 4 ? rest.slice(0, secondColon) : rest;
-    return {
-      platformKey: extPlatform as ConnectorPlatform,
-      platformLabel: formatExtPlatformLabel(extPlatform),
-    };
-  }
-  return { platformKey: "external", platformLabel: tr("外部", "External") };
 }
 
 function localizeGenericChatTitle(title: string): string {
@@ -276,7 +145,7 @@ function parseLegacyExternalPrefix(
   const inner = firstLine.slice(1, -1).trim();
   let rest = text.slice(nlIdx + 1);
 
-  // Legacy relay prefix: "[飞书 群内接力 · 来自伙伴「X」· 第 1/2 跳]"
+  // Legacy relay prefix: "[平台 群内接力 · 来自伙伴「X」· 第 1/2 跳]"
   const relayMatch = inner.match(/^(.+?)\s+群内接力\s*·\s*来自伙伴「([^」]+)」(?:\s*·\s*第\s*(\d+)\/(\d+)\s*跳)?$/);
   if (relayMatch) {
     const platformLabel = relayMatch[1]!.trim();
@@ -294,7 +163,7 @@ function parseLegacyExternalPrefix(
     }
     return {
       origin: {
-        platform: platform === "external" ? "feishu" : platform,
+        platform: platform === "external" ? "ext:unknown" : platform,
         platformLabel,
         sourceKind: "group",
         ...(channelLink?.externalTitle ? { chatTitle: cleanExternalChannelTitle(channelLink.externalTitle, platformLabel) } : {}),
@@ -307,7 +176,7 @@ function parseLegacyExternalPrefix(
     };
   }
 
-  // Legacy standard prefix: "[飞书 · [飞书] 我的单聊 · 发送者: ou_...]"
+  // Legacy standard prefix: "[平台 · [平台] 我的单聊 · 发送者: ou_...]"
   const stdMatch = inner.match(/^([^·]+?)\s*·\s*(.+?)\s*·\s*发送者:\s*(.+)$/);
   if (!stdMatch) return null;
 
@@ -322,7 +191,7 @@ function parseLegacyExternalPrefix(
 
   return {
     origin: {
-      platform: platformKey === "external" ? "feishu" : platformKey,
+      platform: platformKey === "external" ? "ext:unknown" : platformKey,
       platformLabel,
       sourceKind,
       ...(cleanTitle ? { chatTitle: cleanTitle } : {}),
@@ -363,7 +232,7 @@ export function formatExternalChannelBadge(
   platformLabel: string;
   scopeKind: ExternalOriginScopeKind;
   scopeTag: string;
-  /** Combined channel + intra-channel type label, e.g. "飞书群聊" / "飞书私聊" / "钉钉群聊" / "Reddit 帖子" */
+  /** Combined channel + intra-channel type label, e.g. "平台群聊" / "平台私聊" / "平台群聊" / "平台 帖子" */
   channelScopeLabel: string;
   cleanTitle: string;
   isPlaceholderTitle: boolean;
@@ -371,22 +240,11 @@ export function formatExternalChannelBadge(
 } {
   const fromId = platformLabelFromId(channel.id);
   const platformKey = channelLink?.platform ?? fromId.platformKey;
+  const storedLabel = (channel.title || channelLink?.externalTitle || "").match(/^\[([^\]\n]{1,80})\]/)?.[1];
   const dynamicExtLabel = typeof platformKey === "string" && platformKey.startsWith("ext:")
-    ? (platformMeta?.shortName?.trim() || platformMeta?.name?.trim())
-    : undefined;
-  const platformLabel = platformKey === "feishu"
-    ? tr("飞书", "Feishu")
-    : platformKey === "dingtalk"
-      ? tr("钉钉", "DingTalk")
-      : platformKey === "wechat"
-        ? tr("微信", "WeChat")
-        : platformKey === "wecom"
-          ? tr("企业微信", "WeCom")
-          : platformKey === "webhook"
-            ? "Webhook"
-            : typeof platformKey === "string" && platformKey.startsWith("ext:")
-              ? localizePlatformLabel(platformKey, dynamicExtLabel)
-              : fromId.platformLabel;
+    ? (platformMeta?.shortName?.trim() || platformMeta?.name?.trim() || storedLabel)
+    : storedLabel;
+  const platformLabel = platformKey === "external" ? fromId.platformLabel : localizePlatformLabel(platformKey, dynamicExtLabel);
   const rawCleanTitle = cleanExternalChannelTitle(channelLink?.externalTitle || channel.title, platformLabel)
     || channel.title;
   const sourceKind = channelLink?.sourceKind ?? inferSourceKindFromLegacyTitle(rawCleanTitle);

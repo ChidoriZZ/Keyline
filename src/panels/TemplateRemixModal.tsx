@@ -1,5 +1,10 @@
+import { formatSignalSourceKindLabel, formatSignalTargetKindLabel } from "./automation-view-model";
+import { PackStartActions, type LaunchPack } from "./PackStartActions";
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState, type ReactNode } from "react";
+import type { AgentProfile, ToolRegistryRecord, RuntimeProviderRecord, ScheduleSetupField } from "../../packages/agent/protocol.ts";
+import { providerDisplayLabel } from "./runtime-provider-picker";
+import { PluginUpgradeImpact } from "./PluginUpgradeImpact";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Modal } from "../../packages/ui/index.js";
 import {
   MICRO_TOOL_ELEVATED_PERMISSIONS,
@@ -8,6 +13,7 @@ import {
 import { KEYLINE_PLUGIN_ELEVATED_PERMISSIONS } from "../../packages/agent/plugins/types.ts";
 import type {
   InstallKpackResult,
+  KpackAutomationDraftEntry,
   KpackConflictMode,
   KpackInstallPreview,
   KpackPartnerOverride,
@@ -15,7 +21,13 @@ import type {
 import type { MarketplaceTemplateDetail } from "../../packages/agent/template-marketplace-client.ts";
 import { copyTextToClipboard } from "../shared/clipboard-text";
 import { useI18n } from "../shared/i18n";
+import {
+  continuationChoices, defaultContinuationChoice, installedDestination,
+  type ContinuationDestination, type InstallContinuation,
+} from "../shared/install-continuation";
+import { getWeekdayLabels, SCHEDULE_CADENCE_LABELS } from "../shared/schedule-helpers";
 import { resolvePluginVersionState } from "./plugin-version-state";
+import { createdResources, type ResourceTarget } from "./marketplace-resources";
 import "./marketplace.css";
 
 function workspaceRpc<T>(method: string, args: Record<string, unknown> = {}) {
@@ -85,7 +97,9 @@ const MICRO_TOOL_PERMISSION_EN_LABELS: Record<string, string> = {
   "keyline:memory:write": "Update and delete Keyline unified memory",
   "keyline:automations:read": "Read Keyline schedules and watchers",
   "keyline:automations:write": "Manage or trigger Keyline schedules and watchers",
-  "keyline:connectors:read": "Read authorized connections (Feishu / GitHub / Apple Calendar & Reminders)",
+  "keyline:bitable:read": "List Feishu accounts and read authorized Bitable records",
+  "keyline:sources:read": "Read the selected report or the latest report in a chosen folder",
+  "keyline:connectors:read": "Read authorized connections",
   "keyline:connectors:write": "Write external content via authorized connections (GitHub / Apple / channel messages)",
   "keyline:tools:call": "Invoke other Keyline Micro-Tools",
 };
@@ -146,10 +160,14 @@ function renderFormattedDescription(raw: string): ReactNode {
 }
 
 export interface TemplateInspectTarget {
+  continuation?: InstallContinuation;
+  contextHandoffId?: string;
   slug?: string;
   spaceId?: string;
   spaceName?: string;
   preferOverwrite?: boolean;
+  expectedTemplateId?: string;
+  expectedPluginSlug?: string;
   archiveBase64?: string;
   filename?: string;
 }
@@ -157,16 +175,18 @@ export interface TemplateInspectTarget {
 export interface TemplateRemixModalProps {
   target: TemplateInspectTarget | null;
   activeOrgId?: string | null;
+  providers?: RuntimeProviderRecord[];
   cloudSignedIn: boolean;
   onClose: () => void;
+  onReturnToDraft?: () => void;
   onOpenRelatedSlug?: (slug: string) => void;
   onInstalled?: (result: InstallKpackResult) => void;
-  onJumpAfterInstall?: (dest: {
-    section: "chat" | "tools" | "automations" | "plugins" | "connections";
-    agentId?: string;
-    toolId?: string;
-    pluginSlug?: string;
-  }) => void;
+  onContinue?: (request: InstallContinuation, destination: ContinuationDestination) => Promise<void>;
+  installedTools?: ToolRegistryRecord[];
+  installedPartners?: AgentProfile[];
+  onStart?: LaunchPack;
+  onManage?: (target: ResourceTarget) => void;
+  onConfigureConnections?: () => void;
 }
 
 interface InspectRpcResponse {
@@ -179,14 +199,26 @@ interface InspectRpcResponse {
 export function TemplateRemixModal({
   target,
   activeOrgId,
+  providers = [],
   cloudSignedIn,
   onClose,
+  onReturnToDraft,
   onOpenRelatedSlug,
   onInstalled,
-  onJumpAfterInstall,
+  onContinue,
+  installedTools,
+  installedPartners,
+  onStart,
+  onManage,
+  onConfigureConnections,
 }: TemplateRemixModalProps) {
   const { tr, isEn } = useI18n();
   const [loading, setLoading] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [choiceKey, setChoiceKey] = useState("");
+  const [pendingLaunch, setPendingLaunch] = useState<ContinuationDestination>();
+  const inflight = useRef(false);
+  const launching = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<InspectRpcResponse | null>(null);
 
@@ -196,11 +228,14 @@ export function TemplateRemixModal({
   const [selectedSkills, setSelectedSkills] = useState<Set<string>>(() => new Set());
   const [selectedAutomations, setSelectedAutomations] = useState<Set<string>>(() => new Set());
   const [selectedPlugins, setSelectedPlugins] = useState<Set<string>>(() => new Set());
+  const [approvedPluginChanges, setApprovedPluginChanges] = useState(() => new Map<string, string>());
   const [partnerOverrides, setPartnerOverrides] = useState<Record<string, KpackPartnerOverride>>({});
   const [editingPartnerKey, setEditingPartnerKey] = useState<string | null>(null);
   const [conflictMode, setConflictMode] = useState<KpackConflictMode>("rename_copy");
 
+  const [teamProvider, setTeamProvider] = useState("");
   const [installing, setInstalling] = useState(false);
+  const previewSequence = useRef(0);
   const [installResult, setInstallResult] = useState<InstallKpackResult | null>(null);
   const [starred, setStarred] = useState(false);
   const [starCount, setStarCount] = useState(0);
@@ -209,6 +244,14 @@ export function TemplateRemixModal({
   const [reportDone, setReportDone] = useState(false);
 
   useEffect(() => {
+    ++previewSequence.current;
+    inflight.current = false;
+    launching.current = false;
+    setChoiceKey("");
+    setPendingLaunch(undefined);
+    setApprovedPluginChanges(new Map());
+    setInstalling(false);
+    setTeamProvider("");
     if (!target) {
       setData(null);
       setError(null);
@@ -216,26 +259,41 @@ export function TemplateRemixModal({
       return;
     }
     let cancelled = false;
+    setData(null);
     setLoading(true);
     setError(null);
     setInstallResult(null);
     setEditingPartnerKey(null);
     setReportDone(false);
 
-    void workspaceRpc<InspectRpcResponse>("marketplace_inspect_template", {
-      ...(target.slug ? { slug: target.slug } : {}),
-      ...(target.spaceId ? { spaceId: target.spaceId } : {}),
-      ...(target.archiveBase64 ? { archiveBase64: target.archiveBase64 } : {}),
-    })
+    const inspect = async () => {
+      const kitId = target.continuation?.localKitId;
+      const archive = kitId
+        ? (await workspaceRpc<{ archiveBase64: string }>("official_kit_archive", { id: kitId })).archiveBase64
+        : target.archiveBase64;
+      // This request is deliberately limited to source identity or the package itself.
+      return workspaceRpc<InspectRpcResponse>("marketplace_inspect_template", {
+        ...(target.slug ? { slug: target.slug } : {}),
+        ...(target.spaceId ? { spaceId: target.spaceId } : {}),
+        ...(archive ? { archiveBase64: archive } : {}),
+      });
+    };
+    void inspect()
       .then((res) => {
         if (cancelled) return;
-        setData(res);
+        if (target.expectedTemplateId && res.detail?.id !== target.expectedTemplateId) {
+          throw new Error(tr("模板来源已变更，请返回广场重新选择。", "The template source changed. Select it again in the marketplace."));
+        }
         const contents = res.preview.manifest.contents;
+        if (target.continuation) {
+          const initial = defaultContinuationChoice(continuationChoices(target.continuation, res.preview), res.preview);
+          if (initial) setChoiceKey(initial.kind + ":" + initial.key);
+        }
         setSelectedPartners(new Set((contents.partners ?? []).map((p) => p.localKey)));
         setSelectedPlaybooks(new Set((contents.playbooks ?? []).map((pb) => pb.localKey)));
-        setSelectedTools(new Set((contents.tools ?? []).map((t) => t.slug)));
+        setSelectedTools(new Set((contents.tools ?? []).filter(t => res.preview.toolPreviews[t.slug]).map(t => t.slug)));
         setSelectedSkills(new Set((contents.skills ?? []).map((s) => s.id)));
-        setSelectedAutomations(new Set((contents.automations ?? []).map((a) => a.localKey)));
+        setSelectedAutomations(new Set([...(contents.automations ?? []), ...(contents.events ?? [])].map((a) => a.localKey)));
         const pluginList = contents.plugins ?? [];
         const isStandalone = Boolean(
           (res.preview.isNativeKplugin || (res.detail?.kind || res.preview.manifest.kind) === "plugin")
@@ -244,14 +302,24 @@ export function TemplateRemixModal({
           && (contents.playbooks?.length ?? 0) === 0
           && (contents.tools?.length ?? 0) === 0
           && (contents.skills?.length ?? 0) === 0
-          && (contents.automations?.length ?? 0) === 0,
+          && !contents.events?.length && (contents.automations?.length ?? 0) === 0,
         );
+        if (target.expectedPluginSlug) {
+          const candidate = res.preview.pluginPreviews?.[target.expectedPluginSlug];
+          if (!isStandalone || res.detail?.kind !== "plugin" || pluginList[0]?.slug !== target.expectedPluginSlug
+            || candidate?.slug !== target.expectedPluginSlug
+            || resolvePluginVersionState(candidate.version, candidate.existingVersion) !== "upgrade") {
+            throw new Error(tr("更新包与当前插件不匹配，请返回插件页重新检查更新。", "This update no longer matches the installed plugin. Check for updates again in Plugins."));
+          }
+        }
+        setData(res);
         setSelectedPlugins(
           new Set(
             pluginList
               .filter((pl) => {
-                if (isStandalone) return true;
                 const pp = res.preview.pluginPreviews?.[pl.slug];
+                if (!pp) return false;
+                if (isStandalone) return true;
                 const state = resolvePluginVersionState(pp?.version || pl.version, pp?.existingVersion);
                 return state === "not_installed" || state === "upgrade";
               })
@@ -259,7 +327,7 @@ export function TemplateRemixModal({
           ),
         );
         setConflictMode(
-          target.preferOverwrite || res.preview.isNativeKplugin || res.preview.manifest.kind === "plugin"
+          target.continuation ? "skip" : target.preferOverwrite || res.preview.isNativeKplugin || res.preview.manifest.kind === "plugin"
             ? "overwrite"
             : "rename_copy",
         );
@@ -277,7 +345,7 @@ export function TemplateRemixModal({
     return () => {
       cancelled = true;
     };
-  }, [target]);
+  }, [target, retry]);
 
   if (!target) return null;
 
@@ -315,7 +383,7 @@ export function TemplateRemixModal({
     && (contents?.playbooks.length ?? 0) === 0
     && (contents?.tools.length ?? 0) === 0
     && (contents?.skills.length ?? 0) === 0
-    && (contents?.automations.length ?? 0) === 0,
+    && !contents?.events?.length && (contents?.automations?.length ?? 0) === 0,
   );
 
   const displayTitle = data?.detail?.title || manifest?.title || tr("加载中…", "Loading…");
@@ -336,8 +404,75 @@ export function TemplateRemixModal({
     || "🧩";
   const displayTags = (data?.detail?.tags?.length ? data.detail.tags : manifest?.tags) ?? [];
 
+  const setPluginApproval = (slug: string, key?: string) => {
+    setApprovedPluginChanges(previous => {
+      const next = new Map(previous);
+      if (key) next.set(slug, key);
+      else next.delete(slug);
+      return next;
+    });
+  };
+
+  const changeConflictMode = (mode: KpackConflictMode) => {
+    setConflictMode(mode);
+    setApprovedPluginChanges(new Map());
+  };
+
+  const request = target.continuation;
+  const cancel = request && onReturnToDraft ? onReturnToDraft : onClose;
+  const cancelLabel = request?.origin === "context" ? tr("返回随境", "Back to Context")
+    : request?.origin === "launcher" ? tr("返回闪派", "Back to Launcher") : tr("取消", "Cancel");
+  const choices = request && data ? continuationChoices(request, data.preview) : [];
+  const choice = choices.find(item => item.kind + ":" + item.key === choiceKey);
+  const selected = choice && (choice.kind === "tool" ? selectedTools : selectedPartners).has(choice.key);
+  const duplicate = choice && conflictMode === "skip" && (choice.kind === "tool"
+    ? data?.preview.conflicts.tools : data?.preview.conflicts.partners)?.includes(choice.key);
+  const existingTool = duplicate && choice?.kind === "tool"
+    ? installedTools?.find(t => t.slug === choice.key && t.enabled && t.hasCustomView && (!t.uiKind || t.uiKind === "a2ui"))
+    : undefined;
+  const existingPartner = duplicate && choice?.kind === "partner"
+    ? installedPartners?.find(p => !p.archived && p.slug === choice.key && (!p.orgId || p.orgId === activeOrgId))
+    : undefined;
+  const reuse: ContinuationDestination | undefined = existingTool
+    ? { kind: "tool", id: existingTool.id, slug: existingTool.slug, version: existingTool.version, permissions: existingTool.permissions }
+    : existingPartner ? { kind: "partner", id: existingPartner.id, slug: existingPartner.slug } : undefined;
+  const wrongWorkspace = request && request.returnOrgId !== activeOrgId;
+  const problem = !request ? "" : wrongWorkspace
+    ? tr("请切回原工作区后重试。", "Switch back to the original workspace to retry.")
+    : !choices.length ? tr("此安装包没有可接收本次内容的工具或伙伴。", "This package has no compatible tool or Partner.")
+    : !choice ? tr("请选择要使用的工具或伙伴。", "Choose a tool or Partner.")
+    : !selected ? tr("请在下方重新勾选所选入口，或换一个工具或伙伴。", "Select this item below or choose another tool or Partner.")
+    : duplicate && !reuse ? tr("本地同名资源不可用，请检查是否已停用或选择另存副本。", "Review the local item or choose Keep both.")
+    : choice.error;
+  const launch = async (destination: ContinuationDestination) => {
+    if (!request || !onContinue || wrongWorkspace || launching.current) return;
+    launching.current = true;
+    const sequence = previewSequence.current;
+    setInstalling(true);
+    setError(null);
+    try {
+      await onContinue(request, destination);
+      if (sequence === previewSequence.current) onClose();
+    } catch (err) {
+      if (sequence === previewSequence.current) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      if (sequence === previewSequence.current) {
+        launching.current = false;
+        setInstalling(false);
+      }
+    }
+  };
+
   const handleInstall = async () => {
-    if (!data || totalChecked === 0) return;
+    if (!data || primaryCtaDisabled || canManagePlugin || inflight.current) return;
+    if (request && reuse) {
+      await launch(reuse);
+      return;
+    }
+    inflight.current = true;
+    const sequence = previewSequence.current;
     setInstalling(true);
     setError(null);
     try {
@@ -346,7 +481,7 @@ export function TemplateRemixModal({
         archiveBase64: data.archiveBase64,
         source: data.source,
         slug: data.detail?.slug || manifest?.slug,
-        ...(resolvedSpaceId ? { spaceId: resolvedSpaceId } : {}),
+        ...(resolvedSpaceId ? { spaceId: resolvedSpaceId, teamProvider, locale: isEn ? "en-US" : "zh-CN" } : {}),
         ...(target.spaceName ? { spaceName: target.spaceName } : {}),
         ...(data.detail?.id ? { templateId: data.detail.id } : {}),
         ...(data.detail?.packSha256 ? { packSha256: data.detail.packSha256 } : {}),
@@ -359,14 +494,36 @@ export function TemplateRemixModal({
         selectedSkillIds: [...selectedSkills],
         selectedAutomationKeys: [...selectedAutomations],
         selectedPluginSlugs: [...selectedPlugins],
+        ...(approvedPluginChanges.size ? {
+          approvedPluginChanges: Object.fromEntries(approvedPluginChanges),
+          reviewedArchiveSha256: data.preview.sha256,
+        } : {}),
         partnerOverrides,
       });
+      // Deep links can replace the preview while the host finishes installing.
+      // Refresh the workspace for a completed acquisition, but never replace another preview.
+      const acquiredAny = createdResources(res).length > 0;
+      if (acquiredAny) onInstalled?.(res);
+      if (sequence !== previewSequence.current) return;
+      if (!acquiredAny) {
+        setError([...res.skipped, ...res.warnings].join(" · ") || tr("未获取任何资源。", "No resources were acquired."));
+        return;
+      }
       setInstallResult(res);
-      onInstalled?.(res);
+      if (request && choice) {
+        const destination = installedDestination(choice, data.preview, res);
+        // A retry after a launch failure must never install another copy.
+        setPendingLaunch(destination);
+        await launch(destination);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (sequence === previewSequence.current) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setInstalling(false);
+      if (sequence === previewSequence.current) {
+        inflight.current = false;
+        setInstalling(false);
+        setApprovedPluginChanges(new Map());
+      }
     }
   };
 
@@ -415,7 +572,10 @@ export function TemplateRemixModal({
       elevated: PLUGIN_ELEVATED_SET.has(perm),
     });
   }
-  for (const perm of manifest?.securitySummary.elevatedToolPermissions ?? []) {
+  const declaredToolPermissions = request && data
+    ? existingTool?.permissions ?? [...selectedTools].flatMap(slug => data.preview.toolPreviews[slug]?.permissions ?? [])
+    : manifest?.securitySummary.elevatedToolPermissions ?? [];
+  for (const perm of declaredToolPermissions) {
     if (seenPermIds.has(perm)) continue;
     seenPermIds.add(perm);
     const zhLabel = MICRO_TOOL_PERMISSION_LABELS[perm] || perm;
@@ -428,6 +588,68 @@ export function TemplateRemixModal({
   }
 
   const listSep = isEn ? ", " : "、";
+  const setupLabels: Record<ScheduleSetupField, string> = {
+    agent: tr("执行伙伴", "Partner"), project: tr("项目", "Project"), input: tr("工具输入", "Tool input"),
+    shortcut: tr("指令或变量", "Quick Action or variables"), tool: tr("小工具", "Micro-Tool"),
+    notification: tr("通知对象", "Notification destination"), time: tr("时间", "Time"),
+  };
+  const conflicts = data?.preview.conflicts;
+  const scheduleConflicts = conflicts?.automations.filter(id => selectedAutomations.has(id)) ?? [];
+  const pluginConflicts = conflicts?.plugins?.filter(id => selectedPlugins.has(id)) ?? [];
+  const duplicateCount = scheduleConflicts.length
+    + (conflicts?.tools.filter(id => selectedTools.has(id)).length ?? 0)
+    + (conflicts?.partners.filter(id => selectedPartners.has(id)).length ?? 0)
+    + (conflicts?.playbooks.filter(id => selectedPlaybooks.has(id)).length ?? 0)
+    + (conflicts?.skills.filter(id => selectedSkills.has(id)).length ?? 0)
+    + pluginConflicts.length;
+  const installingSchedules = (contents?.automations ?? []).filter(a => selectedAutomations.has(a.localKey)
+    && !(conflictMode === "skip" && scheduleConflicts.includes(a.localKey)));
+  const installingEvents = (contents?.events ?? []).filter(a => selectedAutomations.has(a.localKey)
+    && !(conflictMode === "skip" && scheduleConflicts.includes(a.localKey)));
+  const neededTools = (contents?.tools ?? []).filter(t => !selectedTools.has(t.slug)
+    && (installingSchedules.some(a => a.toolSlug === t.slug)
+      || installingEvents.some(a => a.sourceToolSlug === t.slug || a.targetToolSlug === t.slug)) && data?.preview.toolPreviews[t.slug]);
+  const neededPartners = (contents?.partners ?? []).filter(p => !selectedPartners.has(p.localKey)
+    && [...installingSchedules, ...installingEvents].some(a => a.preferredPartnerKey === p.localKey));
+  const neededShortcuts = (contents?.playbooks ?? []).filter(p => !selectedPlaybooks.has(p.localKey)
+    && installingSchedules.some(a => a.playbookKey === p.localKey));
+  const missingDependencies = [
+    ...neededTools.map(t => t.title), ...neededPartners.map(p => p.name), ...neededShortcuts.map(p => p.title),
+  ];
+  const restoreDependencies = () => {
+    setSelectedTools(prev => new Set([...prev, ...neededTools.map(t => t.slug)]));
+    setSelectedPartners(prev => new Set([...prev, ...neededPartners.map(p => p.localKey)]));
+    setSelectedPlaybooks(prev => new Set([...prev, ...neededShortcuts.map(p => p.localKey)]));
+  };
+  const describeAutomation = (draft: KpackAutomationDraftEntry) => {
+    const pending = new Set(Array.isArray(draft.setupRequired) ? draft.setupRequired : []);
+    if (draft.preferredPartnerKey && !selectedPartners.has(draft.preferredPartnerKey)) pending.add("agent");
+    if (draft.playbookKey && !selectedPlaybooks.has(draft.playbookKey)) pending.add("shortcut");
+    if (draft.toolSlug && contents?.tools?.some(t => t.slug === draft.toolSlug) && !selectedTools.has(draft.toolSlug)) {
+      pending.add("tool");
+    }
+    const localTime = typeof draft.localTime === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(draft.localTime)
+      ? draft.localTime : undefined;
+    if (!localTime || draft.cadence === "once") pending.add("time");
+    const toolOnly = draft.toolSlug && !draft.text?.trim() && (draft.useSavedPrompt || !draft.playbookKey);
+    const timing = [
+      SCHEDULE_CADENCE_LABELS[draft.cadence],
+      draft.cadence === "weekly" && draft.weekday !== undefined && getWeekdayLabels()[draft.weekday],
+      localTime && (draft.cadence === "hourly"
+        ? tr("第 {minute} 分钟", "at minute {minute}", { minute: localTime.slice(-2) })
+        : localTime),
+    ].filter(Boolean).join(" ");
+    return [
+      timing,
+      toolOnly && tr("仅运行小工具", "Run the tool only"),
+      !toolOnly && draft.toolGateMode === "on_change" && tr("工具结果变化时才请伙伴处理", "Ask the Partner only when tool output changes"),
+      !toolOnly && draft.toolGateMode === "on_non_empty" && tr("工具有结果才请伙伴处理", "Ask the Partner only when the tool returns data"),
+      draft.onlyNotifyOnChange && tr("结果有变化时提醒", "Notify on result changes"),
+      pending.size > 0 && tr("安装后需配置{items}", "Set up {items} after installation", {
+        items: [...pending].map(key => setupLabels[key]).join(listSep),
+      }),
+    ].filter(Boolean).join(" · ");
+  };
   const kindShortEntry = KIND_SHORT_LABELS[kind];
   const kindShortLabel = kindShortEntry ? tr(kindShortEntry.zh, kindShortEntry.en) : tr("套件", "Bundle");
   const kindSpecEntry = KIND_SPEC_LABELS[kind];
@@ -441,7 +663,15 @@ export function TemplateRemixModal({
   const hasScripts = Boolean(
     manifest?.securitySummary.hasMicroToolScripts || manifest?.securitySummary.hasSkillScripts,
   );
-  const firstInstalledPlugin = installResult?.created.plugins?.[0];
+  const acquired = installResult ? createdResources(installResult) : [];
+  const manage = (item: ResourceTarget) => {
+    onClose();
+    onManage?.(item);
+  };
+  const createdCount = acquired.length;
+  const setupSchedules = installResult?.created.automations ?? [];
+  const resultWarnings = installResult?.warnings.filter(warning =>
+    !setupSchedules.some(s => s.setupRequired?.length && warning.startsWith(`自动化「${s.title}」需在本机配置`))) ?? [];
 
   const primaryPluginVersionState = isStandalonePlugin
     ? resolvePluginVersionState(
@@ -455,10 +685,23 @@ export function TemplateRemixModal({
     && isCloudStandalonePlugin
     && (primaryPluginVersionState === "up_to_date" || primaryPluginVersionState === "local_newer"),
   );
-  const primaryCtaDisabled = installing || totalChecked === 0 || isPrimaryCtaMuted;
+  const installCount = conflictMode === "skip" ? Math.max(0, totalChecked - duplicateCount) : totalChecked;
+  const canManagePlugin = isPrimaryCtaMuted && onManage && primaryPluginEntry;
+  const pluginReviews = isPrimaryCtaMuted ? [] : Object.values(data?.preview.pluginPreviews ?? {}).filter(p =>
+    selectedPlugins.has(p.slug) && !(conflictMode === "skip" && p.isUpgrade)
+    && (p.upgradeImpact || p.addedPermissions?.length || p.changeKey));
+  const needsApproval = pluginReviews.some(p =>
+    (p.addedPermissions?.length || p.changeKey) && (!p.changeKey || approvedPluginChanges.get(p.slug) !== p.changeKey));
+  const primaryCtaDisabled = installing || Boolean(problem) || Boolean(request && !onContinue)
+    || (!reuse && (needsApproval || installCount === 0 || (isPrimaryCtaMuted && !canManagePlugin)));
 
   const primaryCtaLabel = installing
-    ? tr("安装中…", "Installing…")
+    ? (reuse ? tr("打开中…", "Opening…") : tr("安装中…", "Installing…"))
+    : request && reuse ? tr("使用本机已有版本", "Use installed version")
+    : !totalChecked ? tr("请勾选内容", "Select items")
+    : !installCount ? tr("无需安装", "Nothing to install")
+    : needsApproval ? tr("请先确认新增权限", "Review new permissions")
+    : request ? tr("确认安装并继续", "Install and continue")
     : isStandalonePlugin
       ? primaryPluginVersionState === "upgrade"
         ? tr("更新到 v{version}", "Update to v{version}", { version: displayVersion })
@@ -471,9 +714,7 @@ export function TemplateRemixModal({
               ? tr("本地版本更新", "Newer Installed")
               : tr("降级安装 v{version}", "Downgrade to v{version}", { version: displayVersion }))
             : tr("安装并启用", "Install & Enable")
-      : totalChecked > 1
-        ? tr("安装并 Remix ({count})", "Install & Remix ({count})", { count: totalChecked })
-        : tr("一键安装", "Install");
+      : tr("安装所选 {count} 项", "Install selected ({count})", { count: installCount });
 
   const primaryCtaTitle = isCloudStandalonePlugin && primaryPluginVersionState === "local_newer"
     ? tr(
@@ -491,7 +732,7 @@ export function TemplateRemixModal({
     || (contents?.playbooks?.length ?? 0) > 0
     || (contents?.tools?.length ?? 0) > 0
     || (contents?.skills?.length ?? 0) > 0
-    || (contents?.automations?.length ?? 0) > 0,
+    || (contents?.events?.length ?? 0) > 0 || (contents?.automations?.length ?? 0) > 0,
   );
 
   return (
@@ -500,12 +741,14 @@ export function TemplateRemixModal({
       className="kl-market-detail-modal"
       title={displayTitle}
       onCancel={() => {
-        if (!installing) onClose();
+        if (!installing) cancel();
       }}
     >
       <div className="kl-pd-shell">
         {loading && (
-          <div className="kl-pd-loading">{tr("正在读取并校验内容…", "Reading and verifying package…")}</div>
+          <div className="kl-pd-loading">{tr("正在读取并校验内容…", "Reading and verifying package…")}
+            {request && <Button variant="text" onClick={cancel}>{cancelLabel}</Button>}
+          </div>
         )}
 
         {!loading && error && !data && (
@@ -514,7 +757,8 @@ export function TemplateRemixModal({
               <span>{error}</span>
             </div>
             <div className="kl-pd-installed-actions">
-              <Button variant="glass" onClick={onClose}>{tr("关闭", "Close")}</Button>
+              <Button variant="glass" onClick={cancel}>{request ? cancelLabel : tr("关闭", "Close")}</Button>
+              <Button onClick={() => setRetry(value => value + 1)}>{tr("重试", "Retry")}</Button>
             </div>
           </div>
         )}
@@ -528,7 +772,7 @@ export function TemplateRemixModal({
                 className="kl-pd-close-btn"
                 aria-label={tr("关闭详情", "Close details")}
                 disabled={installing}
-                onClick={onClose}
+                onClick={cancel}
               >
                 <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
                   <path d="M3 3l8 8M11 3l-8 8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
@@ -550,10 +794,10 @@ export function TemplateRemixModal({
               <div className="kl-pd-hero-main">
                 <div className="kl-pd-title-row">
                   <h2 className="kl-pd-title">{displayTitle}</h2>
-                  {data.detail?.official && (
+                  {(data.detail?.official || request?.localKitId) && (
                     <span className="kl-market-badge" data-tone="official">{tr("官方精选", "Official")}</span>
                   )}
-                  {installResult ? (
+                  {installResult && createdCount > 0 ? (
                     <span className="kl-market-badge" data-tone="official">{tr("已安装", "Installed")}</span>
                   ) : isStandalonePlugin && primaryPluginVersionState === "upgrade" ? (
                     <span className="kl-market-badge" data-tone="warn">
@@ -588,6 +832,17 @@ export function TemplateRemixModal({
                   )}
                 </div>
 
+                {!installResult && (target.spaceId || data.detail?.spaceId) && selectedPartners.size > 0 && (
+                  <label className="kl-pack-field">
+                    {tr("选择自己的 AI，运行时使用个人额度", "Choose your AI. Runs use your own allowance.")}
+                    <select className="kl-pack-input" value={teamProvider} disabled={installing}
+                      onChange={e => setTeamProvider(e.target.value)}>
+                      <option value="">{tr("安装后再配置", "Set up after installation")}</option>
+                      {providers.filter(p => p.available).map(p =>
+                        <option key={p.id} value={p.id}>{providerDisplayLabel(p)}</option>)}
+                    </select>
+                  </label>
+                )}
                 {displaySummary && (
                   <p className="kl-pd-tagline">{displaySummary}</p>
                 )}
@@ -598,14 +853,20 @@ export function TemplateRemixModal({
                   <button
                     type="button"
                     className="kl-pd-primary-btn"
-                    data-tone={isPrimaryCtaMuted ? "muted" : undefined}
+                    data-tone={isPrimaryCtaMuted && !canManagePlugin ? "muted" : undefined}
                     title={primaryCtaTitle}
                     disabled={primaryCtaDisabled}
-                    onClick={() => void handleInstall()}
+                    onClick={() => !request && canManagePlugin
+                      ? manage({ kind: "plugin", id: canManagePlugin.slug })
+                      : void handleInstall()}
                   >
-                    {primaryCtaLabel}
+                    {!request && canManagePlugin ? tr("管理插件", "Manage plugin") : primaryCtaLabel}
                   </button>
-                  <div className="kl-pd-hero-sub-actions">
+                  {request ? (
+                    <button type="button" disabled={installing} className="kl-pd-ghost-btn" onClick={cancel}>
+                      {cancelLabel}
+                    </button>
+                  ) : <div className="kl-pd-hero-sub-actions">
                     {data.source === "cloud" && (
                       <button
                         type="button"
@@ -641,10 +902,55 @@ export function TemplateRemixModal({
                         {reportDone ? tr("已举报", "Reported") : tr("举报", "Report")}
                       </button>
                     )}
-                  </div>
+                  </div>}
                 </div>
               )}
             </header>
+
+            {request && !installResult && (
+              <div className="kl-pack-dependencies kl-pd-missing">
+                <div>
+                  <strong>{reuse
+                    ? tr("使用「{name}」，跳过本次安装", "Use {name} and skip this installation", { name: existingTool?.title || existingPartner?.name })
+                    : !request.materials.length ? tr("带入本次问题", "Continue with your question")
+                    : !request.question ? tr("带入 {n} 份材料", "Continue with {n} items", { n: request.materials.length })
+                    : tr("带入本次问题和 {n} 份材料", "Continue with your question and {n} items", { n: request.materials.length })}</strong>
+                  <div>{[request.question, ...request.materials.map(m => m.name)].filter(Boolean).join(" · ")}</div>
+                  {problem ? <div role="alert">{problem}</div>
+                    : <div>{choice?.kind === "partner"
+                      ? tr("只加入伙伴草稿，确认后发送。", "The Partner will receive a draft for your review.")
+                      : tr("本次只带入以上内容。持续读取需另选数据来源。", "Only these items will be passed in. Ongoing access needs a separate source.")}</div>}
+                  {!reuse && selectedAutomations.size > 0 && (
+                    <div>{tr("自动化安装后保持暂停。", "Automations stay paused after installation.")}</div>
+                  )}
+                </div>
+                {choices.length > 0 && <select
+                  aria-label={tr("继续使用", "Continue with")} className="kl-market-select"
+                  value={choiceKey} disabled={installing}
+                  onChange={e => { setChoiceKey(e.target.value); setError(null); }}
+                >
+                  {!choice && <option value="" disabled>{tr("选择入口", "Choose an item")}</option>}
+                  {choices.map(item => <option key={item.kind + ":" + item.key} value={item.kind + ":" + item.key}>
+                    {item.kind === "tool" ? tr("工具", "Tool") : tr("伙伴", "Partner")} · {item.kind === "partner"
+                      ? partnerOverrides[item.key]?.name || item.name : item.name}
+                  </option>)}
+                </select>}
+              </div>
+            )}
+
+            {!installResult && missingDependencies.length > 0 && (
+              <div className="kl-pack-dependencies kl-pd-missing" role="status">
+                <div>
+                  <strong>{tr("自动化需要的{names}未勾选", "Missing automation items: {names}", {
+                    names: missingDependencies.map(name => isEn ? name : `「${name}」`).join(listSep),
+                  })}</strong>
+                  <div>{tr("也可先安装，之后在自动化中重新指定。", "You can also install now and choose replacements later.")}</div>
+                </div>
+                <Button size="small" variant="glass" disabled={installing} onClick={restoreDependencies}>
+                  {tr("重新勾选", "Select missing items")}
+                </Button>
+              </div>
+            )}
 
             {error && (
               <div style={{ padding: "12px 24px 0" }}>
@@ -655,130 +961,129 @@ export function TemplateRemixModal({
             )}
 
             {/* Installed Confirmation View */}
-            {installResult ? (
+            {installResult && request && installing ? (
+              <div className="kl-pd-loading" role="status">{tr("安装完成，正在带入本次内容…", "Installed. Opening your request…")}</div>
+            ) : installResult ? (
               <div className="kl-pd-installed-panel">
-                <div className="kl-pd-installed-card">
-                  <div style={{ fontWeight: 600, fontSize: 13.5, color: "#059669" }}>
-                    {isStandalonePlugin
+                <div className="kl-pd-installed-card" role="status">
+                  <strong>
+                    {!createdCount ? tr("没有安装新内容", "No new items installed")
+                      : isStandalonePlugin
                       ? tr("能力插件已安装并启用", "Plugin Installed & Enabled")
-                      : tr("模板套件已安装完成", "Template Bundle Installed")}
-                  </div>
+                      : tr("已安装 {count} 项", createdCount === 1 ? "Installed 1 item" : "Installed {count} items", { count: createdCount })}
+                  </strong>
                   <div style={{ fontSize: 12.5, color: "var(--keyline-text-secondary)", lineHeight: 1.55 }}>
-                    {isStandalonePlugin
+                    {!createdCount ? null : isStandalonePlugin
                       ? tr(
-                          "已挂载至 Keyline 插件宿主。前往「设置 → 插件」可查看运行状态或一键安装 Sidecar，前往「设置 → 连接器」可完成绑定配置。",
-                          "Mounted to the Keyline plugin host. Go to Settings → Plugins to view runtime status or install the Sidecar in one click, or Settings → Connections to finish setup.",
+                          "可在「设置 → 插件」管理权限、依赖与更新。",
+                          "Manage permissions, dependencies, and updates in Settings → Plugins.",
                         )
-                      : tr(
-                          "已在本地自动建立伙伴、技能、快捷指令、小工具与能力插件的绑定关系，并记录 Remix 来源谱系。",
-                          "Local bindings for Partners, Skills, Quick Actions, Micro-Tools, and Plugins have been configured, and the Remix lineage has been recorded.",
-                        )}
+                      : installResult.created.automations.length
+                        ? tr(
+                            "自动化已暂停。请检查本机配置，再按需开启。",
+                            "Imported automations are paused. Review their settings on this device before enabling them.",
+                          )
+                        : tr("可以直接前往对应页面管理，来源和版本保存在广场的「获取记录」中。", "Manage each resource in its own view. History shows the source and version.")}
                   </div>
                   <ul className="kl-pack-sanitize-list" style={{ marginTop: 4 }}>
-                    {(installResult.created.plugins?.length ?? 0) > 0 && (
-                      <li>
-                        {tr("能力插件：", "Plugins: ")}
-                        {installResult.created.plugins!.map((p) => `${p.name} (v${p.version})`).join(listSep)}
+                    {acquired.filter(item => item.kind !== "automation").map(item => (
+                      <li key={item.kind + ":" + item.id} className="kl-market-acquired-item">
+                        <span>{tr(KIND_SHORT_LABELS[item.kind].zh, KIND_SHORT_LABELS[item.kind].en)} · {item.name}</span>
+                        {onManage && (acquired.length > 1 || (installResult.start && item.kind !== "plugin")) && (
+                          <Button variant="text" size="small"
+                            aria-label={tr("管理「{name}」", "Manage {name}", { name: item.name })}
+                            onClick={() => manage(item)}>
+                            {tr("管理", "Manage")}
+                          </Button>
+                        )}
                       </li>
-                    )}
-                    {installResult.created.partners.length > 0 && (
-                      <li>
-                        {tr("AI 伙伴：", "AI Partners: ")}
-                        {installResult.created.partners.map((p) => p.name).join(listSep)}
-                      </li>
-                    )}
-                    {installResult.created.playbooks.length > 0 && (
-                      <li>
-                        {tr("快捷指令：", "Quick Actions: ")}
-                        {installResult.created.playbooks.map((p) => p.title).join(listSep)}
-                      </li>
-                    )}
-                    {installResult.created.tools.length > 0 && (
-                      <li>
-                        {tr("小工具：", "Micro-Tools: ")}
-                        {installResult.created.tools.map((t) => t.title).join(listSep)}
-                      </li>
-                    )}
-                    {installResult.created.skills.length > 0 && (
-                      <li>
-                        {tr("技能：", "Skills: ")}
-                        {installResult.created.skills.map((s) => s.name).join(listSep)}
-                      </li>
-                    )}
-                    {installResult.created.automations.length > 0 && (
-                      <li>
-                        {tr("自动化草稿（已默认暂停）：", "Automation drafts (paused by default): ")}
-                        {installResult.created.automations.map((a) => a.title).join(listSep)}
-                      </li>
-                    )}
+                    ))}
                     {installResult.skipped.map((msg, i) => (
                       <li key={`skip-${i}`}>{msg}</li>
                     ))}
-                    {installResult.warnings.map((msg, i) => (
+                    {resultWarnings.map((msg, i) => (
                       <li key={`warn-${i}`}>{msg}</li>
                     ))}
                   </ul>
+                  {setupSchedules.map(a => (
+                    <div className="kl-pd-schedule-setup" key={a.id}>
+                      <div>
+                        <strong>{a.title}</strong>
+                        <div className="kl-pack-check-sub">{a.event
+                          ? tr("已暂停，请配置本机事件来源和处理方式。", "Paused. Bind a local source and review the action.")
+                          : a.setupRequired?.length
+                          ? tr("待确认{items}", "Review {items}", { items: a.setupRequired.map(key => setupLabels[key]).join(listSep) })
+                          : tr("配置已齐，可在自动化中手动开启。", "Ready to enable in Automations.")}</div>
+                      </div>
+                      {onManage && (
+                        <button type="button" className="kl-pd-primary-btn"
+                          aria-label={tr("配置「{title}」", "Configure {title}", { title: a.title })}
+                          onClick={() => manage({ kind: "automation", id: a.id })}
+                        >
+                          {a.event || a.setupRequired?.length ? tr("去配置", "Set up") : tr("查看设置", "Review settings")}
+                        </button>
+                      )}
+                    </div>
+                  ))}
                 </div>
 
                 <div className="kl-pd-installed-actions">
-                  <Button variant="text" onClick={onClose}>
-                    {tr("留在广场", "Stay in Marketplace")}
+                  <Button variant="text" onClick={cancel}>
+                    {request ? cancelLabel : tr("完成", "Done")}
                   </Button>
-                  {firstInstalledPlugin && firstInstalledPlugin.hasConnectors && onJumpAfterInstall && (
-                    <Button
-                      variant="glass"
-                      onClick={() => {
-                        onClose();
-                        onJumpAfterInstall({ section: "connections", pluginSlug: firstInstalledPlugin.slug });
-                      }}
-                    >
-                      {tr("去配置连接器", "Configure Connections")}
+                  {installResult.created.plugins?.some(p => p.hasConnectors) && onConfigureConnections && (
+                    <Button variant="glass" onClick={() => { onClose(); onConfigureConnections(); }}>
+                      {tr("配置外部连接", "Configure connections")}
                     </Button>
                   )}
-                  {firstInstalledPlugin && onJumpAfterInstall && (
-                    <button
-                      type="button"
-                      className="kl-pd-primary-btn"
-                      onClick={() => {
-                        onClose();
-                        onJumpAfterInstall({ section: "plugins", pluginSlug: firstInstalledPlugin.slug });
-                      }}
-                    >
-                      {tr("去插件管理查看", "View in Plugins")}
-                    </button>
-                  )}
-                  {!firstInstalledPlugin && installResult.created.partners[0] && onJumpAfterInstall && (
-                    <button
-                      type="button"
-                      className="kl-pd-primary-btn"
-                      onClick={() => {
-                        onClose();
-                        onJumpAfterInstall({ section: "chat", agentId: installResult.created.partners[0]!.id });
-                      }}
-                    >
-                      {tr("去和「{name}」对话", "Chat with {name}", { name: installResult.created.partners[0].name })}
-                    </button>
-                  )}
-                  {!firstInstalledPlugin && !installResult.created.partners[0] && installResult.created.tools[0] && onJumpAfterInstall && (
-                    <button
-                      type="button"
-                      className="kl-pd-primary-btn"
-                      onClick={() => {
-                        onClose();
-                        onJumpAfterInstall({ section: "tools", toolId: installResult.created.tools[0]!.id });
-                      }}
-                    >
-                      {tr("去工具台打开小工具", "Open in Micro-Tools")}
+                  {request ? pendingLaunch && (
+                    <Button disabled={wrongWorkspace || installing} onClick={() => void launch(pendingLaunch)}>
+                      {tr("重试打开", "Retry opening")}
+                    </Button>
+                  ) : <PackStartActions start={installResult.start?.kind === "automation" ? undefined : installResult.start} resources={acquired}
+                    onStart={onStart && ((item, example) => { onClose(); onStart(item, example); })} />}
+                  {!installResult.start && onManage && acquired.length === 1 && !setupSchedules.length && (
+                    <button type="button" className="kl-pd-primary-btn" onClick={() => manage(acquired[0])}>
+                      {tr("去管理", "Manage")}
                     </button>
                   )}
                 </div>
               </div>
             ) : (
               /* Unified Two-Column Product Body */
-              <div className="kl-pd-body">
+              <div className="kl-pd-body" inert={installing || undefined}>
                 <div className="kl-pd-main">
+                  {pluginReviews.map(p => (
+                    <div className="kl-pd-risk" key={p.slug}>
+                      {!!p.addedPermissions?.length && (
+                        <>
+                          <div className="kl-pd-risk-title">
+                            {tr("「{name}」升级后将新增以下权限", "New permissions for {name}", { name: p.name })}
+                          </div>
+                          <ul className="kl-pd-desc-list">
+                            {p.addedPermissions.map(permission => {
+                              const label = PLUGIN_PERMISSION_LABELS[permission];
+                              return <li key={permission}>{label && tr(label.zh, label.en)} <code>{permission}</code></li>;
+                            })}
+                          </ul>
+                        </>
+                      )}
+                      <PluginUpgradeImpact preview={p} />
+                      {p.changeKey && p.addedPermissions?.length ? (
+                        <label className="kl-pd-asset-row-main">
+                          <input type="checkbox" disabled={installing}
+                            checked={approvedPluginChanges.get(p.slug) === p.changeKey}
+                            onChange={event => setPluginApproval(p.slug, event.target.checked ? p.changeKey : undefined)}
+                          />
+                          {tr("允许「{name}」本次升级使用以上新增权限", "Allow these new permissions for this update to {name}", { name: p.name })}
+                        </label>
+                      ) : (p.changeKey || p.addedPermissions?.length) ? (
+                        <div role="alert">{tr("权限清单不完整，请重新打开预览。", "Permission details are incomplete. Reopen the preview.")}</div>
+                      ) : null}
+                    </div>
+                  ))}
                   {/* Editorial Overview */}
-                  {displayDescription ? (
+                  {request ? null : displayDescription ? (
                     <section>
                       <h3 className="kl-pd-block-heading">{tr("介绍", "Overview")}</h3>
                       <div className="kl-pd-desc">
@@ -823,16 +1128,27 @@ export function TemplateRemixModal({
                             count: totalChecked,
                           })}
                         </span>
-                        <select
+                        {duplicateCount > 0 && <select
                           className="kl-market-select"
+                          aria-label={tr("同名内容处理方式", "Duplicate handling")}
+                          disabled={installing}
                           value={conflictMode}
-                          onChange={(e) => setConflictMode(e.target.value as KpackConflictMode)}
+                          onChange={(e) => changeConflictMode(e.target.value as KpackConflictMode)}
                         >
-                          <option value="rename_copy">{tr("同名保留副本 (Remix)", "Keep copy on conflict (Remix)")}</option>
-                          <option value="overwrite">{tr("覆盖本地同名项", "Overwrite local duplicates")}</option>
-                          <option value="skip">{tr("跳过本地已有项", "Skip existing local items")}</option>
-                        </select>
+                          <option value="rename_copy">{tr("同名另存副本", "Keep both")}</option>
+                          <option value="overwrite">{tr("覆盖同名内容", "Overwrite duplicates")}</option>
+                          <option value="skip">{tr("跳过同名内容", "Skip duplicates")}</option>
+                        </select>}
                       </div>
+                      {duplicateCount > 0 && <div className="kl-pd-duplicates" role="status">
+                        {conflictMode === "skip"
+                          ? tr("将跳过 {count} 项同名内容。", "Skip {count} existing items.", { count: duplicateCount })
+                          : conflictMode === "overwrite"
+                            ? tr("同名内容会被覆盖。自动化始终另存为暂停的副本。", "Overwrites existing items. Automations are always saved as paused copies.")
+                            : pluginConflicts.length
+                              ? tr("同名插件无法另存。已勾选的同名插件会覆盖本地版本，其他同名内容另存副本。", "Selected duplicate plugins replace the local version. Other duplicates are saved as copies.")
+                              : tr("已选内容中有 {count} 项本地同名。将保留原有内容并创建副本。", "{count} duplicates selected. Originals will be kept alongside new copies.", { count: duplicateCount })}
+                      </div>}
 
                       <div className="kl-pd-asset-list">
                         {(contents?.plugins ?? []).map((pl) => {
@@ -843,14 +1159,21 @@ export function TemplateRemixModal({
                               <label className="kl-pd-asset-row-main">
                                 <input
                                   type="checkbox"
+                                  disabled={!pp || installing}
                                   checked={selectedPlugins.has(pl.slug)}
-                                  onChange={() => toggleInSet(setSelectedPlugins, pl.slug)}
+                                  onChange={() => {
+                                    setPluginApproval(pl.slug);
+                                    toggleInSet(setSelectedPlugins, pl.slug);
+                                  }}
                                 />
                                 <div className="kl-pack-check-main">
                                   <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                                     <span className="kl-market-chip">{tr("能力插件", "Plugin")}</span>
                                     <strong>{pp?.name || pl.name}</strong>
                                     <span style={{ opacity: 0.65 }}>v{pp?.version || pl.version}</span>
+                                    {!pp && <span className="kl-market-badge" data-tone="warn">
+                                      {tr("预检失败，无法安装", "Preflight failed. Cannot install.")}
+                                    </span>}
                                     {pVersionState === "upgrade" && (
                                       <span className="kl-market-badge" data-tone="warn">
                                         {tr("将从 v{version} 更新", "Update from v{version}", { version: pp?.existingVersion })}
@@ -985,6 +1308,7 @@ export function TemplateRemixModal({
                             <label className="kl-pd-asset-row-main">
                               <input
                                 type="checkbox"
+                                disabled={!data.preview.toolPreviews[tool.slug]}
                                 checked={selectedTools.has(tool.slug)}
                                 onChange={() => toggleInSet(setSelectedTools, tool.slug)}
                               />
@@ -992,6 +1316,9 @@ export function TemplateRemixModal({
                                 <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                                   <span className="kl-market-chip">{tr("小工具", "Micro-Tool")}</span>
                                   <strong>{tool.title}</strong>
+                                  {!data.preview.toolPreviews[tool.slug] && (
+                                    <span className="kl-market-badge" data-tone="warn">{tr("预检失败，无法安装", "Preflight failed. Cannot install.")}</span>
+                                  )}
                                   <span style={{ opacity: 0.65 }}>v{tool.version}</span>
                                   {data.preview.conflicts.tools.includes(tool.slug) && (
                                     <span className="kl-market-badge" data-tone="warn">{tr("本地同名", "Local duplicate")}</span>
@@ -1028,6 +1355,41 @@ export function TemplateRemixModal({
                           </div>
                         ))}
 
+                        {(contents?.events ?? []).map(event => (
+                          <div key={event.localKey} className="kl-pd-asset-row">
+                            <label className="kl-pd-asset-row-main">
+                              <input type="checkbox" checked={selectedAutomations.has(event.localKey)}
+                                onChange={() => toggleInSet(setSelectedAutomations, event.localKey)} />
+                              <div className="kl-pack-check-main">
+                                <div>
+                                  <span className="kl-market-chip">{tr("事件草稿", "Event draft")}</span>{" "}
+                                  <strong>{event.title}</strong>{" "}
+                                  {scheduleConflicts.includes(event.localKey) && <span className="kl-market-badge" data-tone="warn">{tr("本地同名", "Local duplicate")}</span>}
+                                </div>
+                                <div className="kl-pack-check-sub">
+                                  {formatSignalSourceKindLabel(event.sourceKind)} → {formatSignalTargetKindLabel(event.targetKind)}
+                                  {" · "}{tr("导入后暂停，请绑定本机来源", "Paused until you bind a local source and enable it")}
+                                </div>
+                                {event.promptTemplate && <div className="kl-pack-check-sub">{event.promptTemplate}</div>}
+                              </div>
+                            </label>
+                            {event.examples?.length ? (
+                              <details className="kl-pack-check-sub kl-pack-sample">
+                                <summary>{tr("看模拟数据和预期结果", "View simulated inputs and outcomes")}</summary>
+                                {event.examples.map((example, i) => (
+                                  <div key={i} className="kl-pack-sample-row">
+                                    <span>{Object.entries(example.fields).map(([k, v]) => k + " = " + (v || tr("空", "empty"))).join(listSep) || example.title}</span>
+                                    <strong>{example.matches === undefined ? tr("配置后核对筛选条件", "Check the filter during setup")
+                                      : !example.matches ? tr("不命中，跳过", "Filtered out")
+                                      : tr("命中，进入后续判断", "Matched for further evaluation")}</strong>
+                                  </div>
+                                ))}
+                                <div>{tr("仅模拟新增数据的筛选，不读取账号、不执行操作。", "Only the filter is simulated. No accounts accessed or actions performed.")}</div>
+                                {event.updates?.length ? <div>{tr("回写需先确认草稿。", "Review drafts before writing back.")}</div> : null}
+                              </details>
+                            ) : null}
+                          </div>
+                        ))}
                         {(contents?.automations ?? []).map((auto) => (
                           <div key={`au-${auto.localKey}`} className="kl-pd-asset-row">
                             <label className="kl-pd-asset-row-main">
@@ -1040,9 +1402,13 @@ export function TemplateRemixModal({
                                 <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                                   <span className="kl-market-chip">{tr("自动化草稿", "Automation Draft")}</span>
                                   <strong>{auto.title}</strong>
+                                  {data.preview.conflicts.automations.includes(auto.localKey) && (
+                                    <span className="kl-market-badge" data-tone="warn">{tr("本地同名", "Local duplicate")}</span>
+                                  )}
                                   <span style={{ opacity: 0.65 }}>{tr("导入后默认暂停", "Paused on import")}</span>
                                 </div>
                                 <div className="kl-pack-check-sub">{auto.text}</div>
+                                <div className="kl-pack-check-sub">{describeAutomation(auto)}</div>
                               </div>
                             </label>
                           </div>
@@ -1070,6 +1436,7 @@ export function TemplateRemixModal({
                               fontSize: 12.5,
                               fontWeight: 500,
                             }}
+                            disabled={installing}
                             onClick={() => {
                               const parentSlug = (data.detail?.remixedFrom ?? manifest.remixedFrom)?.slug;
                               if (parentSlug) onOpenRelatedSlug?.(parentSlug);
@@ -1086,6 +1453,7 @@ export function TemplateRemixModal({
                               key={rm.slug}
                               type="button"
                               className="kl-market-pill"
+                              disabled={installing}
                               onClick={() => onOpenRelatedSlug?.(rm.slug)}
                             >
                               {rm.title} · @{rm.authorName}
@@ -1190,7 +1558,8 @@ export function TemplateRemixModal({
                             className="kl-market-select"
                             style={{ fontSize: 11.5, padding: "2px 6px" }}
                             value={conflictMode}
-                            onChange={(e) => setConflictMode(e.target.value as KpackConflictMode)}
+                            disabled={installing}
+                            onChange={(e) => changeConflictMode(e.target.value as KpackConflictMode)}
                           >
                             <option value="overwrite">{tr("升级覆盖", "Overwrite & Upgrade")}</option>
                             <option value="skip">{tr("保持当前版本", "Keep Current Version")}</option>
@@ -1201,7 +1570,7 @@ export function TemplateRemixModal({
                   </div>
 
                   {combinedPermissions.length > 0 && (
-                    <div className="kl-pd-side-group">
+                    <div className="kl-pd-side-group" style={request ? { order: -1 } : undefined}>
                       <h4 className="kl-pd-block-heading">
                         {tr("申请权限 ({count})", "Requested Permissions ({count})", { count: combinedPermissions.length })}
                       </h4>
@@ -1223,7 +1592,7 @@ export function TemplateRemixModal({
                     </div>
                   )}
 
-                  {displayTags.length > 0 && (
+                  {!request && displayTags.length > 0 && (
                     <div className="kl-pd-side-group">
                       <h4 className="kl-pd-block-heading">{tr("标签", "Tags")}</h4>
                       <div className="kl-market-chips">

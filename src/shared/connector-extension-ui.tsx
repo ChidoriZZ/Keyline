@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Button, CapsuleSelect, Switch } from "../../packages/ui/index.js";
 import "./connector-extension-ui.css";
 import type {
@@ -180,7 +180,7 @@ export function ModalTitleWithClose({
   onClose,
   closeLabel,
 }: {
-  title: string;
+  title: ReactNode;
   onClose: () => void;
   closeLabel?: string;
 }) {
@@ -465,7 +465,7 @@ export function DynamicConnectorFields({
         </div>
         <div className="kplugin-callout-copy">
           {tr(
-            "当前连接器插件尚未安装或已停用，无法读取其配置项定义；请先在「设置 → 能力插件」中安装或重新启用该插件。",
+            "当前连接器插件尚未安装或已停用，无法读取其配置项定义；请先在「设置 → 插件」中安装或重新启用该插件。",
             "This connector plugin is not installed or is disabled, so its configuration fields cannot be loaded. Install or re-enable it in Settings → Plugins.",
           )}
         </div>

@@ -1,4 +1,6 @@
 import {
+  deviceDisplayName,
+  deviceNameForId,
   formatCloudRegionLabel,
   formatCloudWsStatusLabel,
   pickOnlinePeerWorkstations,
@@ -43,7 +45,7 @@ export function describeSidebarAccountDock(
   const email = cloudStatus.user.email || "";
   const initial = (displayName || email || "K").slice(0, 1).toUpperCase() || "K";
   const regionLabel = formatCloudRegionLabel(cloudStatus.user.region);
-  const deviceName = cloudStatus.deviceName || tr("当前设备", "This device");
+  const deviceName = deviceNameForId(cloudStatus, cloudStatus.deviceId, cloudStatus.deviceName || tr("当前设备", "This device"));
   const onlinePeers = pickOnlinePeerWorkstations(cloudStatus.devices ?? []);
   const pendingApprovalCount = cloudStatus.remotePendingApprovals?.length ?? 0;
 
@@ -70,7 +72,7 @@ export function describeSidebarAccountDock(
     subtitleTone = "warn";
   } else if (presenceTone === "online" && onlinePeers.length > 0) {
     subtitle = tr(
-      "在线 · {count} 台同事工位",
+      "在线 · {count} 台其他电脑",
       onlinePeers.length === 1
         ? "Online · {count} peer workstation"
         : "Online · {count} peer workstations",
@@ -89,7 +91,7 @@ export function describeSidebarAccountDock(
   if (onlinePeers.length > 0) {
     tooltipParts.push(
       tr(
-        "{count} 台在线同事工位",
+        "{count} 台其他电脑在线",
         onlinePeers.length === 1
           ? "{count} online peer workstation"
           : "{count} online peer workstations",
@@ -119,7 +121,7 @@ export function describeSidebarAccountDock(
     presenceTone,
     presenceLabel,
     onlinePeerCount: onlinePeers.length,
-    onlinePeerNames: onlinePeers.map((d) => d.name).filter(Boolean),
+    onlinePeerNames: onlinePeers.map(deviceDisplayName).filter(Boolean),
     pendingApprovalCount,
     subtitle,
     subtitleTone,

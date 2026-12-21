@@ -22,16 +22,18 @@ const ContextInlineMarkdown = memo(function ContextInlineMarkdown({
 });
 import type { AgentProfile, QuickAction, TaskProject, ToolRegistryRecord, ToolRunResult } from "../../packages/agent/protocol.ts";
 import {
-  effectiveToolScopeMode,
   matchProjectFromDesktopContext,
   selectPlaybooksForFlash,
   selectToolsForContextPanel,
 } from "../shared/capability-scope";
 import { detectContextResources } from "../shared/agent-context-routing";
+import { resolveTaskDestination } from "../shared/task-dispatch";
 import {
+  backgroundTaskMaterials,
+  backgroundTaskSelection,
   buildBackgroundTaskPayload,
-  formatBackgroundTaskContextBadge,
   getBackgroundTaskPlaceholder,
+  selectTaskMaterials,
   partitionContextPartners,
   shouldAutoSendPartnerHandoff,
 } from "../shared/context-panel-model";
@@ -46,13 +48,27 @@ import { useImeCompositionGuard } from "../shared/useImeGuard";
 import { usePlatformCapabilities } from "../shared/platform-capabilities";
 import { PermissionPromptBanner } from "../shared/PermissionPromptBanner";
 import { detectSystemPermissionFromMessage, type SystemPermissionKind } from "../shared/system-permissions";
+import { MAX_TOOL_FILES } from "../../packages/agent/material-input.ts";
+import { CapabilitySuggestion } from "./CapabilitySuggestion";
+import { recommendCapabilities } from "../shared/capability-recommendations";
+import { ToolMaterialPicker } from "./ToolMaterialPicker";
+import { matchesMaterials, type MaterialItem } from "../shared/tool-materials";
 import { tr, useI18n } from "../shared/i18n";
 import { PartnerAvatar } from "./PartnerAvatar";
+import { browserActions, type BrowserAction } from "../shared/browser-dispatch";
 import type { ContextHandoffTarget, ContextSnapshot } from "./context-handoff";
 import "./context.css";
 
 type MenuKey = "Escape" | "ArrowDown" | "ArrowUp" | "Enter";
 type MenuPointer = { contextId: string; position: { x: number; y: number } | null };
+
+interface ContextRoutingSnapshot {
+  orgId?: string | null;
+  orgName?: string;
+  resolvedDefaultAgentId?: string | null;
+  agents: AgentProfile[];
+  projects?: TaskProject[];
+}
 
 interface QuickStreamEvent {
   streamId: string;
@@ -88,7 +104,9 @@ interface InlineRunState {
 interface BackgroundTaskComposerState {
   action: InlineContextQuickAction;
   instruction: string;
-  ownerAgentId: string;
+  ownerAgentId?: string;
+  projectId: string;
+  excluded: string[];
   submitting: boolean;
   error: string;
 }
@@ -243,7 +261,17 @@ function BackgroundTaskMenuGlyph() {
   );
 }
 
+const browserIcons: Record<BrowserAction, string> = {
+  element: "M3 2.5 13 7.2 8.6 8.8 7 13.2 3 2.5Z M9.5 9.5 13 13",
+  capture: "M2 6V3h4m4 0h4v3m0 4v3h-4m-4 0H2v-3 M5 6h6v4H5z",
+  quote: "M2 3h12v8H8l-3 2.5V11H2z M5 6h6 M5 8.5h3",
+  image: "M2 2.5h12v11H2z M2 11l4-4 4 4 2-2 2 2 M11 5.5h.1",
+  bookmark: "M8 1.5 10 6l4.5.5-3.3 3 .9 4.5L8 11.8 3.9 14l.9-4.5-3.3-3L6 6Z",
+  disable: "M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0 M4 4l8 8",
+};
+
 type UnifiedContextMenuItem =
+  | { id: string; kind: "browser"; action: BrowserAction; title: string; dividerBefore?: boolean }
   | {
       id: string;
       kind: "shortcut";
@@ -307,13 +335,17 @@ export function ContextPanel() {
   const [projects, setProjects] = useState<TaskProject[]>([]);
   const [instantCopied, setInstantCopied] = useState(false);
   const [activeOrgLabel, setActiveOrgLabel] = useState<string>("");
+  const [activeOrgId, setActiveOrgId] = useState("");
   const [orgCount, setOrgCount] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [activeId, setActiveId] = useState<string>();
   const [inlineRun, setInlineRun] = useState<InlineRunState | null>(null);
+  const [reviewing, setReviewing] = useState(false);
+  const [materialTool, setMaterialTool] = useState<string>();
   const [bgTaskComposer, setBgTaskComposer] = useState<BackgroundTaskComposerState | null>(null);
+  const bgTaskDraft = useRef<BackgroundTaskComposerState | null>(null);
   const [tweakText, setTweakText] = useState("");
 
   const panel = useRef<HTMLElement>(null);
@@ -423,12 +455,20 @@ export function ContextPanel() {
     const clear = () => {
       abortActiveStream();
       ++generation.current;
+      bgTaskDraft.current = null;
       pending.current = false;
       setBusy(false);
       setSnapshot(null);
+      setActiveOrgId("");
+      setActiveOrgLabel("");
+      setAgents([]);
+      setProjects([]);
+      setPlaybooks([]);
+      setPlaybooksLoaded(false);
       setError("");
       setInlineRun(null);
       setBgTaskComposer(null);
+      setMaterialTool(undefined);
       setTweakText("");
       setInstantCopied(false);
       pointer.current = null;
@@ -449,24 +489,26 @@ export function ContextPanel() {
         const next = await invoke<ContextSnapshot | null>("context_snapshot");
         if (!isCurrent() || !next) return;
         setSnapshot(next);
-        const [agentList, quickActionList, routingSnap, orgList, toolList, projectList] = await Promise.all([
-          invoke<AgentProfile[]>("agent_workspace_rpc", { method: "agents_list", args: {} }).catch(() => []),
+        // An unselected page needs only the browser actions. Selected text
+        // also retains the usual selection tools and partner handoff below.
+        if (next.browser && !next.selectedText) return;
+        const [quickActionList, routingSnap, orgList, toolList] = await Promise.all([
           invoke<QuickAction[]>("agent_workspace_rpc", { method: "quick_actions_list", args: {} }).catch(() => []),
-          invoke<{ orgName?: string; resolvedDefaultAgentId?: string | null }>("agent_workspace_rpc", { method: "quick_action_routing_get", args: {} }).catch(() => null),
+          invoke<ContextRoutingSnapshot>("agent_workspace_rpc", { method: "quick_action_routing_get", args: {} }).catch(() => null),
           invoke<unknown[]>("agent_workspace_rpc", { method: "organizations_list", args: {} }).catch(() => []),
           invoke<ToolRegistryRecord[]>("agent_workspace_rpc", { method: "tools_list", args: {} }).catch(() => []),
-          invoke<TaskProject[]>("agent_workspace_rpc", { method: "projects_list", args: { includeArchived: true } }).catch(() => []),
         ]);
         if (!isCurrent()) return;
-        if (Array.isArray(agentList)) setAgents(agentList);
+        setAgents(routingSnap?.agents ?? []);
         if (Array.isArray(quickActionList)) {
           setPlaybooks(quickActionList);
           setPlaybooksLoaded(true);
         }
         if (Array.isArray(toolList)) setMicroTools(toolList.filter((t) => t.enabled && t.showInLauncher));
-        if (Array.isArray(projectList)) setProjects(projectList);
+        setProjects(routingSnap?.projects ?? []);
         setDefaultAgentId(routingSnap?.resolvedDefaultAgentId?.trim() || "");
         setActiveOrgLabel(routingSnap?.orgName?.trim() || "");
+        setActiveOrgId(routingSnap?.orgId || "");
         setOrgCount(Array.isArray(orgList) ? orgList.length : 0);
       } catch (failure) {
         if (isCurrent()) setError(errorMessage(failure));
@@ -587,11 +629,23 @@ export function ContextPanel() {
     });
   }, [microTools, snapshot, locale]);
 
-  // Local Micro-Tools compatible with highlighted content OR active desktop project
+  const toolMaterials = useMemo<MaterialItem[]>(() => {
+    if (!snapshot) return [];
+    const { contextId, selectedFiles, selectedImage, selectedText } = snapshot;
+    const items: MaterialItem[] = (selectedFiles ?? []).map(({ id, name, type, size }) => ({ id, name, type, size, contextId }));
+    if (selectedImage && !(snapshot.appId === "com.apple.finder" && items.length)) {
+      items.push({ id: selectedImage.id, name: selectedImage.name, type: selectedImage.type, contextId });
+    }
+    if (!items.length && !snapshot.selectedFolders?.length && selectedText?.trim()) {
+      items.push({ id: "selection", name: tr("选中文本.txt", "selection.txt"), selectedText });
+    }
+    return items;
+  }, [snapshot, tr]);
+
+  // Match installed tools to the selected content.
   const matchedMicroTools = useMemo(() => {
     if (!snapshot || microTools.length === 0) return [];
-    const customTools = selectToolsForContextPanel(microTools, projects, {
-      activeProjectId,
+    const customTools = selectToolsForContextPanel(microTools, {
       appName: snapshot.appName,
       appId: snapshot.appId,
       pageUrl: snapshot.page?.url,
@@ -601,26 +655,22 @@ export function ContextPanel() {
     const hasFiles = Boolean(snapshot.selectedFiles?.length);
     const hasFolders = Boolean(snapshot.selectedFolders?.length);
     const textLower = (snapshot.selectedText ?? "").toLowerCase();
+    const ranking = recommendCapabilities({ question: "", tools: customTools, materials: toolMaterials,
+      appId: snapshot.appId, appName: snapshot.appName, url: snapshot.page?.url });
+    const scores = new Map(ranking.map(entry => [entry.id, entry.score]));
     return customTools.filter((tool) => {
       if (tool.contextRules?.enabled === false) return false;
-      const mode = effectiveToolScopeMode(tool);
-      const isProjectMatchedTool = Boolean(
-        activeProjectId && (mode === "project_bound" || tool.projectId === activeProjectId),
-      );
       if (tool.contextRules?.resources?.length) {
         if (!tool.contextRules.resources.some((r) => detected.resources.includes(r))) return false;
       }
       if (tool.contextRules?.keywords?.length && hasText) {
         if (!tool.contextRules.keywords.some((kw) => textLower.includes(kw.toLowerCase()))) return false;
       }
-      // Project-scoped or multi-project A2UI tools surface directly when inside that project's desktop context
-      if (isProjectMatchedTool && toolSupportsA2UIPanel(tool)) {
-        return true;
-      }
+      if (tool.materialInput) return matchesMaterials(tool, toolMaterials);
       if (!hasText && !hasFiles && !hasFolders) return false;
       const props = (tool.inputSchema?.properties ?? {}) as Record<string, { type?: string }>;
       const keys = Object.keys(props);
-      if (keys.length === 0) return hasText || isProjectMatchedTool;
+      if (keys.length === 0) return hasText;
       if (hasText && keys.some((k) => /^(?:text|input|content|json|code|query|raw|source)$/i.test(k) || props[k]?.type === "string")) {
         return true;
       }
@@ -628,11 +678,17 @@ export function ContextPanel() {
         return true;
       }
       return false;
-    }).slice(0, 3);
-  }, [activeProjectId, detected.resources, microTools, projects, snapshot]);
+    }).sort((a, b) => (scores.get(b.id) ?? 0) - (scores.get(a.id) ?? 0)
+      || Number(!!b.materialInput) - Number(!!a.materialInput));
+  }, [detected.resources, microTools, snapshot, toolMaterials]);
 
   const menuItems = useMemo<UnifiedContextMenuItem[]>(() => {
     const items: UnifiedContextMenuItem[] = [];
+    const browserItems: UnifiedContextMenuItem[] = snapshot?.browser
+      ? browserActions(snapshot.browser, Boolean(snapshot.selectedText), tr)
+        .map((item) => ({ ...item, kind: "browser", id: "browser:" + item.action }))
+      : [];
+    if (browserItems.length && !snapshot?.selectedText) return browserItems;
     const matchedProj = matchedDesktopProject?.project;
 
     // 1) Unified quick shortcuts (matched project shortcuts first, then built-in + global custom)
@@ -677,17 +733,12 @@ export function ContextPanel() {
         dividerBefore: markToolDivider(),
       });
     }
-    for (const tool of matchedMicroTools) {
-      const mode = effectiveToolScopeMode(tool);
-      const isMatchedProjectTool = Boolean(
-        matchedProj && (mode === "project_bound" || tool.projectId === matchedProj.id),
-      );
+    for (const tool of matchedMicroTools.slice(0, 3)) {
       items.push({
         id: `microtool:${tool.id}`,
         kind: "micro_tool",
         title: tool.title,
         tool,
-        ...(isMatchedProjectTool && matchedProj ? { projectBadge: { name: matchedProj.name, color: matchedProj.color } } : {}),
         dividerBefore: markToolDivider(),
       });
     }
@@ -723,7 +774,7 @@ export function ContextPanel() {
         }
       }
     }
-    if (backgroundTaskAction) {
+    if (backgroundTaskAction && !loading) {
       items.push({
         id: backgroundTaskAction.id,
         kind: "background_task",
@@ -733,8 +784,10 @@ export function ContextPanel() {
       });
     }
 
-    return items;
+    if (browserItems.length && items.length) items[0].dividerBefore = true;
+    return browserItems.concat(items);
   }, [
+    snapshot,
     shortcutActions,
     agentsById,
     defaultAgent,
@@ -746,6 +799,7 @@ export function ContextPanel() {
     matchedDesktopProject,
     detected.resources.length,
     backgroundTaskAction,
+    loading,
     tr,
   ]);
 
@@ -753,11 +807,25 @@ export function ContextPanel() {
     () => (defaultAgent ? [defaultAgent, ...otherAgents] : otherAgents),
     [defaultAgent, otherAgents],
   );
-  const bgTaskContextBadge = useMemo(
-    () => (snapshot ? formatBackgroundTaskContextBadge(snapshot) : null),
+  const materials = useMemo(
+    () => (snapshot ? backgroundTaskMaterials(snapshot) : []),
     [snapshot, locale],
   );
-  const inDetailView = Boolean(inlineRun || bgTaskComposer);
+  const destination = resolveTaskDestination({
+    orgId: activeOrgId,
+    projects, agents: activePartners,
+    selection: { projectId: bgTaskComposer?.projectId },
+    selectedAgentId: bgTaskComposer?.ownerAgentId,
+    defaultAgentId: defaultAgent?.id,
+  });
+  const { summary: materialSummary, count: materialCount, overflow: materialOverflow } =
+    backgroundTaskSelection(materials, bgTaskComposer?.excluded ?? []);
+  const included = snapshot && bgTaskComposer ? selectTaskMaterials(snapshot, bgTaskComposer.excluded) : null;
+  const includedItems: MaterialItem[] = included ? [
+    ...toolMaterials.filter(item => item.id === included.selectedImage?.id || included.selectedFiles?.some(f => f.id === item.id)),
+    ...(included.selectedText?.trim() ? [{ id: "selection", name: tr("选中文本.txt", "selection.txt"), selectedText: included.selectedText }] : []),
+  ] : [];
+  const inDetailView = Boolean(inlineRun || bgTaskComposer || materialTool);
 
   const choices = useMemo(() => menuItems.map((m) => m.id), [menuItems]);
   const count = choices.length;
@@ -896,6 +964,10 @@ export function ContextPanel() {
 
   function handoffToAgent(agent: AgentProfile, draftOnly = false) {
     if (pending.current || !snapshot) return;
+    if ((snapshot.selectedFiles?.length ?? 0) > 6) {
+      setError(tr("对话最多接收 6 个附件，请减少所选文件或用工具打开。", "Chat accepts up to 6 files. Select fewer or open with a tool."));
+      return;
+    }
     pending.current = true;
     const request = generation.current;
     const isCurrent = () => generation.current === request;
@@ -924,6 +996,19 @@ export function ContextPanel() {
   function executeMenuItem(item: UnifiedContextMenuItem, draftOnly = false) {
     if (busy || pending.current) return;
     switch (item.kind) {
+      case "browser": {
+        if (!snapshot?.browser) return;
+        const request = generation.current;
+        pending.current = true;
+        void invoke("context_browser_action", { contextId: snapshot.contextId, action: item.action })
+          .catch((failure) => {
+            if (generation.current === request) {
+              pending.current = false;
+              setError(errorMessage(failure));
+            }
+          });
+        break;
+      }
       case "shortcut":
         void runInlineAction(item.action);
         break;
@@ -989,6 +1074,11 @@ export function ContextPanel() {
 
   async function runContextMicroTool(tool: ToolRegistryRecord) {
     if (!snapshot) return;
+    if (tool.materialInput) {
+      setMaterialTool(tool.id);
+      void invoke("focus_context_detail", { contextId: snapshot.contextId }).catch(() => {});
+      return;
+    }
     const selectedText = snapshot.selectedText?.trim() ?? "";
     const firstFile = snapshot.selectedFiles?.[0];
     const props = (tool.inputSchema?.properties ?? {}) as Record<string, { type?: string }>;
@@ -1002,19 +1092,13 @@ export function ContextPanel() {
     if (firstFile?.name) {
       input.fileName = firstFile.name;
     }
-    const effectiveProjectId = effectiveToolScopeMode(tool) === "project_bound"
-      ? (matchedDesktopProject?.project.id ?? undefined)
-      : (tool.projectId ?? undefined);
-
     if (toolSupportsA2UIPanel(tool)) {
       setError("");
       try {
-        const matchedProj = effectiveProjectId ? projects.find((p) => p.id === effectiveProjectId) : undefined;
         await openPinnedToolWindow({
           toolId: tool.id,
-          title: matchedProj ? `${matchedProj.name} · ${tool.title}` : tool.title,
+          title: tool.title,
           initialInput: input,
-          ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
         });
         dismiss();
       } catch (failure) {
@@ -1052,7 +1136,6 @@ export function ContextPanel() {
           toolId: tool.id,
           input,
           actor: "human",
-          ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
         },
       });
       if (!isCurrent()) return;
@@ -1092,10 +1175,11 @@ export function ContextPanel() {
     setError("");
     setTweakText("");
     setInlineRun(null);
-    setBgTaskComposer({
+    setBgTaskComposer(bgTaskDraft.current ?? {
       action,
       instruction: "",
-      ownerAgentId: defaultAgent?.id ?? activePartners[0]?.id ?? "",
+      projectId: activeProjectId ?? "",
+      excluded: [],
       submitting: false,
       error: "",
     });
@@ -1107,12 +1191,20 @@ export function ContextPanel() {
       .catch(() => {});
   }
 
+  function leaveBackgroundTask() {
+    if (!bgTaskComposer || bgTaskComposer.submitting) return;
+    bgTaskDraft.current = { ...bgTaskComposer, error: "" };
+    setBgTaskComposer(null);
+  }
+
   async function submitBackgroundTask() {
-    if (!snapshot || !bgTaskComposer || bgTaskComposer.submitting) return;
+    if (reviewing || !snapshot || !bgTaskComposer || bgTaskComposer.submitting || destination.error || materialOverflow) return;
     const payload = buildBackgroundTaskPayload({
       instruction: bgTaskComposer.instruction,
       snapshot,
-      ownerAgentId: bgTaskComposer.ownerAgentId,
+      ownerAgentId: destination.agent?.id,
+      projectId: destination.projectId,
+      excluded: bgTaskComposer.excluded,
     });
     if (!payload) {
       bgTaskInputRef.current?.focus();
@@ -1129,6 +1221,8 @@ export function ContextPanel() {
         args: {
           requestId: crypto.randomUUID(),
           contextId: payload.contextId,
+          ...(activeOrgId ? { orgId: activeOrgId } : {}),
+          ...(payload.projectId ? { projectId: payload.projectId } : {}),
           title: payload.title,
           autoTitle: true,
           text: payload.text,
@@ -1141,6 +1235,7 @@ export function ContextPanel() {
       const ownerName = (payload.ownerAgentId ? agentsById.get(payload.ownerAgentId)?.name : undefined)
         ?? defaultAgent?.name
         ?? tr("伙伴", "Partner");
+      bgTaskDraft.current = null;
       setBgTaskComposer(null);
       setInlineRun({
         action,
@@ -1150,9 +1245,9 @@ export function ContextPanel() {
         status: "done",
         history: [],
         output: tr(
-          "已派发后台任务「{title}」，{owner} 正在后台推进，完成后将通过系统通知与桌宠提醒你。",
-          "Dispatched background task \"{title}\". {owner} is working on it in the background and will notify you via system notification and Desktop Pet when done.",
-          { title: payload.title, owner: ownerName },
+          "已将「{title}」交给{owner}。{summary}",
+          "Assigned “{title}” to {owner}. {summary}",
+          { title: payload.title, owner: ownerName, summary: [destination.project?.name, materialSummary].filter(Boolean).join(" · ") },
         ),
       });
     } catch (failure) {
@@ -1343,7 +1438,7 @@ export function ContextPanel() {
     }
     try {
       const pasted = await invoke<boolean>("context_replace_selection", { text: inlineRun.output });
-      if (!pasted) {
+      if (!pasted && isMac) {
         setInlineRun((prev) => (
           prev
             ? {
@@ -1391,10 +1486,10 @@ export function ContextPanel() {
   function handleMenuKey(key: MenuKey, repeat = false) {
     if (key === "Escape") {
       if (!repeat) {
-        if (bgTaskComposer) {
-          if (!bgTaskComposer.submitting) {
-            setBgTaskComposer(null);
-          }
+        if (materialTool) {
+          setMaterialTool(undefined);
+        } else if (bgTaskComposer) {
+          leaveBackgroundTask();
         } else if (inlineRun) {
           if (inlineRun.status === "running" || inlineRun.status === "streaming") {
             abortActiveStream();
@@ -1436,7 +1531,7 @@ export function ContextPanel() {
     if (inTextInput && key !== "Escape") return;
     if (!inDetailView && !event.metaKey && !event.ctrlKey && !event.altKey && !busy && /^[1-4]$/.test(key)) {
       const quickIdx = Number(key) - 1;
-      const quickAct = shortcutActions[quickIdx];
+      const quickAct = snapshot?.browser && !snapshot.selectedText ? undefined : shortcutActions[quickIdx];
       if (quickAct) {
         event.preventDefault();
         void runInlineAction(quickAct);
@@ -1490,9 +1585,26 @@ export function ContextPanel() {
       }}
       onPointerLeave={() => { if (snapshot) trackPointer({ contextId: snapshot.contextId, position: null }); }}
     >
-      {bgTaskComposer ? (
+      {materialTool ? (
+        <div className="context-inline-result">
+          <ToolMaterialPicker
+            key={snapshot?.contextId}
+            items={toolMaterials}
+            note={toolMaterials.length >= MAX_TOOL_FILES
+              ? tr("随境最多列出 {n} 个文件，请核对所选清单。", "The context panel lists up to {n} files. Check your selection.", { n: MAX_TOOL_FILES })
+              : toolMaterials[0]?.selectedText && [...toolMaterials[0].selectedText].length >= 4000
+                ? tr("随境选文最多 4,000 字。如需全文，请选择原文件。", "Selection capture is limited to 4,000 characters. Select the original file for the full text.")
+                : undefined}
+            tools={matchedMicroTools.filter(t => t.materialInput)}
+            toolId={materialTool}
+            returnOrgId={activeOrgId}
+            onCancel={() => setMaterialTool(undefined)}
+            onDone={dismiss}
+          />
+        </div>
+      ) : bgTaskComposer ? (
         <form
-          className="context-inline-result"
+          className="context-inline-result context-bg-form"
           aria-label={tr("新建后台任务", "New background task")}
           onSubmit={(e) => {
             e.preventDefault();
@@ -1504,7 +1616,7 @@ export function ContextPanel() {
               type="button"
               className="context-inline-back"
               disabled={bgTaskComposer.submitting}
-              onClick={() => setBgTaskComposer(null)}
+              onClick={leaveBackgroundTask}
             >
               {tr("← 返回", "← Back")}
             </button>
@@ -1512,19 +1624,57 @@ export function ContextPanel() {
           </header>
 
           <div className="context-bg-body">
-            {bgTaskContextBadge && (
-              <div className="context-bg-context" title={bgTaskContextBadge.label}>
-                <ContextResourceBadgeGlyph kind={bgTaskContextBadge.kind} />
-                <span className="context-bg-context-label">{bgTaskContextBadge.label}</span>
+            {!reviewing && materials.length > 1 && (
+              <div className="context-bg-summary">
+                <span role="status">
+                  {materialCount
+                    ? tr("已选 {n}/{total} · {items}", "{n}/{total} · {items}",
+                      { n: materialCount, total: materials.length, items: materialSummary })
+                    : tr("未选材料，仅发送要求", "Instructions only")}
+                </span>
+                <button type="button" disabled={bgTaskComposer.submitting}
+                  onClick={() => setBgTaskComposer(prev => prev && ({
+                    ...prev, error: "", excluded: materialCount ? materials.map(m => m.key) : [],
+                  }))}>
+                  {materialCount ? tr("清空选择", "Clear") : tr("全选", "Select all")}
+                </button>
               </div>
             )}
+            {!reviewing && materials.length > 0 && (
+              <div className="context-bg-materials" role="group" aria-label={tr("随任务发送的材料", "Included materials")}>
+                {materials.map((item) => (
+                  <label key={item.key} className="context-bg-context" title={item.detail}>
+                    <input
+                      type="checkbox"
+                      checked={!bgTaskComposer.excluded.includes(item.key)}
+                      disabled={bgTaskComposer.submitting}
+                      onChange={(event) => {
+                        const include = event.target.checked;
+                        setBgTaskComposer((prev) => prev && ({
+                          ...prev,
+                          excluded: include ? prev.excluded.filter((k) => k !== item.key) : [...prev.excluded, item.key],
+                          error: "",
+                        }));
+                      }}
+                    />
+                    <ContextResourceBadgeGlyph kind={item.kind} />
+                    <span className="context-bg-context-label">{item.label}</span>
+                  </label>
+                ))}
+              </div>
+            )}
+            {materialOverflow > 0 && <div className="context-inline-error" role="alert">
+              {tr("图片和文件最多 6 个，请再取消 {n} 个。", "Deselect {n} more. Maximum 6 files and images.", { n: materialOverflow })}
+            </div>}
             <textarea
               ref={bgTaskInputRef}
               className="context-bg-input"
               rows={3}
               value={bgTaskComposer.instruction}
               disabled={bgTaskComposer.submitting}
-              placeholder={snapshot ? getBackgroundTaskPlaceholder(snapshot) : tr("说说希望后台怎么处理…", "Describe what should happen in the background…")}
+              placeholder={!materialCount ? tr("输入任务要求，不附带材料…", "Enter instructions without materials…")
+                : materialCount === 1 && snapshot ? getBackgroundTaskPlaceholder(selectTaskMaterials(snapshot, bgTaskComposer.excluded))
+                : tr("希望伙伴怎样处理这些材料？", "What should the partner do with these materials?")}
               aria-label={tr("后台任务处理要求", "Background task instructions")}
               onCompositionStart={bgTaskIme.onCompositionStart}
               onCompositionEnd={bgTaskIme.onCompositionEnd}
@@ -1541,12 +1691,41 @@ export function ContextPanel() {
                 }
               }}
             />
-            {bgTaskComposer.error && (
-              <div className="context-inline-error" role="alert">{bgTaskComposer.error}</div>
+            {snapshot && !bgTaskComposer.submitting && !bgTaskComposer.ownerAgentId && !materialOverflow
+              && !included?.selectedFolders?.length && (bgTaskComposer.instruction.trim().length > 1 || includedItems.length > 0) &&
+              <CapabilitySuggestion
+                key={JSON.stringify([snapshot.contextId, activeOrgId, ...includedItems.map(i => i.id)])}
+                onReview={setReviewing} origin="context" contextId={snapshot.contextId} projectId={destination.project?.id}
+                question={bgTaskComposer.instruction} items={includedItems} returnOrgId={activeOrgId}
+                tools={selectToolsForContextPanel(microTools, { appId: snapshot.appId, appName: snapshot.appName, pageUrl: snapshot.page?.url })}
+                agents={activePartners} projectAgentId={destination.project?.defaultAgentId ?? undefined}
+                appName={snapshot.appName} appId={snapshot.appId} url={snapshot.page?.url ?? undefined}
+                onAgent={a => setBgTaskComposer(prev => prev && ({ ...prev, ownerAgentId: a.id, error: "" }))}
+                onClose={() => bgTaskInputRef.current?.focus({ preventScroll: true })}
+              />}
+            {!reviewing && (destination.projects.length > 0 || destination.projectId) && (
+              <label className="context-bg-owner context-bg-project">
+                <span>{tr("项目", "Project")}</span>
+                <select
+                  className="context-bg-owner-select"
+                  disabled={bgTaskComposer.submitting}
+                  value={destination.projectId}
+                  onChange={(event) => {
+                    const projectId = event.target.value;
+                    setBgTaskComposer((prev) => prev && ({ ...prev, projectId, error: "" }));
+                  }}
+                >
+                  <option value="">{tr("不归入项目", "No project")}</option>
+                  {destination.projects.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+                </select>
+              </label>
+            )}
+            {(bgTaskComposer.error || destination.error) && (
+              <div className="context-inline-error" role="alert">{bgTaskComposer.error || destination.error}</div>
             )}
           </div>
 
-          <footer className="context-inline-footer context-bg-footer">
+          {!reviewing && <footer className="context-inline-footer context-bg-footer">
             <label className="context-bg-owner">
               <span>{tr("交给", "Assign to")}</span>
               {activePartners.length > 1 ? (
@@ -1554,10 +1733,10 @@ export function ContextPanel() {
                   className="context-bg-owner-select"
                   aria-label={tr("选择负责伙伴", "Select responsible partner")}
                   disabled={bgTaskComposer.submitting}
-                  value={bgTaskComposer.ownerAgentId || activePartners[0]?.id || ""}
+                  value={destination.agent?.id ?? ""}
                   onChange={(e) => {
                     const ownerAgentId = e.target.value;
-                    setBgTaskComposer((prev) => (prev ? { ...prev, ownerAgentId } : prev));
+                    setBgTaskComposer((prev) => (prev ? { ...prev, ownerAgentId, error: "" } : prev));
                   }}
                 >
                   {activePartners.map((agent) => (
@@ -1573,11 +1752,11 @@ export function ContextPanel() {
             <button
               type="submit"
               className="context-inline-btn is-primary"
-              disabled={!bgTaskComposer.instruction.trim() || bgTaskComposer.submitting}
+              disabled={!bgTaskComposer.instruction.trim() || bgTaskComposer.submitting || materialOverflow > 0 || Boolean(destination.error)}
             >
               {bgTaskComposer.submitting ? tr("派发中…", "Dispatching…") : tr("派发任务 ↵", "Dispatch Task ↵")}
             </button>
-          </footer>
+          </footer>}
         </form>
       ) : inlineRun ? (
         <section className="context-inline-result" aria-label={tr("闪派快办：{label}", "Quick Dispatch: {label}", { label: inlineRun.action.label })}>
@@ -1739,9 +1918,9 @@ export function ContextPanel() {
         <>
           <header ref={panelHeader} className="context-panel-head">
             <span className="context-panel-heading">
-              {detected.summary ? tr("闪派 · {summary}", "Quick Dispatch · {summary}", { summary: detected.summary }) : tr("闪派", "Quick Dispatch")}
+              {snapshot?.browser ? tr("闪派 · 内置浏览器", "Quick Dispatch · Built-in Browser") : detected.summary ? tr("闪派 · {summary}", "Quick Dispatch · {summary}", { summary: detected.summary }) : tr("闪派", "Quick Dispatch")}
               {matchedDesktopProject ? ` · ${matchedDesktopProject.project.name}` : ""}
-              {orgCount > 1 && activeOrgLabel ? ` · ${activeOrgLabel}` : ""}
+              {!snapshot?.browser && orgCount > 1 && activeOrgLabel ? ` · ${activeOrgLabel}` : ""}
             </span>
           </header>
 
@@ -1751,7 +1930,10 @@ export function ContextPanel() {
                 const isActive = active === index;
                 const isDefaultPartnerWithOthers = item.kind === "partner" && item.isDefault && otherAgents.length > 0;
 
-                const iconNode = item.kind === "shortcut" ? (
+                const iconNode = item.kind === "browser" ? (
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4"
+                    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={browserIcons[item.action]} /></svg>
+                ) : item.kind === "shortcut" ? (
                   <ShortcutMenuGlyph action={item.action} />
                 ) : item.kind === "instant_copy" ? (
                   item.swatch ? (

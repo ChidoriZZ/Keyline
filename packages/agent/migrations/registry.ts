@@ -1,5 +1,8 @@
+import { indexWorkFiles, WORK_HISTORY_V21, WORK_HISTORY_TRIGGERS, WORK_HISTORY_BACKFILL } from "../work-history-schema.ts";
+import { AUTOMATION_DELIVERIES_V20, SCHEDULE_RUN_RESULTS_V22 } from "../automation-deliveries.ts";
+import { CONNECTOR_INBOX_V14, SUBSCRIPTIONS_SQL } from "../connectors/connector-inbox.ts";
 import { DEFAULT_AGENT_ID, DEFAULT_CHANNEL_ID } from "../protocol.ts";
-import { runConsolidatedLegacyDataRepairs } from "./legacy-schema.ts";
+import { migrateLegacyEndpointIdentities, runConsolidatedLegacyDataRepairs } from "./legacy-schema.ts";
 import type { LocalMigration } from "./types.ts";
 
 /**
@@ -162,6 +165,139 @@ export const LOCAL_MIGRATIONS: readonly LocalMigration[] = [
     mode: "transactional",
     up(ctx) {
       runConsolidatedLegacyDataRepairs(ctx);
+    },
+  },
+  {
+    version: 12,
+    name: "0012_retire_builtin_clipboard_history",
+    mode: "transactional",
+    up({ db }) {
+      db.exec(`
+        DELETE FROM tool_registry WHERE id = 'keyline.clipboard-history' AND source_kind = 'builtin';
+        UPDATE agent_workspace_settings
+        SET value_json = (
+          SELECT json_group_array(value) FROM json_each(agent_workspace_settings.value_json)
+          WHERE value IS NOT 'keyline.clipboard-history'
+        )
+        WHERE key = 'launcher_pins' AND json_valid(value_json)
+          AND json_type(value_json) = 'array';
+      `);
+    },
+  },
+  {
+    version: 13,
+    name: "0013_clear_legacy_agent_fallback_runtimes",
+    mode: "transactional",
+    up({ db }) {
+      db.exec("UPDATE agents SET fallback_runtime_provider_ids_json = '[]' WHERE fallback_runtime_provider_ids_json != '[]'");
+    },
+  },
+  {
+    version: 14,
+    name: "0014_connector_inbox_and_webhooks",
+    mode: "transactional",
+    up({ db }) {
+      db.exec(CONNECTOR_INBOX_V14);
+    },
+  },
+  {
+    version: 15,
+    name: "0015_source_subscriptions_and_delivery_checkpoints",
+    mode: "transactional",
+    up({ db }) {
+      const source = db.prepare("PRAGMA table_info(connector_webhooks)").all().find(c => c.name === "source");
+      if (source && !source.pk) {
+        db.exec("ALTER TABLE connector_webhooks RENAME TO connector_webhooks_v14");
+        db.exec(SUBSCRIPTIONS_SQL);
+        db.exec(`INSERT INTO connector_webhooks
+          (endpoint_id,subscription_id,cloud_origin,cloud_user,workspace,actor,source,last_sync_at,verified,disabling)
+          SELECT endpoint_id,subscription_id,cloud_origin,cloud_user,workspace,actor,source,last_sync_at,verified,disabling
+          FROM connector_webhooks_v14;
+          DROP TABLE connector_webhooks_v14;`);
+      } else db.exec(SUBSCRIPTIONS_SQL);
+    },
+  },
+  {
+    version: 16,
+    name: "0016_bind_plugin_subscriptions_to_channel_organization",
+    mode: "transactional",
+    up({ db }) {
+      // Preserve IDs and event history. Never assign a rule to whichever
+      // organization happens to be selected at migration time.
+      db.exec(`
+        UPDATE signal_flow_rules AS f SET org_id = c.org_id
+        FROM channels AS c
+        WHERE f.org_id IS NULL AND f.id LIKE 'flow:plugin:%' AND c.org_id IS NOT NULL
+          AND c.id = json_extract(CASE WHEN json_valid(f.target_json) THEN f.target_json END, '$.plugin.channelId');
+        UPDATE signal_flow_rules SET enabled = 0
+        WHERE org_id IS NULL AND id LIKE 'flow:plugin:%' AND enabled <> 0;
+      `);
+    },
+  },
+  {
+    version: 17,
+    name: "0017_bind_existing_chats_to_endpoint_identities",
+    mode: "transactional",
+    up({ db }) {
+      migrateLegacyEndpointIdentities(db);
+      db.exec(`
+        INSERT OR IGNORE INTO connector_chat_origins(endpoint_id, app_id, actor_id)
+          SELECT e.id, e.external_app_id, e.external_actor_id FROM platform_endpoints e
+          WHERE EXISTS (SELECT 1 FROM external_channel_links l WHERE l.endpoint_id = e.id)
+            OR CASE WHEN json_valid(e.config_json) THEN json_extract(e.config_json, '$.ownerDmChatId') IS NOT NULL ELSE 0 END;
+      `);
+    },
+  },
+  {
+    version: 18,
+    name: "0018_partner_creation_matters",
+    mode: "transactional",
+    up({ db }) {
+      if (!db.prepare("PRAGMA table_info(background_tasks)").all().some(c => c.name === "partner_creation_json")) {
+        db.exec("ALTER TABLE background_tasks ADD COLUMN partner_creation_json TEXT");
+      }
+    },
+  },
+  {
+    version: 19,
+    name: "0019_schedule_configuration",
+    mode: "transactional",
+    up({ db }) {
+      if (!db.prepare("PRAGMA table_info(task_schedules)").all().some(c => c.name === "schedule_config_json")) {
+        db.exec("ALTER TABLE task_schedules ADD COLUMN schedule_config_json TEXT");
+      }
+    },
+  },
+  {
+    version: 20,
+    name: "0020_automation_delivery_receipts",
+    mode: "transactional",
+    up({ db }) {
+      db.exec(AUTOMATION_DELIVERIES_V20);
+    },
+  },
+  {
+    version: 21,
+    name: "0021_work_history_material_index",
+    mode: "transactional",
+    up({ db }) {
+      db.exec(WORK_HISTORY_V21);
+      db.exec(WORK_HISTORY_TRIGGERS);
+      db.exec(WORK_HISTORY_BACKFILL);
+      const originals = db.prepare(`SELECT id,name,size FROM artifacts WHERE id IN
+        (SELECT artifact_id FROM work_history_inputs)`).iterate();
+      indexWorkFiles(db, originals as unknown as Iterable<{id:string;name:string;size:number}>);
+    },
+  },
+  {
+    version: 22,
+    name: "0022_schedule_run_results",
+    mode: "transactional",
+    up({ db }) {
+      if (!db.prepare("PRAGMA table_info(task_schedules)").all().some(c => c.name === "result_config_revision")) {
+        db.exec("ALTER TABLE task_schedules ADD COLUMN result_config_revision INTEGER NOT NULL DEFAULT 0");
+      }
+      db.exec(SCHEDULE_RUN_RESULTS_V22);
     },
   },
 ];

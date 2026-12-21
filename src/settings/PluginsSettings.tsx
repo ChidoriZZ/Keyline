@@ -1,4 +1,6 @@
+import type { TemplateInspectTarget } from "../panels/TemplateRemixModal";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { PluginUpgradeImpact } from "../panels/PluginUpgradeImpact";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   useCallback,
@@ -23,6 +25,10 @@ import { Button, Modal, Switch, Tooltip } from "../../packages/ui/index.js";
 import { AgentMarkdown } from "../panels/AgentMarkdown";
 import { arrayBufferToBase64 } from "../panels/MicroToolModals";
 import { resolvePluginVersionState } from "../panels/plugin-version-state";
+import { ViewPreference } from "../panels/CapabilityPanel";
+import { capabilityRiskLabel, declaredViews, viewKey } from "../panels/capability-model";
+import { capabilities } from "../panels/capability-rpc";
+import { useNotice } from "../shared/FloatingNotice";
 import { copyTextToClipboard } from "../shared/clipboard-text";
 import {
   CalloutAlertIcon,
@@ -35,6 +41,7 @@ import {
 } from "../shared/connector-extension-ui";
 import { tr as translate, useI18n } from "../shared/i18n";
 import { SettingsHeading } from "./controls";
+import { checkPluginUpdates, type PluginUpdate } from "./plugin-management";
 import {
   isSidecarQueued,
   isSidecarRunning,
@@ -104,6 +111,12 @@ function countPluginCapabilities(manifest: KeylinePluginRecord["manifest"]): num
   const c = manifest.contributes;
   return (
     (c.connectors?.length ?? 0)
+    + (c.accounts?.length ?? 0)
+    + (c.skills?.length ?? 0)
+    + (c.actions?.length ?? 0)
+    + (c.resources?.length ?? 0)
+    + (c.eventSources?.length ?? 0)
+    + (c.webApps?.length ?? 0)
     + (c.workspacePanels?.length ?? 0)
     + (c.workspaceHooks?.length ?? 0)
     + (c.workspaceDiff?.length ?? 0)
@@ -147,6 +160,10 @@ function summarizeContributions(manifest: KeylinePluginRecord["manifest"], tr: T
   const c = manifest.contributes;
   const tags: string[] = [];
   if (c.connectors?.length) tags.push(tr("外部连接器 ×{count}", "Connectors ×{count}", { count: c.connectors.length }));
+  for (const { key, title } of applicationGroups(tr)) {
+    const count = c[key]?.length;
+    if (count) tags.push(title + " ×" + count);
+  }
   if (c.workspacePanels?.length) tags.push(tr("工作区面板 ×{count}", "Workspace Panels ×{count}", { count: c.workspacePanels.length }));
   if (c.workspaceHooks?.length) tags.push(tr("工作区钩子 ×{count}", "Workspace Hooks ×{count}", { count: c.workspaceHooks.length }));
   if (c.workspaceDiff?.length) tags.push(tr("变更审查 ×{count}", "Diff Providers ×{count}", { count: c.workspaceDiff.length }));
@@ -160,12 +177,27 @@ function summarizeContributions(manifest: KeylinePluginRecord["manifest"], tr: T
   return tags;
 }
 
+function applicationGroups(tr: TrFn) {
+  return [
+    { key: "accounts", title: tr("账号类型", "Account types") },
+    { key: "skills", title: tr("配套技能", "Included skills") },
+    { key: "actions", title: tr("应用操作", "App actions") },
+    { key: "resources", title: tr("资源", "Resources") },
+    { key: "eventSources", title: tr("事件源", "Event sources") },
+    { key: "webApps", title: tr("网页应用", "Web apps") },
+  ] as const;
+}
+
 function summarizePreviewContributions(
   summary: KeylinePluginImportPreview["contributionSummary"],
   tr: TrFn,
 ): string[] {
   const tags: string[] = [];
   if (summary.connectors > 0) tags.push(tr("外部连接器 ×{count}", "Connectors ×{count}", { count: summary.connectors }));
+  for (const { key, title } of applicationGroups(tr)) {
+    const count = summary[key];
+    if (count) tags.push(title + " ×" + count);
+  }
   if (summary.workspacePanels > 0) tags.push(tr("工作区面板 ×{count}", "Workspace Panels ×{count}", { count: summary.workspacePanels }));
   if (summary.workspaceHooks > 0) tags.push(tr("工作区钩子 ×{count}", "Workspace Hooks ×{count}", { count: summary.workspaceHooks }));
   if ((summary.workspaceDiff ?? 0) > 0) tags.push(tr("变更审查 ×{count}", "Diff Providers ×{count}", { count: summary.workspaceDiff ?? 0 }));
@@ -373,20 +405,40 @@ function RefreshGlyph({ spinning }: { spinning?: boolean }) {
 export function PluginsSettings({
   onConnectPlatform,
   onOpenMarketplace,
+  focusPluginSlug,
+  onConsumeFocusPlugin,
+  onUpdatePlugin,
+  onSharePlugin,
 }: {
   onConnectPlatform?: (platform: ExternalConnectorPlatform) => void;
   onOpenMarketplace?: () => void;
+  focusPluginSlug?: string;
+  onConsumeFocusPlugin?: () => void;
+  onUpdatePlugin?: (target: TemplateInspectTarget) => void;
+  onSharePlugin?: (slug: string) => void;
 }) {
   const { tr, isEn, locale } = useI18n();
-  const [rawPlugins, setRawPlugins] = useState<KeylinePluginRecord[]>([]);
+  const [rawPlugins, setRawPlugins] = useState<KeylinePluginRecord[] | null>(null);
+  const [panels, setPanels] = useState<{
+    catalog: KeylinePluginRecord[];
+    views: ReturnType<typeof declaredViews>;
+    failed?: boolean;
+  }>();
+  const catalogRequest = useRef(0);
   const plugins = useMemo(
-    () => rawPlugins.map((p) => ({ ...p, manifest: localizePluginManifest(p.manifest, locale) })),
+    () => (rawPlugins ?? []).map((p) => ({ ...p, manifest: localizePluginManifest(p.manifest, locale) })),
     [rawPlugins, locale],
   );
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string>("");
+  const [updateCheck, setUpdateCheck] = useState<{
+    catalog: KeylinePluginRecord[];
+    updates: Map<string, PluginUpdate>;
+    failed: boolean;
+  }>();
+  const availableUpdates = updateCheck?.catalog === rawPlugins ? updateCheck.updates : undefined;
+  const setError = useNotice("error");
+  const showNotice = useNotice();
   const [busySlug, setBusySlug] = useState<string | null>(null);
   const [draggingArchive, setDraggingArchive] = useState(false);
   const [pendingSource, setPendingSource] = useState<{ archiveBase64?: string; directoryPath?: string } | null>(null);
@@ -414,14 +466,8 @@ export function PluginsSettings({
   );
   const installCompletionSeqRef = useRef(installSnapshot.completionSeq);
 
-  const showToast = useCallback((msg: string) => {
-    setNotice(msg);
-    window.setTimeout(() => {
-      setNotice((curr) => (curr === msg ? "" : curr));
-    }, 2600);
-  }, []);
-
-  const loadPlugins = useCallback(async (opts?: { silent?: boolean }) => {
+  const loadPlugins = useCallback(async (opts?: { silent?: boolean; onlyIfChanged?: boolean }) => {
+    const request = ++catalogRequest.current;
     if (opts?.silent) {
       setRefreshing(true);
     } else {
@@ -430,18 +476,55 @@ export function PluginsSettings({
     setError(null);
     try {
       const list = await workspaceRpc<KeylinePluginRecord[]>("plugins_list");
-      setRawPlugins(Array.isArray(list) ? list : []);
+      if (request !== catalogRequest.current) return;
+      if (!Array.isArray(list)) throw new Error(translate("无法读取插件列表", "Could not load plugins"));
+      setRawPlugins(previous => opts?.onlyIfChanged && previous?.length === list.length &&
+        previous.every((p, i) => p.slug === list[i].slug && p.updatedAt === list[i].updatedAt && p.enabled === list[i].enabled)
+        ? previous : list);
     } catch (err) {
-      setError(errorText(err));
+      if (request === catalogRequest.current) setError(errorText(err));
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (request === catalogRequest.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void loadPlugins();
+    const unlisten = listen("plugin-capabilities-changed", () => {
+      void loadPlugins({ silent: true, onlyIfChanged: true });
+    });
+    return () => {
+      catalogRequest.current++;
+      void unlisten.then(off => off()).catch(() => {});
+    };
   }, [loadPlugins]);
+
+  const canUpdate = Boolean(onUpdatePlugin);
+  useEffect(() => {
+    if (!canUpdate || !rawPlugins?.length) return;
+    let active = true;
+    void checkPluginUpdates(rawPlugins, workspaceRpc).then(result => {
+      if (active) setUpdateCheck({ catalog: rawPlugins, ...result });
+    }).catch(() => {
+      if (active) setUpdateCheck({ catalog: rawPlugins, updates: new Map(), failed: true });
+    });
+    return () => { active = false; };
+  }, [canUpdate, rawPlugins]);
+
+  // Resolve both built-in and installed views from the same capability snapshot.
+  useEffect(() => {
+    if (!isTauri() || !rawPlugins) return;
+    let active = true;
+    void capabilities.list({}).then(snapshot => {
+      if (active) setPanels({ catalog: rawPlugins, views: snapshot.plugins.flatMap(declaredViews) });
+    }).catch(() => {
+      if (active) setPanels({ catalog: rawPlugins, views: [], failed: true });
+    });
+    return () => { active = false; };
+  }, [rawPlugins]);
 
   useEffect(() => {
     let active = true;
@@ -547,7 +630,7 @@ export function PluginsSettings({
     setError(null);
     try {
       const dirPath = await invoke<string | null>("agent_sync_pick_folder", {
-        title: translate("选择能力插件目录（含 manifest.json）", "Select Plugin Directory (containing manifest.json)"),
+        title: translate("选择插件目录（含 manifest.json）", "Select Plugin Directory (containing manifest.json)"),
       });
       if (!dirPath) return;
       await inspectSource({ directoryPath: dirPath });
@@ -561,12 +644,12 @@ export function PluginsSettings({
     setInstalling(true);
     setError(null);
     try {
-      const installed = await workspaceRpc<KeylinePluginRecord>("plugin_import", { ...pendingSource, enable: true });
+      const installed = await workspaceRpc<KeylinePluginRecord>("plugin_import", { ...pendingSource, enable: true, approvedChange:importPreview?.changeKey });
       setImportPreview(null);
       setPendingSource(null);
       await loadPlugins({ silent: true });
-      showToast(translate(
-        "已安装能力插件「{name}」v{version}",
+      showNotice(translate(
+        "已安装插件「{name}」v{version}",
         "Installed plugin \"{name}\" v{version}",
         { name: installed.manifest.name, version: installed.manifest.version },
       ));
@@ -575,7 +658,7 @@ export function PluginsSettings({
     } finally {
       setInstalling(false);
     }
-  }, [installing, loadPlugins, pendingSource, showToast]);
+  }, [installing, loadPlugins, pendingSource, importPreview, showNotice]);
 
   const handleToggle = useCallback(async (slug: string, enabled: boolean) => {
     setBusySlug(slug);
@@ -583,13 +666,13 @@ export function PluginsSettings({
     try {
       await workspaceRpc("plugin_toggle", { slug, enabled });
       await loadPlugins({ silent: true });
-      showToast(enabled ? translate("已启用能力插件", "Plugin enabled") : translate("已停用能力插件", "Plugin disabled"));
+      showNotice(enabled ? translate("已启用插件", "Plugin enabled") : translate("已停用插件", "Plugin disabled"));
     } catch (err) {
       setError(errorText(err));
     } finally {
       setBusySlug(null);
     }
-  }, [loadPlugins, showToast]);
+  }, [loadPlugins, showNotice]);
 
   const handleConfirmUninstall = useCallback(async () => {
     if (!confirmUninstallPlugin) return;
@@ -602,13 +685,13 @@ export function PluginsSettings({
     try {
       await workspaceRpc("plugin_uninstall", { slug: target.slug, purgeData });
       await loadPlugins({ silent: true });
-      showToast(translate("已卸载能力插件「{name}」", "Uninstalled plugin \"{name}\"", { name: target.manifest.name }));
+      showNotice(translate("已卸载插件「{name}」", "Uninstalled plugin \"{name}\"", { name: target.manifest.name }));
     } catch (err) {
       setError(errorText(err));
     } finally {
       setBusySlug(null);
     }
-  }, [confirmUninstallPlugin, loadPlugins, showToast, uninstallPurgeData]);
+  }, [confirmUninstallPlugin, loadPlugins, showNotice, uninstallPurgeData]);
 
   const handleCloseImportModal = useCallback(() => {
     if (installing) return;
@@ -621,6 +704,9 @@ export function PluginsSettings({
   }, []);
 
   const detailPlugin = detailSlug ? plugins.find((p) => p.slug === detailSlug) ?? null : null;
+  const views = panels?.catalog === rawPlugins ? panels.views : [];
+  const builtinViews = views.filter(view => !plugins.some(plugin => plugin.slug === view.slug));
+  const detailViews = views.filter(view => view.slug === detailSlug);
 
   useEffect(() => {
     if (!detailSlug) {
@@ -654,6 +740,37 @@ export function PluginsSettings({
     setDetailSlug(slug);
   }, []);
 
+  useEffect(() => {
+    if (!focusPluginSlug || !rawPlugins || loading || refreshing) return;
+    if (rawPlugins.some(plugin => plugin.slug === focusPluginSlug)) {
+      openPluginDetails(focusPluginSlug);
+    } else {
+      setError(translate("未找到已安装的插件「{slug}」", "Installed plugin “{slug}” was not found", { slug: focusPluginSlug }));
+    }
+    onConsumeFocusPlugin?.();
+  }, [focusPluginSlug, rawPlugins, loading, refreshing, openPluginDetails, onConsumeFocusPlugin, setError]);
+
+  const renderUpdate = (plugin: KeylinePluginRecord, inDetail = false) => {
+    const update = availableUpdates?.get(plugin.slug);
+    if (!update || !onUpdatePlugin) return null;
+    return (
+      <button
+        type="button"
+        className={inDetail ? "kl-pd-ghost-btn" : "kplugin-act-btn is-primary"}
+        disabled={busySlug === plugin.slug}
+        onClick={() => {
+          if (inDetail) setDetailSlug(null);
+          onUpdatePlugin({
+            slug: update.slug, spaceId: update.spaceId, expectedTemplateId: update.templateId,
+            expectedPluginSlug: plugin.slug, preferOverwrite: true,
+          });
+        }}
+      >
+        {tr("更新到 v{version}", "Update to v{version}", { version: update.version })}
+      </button>
+    );
+  };
+
   const handleOpenExternalLink = useCallback((href: string) => {
     if (!href) return;
     if (isTauri()) {
@@ -679,11 +796,7 @@ export function PluginsSettings({
     <section className="settings-page kplugin-settings-page" aria-labelledby="plugins-settings-heading">
       <SettingsHeading
         id="plugins-settings-heading"
-        title={tr("能力插件", "Plugins")}
-        description={tr(
-          "按需安装 .kplugin 能力插件，扩展交互终端、Worktree 环境与端口隔离以及外部连接器；未安装时本体保持零冗余。",
-          "Install .kplugin packages on demand to add interactive terminals, Worktree environment & port isolation, and external connectors—zero bloat when not installed.",
-        )}
+        title={tr("插件", "Plugins")}
       />
 
       <input
@@ -694,38 +807,8 @@ export function PluginsSettings({
         onChange={(e) => { void handleFileChange(e); }}
       />
 
-      <p className="kplugin-page-lead">
-        {isEn ? (
-          <>Extend interactive terminals, Worktree environment isolation, and external connectors via <code>.kplugin</code> packages—zero bloat when uninstalled.</>
-        ) : (
-          <>通过 <code>.kplugin</code> 按需扩展交互终端、Worktree 环境隔离与外部连接器，未安装时本体零冗余。</>
-        )}
-      </p>
-
-      {notice && (
-        <div className="kplugin-status-banner" data-tone="ok" role="status">
-          <CalloutAlertIcon tone="ok" />
-          <span>{notice}</span>
-        </div>
-      )}
-
-      {error && (
-        <div className="kplugin-status-banner" data-tone="error" role="alert">
-          <CalloutAlertIcon tone="error" />
-          <span className="kplugin-status-banner-copy">{error}</span>
-          <button
-            type="button"
-            className="kplugin-status-banner-dismiss"
-            aria-label={tr("关闭错误提示", "Dismiss error")}
-            onClick={() => setError(null)}
-          >
-            {tr("关闭", "Dismiss")}
-          </button>
-        </div>
-      )}
-
       {/* Installed Plugins Section */}
-      <div className="pp-set-section">
+      <div className="pp-set-section" data-settings-target="installed-plugins">
         <div className="pp-set-section-head pp-set-section-head-bar kplugin-section-bar">
           <div className="pp-set-section-title-group">
             <h3>{tr("已安装插件", "Installed Plugins")}</h3>
@@ -735,16 +818,16 @@ export function PluginsSettings({
             )}
           </div>
           <div className="kplugin-toolbar-actions">
-            <Tooltip content={tr("刷新列表", "Refresh list")} placement="down" renderAnchor={(props) => (
+            <Tooltip content={tr("刷新列表并检查更新", "Refresh list and check for updates")} placement="down" renderAnchor={(props) => (
               <button
                 {...props}
                 type="button"
                 className="kplugin-tool-icon-btn"
-                aria-label={tr("刷新插件列表", "Refresh plugin list")}
+                aria-label={tr("刷新插件列表并检查更新", "Refresh plugin list and check for updates")}
                 disabled={loading || refreshing}
                 onClick={() => { void loadPlugins({ silent: plugins.length > 0 }); }}
               >
-                <RefreshGlyph spinning={refreshing} />
+                <RefreshGlyph spinning={refreshing || (canUpdate && plugins.length > 0 && !availableUpdates)} />
               </button>
             )} />
             {plugins.length > 0 && (
@@ -770,6 +853,9 @@ export function PluginsSettings({
           </div>
         </div>
 
+        {updateCheck?.catalog === rawPlugins && updateCheck.failed && (
+          <p className="pp-set-desc" role="status">{tr("暂时无法检查插件更新，请稍后刷新。", "Could not check plugin updates. Refresh to retry.")}</p>
+        )}
         <div
           className="kplugin-drop-surface"
           data-dragging={draggingArchive ? "true" : undefined}
@@ -781,7 +867,7 @@ export function PluginsSettings({
           {loading ? (
             <div className="pp-set-card">
               <div className="pp-set-row">
-                <span className="pp-set-desc" role="status">{tr("正在读取已安装的能力插件…", "Loading installed plugins…")}</span>
+                <span className="pp-set-desc" role="status">{tr("正在读取已安装的插件…", "Loading installed plugins…")}</span>
               </div>
             </div>
           ) : plugins.length === 0 ? (
@@ -790,7 +876,7 @@ export function PluginsSettings({
                 <PlugGlyph size={20} />
               </div>
               <div className="kplugin-empty-copy">
-                <div className="kplugin-empty-title">{tr("暂未安装能力插件", "No Plugins Installed")}</div>
+                <div className="kplugin-empty-title">{tr("暂未安装插件", "No Plugins Installed")}</div>
                 <p className="kplugin-empty-desc">
                   {isEn ? (
                     <>Import a local <code>.kplugin</code> package or development folder to enable on demand, or drag and drop it here.</>
@@ -842,6 +928,7 @@ export function PluginsSettings({
                   <div
                     key={plugin.slug}
                     className="kplugin-item"
+                    data-settings-target={"plugin:" + plugin.slug}
                     data-disabled={!plugin.enabled ? "true" : undefined}
                   >
                     <div className="kplugin-item-top">
@@ -909,14 +996,16 @@ export function PluginsSettings({
                               {tr("接入", "Connect")}
                             </button>
                           )}
-                          <button
-                            type="button"
-                            className="kplugin-act-btn"
-                            disabled={busy}
-                            onClick={() => openPluginDetails(plugin.slug)}
-                          >
-                            {tr("详情", "Details")}
-                          </button>
+                          {renderUpdate(plugin) ?? (
+                            <button
+                              type="button"
+                              className="kplugin-act-btn"
+                              disabled={busy}
+                              onClick={() => openPluginDetails(plugin.slug)}
+                            >
+                              {tr("详情", "Details")}
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="kplugin-act-btn is-danger"
@@ -981,6 +1070,24 @@ export function PluginsSettings({
         </div>
       </div>
 
+      {panels?.catalog === rawPlugins && panels.failed && (
+        <p className="pp-set-desc" role="alert">
+          {tr("未能读取侧栏面板，请刷新插件列表重试。", "Could not load sidebar panels. Refresh the plugin list to try again.")}
+        </p>
+      )}
+      {builtinViews.length > 0 && (
+        <div className="pp-set-section" data-settings-target="builtin-panels">
+          <div className="pp-set-section-head"><h3>{tr("内置面板", "Built-in Panels")}</h3></div>
+          <div className="pp-set-card">
+            {builtinViews.map(view => (
+              <div className="pp-set-row" key={viewKey(view)}>
+                <ViewPreference view={view} />
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Capability overview when no plugins installed yet */}
       {!loading && plugins.length === 0 && (
         <div className="pp-set-section">
@@ -995,7 +1102,7 @@ export function PluginsSettings({
                   className="pp-set-inline-btn"
                   onClick={onOpenMarketplace}
                 >
-                  {tr("前往模板广场浏览 →", "Browse Marketplace →")}
+                  {tr("去广场发现 →", "Explore Marketplace →")}
                 </button>
               </div>
             )}
@@ -1034,7 +1141,7 @@ export function PluginsSettings({
             className="pp-set-inline-btn"
             onClick={onOpenMarketplace}
           >
-            {tr("前往模板广场 →", "Browse Marketplace →")}
+            {tr("去广场发现 →", "Explore Marketplace →")}
           </button>
         </div>
       )}
@@ -1056,12 +1163,12 @@ export function PluginsSettings({
         title={importPreview ? (() => {
           const importVerState = resolvePluginVersionState(importPreview.version, importPreview.existingVersion);
           const modalTitle = importVerState === "upgrade"
-            ? tr("升级能力插件：{name}", "Upgrade Plugin: {name}", { name: importPreview.name })
+            ? tr("升级插件：{name}", "Upgrade Plugin: {name}", { name: importPreview.name })
             : importVerState === "up_to_date"
-              ? tr("重装能力插件：{name}", "Reinstall Plugin: {name}", { name: importPreview.name })
+              ? tr("重装插件：{name}", "Reinstall Plugin: {name}", { name: importPreview.name })
               : importVerState === "local_newer"
-                ? tr("降级能力插件：{name}", "Downgrade Plugin: {name}", { name: importPreview.name })
-                : tr("安装能力插件：{name}", "Install Plugin: {name}", { name: importPreview.name });
+                ? tr("降级插件：{name}", "Downgrade Plugin: {name}", { name: importPreview.name })
+                : tr("安装插件：{name}", "Install Plugin: {name}", { name: importPreview.name });
           return (
             <ModalTitleWithClose
               title={modalTitle}
@@ -1152,10 +1259,22 @@ export function PluginsSettings({
               </div>
 
               <p className="kplugin-review-desc">{importPreview.tagline}</p>
+              {importPreview.publisherFingerprint && (
+                <p className="kplugin-review-desc" style={{overflowWrap:"anywhere"}}>
+                  {tr("签名已验证。首次安装请向发布者核对公钥指纹。", "Valid signature. On first install, check the key fingerprint with the publisher.")}
+                  {" "}<code>{importPreview.publisherFingerprint}</code>
+                </p>
+              )}
+              {!!importPreview.addedPermissions?.length && (
+                <p role="alert" className="kplugin-callout" data-tone="warning">
+                  {tr("确认升级将新增以下权限", "Approving this upgrade adds the following permissions")}
+                  {" · "}{importPreview.addedPermissions.map(p => getPluginPermissionLabel(p,tr)).join(" · ")}
+                </p>
+              )}
 
               {importPreview.isUpgrade && (() => {
                 const importVerState = resolvePluginVersionState(importPreview.version, importPreview.existingVersion);
-                const calloutTone = importVerState === "local_newer" ? "warn" : "info";
+                const calloutTone = importVerState === "local_newer" || importPreview.upgradeImpact ? "warn" : "info";
                 const calloutTitle = importVerState === "upgrade"
                   ? tr("原地升级", "In-Place Upgrade")
                   : importVerState === "up_to_date"
@@ -1163,8 +1282,8 @@ export function PluginsSettings({
                     : tr("版本回退提醒", "Version Downgrade Notice");
                 const calloutCopy = importVerState === "upgrade"
                   ? tr(
-                      "将从 v{from} 升级到 v{to}。仅更新插件代码包，既有配置、钥匙串凭据与隔离数据目录将完整保留。",
-                      "Upgrading from v{from} to v{to}. Only the plugin code is updated; existing settings, Keychain credentials, and isolated data remain intact.",
+                      "将从 v{from} 升级到 v{to}。既有配置、钥匙串凭据与隔离数据目录将保留。",
+                      "Upgrading from v{from} to v{to}. Existing settings, Keychain credentials, and isolated data remain intact.",
                       { from: importPreview.existingVersion, to: importPreview.version },
                     )
                   : importVerState === "up_to_date"
@@ -1185,6 +1304,7 @@ export function PluginsSettings({
                       <span>{calloutTitle}</span>
                     </div>
                     <div className="kplugin-callout-copy">{calloutCopy}</div>
+                    <PluginUpgradeImpact preview={importPreview} />
                   </div>
                 );
               })()}
@@ -1343,6 +1463,7 @@ export function PluginsSettings({
                     <span>{m.category}</span>
                     <span className="kl-pd-dot">·</span>
                     <span>v{m.version}</span>
+                    {renderUpdate(detailPlugin, true)}
                     {m.author && (
                       <>
                         <span className="kl-pd-dot">·</span>
@@ -1365,7 +1486,16 @@ export function PluginsSettings({
                 </div>
 
                 <div className="kl-pd-hero-actions">
-                  {sidecarInstalling || sidecarQueued ? (
+                  {!detailPlugin.enabled ? (
+                    <button
+                      type="button"
+                      className="kl-pd-primary-btn"
+                      disabled={isBusy}
+                      onClick={() => void handleToggle(detailPlugin.slug, true)}
+                    >
+                      {tr("启用插件", "Enable")}
+                    </button>
+                  ) : sidecarInstalling || sidecarQueued ? (
                     <button
                       type="button"
                       className="kl-pd-primary-btn"
@@ -1383,7 +1513,7 @@ export function PluginsSettings({
                     >
                       {tr("安装 {command}", "Install {command}", { command: sidecarTarget.command })}
                     </button>
-                  ) : detailPlugin.enabled && primaryPlatform && onConnectPlatform ? (
+                  ) : primaryPlatform && onConnectPlatform ? (
                     <button
                       type="button"
                       className="kl-pd-primary-btn"
@@ -1394,18 +1524,22 @@ export function PluginsSettings({
                     >
                       {tr("接入连接", "Connect")}
                     </button>
-                  ) : !detailPlugin.enabled ? (
-                    <button
-                      type="button"
-                      className="kl-pd-primary-btn"
-                      disabled={isBusy}
-                      onClick={() => void handleToggle(detailPlugin.slug, true)}
-                    >
-                      {tr("启用插件", "Enable")}
-                    </button>
                   ) : null}
 
                   <div className="kl-pd-hero-sub-actions">
+                    {onSharePlugin && (
+                      <button
+                        type="button"
+                        className="kl-pd-ghost-btn"
+                        disabled={isBusy}
+                        onClick={() => {
+                          setDetailSlug(null);
+                          onSharePlugin(detailPlugin.slug);
+                        }}
+                      >
+                        {tr("打包分享", "Share")}
+                      </button>
+                    )}
                     {detailPlugin.enabled && (
                       <button
                         type="button"
@@ -1500,6 +1634,27 @@ export function PluginsSettings({
 
                   {detailTab === "capabilities" && (
                     <div className="kplugin-detail-caps">
+                      {!!c.accounts?.length && (
+                        <p>{tr("在「设置 → 外部连接」连接账号。在伙伴设置中授权操作和管理配套技能。", "Connect accounts in Settings → Connections. Manage actions and included skills in partner settings.")}</p>
+                      )}
+                      {applicationGroups(tr).map(({ key, title }) => c[key]?.length ? (
+                        <div key={key} className="kplugin-cap-group">
+                          <h4 className="kl-pd-block-heading">{title}</h4>
+                          {c[key].map((entry) => (
+                            <div key={entry.id} className="kplugin-cap-row">
+                              <div className="kplugin-cap-row-head">
+                                <span className="kplugin-cap-row-title">{entry.title ?? entry.id}</span>
+                                {"risk" in entry && <span className="kplugin-chip">{capabilityRiskLabel(entry.risk)}</span>}
+                              </div>
+                              {"path" in entry && <div className="kplugin-cap-row-sub">{entry.id}</div>}
+                              {"mcpDiscovery" in entry && entry.mcpDiscovery && <div className="kplugin-cap-row-sub">{tr("授权后从 MCP 服务读取可用工具","Available tools are discovered after MCP sign-in")}</div>}
+                              {"origins" in entry && <div className="kplugin-cap-row-sub">{entry.origins.join(" · ")}</div>}
+                              {"mcpUrl" in entry && entry.mcpUrl && <div className="kplugin-cap-row-sub">{entry.mcpUrl}</div>}
+                              {"delivery" in entry && <div className="kplugin-cap-row-sub">{entry.delivery.join(" · ")}</div>}
+                            </div>
+                          ))}
+                        </div>
+                      ) : null)}
                       {c.workspacePanels?.length ? (
                         <div className="kplugin-cap-group">
                           <h4 className="kl-pd-block-heading">{tr("工作区面板", "Workspace Panels")}</h4>
@@ -1704,6 +1859,14 @@ export function PluginsSettings({
 
                 {/* Right Specification, Runtime & Permissions Inspector Sidebar */}
                 <aside className="kl-pd-sidebar">
+                  {detailViews.length > 0 && (
+                    <div className="kl-pd-side-group">
+                      <h4 className="kl-pd-block-heading">{tr("侧栏面板", "Sidebar Panels")}</h4>
+                      <div className="kl-pd-check-rows">
+                        {detailViews.map(view => <ViewPreference key={viewKey(view)} view={view} />)}
+                      </div>
+                    </div>
+                  )}
                   <div className="kl-pd-side-group">
                     <h4 className="kl-pd-block-heading">{tr("安全校验", "Security Checks")}</h4>
                     <div className="kl-pd-check-rows">
@@ -1836,7 +1999,7 @@ export function PluginsSettings({
             closeLabel={tr("关闭", "Close")}
             onClose={() => setConfirmUninstallPlugin(null)}
           />
-        ) : tr("卸载能力插件", "Uninstall Plugin")}
+        ) : tr("卸载插件", "Uninstall Plugin")}
         onPointerDown={(event) => {
           uninstallBackdropDownRef.current = event.target === event.currentTarget;
         }}

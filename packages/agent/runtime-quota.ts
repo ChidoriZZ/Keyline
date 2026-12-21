@@ -1,14 +1,17 @@
-import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawnRuntime, execRuntimeFile } from "./runtime-command.ts";
+import { type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import {
   formatQuotaWindowLabel,
+  getCodexQuotaAccess,
   normalizeQuotaTimestampMs,
   parseStreamRateLimitObject,
 } from "./execution-trace.ts";
 import type {
+  CodexQuotaAccess,
   RuntimeAuthStateInfo,
   RuntimeBillingMode,
   RuntimeLocalUsageSummary,
@@ -24,7 +27,7 @@ import {
   resolveExecutable,
   type CliProcessConfig,
 } from "./runtime-adapter.ts";
-import { findRuntimeCatalogEntry } from "./runtime-catalog.ts";
+import { findRuntimeCatalogEntry, KEYLINE_RUNTIME_ID } from "./runtime-catalog.ts";
 
 export const RUNTIME_QUOTA_CACHE_SETTING_KEY = "runtime_quota_stream_cache_v1";
 
@@ -34,6 +37,7 @@ const CLAUDE_AUTH_TIMEOUT_MS = 4_500;
 const AGY_USAGE_TIMEOUT_MS = 12_000;
 const ALERT_FALLBACK_TTL_MS = 6 * 60 * 60 * 1000;
 const STREAM_WINDOW_FALLBACK_TTL_MS = 24 * 60 * 60 * 1000;
+const STREAM_LIMIT_MESSAGE = "当前已触发官方周期限额，请等待额度重置或切换引擎";
 const MIN_VALID_QUOTA_RESET_MS = Date.UTC(2000, 0, 1);
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 
@@ -45,6 +49,8 @@ export interface RuntimeQuickHealth {
   preset?: RuntimeProviderRecord["preset"];
   status: RuntimeQuickHealthStatus;
   maxUsedPercent?: number;
+  /** For automatic routing when a displayed window is covered by credits. */
+  quotaRoutingUsedPercent?: number | null;
   resetsAt?: number;
   detail?: string;
 }
@@ -53,6 +59,7 @@ export interface PersistedProviderStreamState {
   windows?: RuntimeQuotaWindow[];
   limitReached?: boolean;
   updatedAt?: number;
+  codexAccess?: { access: CodexQuotaAccess; checkedAt: number; resetsAt?: number };
   rateLimitAlert?: RuntimeRateLimitAlert;
 }
 
@@ -62,6 +69,7 @@ export interface PersistedRuntimeQuotaState {
 }
 
 export interface RuntimeQuotaServiceOptions {
+  getKeylineQuota?: () => Promise<Omit<RuntimeQuotaSnapshot, "localUsage">>;
   getLocalUsageByProvider: (now?: number) => Record<string, RuntimeLocalUsageSummary>;
   getAuthState?: (provider: RuntimeProviderRecord) => Promise<RuntimeAuthStateInfo | undefined> | RuntimeAuthStateInfo | undefined;
   loadPersistedState?: () => PersistedRuntimeQuotaState | null;
@@ -190,6 +198,7 @@ export interface ParsedCodexQuota {
   accountLabel?: string;
   windows: RuntimeQuotaWindow[];
   creditsBalance?: string;
+  codexQuotaAccess?: CodexQuotaAccess;
   limitReached?: boolean;
   note?: string;
 }
@@ -271,12 +280,12 @@ export function parseCodexQuotaPayload(accountRes: unknown, rateLimitsRes: unkno
     )
     : undefined;
 
-  const limitReached = Boolean(
+  const codexQuotaAccess = getCodexQuotaAccess(primarySnapshot);
+  const limitReached = codexQuotaAccess === "blocked" || (codexQuotaAccess !== "credits" && Boolean(
     primarySnapshot?.rateLimitReachedType
-    || primarySnapshot?.spendControlReached === true
     || rlRoot?.ordinaryUsageAllowed === false
     || windows.some((w) => w.status === "limit_reached"),
-  );
+  ));
 
   let coverage: RuntimeQuotaCoverage = "local_only";
   let source = "Keyline 本地用量统计";
@@ -298,6 +307,7 @@ export function parseCodexQuotaPayload(accountRes: unknown, rateLimitsRes: unkno
     ...(accountLabel ? { accountLabel } : {}),
     windows,
     ...(creditsBalance ? { creditsBalance } : {}),
+    ...(codexQuotaAccess ? { codexQuotaAccess } : {}),
     ...(limitReached ? { limitReached: true } : {}),
     ...(note ? { note } : {}),
   };
@@ -620,6 +630,7 @@ export function parseAgyUsagePayload(
 
   const windows: RuntimeQuotaWindow[] = [];
   const seenIds = new Set<string>();
+  let hasDisabledBucket = false;
 
   if (!explicitFailure && Array.isArray(dataRec?.groups)) {
     for (let gIdx = 0; gIdx < dataRec.groups.length; gIdx++) {
@@ -630,6 +641,12 @@ export function parseAgyUsagePayload(
       for (let bIdx = 0; bIdx < group.buckets.length; bIdx++) {
         const bucket = asRecord(group.buckets[bIdx]);
         if (!bucket) continue;
+        // The CLI still reports a positive 5h balance after the weekly cap
+        // disables that bucket. It is neither usable quota nor a routing signal.
+        if (bucket.disabled === true) {
+          hasDisabledBucket = true;
+          continue;
+        }
         const frac = asNumber(bucket.remaining_fraction ?? bucket.remainingFraction);
         const remPct = asNumber(bucket.remaining_percent ?? bucket.remainingPercent);
         const usedPct = asNumber(bucket.used_percent ?? bucket.usedPercent);
@@ -665,7 +682,7 @@ export function parseAgyUsagePayload(
     }
   }
 
-  if (!explicitFailure && windows.length === 0) {
+  if (!explicitFailure && !hasDisabledBucket && windows.length === 0) {
     const responseText = typeof parsed?.response === "string" ? parsed.response : stdout;
     windows.push(...parseAgyTsvFallback(responseText, now));
   }
@@ -711,6 +728,8 @@ export function parseAgyUsagePayload(
 
 const RATE_LIMIT_ERROR_RE = /(?:\b(?:http|status|code|error)\s*[:=]?\s*429\b|\b429\s+too\s+many\s+requests\b|resource[_\s-]*exhausted|rate[_\s-]*limit(?:ed|s|\s*exceeded)?|too\s+many\s+requests|quota[_\s-]*(?:exceeded|reached)|insufficient[_\s-]*quota|exceeded\s+your\s+current\s+quota|usage\s+limit|hit\s+your\s+(?:\d+\s*(?:hour|day)\s+)?limit|usage\s+cap|配额已用尽|额度已用完|额度不足|请求过于频繁|触发限流)/i;
 
+const INSUFFICIENT_CREDITS_RE = /AI 积分不足|\bAI credits balance is too low to continue\b/i;
+
 function parseResetHintFromErrorText(text: string, now: number): number | undefined {
   const isoMatch = text.match(/\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/);
   if (isoMatch?.[1]) {
@@ -735,7 +754,7 @@ export function detectRateLimitFromErrorText(
   now = Date.now(),
 ): RuntimeRateLimitAlert | undefined {
   const cleaned = errorText.replace(/\s+/g, " ").trim();
-  if (!cleaned || !RATE_LIMIT_ERROR_RE.test(cleaned)) return undefined;
+  if (!cleaned || (!RATE_LIMIT_ERROR_RE.test(cleaned) && !INSUFFICIENT_CREDITS_RE.test(cleaned))) return undefined;
   const resetsAt = parseResetHintFromErrorText(cleaned, now);
   const shortDetail = cleaned.length > 140 ? `${cleaned.slice(0, 139)}…` : cleaned;
   return {
@@ -1002,7 +1021,7 @@ function runExecFileQuiet(
   timeoutMs: number,
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolveRun) => {
-    execFile(
+    execRuntimeFile(
       executable,
       [...args],
       { timeout: timeoutMs, env, maxBuffer: 2 * 1024 * 1024 },
@@ -1036,7 +1055,7 @@ function probeCodexAppServer(
     let settled = false;
     let child: ChildProcessWithoutNullStreams;
     try {
-      child = spawn(executable, ["app-server"], {
+      child = spawnRuntime(executable, ["app-server"], {
         env,
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -1141,8 +1160,27 @@ function activeRateLimitAlert(state: PersistedProviderStreamState | undefined, n
   return now - alert.detectedAt < ALERT_FALLBACK_TTL_MS ? alert : undefined;
 }
 
+function readCodexAccess(
+  snapshot: RuntimeQuotaSnapshot | undefined,
+  stream: PersistedProviderStreamState | undefined,
+  now: number,
+): PersistedProviderStreamState["codexAccess"] {
+  const access = snapshot?.codexQuotaAccess && snapshot.checkedAt >= (stream?.codexAccess?.checkedAt ?? 0)
+    ? { access: snapshot.codexQuotaAccess, checkedAt: snapshot.checkedAt }
+    : stream?.codexAccess;
+  const ttl = access?.access === "blocked" ? QUOTA_CACHE_TTL_MS : STREAM_WINDOW_FALLBACK_TTL_MS;
+  return access && (access.resetsAt ?? access.checkedAt + ttl) > now ? access : undefined;
+}
+
+function quotaAlert(state: PersistedProviderStreamState | undefined, now: number, creditsAvailable: boolean): RuntimeRateLimitAlert | undefined {
+  const alert = activeRateLimitAlert(state, now);
+  // Older Codex notifications recorded a synthetic alert for ordinary allowance exhaustion.
+  return creditsAvailable && alert?.message === STREAM_LIMIT_MESSAGE ? undefined : alert;
+}
+
 export class RuntimeQuotaService {
   private readonly getLocalUsageByProvider: (now?: number) => Record<string, RuntimeLocalUsageSummary>;
+  private readonly getKeylineQuota?: RuntimeQuotaServiceOptions["getKeylineQuota"];
   private readonly getAuthState?: (provider: RuntimeProviderRecord) => Promise<RuntimeAuthStateInfo | undefined> | RuntimeAuthStateInfo | undefined;
   private readonly savePersistedState?: (state: PersistedRuntimeQuotaState) => void;
   private readonly codexProbeOverride?: (provider: RuntimeProviderRecord) => Promise<{ account?: unknown; rateLimits?: unknown } | null>;
@@ -1159,6 +1197,7 @@ export class RuntimeQuotaService {
   constructor(options: RuntimeQuotaServiceOptions) {
     this.getLocalUsageByProvider = options.getLocalUsageByProvider;
     this.getAuthState = options.getAuthState;
+    this.getKeylineQuota = options.getKeylineQuota;
     this.savePersistedState = options.savePersistedState;
     this.codexProbeOverride = options.codexProbeOverride;
     this.claudeProbeOverride = options.claudeProbeOverride;
@@ -1192,10 +1231,22 @@ export class RuntimeQuotaService {
 
   recordStreamQuota(
     providerId: string,
-    payload: { windows?: RuntimeQuotaWindow[]; limitReached?: boolean; resetsAt?: number; message?: string },
+    payload: { windows?: RuntimeQuotaWindow[]; codexQuotaAccess?: CodexQuotaAccess; limitReached?: boolean; resetsAt?: number; message?: string },
   ): void {
     const now = this.nowFn();
     const existing = this.streamStateByProvider.get(providerId) ?? {};
+    const codexAccess = payload.codexQuotaAccess
+      ? {
+        access: payload.codexQuotaAccess,
+        checkedAt: now,
+        ...(payload.codexQuotaAccess === "blocked" ? { resetsAt: payload.resetsAt ?? now + ALERT_FALLBACK_TTL_MS } : {}),
+      }
+      : readCodexAccess(this.snapshotCache.get(providerId), existing, now);
+    const activeAlert = activeRateLimitAlert(existing, now);
+    const canRecordStreamAlert = payload.message || (
+      codexAccess?.access !== "credits" && codexAccess?.access !== "blocked"
+      && (!activeAlert || activeAlert.message === STREAM_LIMIT_MESSAGE)
+    );
     const mergedWindows = [...activeStreamWindows(existing, now)];
     for (const incoming of payload.windows ?? []) {
       const idx = mergedWindows.findIndex((item) => item.id === incoming.id);
@@ -1205,12 +1256,14 @@ export class RuntimeQuotaService {
     const nextState: PersistedProviderStreamState = {
       ...existing,
       windows: mergedWindows,
-      limitReached: payload.limitReached === true || mergedWindows.some((w) => w.status === "limit_reached"),
+      limitReached: codexAccess?.access !== "credits"
+        && (payload.limitReached === true || mergedWindows.some((w) => w.status === "limit_reached")),
       updatedAt: now,
-      ...(payload.limitReached
+      codexAccess,
+      ...(payload.limitReached && canRecordStreamAlert
         ? {
           rateLimitAlert: {
-            message: payload.message ?? "当前已触发官方周期限额，请等待额度重置或切换引擎",
+            message: payload.message ?? STREAM_LIMIT_MESSAGE,
             detectedAt: now,
             ...(payload.resetsAt ? { resetsAt: payload.resetsAt } : {}),
           },
@@ -1286,28 +1339,39 @@ export class RuntimeQuotaService {
     }
 
     const streamState = this.streamStateByProvider.get(provider.id);
-    const alert = activeRateLimitAlert(streamState, now);
-    const streamWindows = activeStreamWindows(streamState, now);
     const cached = this.snapshotCache.get(provider.id);
-    const cachedWindows = cached?.windows ?? [];
-    const mergedWindows = streamWindows.length > 0 ? streamWindows : cachedWindows;
+    const codexObservation = readCodexAccess(cached, streamState, now);
+    const codexAccess = codexObservation?.access;
+    const creditsAvailable = codexAccess === "credits";
+    const alert = quotaAlert(streamState, now, creditsAvailable);
+    const streamWindows = activeStreamWindows(streamState, now);
+    const cachedWindows = cached?.windows.filter((window) =>
+      window.resetsAt !== undefined ? window.resetsAt > now : now - cached.checkedAt < QUOTA_CACHE_TTL_MS,
+    ) ?? [];
+    const useCodexProbeWindows = cached?.preset === "codex" && cachedWindows.length > 0
+      && cached.checkedAt >= (streamState?.updatedAt ?? 0);
+    const mergedWindows = useCodexProbeWindows || streamWindows.length === 0 ? cachedWindows : streamWindows;
+    const cachedLimitWithoutWindow = cached?.limitReached && !cached.windows.length && now - cached.checkedAt < QUOTA_CACHE_TTL_MS;
 
     let maxUsedPercent: number | undefined;
-    let earliestReset: number | undefined = alert?.resetsAt;
+    let earliestReset = alert?.resetsAt ?? codexObservation?.resetsAt;
     let limitWindow: RuntimeQuotaWindow | undefined;
+    let otherWindowUsedPercent: number | null = null;
     for (const win of mergedWindows) {
       if (typeof win.usedPercent === "number" && Number.isFinite(win.usedPercent)) {
         maxUsedPercent = maxUsedPercent === undefined ? win.usedPercent : Math.max(maxUsedPercent, win.usedPercent);
       }
-      if (win.status === "limit_reached" || win.usedPercent >= 99) {
+      if (win.status === "limit_reached" || win.usedPercent >= 100) {
         limitWindow = win;
         if (win.resetsAt && (!earliestReset || win.resetsAt < earliestReset)) {
           earliestReset = win.resetsAt;
         }
+      } else if (Number.isFinite(win.usedPercent)) {
+        otherWindowUsedPercent = Math.max(otherWindowUsedPercent ?? 0, win.usedPercent);
       }
     }
 
-    if (alert || cached?.limitReached || limitWindow) {
+    if (alert || codexAccess === "blocked" || cachedLimitWithoutWindow || (limitWindow && !creditsAvailable)) {
       return {
         providerId: provider.id,
         providerName: provider.name,
@@ -1315,18 +1379,22 @@ export class RuntimeQuotaService {
         status: "rate_limited",
         ...(maxUsedPercent !== undefined ? { maxUsedPercent } : {}),
         ...(earliestReset ? { resetsAt: earliestReset } : {}),
-        detail: alert?.message ?? (limitWindow ? `${limitWindow.label} 额度已用尽` : "当前引擎已触发限流"),
+        detail: alert?.message ?? (codexAccess === "blocked" ? "Codex 账号额度或支出已受限"
+          : limitWindow ? `${limitWindow.label} 额度已用尽` : "当前引擎已触发限流"),
       };
     }
 
-    if (maxUsedPercent !== undefined && maxUsedPercent >= 85) {
+    const usingCredits = creditsAvailable && Boolean(limitWindow);
+    if (usingCredits || (maxUsedPercent !== undefined && maxUsedPercent >= 85)) {
       return {
         providerId: provider.id,
         providerName: provider.name,
         preset: provider.preset,
         status: "warning",
-        maxUsedPercent,
-        detail: `周期额度已使用 ${Math.round(maxUsedPercent)}%`,
+        ...(maxUsedPercent !== undefined ? { maxUsedPercent } : {}),
+        ...(usingCredits ? { quotaRoutingUsedPercent: otherWindowUsedPercent } : {}),
+        detail: usingCredits ? "套餐周期额度已用尽，可使用 Codex 积分继续执行"
+          : `周期额度已使用 ${Math.round(maxUsedPercent ?? 0)}%`,
       };
     }
 
@@ -1346,7 +1414,9 @@ export class RuntimeQuotaService {
   ): RuntimeQuotaSnapshot {
     const localUsage = localUsageMap[base.providerId] ?? emptyLocalUsageSummary(base.providerId);
     const streamState = this.streamStateByProvider.get(base.providerId);
-    const alert = activeRateLimitAlert(streamState, now);
+    const codexAccess = readCodexAccess(base, streamState, now)?.access;
+    const creditsAvailable = codexAccess === "credits";
+    const alert = quotaAlert(streamState, now, creditsAvailable);
     const streamWindows = activeStreamWindows(streamState, now);
 
     const windows = base.windows.length > 0 ? base.windows : streamWindows;
@@ -1360,11 +1430,11 @@ export class RuntimeQuotaService {
       : streamWindows.length > 0
         ? (base.planLabel ? `${base.source} + 实时限额流` : "实时限额流")
         : base.source;
-    const limitReached = Boolean(
+    const limitReached = codexAccess === "blocked" || (!creditsAvailable && Boolean(
       base.limitReached
       || (base.windows.length === 0 && streamState?.limitReached && streamWindows.length > 0)
-      || windows.some((w) => w.status === "limit_reached"),
-    );
+      || windows.some((w) => w.status === "limit_reached" || (base.preset === "codex" && w.usedPercent >= 100)),
+    ));
 
     return {
       ...base,
@@ -1387,6 +1457,9 @@ export class RuntimeQuotaService {
     const preset = provider.preset ?? entry?.preset;
     const usagePageUrl = entry?.usagePageUrl;
     const localUsage = localUsageMap[provider.id] ?? emptyLocalUsageSummary(provider.id);
+    if (provider.id === KEYLINE_RUNTIME_ID && this.getKeylineQuota) {
+      return this.hydrateSnapshot({ ...await this.getKeylineQuota(), localUsage }, localUsageMap, now);
+    }
     const providerExtraEnv = extractProviderExtraEnv(provider);
     const providerEnv = extractProviderEnv(provider, this.baseEnv);
 
@@ -1428,6 +1501,7 @@ export class RuntimeQuotaService {
           ...(parsed.accountLabel ? { accountLabel: parsed.accountLabel } : {}),
           windows: parsed.windows,
           ...(parsed.creditsBalance ? { creditsBalance: parsed.creditsBalance } : {}),
+          ...(parsed.codexQuotaAccess ? { codexQuotaAccess: parsed.codexQuotaAccess } : {}),
           ...(parsed.limitReached ? { limitReached: true } : {}),
           ...(usagePageUrl ? { usagePageUrl } : {}),
           ...(parsed.note ? { note: parsed.note } : {}),
@@ -1557,7 +1631,8 @@ export class RuntimeQuotaService {
     const now = this.nowFn();
     const localUsageMap = options.localUsageMap ?? this.getLocalUsageByProvider(now);
     const cached = this.snapshotCache.get(provider.id);
-    if (!options.force && cached && now - cached.checkedAt < QUOTA_CACHE_TTL_MS) {
+    if (!options.force && cached && now - cached.checkedAt < QUOTA_CACHE_TTL_MS
+        && (provider.id !== KEYLINE_RUNTIME_ID || !cached.windows.some(w => w.resetsAt !== undefined && w.resetsAt <= now))) {
       return this.hydrateSnapshot(cached, localUsageMap, now);
     }
 
@@ -1591,7 +1666,7 @@ export class RuntimeQuotaService {
     const explicitTarget = Boolean(options.providerId);
     const targetProviders = options.providerId
       ? providers.filter((p) => p.id === options.providerId)
-      : providers.filter((p) => p.available);
+      : providers.filter((p) => p.available || p.id === KEYLINE_RUNTIME_ID);
 
     // Strict compliance:
     // 1. Serialize probes per vendor preset so multiple slots of the same vendor never probe concurrently.

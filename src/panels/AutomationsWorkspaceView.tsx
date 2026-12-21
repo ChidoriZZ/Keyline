@@ -1,10 +1,10 @@
+import type { RepositoryWatcher } from "../plugins/watcher.ts";
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type {
   AgentProfile,
   BackgroundTask,
   FolderWatcher,
-  GitHubWatcher,
   MatterSummary,
   PlatformEndpoint,
   SignalFlowRule,
@@ -15,10 +15,13 @@ import type {
 } from "../../packages/agent/protocol.ts";
 import type { AutomationDraft } from "../../packages/agent/automation-draft.ts";
 import type { PartnerConnectorRecord } from "../../packages/agent/connectors/types.ts";
-import { Button, SegmentedCapsule, Tooltip } from "../../packages/ui/index.js";
+import { CapabilityPanel } from "./CapabilityPanel";
+import { Button, Modal, SegmentedCapsule, Tooltip } from "../../packages/ui/index.js";
 import { useI18n } from "../shared/i18n";
 import { resolveMatterInteractionState } from "../shared/matter-disposition";
+import { AutomationDeliveryStatus, type DeliveryControls } from "./AutomationDeliveryStatus";
 import { AutomationCenterView } from "./AutomationCenterView";
+import { useAutomationTaskHistory } from "./useAutomationTaskHistory";
 import { SignalFlowEditorModal } from "./SignalFlowEditorModal";
 import {
   countAutomationMattersByRule,
@@ -29,7 +32,6 @@ import {
   getUnifiedAutomationRuleProjectId,
   getUnifiedAutomationRuleTitle,
   mergeAutomationTriggeredMatters,
-  parseAutomationRuleKey,
   partitionAutomationRulesForSidebar,
   resolveInitialAutomationStageView,
   sortUnifiedAutomationRules,
@@ -50,6 +52,7 @@ import { isMobileWebViewport } from "../shared/mobile-web";
 import { solveSplitPaneWidths, useContainerWidth } from "./pane-layout";
 
 export interface AutomationsLaunchRequest {
+  editFlowId?: string;
   ruleKey?: string | null;
   viewMode?: AutomationStageViewMode;
   nonce: number;
@@ -58,11 +61,12 @@ export interface AutomationsLaunchRequest {
 export interface AutomationsWorkspaceViewProps {
   orgId?: string | null;
   matters: readonly MatterSummary[];
+  recentBackgroundTasks: readonly BackgroundTask[];
   agents: readonly AgentProfile[];
   projects: readonly TaskProject[];
   schedules: readonly TaskSchedule[];
   watchers: readonly FolderWatcher[];
-  githubWatchers?: readonly GitHubWatcher[];
+  repositoryWatchers?: readonly RepositoryWatcher[];
   signalFlows?: readonly SignalFlowRule[];
   tools?: readonly ToolRegistryRecord[];
   connectors?: readonly PartnerConnectorRecord[];
@@ -91,6 +95,9 @@ export interface AutomationsWorkspaceViewProps {
   onBootstrapProject?: (project: TaskProject) => Promise<void> | void;
   onCreateTaskFromWiki?: (opts: { projectId: string; initialText: string }) => void;
   onProjectsChanged?: () => void;
+  onDiscover?: () => void;
+  onSetupSource?: (page: "plugins" | "connectors") => void;
+  onShareSchedule?: (schedule: TaskSchedule) => void;
   onCreateSchedule: (projectId?: string) => void;
   onEditSchedule?: (schedule: TaskSchedule) => void;
   onRunScheduleNow?: (
@@ -104,11 +111,11 @@ export interface AutomationsWorkspaceViewProps {
   onToggleWatcher?: (watcherId: string, enabled: boolean) => void;
   onDeleteWatcher?: (watcherId: string) => void;
   onScanWatcherNow?: (watcherId: string) => Promise<void> | void;
-  onCreateGitHubWatcher?: (projectId?: string) => void;
-  onEditGitHubWatcher?: (watcher: GitHubWatcher) => void;
-  onToggleGitHubWatcher?: (watcherId: string, enabled: boolean) => void;
-  onDeleteGitHubWatcher?: (watcherId: string) => void;
-  onPollGitHubWatcherNow?: (watcherId: string) => Promise<void> | void;
+  onCreateRepositoryWatcher?: (projectId?: string) => void;
+  onEditRepositoryWatcher?: (watcher: RepositoryWatcher) => void;
+  onToggleRepositoryWatcher?: (watcherId: string, enabled: boolean) => void;
+  onDeleteRepositoryWatcher?: (watcherId: string) => void;
+  onPollRepositoryWatcherNow?: (watcherId: string) => Promise<void> | void;
   onSignalFlowsChanged?: () => Promise<void> | void;
   onAutomationApplied?: (result: { kind: "schedule" | "watcher" | "signal_flow"; title: string }) => Promise<void> | void;
   onFineTuneAutomationDraft?: (draft: AutomationDraft) => void;
@@ -153,11 +160,12 @@ function RuleKindGlyph({ kind }: { kind: UnifiedAutomationRule["kind"] }) {
 export function AutomationsWorkspaceView({
   orgId = null,
   matters,
+  recentBackgroundTasks,
   agents,
   projects,
   schedules,
   watchers,
-  githubWatchers = [],
+  repositoryWatchers = [],
   signalFlows = [],
   tools = [],
   connectors = [],
@@ -176,6 +184,9 @@ export function AutomationsWorkspaceView({
   onBootstrapProject,
   onCreateTaskFromWiki,
   onProjectsChanged,
+  onDiscover,
+  onSetupSource,
+  onShareSchedule,
   onCreateSchedule,
   onEditSchedule,
   onRunScheduleNow,
@@ -186,19 +197,22 @@ export function AutomationsWorkspaceView({
   onToggleWatcher,
   onDeleteWatcher,
   onScanWatcherNow,
-  onCreateGitHubWatcher,
-  onEditGitHubWatcher,
-  onToggleGitHubWatcher,
-  onDeleteGitHubWatcher,
-  onPollGitHubWatcherNow,
+  onCreateRepositoryWatcher,
+  onEditRepositoryWatcher,
+  onToggleRepositoryWatcher,
+  onDeleteRepositoryWatcher,
+  onPollRepositoryWatcherNow,
   onSignalFlowsChanged,
   onAutomationApplied,
   onFineTuneAutomationDraft,
 }: AutomationsWorkspaceViewProps) {
   const { tr } = useI18n();
-  const totalRuleCount = schedules.length + watchers.length + githubWatchers.length + signalFlows.length;
+  const totalRuleCount = schedules.length + watchers.length + repositoryWatchers.length + signalFlows.length;
+  const [flowFailure, setFlowFailure] = useState("");
   const [flowEditorOpen, setFlowEditorOpen] = useState(false);
   const [editingFlow, setEditingFlow] = useState<SignalFlowRule | SignalFlowRuleInput | null>(null);
+  const pluginBinding = editingFlow?.target.kind === "execute_action" &&
+    editingFlow.target.actionType === "plugin_action" ? editingFlow.target.plugin : undefined;
   const [viewMode, setViewMode] = useState<AutomationStageViewMode>(() => (
     launchRequest?.viewMode
     ?? (launchRequest?.ruleKey ? "tasks" : resolveInitialAutomationStageView(totalRuleCount))
@@ -208,9 +222,6 @@ export function AutomationsWorkspaceView({
   const [wikiProjectId, setWikiProjectId] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [collapsedProjectIds, setCollapsedProjectIds] = useState<string[]>([]);
-  const [fetchedScopeMatters, setFetchedScopeMatters] = useState<MatterSummary[]>([]);
-  const [fetchedRuleMatters, setFetchedRuleMatters] = useState<MatterSummary[]>([]);
-  const [loadingMatters, setLoadingMatters] = useState(false);
   const [fetchNonce, setFetchNonce] = useState(0);
 
   const rail = useDeskListSidebar({
@@ -227,10 +238,16 @@ export function AutomationsWorkspaceView({
     }
   }, [revealListSeq, rail]);
 
-  const lastLaunchNonceRef = useRef<number | null>(launchRequest?.nonce ?? null);
+  const lastLaunchNonceRef = useRef<number | null>(null);
   useEffect(() => {
     if (!launchRequest) return;
     if (launchRequest.nonce === lastLaunchNonceRef.current) return;
+    if (launchRequest.editFlowId) {
+      const flow = signalFlows.find(f => f.id === launchRequest.editFlowId);
+      if (!flow) return;
+      setEditingFlow(flow);
+      setFlowEditorOpen(true);
+    }
     lastLaunchNonceRef.current = launchRequest.nonce;
     if (launchRequest.ruleKey !== undefined) {
       setSelectedRuleKey(launchRequest.ruleKey ?? null);
@@ -246,7 +263,7 @@ export function AutomationsWorkspaceView({
     setWikiProjectId(null);
     onSelectMatter?.(null);
     onConsumeLaunchRequest?.();
-  }, [launchRequest, totalRuleCount, onSelectMatter, onConsumeLaunchRequest]);
+  }, [launchRequest, signalFlows, totalRuleCount, onSelectMatter, onConsumeLaunchRequest]);
 
   const [layoutRef, layoutWidth] = useContainerWidth<HTMLDivElement>();
   const paneLayout = useMemo(
@@ -286,8 +303,8 @@ export function AutomationsWorkspaceView({
   );
 
   const allUnifiedRules = useMemo(
-    () => sortUnifiedAutomationRules(schedules, watchers, githubWatchers, signalFlows),
-    [schedules, watchers, githubWatchers, signalFlows],
+    () => sortUnifiedAutomationRules(schedules, watchers, repositoryWatchers, signalFlows),
+    [schedules, watchers, repositoryWatchers, signalFlows],
   );
   const normalizedQuery = searchQuery.trim();
   const filteredRules = useMemo(
@@ -326,6 +343,22 @@ export function AutomationsWorkspaceView({
     }
   }, [selectedRuleKey, focusedRule]);
 
+  const historyScope = { orgId, schedules, recentTasks: recentBackgroundTasks, refreshNonce: fetchNonce };
+  const scopeHistory = useAutomationTaskHistory({ ...historyScope, limit: 120 });
+  const ruleHistory = useAutomationTaskHistory({
+    ...historyScope,
+    enabled: Boolean(focusedRule),
+    ruleKey: focusedRule?.id,
+    limit: 80,
+  });
+  const deliveryControls: DeliveryControls = {
+    orgId, onSetupSource,
+    onDeliveryChange(receipt) {
+      scopeHistory.applyDelivery(receipt);
+      ruleHistory.applyDelivery(receipt);
+      setFetchNonce(n => n + 1);
+    },
+  };
   const prevOrgIdRef = useRef<string | null>(orgId);
   useEffect(() => {
     if (prevOrgIdRef.current === orgId) return;
@@ -335,38 +368,6 @@ export function AutomationsWorkspaceView({
     setSearchQuery("");
     setViewMode(resolveInitialAutomationStageView(totalRuleCount));
   }, [orgId, totalRuleCount]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const parsedRule = parseAutomationRuleKey(selectedRuleKey);
-    setLoadingMatters(true);
-    const scopeReq = invoke<MatterSummary[]>("agent_workspace_rpc", {
-      method: "automation_tasks_list",
-      args: { ...(orgId ? { orgId } : {}), limit: 120 },
-    }).catch(() => [] as MatterSummary[]);
-    const ruleReq = parsedRule
-      ? invoke<MatterSummary[]>("agent_workspace_rpc", {
-          method: "automation_tasks_list",
-          args: {
-            ...(orgId ? { orgId } : {}),
-            ruleKind: parsedRule.kind,
-            ruleId: parsedRule.ruleId,
-            limit: 80,
-          },
-        }).catch(() => [] as MatterSummary[])
-      : Promise.resolve([] as MatterSummary[]);
-
-    void Promise.all([scopeReq, ruleReq]).then(([scopeItems, ruleItems]) => {
-      if (cancelled) return;
-      setFetchedScopeMatters(Array.isArray(scopeItems) ? scopeItems : []);
-      setFetchedRuleMatters(Array.isArray(ruleItems) ? ruleItems : []);
-      setLoadingMatters(false);
-    });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [orgId, selectedRuleKey, fetchNonce, matters.length]);
 
   const ruleTitlesByKey = useMemo(() => {
     const map = new Map<string, string>();
@@ -379,10 +380,25 @@ export function AutomationsWorkspaceView({
   const mergedAutomationMatters = useMemo(
     () => mergeAutomationTriggeredMatters(
       matters,
-      [...fetchedScopeMatters, ...fetchedRuleMatters],
+      [...scopeHistory.items, ...ruleHistory.items],
     ),
-    [matters, fetchedScopeMatters, fetchedRuleMatters],
+    [matters, scopeHistory.items, ruleHistory.items],
   );
+  // Live task updates arrive separately from channel receipts. Refresh on
+  // completion, and only poll while the channel is still accepting a message.
+  const latestFinish = matters.reduce((latest, m) => m.task.automationSource && m.task.finishedAt
+    ? Math.max(latest, m.task.finishedAt) : latest, 0);
+  useEffect(() => {
+    if (!latestFinish) return;
+    const timer = window.setTimeout(() => setFetchNonce(n => n + 1), 450);
+    return () => window.clearTimeout(timer);
+  }, [latestFinish]);
+  const sending = mergedAutomationMatters.some(m => m.automationDelivery?.status === "sending");
+  useEffect(() => {
+    if (!sending) return;
+    const timer = window.setInterval(() => setFetchNonce(n => n + 1), 3000);
+    return () => window.clearInterval(timer);
+  }, [sending]);
   const allScopedAutomationMatters = useMemo(
     () => filterAutomationTriggeredMatters({
       matters: mergedAutomationMatters,
@@ -406,7 +422,7 @@ export function AutomationsWorkspaceView({
   const automationMattersById = useMemo(() => {
     const map = new Map<string, MatterSummary>(mattersById);
     for (const m of mergedAutomationMatters) {
-      if (!map.has(m.task.id)) map.set(m.task.id, m);
+      map.set(m.task.id, m);
     }
     return map;
   }, [mattersById, mergedAutomationMatters]);
@@ -479,11 +495,11 @@ export function AutomationsWorkspaceView({
     setFetchNonce((n) => n + 1);
   }, [onScanWatcherNow]);
 
-  const pollGitHubWatcherInWorkspace = useCallback(async (watcherId: string) => {
-    if (!onPollGitHubWatcherNow) return;
-    await Promise.resolve(onPollGitHubWatcherNow(watcherId));
+  const pollRepositoryWatcherInWorkspace = useCallback(async (watcherId: string) => {
+    if (!onPollRepositoryWatcherNow) return;
+    await Promise.resolve(onPollRepositoryWatcherNow(watcherId));
     setFetchNonce((n) => n + 1);
-  }, [onPollGitHubWatcherNow]);
+  }, [onPollRepositoryWatcherNow]);
 
   const pollSignalFlowInWorkspace = useCallback(async (flowId: string) => {
     await invoke("agent_workspace_rpc", { method: "signal_flow_poll_now", args: { flowId } });
@@ -492,13 +508,28 @@ export function AutomationsWorkspaceView({
   }, [onSignalFlowsChanged]);
 
   const toggleSignalFlowInWorkspace = useCallback((flowId: string, enabled: boolean) => {
+    setFlowFailure("");
+    const flow = signalFlows.find(f => f.id === flowId);
+    if (enabled && flow?.filter.packBinding?.pending) {
+      setEditingFlow(flow);
+      setFlowEditorOpen(true);
+      return;
+    }
+    if (enabled && flow?.target.kind === "execute_action" && flow.target.actionType === "plugin_action") {
+      // Re-enabling requires a fresh authorization check and a review of the
+      // original event filters. Only the plugin management RPC may do this.
+      setEditingFlow(flow);
+      setFlowEditorOpen(true);
+      return;
+    }
     void invoke("agent_workspace_rpc", { method: "signal_flow_set_enabled", args: { flowId, enabled } })
-      .then(() => onSignalFlowsChanged?.());
-  }, [onSignalFlowsChanged]);
+      .then(() => onSignalFlowsChanged?.()).catch(e => setFlowFailure(String(e)));
+  }, [onSignalFlowsChanged, signalFlows]);
 
   const deleteSignalFlowInWorkspace = useCallback((flowId: string) => {
+    setFlowFailure("");
     void invoke("agent_workspace_rpc", { method: "signal_flow_delete", args: { flowId } })
-      .then(() => onSignalFlowsChanged?.());
+      .then(() => onSignalFlowsChanged?.()).catch(e => setFlowFailure(String(e)));
   }, [onSignalFlowsChanged]);
 
   const handleFineTuneDraftInWorkspace = useCallback((draft: AutomationDraft) => {
@@ -543,16 +574,16 @@ export function AutomationsWorkspaceView({
     });
   }, [watchers, filteredRules, normalizedQuery, archivedProjectIds]);
 
-  const stageGitHubWatchers = useMemo(() => {
+  const stageRepositoryWatchers = useMemo(() => {
     const allowedIds = new Set(
-      filteredRules.filter((r) => r.kind === "github_watcher").map((r) => r.githubWatcher.id),
+      filteredRules.filter((r) => r.kind === "github_watcher").map((r) => r.repositoryWatcher.id),
     );
-    return githubWatchers.filter((gw) => {
+    return repositoryWatchers.filter((gw) => {
       if (!allowedIds.has(gw.id)) return false;
       if (!normalizedQuery && gw.projectId && archivedProjectIds.has(gw.projectId) && !gw.enabled) return false;
       return true;
     });
-  }, [githubWatchers, filteredRules, normalizedQuery, archivedProjectIds]);
+  }, [repositoryWatchers, filteredRules, normalizedQuery, archivedProjectIds]);
 
   const openUnifiedCreateModal = useCallback(() => {
     setEditingFlow(null);
@@ -569,7 +600,8 @@ export function AutomationsWorkspaceView({
 
   const renderRailRuleRow = (rule: UnifiedAutomationRule) => {
     const title = getUnifiedAutomationRuleTitle(rule);
-    const subtitle = formatAutomationRuleRailSubtitle(rule);
+    const subtitle = rule.kind === "signal_flow" && rule.flow.filter.packBinding?.pending
+      ? tr("待配置本机来源", "Bind local source") : formatAutomationRuleRailSubtitle(rule);
     const isActive = viewMode === "tasks" && selectedRuleKey === rule.id;
     const runMeta = rule.kind === "signal_flow"
       ? (rule.flow.source.kind !== "connector_event" && rule.flow.source.kind !== "webhook"
@@ -579,7 +611,7 @@ export function AutomationsWorkspaceView({
         ? (onRunScheduleNow ? { label: tr("立即运行", "Run Now"), run: () => { void runScheduleInWorkspace(rule.schedule.id, { focusRule: true }); } } : null)
         : rule.kind === "watcher"
           ? (onScanWatcherNow ? { label: tr("立即扫描", "Scan Now"), run: () => { void scanWatcherInWorkspace(rule.watcher.id); } } : null)
-          : (onPollGitHubWatcherNow ? { label: tr("立即检查", "Check Now"), run: () => { void pollGitHubWatcherInWorkspace(rule.githubWatcher.id); } } : null);
+          : (onPollRepositoryWatcherNow ? { label: tr("立即检查", "Check Now"), run: () => { void pollRepositoryWatcherInWorkspace(rule.repositoryWatcher.id); } } : null);
     const count = taskCountsByRule.get(rule.id) ?? 0;
 
     return (
@@ -693,6 +725,9 @@ export function AutomationsWorkspaceView({
                   {tr("规则配置", "Rules")}
                 </Button>
               </SegmentedCapsule>
+              {onDiscover && (
+                <Button variant="text" size="small" onClick={onDiscover}>{tr("去广场发现", "Discover")}</Button>
+              )}
               <Button variant="glass" onClick={openUnifiedCreateModal}>{tr("+ 新建", "+ New")}</Button>
               {focusedRuleProject && (
                 <ProjectWikiHeaderButton
@@ -955,15 +990,23 @@ export function AutomationsWorkspaceView({
                 )}
               </div>
             );
-            return renderMatterDetail(detailMatterId, {
+            const selected = automationMattersById.get(detailMatterId);
+            const rule = selected?.task.scheduleId ? schedules.find(item => item.id === selected.task.scheduleId) : undefined;
+            return <>
+              {selected?.automationDelivery && <AutomationDeliveryStatus key={detailMatterId} detail
+                {...deliveryControls} receipt={selected.automationDelivery}
+                onEdit={rule && onEditSchedule ? () => onEditSchedule(rule) : undefined} />}
+              {renderMatterDetail(detailMatterId, {
               sidebarToggle: automationDetailLeading,
               onToggleProjectWiki: toggleProjectWiki,
               projectWikiActive: false,
               fallbackMatter: automationMattersById.get(detailMatterId),
               onBack: closeMatterDetail,
-            });
+            })}</>;
           })() : (
             <AutomationCenterView
+              orgId={orgId}
+              deliveryControls={deliveryControls}
               viewMode={viewMode}
               onViewModeChange={(mode) => {
                 setViewMode(mode);
@@ -977,10 +1020,10 @@ export function AutomationsWorkspaceView({
               hideRuleFilterBar
               triggeredMatters={triggeredMatters}
               allScopedAutomationMatters={allScopedAutomationMatters}
-              loadingTriggeredMatters={loadingMatters}
+              taskHistory={focusedRule ? ruleHistory.controls : scopeHistory.controls}
               schedules={stageSchedules}
               watchers={stageWatchers}
-              githubWatchers={stageGitHubWatchers}
+              repositoryWatchers={stageRepositoryWatchers}
               signalFlows={stageSignalFlows}
               agentsById={agentsById}
               projectsById={projectsById}
@@ -993,6 +1036,7 @@ export function AutomationsWorkspaceView({
               onClearSearch={() => setSearchQuery("")}
               onClearAgentFilter={() => {}}
               onToggleSchedule={onToggleSchedule}
+              onShareSchedule={onShareSchedule}
               onDeleteSchedule={onDeleteSchedule}
               onEditSchedule={onEditSchedule}
               onRunScheduleNow={onRunScheduleNow ? (scheduleId) => runScheduleInWorkspace(scheduleId) : undefined}
@@ -1000,10 +1044,10 @@ export function AutomationsWorkspaceView({
               onDeleteWatcher={onDeleteWatcher}
               onEditWatcher={onEditWatcher}
               onScanWatcherNow={onScanWatcherNow ? (watcherId) => scanWatcherInWorkspace(watcherId) : undefined}
-              onToggleGitHubWatcher={onToggleGitHubWatcher}
-              onDeleteGitHubWatcher={onDeleteGitHubWatcher}
-              onEditGitHubWatcher={onEditGitHubWatcher}
-              onPollGitHubWatcherNow={onPollGitHubWatcherNow ? (watcherId) => pollGitHubWatcherInWorkspace(watcherId) : undefined}
+              onToggleRepositoryWatcher={onToggleRepositoryWatcher}
+              onDeleteRepositoryWatcher={onDeleteRepositoryWatcher}
+              onEditRepositoryWatcher={onEditRepositoryWatcher}
+              onPollRepositoryWatcherNow={onPollRepositoryWatcherNow ? (watcherId) => pollRepositoryWatcherInWorkspace(watcherId) : undefined}
               onToggleSignalFlow={toggleSignalFlowInWorkspace}
               onDeleteSignalFlow={deleteSignalFlowInWorkspace}
               onEditSignalFlow={(flow) => {
@@ -1018,10 +1062,25 @@ export function AutomationsWorkspaceView({
           )}
         </section>
       </div>
-      <SignalFlowEditorModal
+      {flowFailure && <Modal open title={tr("自动化操作失败", "Automation failed")}
+        onCancel={() => setFlowFailure("")}><p role="alert">{flowFailure}</p></Modal>}
+      {pluginBinding ? (
+        <Modal open={flowEditorOpen} className="pp-org-modal pp-auto-form-modal"
+          title={editingFlow?.title || tr("管理插件订阅", "Manage plugin subscription")}
+          onCancel={() => {
+            setFlowEditorOpen(false);
+            setEditingFlow(null);
+            void Promise.resolve(onSignalFlowsChanged?.()).catch(e => setFlowFailure(String(e)));
+          }}>
+          <CapabilityPanel grantsOnly agentId={pluginBinding.agentId}
+            agentName={agentNamesById.get(pluginBinding.agentId) ?? pluginBinding.agentId}
+            flowBinding={pluginBinding} />
+        </Modal>
+      ) : <SignalFlowEditorModal
         open={flowEditorOpen}
         initialMode={editingFlow ? "manual" : "ai"}
         initialFlow={editingFlow}
+        onSetupSource={onSetupSource}
         orgId={orgId}
         activeChannelId={activeChannelId}
         projects={projects}
@@ -1046,7 +1105,7 @@ export function AutomationsWorkspaceView({
         }}
         onSwitchToSchedule={() => onCreateSchedule(undefined)}
         onOpenMatter={(matterId) => onOpenMatterXray(matterId)}
-      />
+      />}
     </div>
   );
 }

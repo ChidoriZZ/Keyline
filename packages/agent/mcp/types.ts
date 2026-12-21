@@ -1,3 +1,5 @@
+import { observeProviders, providers } from "../connectors/provider-runtime.ts";
+import type { BundledQrInput } from "../connectors/plugins/bundled-onboarding.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -71,7 +73,7 @@ import {
   type QuickActionTransform, type RelayRuntimeContext, type ReviewVerdict, type RuntimeModelCatalog,
   type RuntimeProviderRecord, type ScheduleWorkflowMode,
   type SecretInputFieldSpec, type SecretInputTarget,
-  type TaskScheduleCadence, type ToolDefinition, type ToolRegistryRecord, type ToolScopeMode,
+  type TaskSchedule, type TaskScheduleInput, type TaskScheduleCadence, type ToolDefinition, type ToolRegistryRecord, type ToolScopeMode,
 } from "../protocol.ts";
 import type { AsyncCommandManager } from "../async-command-manager.ts";
 import type { AsyncWakeupManager } from "../async-wakeup-manager.ts";
@@ -132,7 +134,7 @@ export type McpToolsetId =
   | "apple";
 
 export interface McpHotContextHints {
-  /** Hot-mount embedded browser tools directly in tools/list (e.g. non-Feishu/GitHub URL or open tab). */
+  /** Hot-mount embedded browser tools directly in tools/list for links or active tabs. */
   browser?: boolean;
   /** Hot-mount high-frequency Feishu doc/wiki/drive tools directly in tools/list. */
   feishu?: boolean;
@@ -166,6 +168,14 @@ export interface McpRunGrant {
   relayContext?: RelayRuntimeContext;
   sameGroupPeers?: SameGroupPeerInfo[];
   rootHumanMessageId?: string;
+  /** Set by the host only for a local, owner-initiated Pi run. */
+  piAttachmentIds?: readonly string[];
+  /** A bound repair worktree. The host must still validate the live task before every file operation. */
+  piProjectEdit?: boolean;
+  /** Host-defined tool ceiling for a specialized run. An empty list permits no tools. */
+  nativeToolAllowlist?: readonly string[];
+  /** External turns cannot use local execution, even with owner identity. */
+  piHostMode?: "local" | "automation" | "external";
   hotContext?: McpHotContextHints;
   unlockedToolsets?: Set<McpToolsetId>;
 }
@@ -271,7 +281,13 @@ export interface McpBridgeCallbacks {
   toolSecretStore?: MicroToolSecretStore;
   microToolHostBridge?: MicroToolHostApiBridge;
   microToolTestHostBridge?: MicroToolHostApiBridge;
-  listPluginAgentTools?: () => Array<{
+  hiddenBuiltinSkills?: (grant: McpRunGrant) => ReadonlySet<string>;
+  listPluginSkills?: (grant:McpRunGrant) => ReturnType<typeof import("../plugins/skill-mounts.ts").listReadableSkills>;
+  listPluginAgentTools?: (scope: Pick<McpRunGrant, "agentId" | "channelId" | "taskId">) => Array<{
+    /** Set by the host for scoped actions, never by a v1 tool manifest. */
+    capability?: boolean;
+    /** Host-only identity of this enabled, checksum-verified legacy installation. */
+    legacyInstallKey?: string;
     pluginSlug: string;
     pluginName: string;
     tool: {
@@ -300,6 +316,8 @@ export interface McpBridgeCallbacks {
     reversibility?: DecisionReversibility;
     preferenceKey?: string;
   }) => unknown;
+  editTrigger?: <T extends import("../trigger-evidence.ts").TriggerRule>(kind:"watcher"|"signal_flow",id:string|undefined,save:()=>T)=>T;
+  updateSchedule?: (id: string, input: TaskScheduleInput) => TaskSchedule;
   onMatterChanged?: (channelId: string) => void;
   onMatterDocumentWritten?: (doc: MatterDocument, meta: { agentId: string; runId?: string; taskId?: string }) => void;
   onProjectWikiWritten?: (params: {
@@ -340,10 +358,20 @@ export interface McpBridgeCallbacks {
     mode: ConnectorReplyMode;
     reason?: string;
   }) => void;
-  onConnectorQrBegin?: (params: { platform: "feishu" | "dingtalk" | "wechat"; feishuRegion?: "feishu" | "lark" }) => Promise<unknown>;
+  connectorCatalog?: () => readonly import("../connectors/types.ts").ConnectorPlatformMeta[];
+  onConnectorQrBegin?: (params: BundledQrInput) => Promise<unknown>;
   onConnectorQrPoll?: (params: { sessionId: string; agentId: string; label?: string }) => Promise<unknown>;
   onConnectorUpsert?: (input: PartnerConnectorUpsertInput) => Promise<PartnerConnectorRecord>;
+  previewConnectorTest?: (params: {
+    bindingId?: string;
+    endpointId?: string;
+    platform?: ConnectorPlatform;
+    config?: Record<string, unknown>;
+    secrets?: ConnectorSecretPayload;
+    externalAppId?: string;
+  }) => Promise<{ target: string; summary: string; verificationKey: string }>;
   onConnectorTest?: (params: {
+    verificationKey?: string;
     bindingId?: string;
     endpointId?: string;
     platform?: ConnectorPlatform;
@@ -414,6 +442,8 @@ export interface McpBridgeCallbacks {
     sampleCount?: number;
     authMode?: "auto" | "user" | "bot";
   }) => Promise<unknown>;
+  managesProvider?: (slug:string, agentId:string) => boolean;
+  onLegacyPluginAction?: (name:string,args:Record<string,unknown>,scope:Record<string,unknown>) => Promise<unknown> | undefined;
   onFeishuBitableUpdateRecord?: (params: {
     agentId?: string;
     endpointId?: string;
@@ -518,7 +548,12 @@ export interface McpBridgeCallbacks {
   onGitHubWatchersChanged?: () => void;
   onGitHubWatcherPollNow?: (watcherId: string) => Promise<{ triggered: number; seeded: boolean; error?: string }>;
   browser?: ControlledBrowserManager;
+  openCapabilityPage?: (grant:McpRunGrant,receiptId:string,linkId:string|undefined,url:string,previewOnly?:boolean) => Promise<{tabId:string;url:string}>;
   asyncCommands?: AsyncCommandManager;
+  // Optional host ceiling. It can narrow, never extend, the actual run grant.
+  allowsNativeTool?: (grant: McpRunGrant, name: string, args?: Record<string, unknown>) => boolean;
+  canEditPiProject?: (taskId: string, cwd: string) => boolean;
+  resolvePiMcpServer?: (agent: AgentProfile, serverId: string) => Promise<import("../protocol.ts").AgentMcpServerConfig | undefined>;
   resolveWorkspaceEnv?: (runId: string) => Record<string, string> | undefined;
   onAsyncCommandChanged?: (channelId: string) => void;
   asyncWakeups?: AsyncWakeupManager;
@@ -579,7 +614,7 @@ export interface McpToolDescriptor {
   annotations?: McpToolAnnotations;
 }
 
-export const MCP_READ_ONLY_TOOLS = new Set([
+const CORE_READ_ONLY_TOOLS = new Set([
   "keyline_toolset_help",
   "keyline_toolset_read",
   "team_list_agents",
@@ -588,6 +623,8 @@ export const MCP_READ_ONLY_TOOLS = new Set([
   "team_read_mail",
   "artifact_list",
   "artifact_read",
+  "view_image",
+  "read_document",
   "shared_workspace_list",
   "matter_doc_list",
   "matter_doc_read",
@@ -606,6 +643,8 @@ export const MCP_READ_ONLY_TOOLS = new Set([
   "schedule_list",
   "watcher_list",
   "quick_action_list",
+  "project_list_files",
+  "project_read_file",
   "project_list",
   "project_wiki_list",
   "project_wiki_read",
@@ -618,23 +657,6 @@ export const MCP_READ_ONLY_TOOLS = new Set([
   "mcp_server_test",
   "connector_list",
   "connector_list_chats",
-  "connector_test",
-  "feishu_workspace_status",
-  "feishu_doc_read",
-  "feishu_doc_search",
-  "feishu_wiki_list",
-  "feishu_drive_list",
-  "feishu_bitable_inspect",
-  "feishu_oauth",
-  "feishu_oauth_begin",
-  "feishu_oauth_poll",
-  "github_connections_status",
-  "github_repo_list",
-  "github_issue_list",
-  "github_issue_read",
-  "github_pr_read",
-  "github_issue_search",
-  "github_watcher_list",
   "web_watcher_list",
   "signal_flow_list",
   "signal_flow_dry_run",
@@ -651,6 +673,15 @@ export const MCP_READ_ONLY_TOOLS = new Set([
   "async_command_status",
   "wakeup_watch_list",
 ]);
+export const MCP_READ_ONLY_TOOLS = new Set<string>();
+observeProviders(() => {
+  MCP_READ_ONLY_TOOLS.clear();
+  for (const name of CORE_READ_ONLY_TOOLS) MCP_READ_ONLY_TOOLS.add(name);
+  for (const provider of providers) {
+    for (const name of provider.readOnlyTools ?? []) MCP_READ_ONLY_TOOLS.add(name);
+  }
+});
+
 
 export const MCP_OPEN_WORLD_TOOLS = new Set([
   "external_group_relay",
@@ -825,6 +856,7 @@ export function resolveBridgeScript(moduleUrl: string | URL = import.meta.url): 
 export interface McpToolContext {
   store: AgentStore;
   callbacks: McpBridgeCallbacks;
+  assertActiveGrant: (grant: McpRunGrant) => void;
   skillTemplateVars: () => Record<string, string>;
   syncPartnerSkills: (partner: AgentProfile) => ReturnType<typeof syncAgentRuntimeSkills>;
   refreshRunGrantAgent: (runId: string, agent: AgentProfile) => void;

@@ -1,3 +1,12 @@
+import { providers as connectorProviders } from "./connectors/provider-runtime.ts";
+
+// Pass data only. The same wrappers are used in headless tools and A2UI.
+function providerMethods() {
+  return connectorProviders.flatMap(provider =>
+    (provider.microTools?.methods ?? []).map(({method}) => ({
+      method, keys: provider.microToolArgs?.[method] ?? [],
+    })));
+}
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
@@ -18,6 +27,8 @@ import { dirname, extname, join, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { normalizeA2UIResponse, type A2UIEffect, type A2UIResponse, type A2UIUserAction } from "./a2ui.ts";
+import { parseMaterialInput, type MaterialInput } from "./material-input.ts";
+import { parseToolRecommendation, type ToolRecommendation } from "./tool-recommendation.ts";
 import { assertAppVersionCompatible } from "./version-compat.ts";
 import { wrapCommandWithOsSandbox, type OsSandboxSettings } from "./os-sandbox.ts";
 import {
@@ -233,6 +244,7 @@ const ALLOWED_OS_VALUES = new Set(["macos", "windows", "linux"]);
 const ALLOWED_TRIGGER_INTENTS = new Set<string>(MICRO_TOOL_TRIGGER_INTENTS);
 
 const HOST_EFFECT_REQUIRED_PERMISSION: Record<string, string> = {
+  pick_data_source: "keyline:sources:read",
   host_clipboard_read: "clipboard:read",
   host_sample_color: "system:color-sampler",
   host_decode_qr: "system:qr-decode",
@@ -263,6 +275,8 @@ export function filterPermittedA2UIEffects(
 }
 
 export interface MicroToolManifest {
+  materialInput?: MaterialInput;
+  recommendation?: ToolRecommendation;
   schemaVersion?: 1 | 2;
   id?: string;
   slug: string;
@@ -278,6 +292,7 @@ export interface MicroToolManifest {
   engines?: { keyline?: string };
   entry: string;
   ui?: "a2ui" | "schema";
+  headless?: boolean;
   view?: string;
   inputSchema: Record<string, unknown>;
   outputSchema: Record<string, unknown>;
@@ -492,6 +507,14 @@ export function validateMicroToolManifest(raw: unknown): MicroToolManifest {
     throw new Error("小工具 entry 必须是包内相对 .mjs/.js 路径。");
   }
   const ui = raw.ui === "a2ui" || raw.ui === "schema" ? raw.ui : undefined;
+  const recommendation = parseToolRecommendation(raw.recommendation);
+  if (raw.recommendation !== undefined && !recommendation) {
+    throw new Error("请在 recommendation.intents 填写适用场景，可在 exclude 填写排除项。每组最多 24 条，每条 2–80 个字符。");
+  }
+  const materialInput = parseMaterialInput(raw.materialInput);
+  if (raw.materialInput !== undefined && (!materialInput || ui !== "a2ui" || schemaVersion !== 2)) {
+    throw new Error("materialInput 仅适用于 v2 A2UI 小工具。请检查文件类型和数量范围（1–32）。");
+  }
   const view = typeof raw.view === "string" && raw.view.trim() ? raw.view.trim() : undefined;
   if (view && (!safeRelativePath(view) || !/\.html$/i.test(view))) {
     throw new Error("小工具 view 必须是包内相对 .html 路径。");
@@ -518,6 +541,8 @@ export function validateMicroToolManifest(raw: unknown): MicroToolManifest {
 
   return {
     ...(schemaVersion ? { schemaVersion } : {}),
+    ...(materialInput ? { materialInput } : {}),
+    ...(recommendation ? { recommendation } : {}),
     id,
     slug,
     title,
@@ -532,6 +557,7 @@ export function validateMicroToolManifest(raw: unknown): MicroToolManifest {
     ...(engines ? { engines } : {}),
     entry,
     ...(ui ? { ui } : {}),
+    ...(raw.headless === false ? { headless:false } : {}),
     ...(view ? { view } : {}),
     inputSchema,
     outputSchema,
@@ -891,6 +917,8 @@ export function importMicroToolPackage(
     ...(manifest.ui ? { uiKind: manifest.ui } : {}),
     ...(manifest.keywords ? { keywords: manifest.keywords } : {}),
     ...(manifest.triggers ? { triggers: manifest.triggers } : {}),
+    materialInput: manifest.materialInput,
+    recommendation: manifest.recommendation,
     ...(manifest.defaultWindowSize ? { defaultWindowSize: manifest.defaultWindowSize } : {}),
     inputSchema: manifest.inputSchema,
     outputSchema: manifest.outputSchema,
@@ -1190,6 +1218,9 @@ function buildImportPreview(params: {
     version: manifest.version,
     ...(manifest.author ? { author: manifest.author } : {}),
     ...(manifest.ui ? { ui: manifest.ui } : {}),
+    ...(manifest.materialInput ? { materialInput: manifest.materialInput } : {}),
+    ...(manifest.recommendation ? { recommendation: manifest.recommendation } : {}),
+    ...(manifest.headless === false ? { headless:false } : {}),
     entry: manifest.entry,
     permissions: manifest.permissions,
     ...(manifest.exec ? { exec: manifest.exec } : {}),
@@ -1376,8 +1407,9 @@ function collectInputPaths(value: unknown, out: Set<string>, depth = 0): void {
   if (Array.isArray(value)) {
     for (const item of value.slice(0, 16)) collectInputPaths(item, out, depth + 1);
   } else if (value && typeof value === "object") {
-    for (const item of Object.values(value as Record<string, unknown>).slice(0, 24)) {
-      collectInputPaths(item, out, depth + 1);
+    for (const [key, item] of Object.entries(value as Record<string, unknown>).slice(0, 24)) {
+      // User-selected material and the original question are content, not path grants.
+      if (key !== "keylineMaterials" && key !== "keylineQuestion") collectInputPaths(item, out, depth + 1);
     }
   }
 }
@@ -1826,7 +1858,7 @@ function __createHostSecrets(perms) {
     },
   });
 }
-function __createHostKeyline() {
+function __createHostKeyline(methods) {
   const invoke = (method, params) => {
     const raw = String(method ?? "").trim();
     const full = raw.startsWith("keyline.") ? raw : "keyline." + raw;
@@ -1835,9 +1867,26 @@ function __createHostKeyline() {
   const wrapId = (arg, key) => (
     typeof arg === "string" ? { [key]: arg } : (arg && typeof arg === "object" ? arg : {})
   );
+  const plugins = Object.create(null);
+  for (const {method, keys} of methods || []) {
+    const [prefix, group, name] = method.split(".");
+    if (prefix !== "keyline" || !group || !name) continue;
+    const api = plugins[group] ||= Object.create(null);
+    api[name] = (...args) => invoke(method,
+      keys.length && typeof args[0] === "string"
+        ? Object.fromEntries(keys.map((k, i) => [k, args[i]]))
+        : args[0]);
+  }
+  for (const api of Object.values(plugins)) Object.freeze(api);
   return Object.freeze({
+    ...plugins,
     call: invoke,
     capabilities: () => invoke("keyline.capabilities", {}),
+    sources: Object.freeze({
+      read: (opts) => invoke("keyline.sources.read", wrapId(opts, "id")),
+      keep: (opts) => invoke("keyline.sources.keep", wrapId(opts, "id")),
+      revoke: (opts) => invoke("keyline.sources.revoke", wrapId(opts, "id")),
+    }),
     search: (queryOrOpts) => invoke("keyline.search", typeof queryOrOpts === "string" ? { query: queryOrOpts } : queryOrOpts),
     tasks: Object.freeze({
       list: (opts) => invoke("keyline.tasks.list", opts),
@@ -1959,14 +2008,6 @@ function __createHostKeyline() {
       ),
       scanNow: (idOrOpts) => invoke("keyline.watchers.scanNow", wrapId(idOrOpts, "watcherId")),
     }),
-    githubWatchers: Object.freeze({
-      list: (opts) => invoke("keyline.githubWatchers.list", opts),
-      setEnabled: (idOrOpts, enabled) => invoke(
-        "keyline.githubWatchers.setEnabled",
-        typeof idOrOpts === "string" ? { watcherId: idOrOpts, enabled } : idOrOpts,
-      ),
-      pollNow: (idOrOpts) => invoke("keyline.githubWatchers.pollNow", wrapId(idOrOpts, "watcherId")),
-    }),
     webWatchers: Object.freeze({
       list: (opts) => invoke("keyline.webWatchers.list", opts),
       setEnabled: (idOrOpts, enabled) => invoke(
@@ -1983,23 +2024,6 @@ function __createHostKeyline() {
       listChats: (opts) => invoke("keyline.connectors.listChats", opts),
       searchHistory: (opts) => invoke("keyline.connectors.searchHistory", opts),
       sendToChannel: (opts) => invoke("keyline.connectors.sendToChannel", opts),
-    }),
-    feishu: Object.freeze({
-      status: (opts) => invoke("keyline.feishu.status", opts),
-      docRead: (urlOrOpts) => invoke("keyline.feishu.docRead", wrapId(urlOrOpts, "urlOrToken")),
-      docSearch: (queryOrOpts) => invoke("keyline.feishu.docSearch", typeof queryOrOpts === "string" ? { query: queryOrOpts } : queryOrOpts),
-      wikiList: (opts) => invoke("keyline.feishu.wikiList", opts),
-      driveList: (opts) => invoke("keyline.feishu.driveList", opts),
-    }),
-    github: Object.freeze({
-      status: (opts) => invoke("keyline.github.status", opts),
-      repoList: (opts) => invoke("keyline.github.repoList", opts),
-      issueList: (opts) => invoke("keyline.github.issueList", opts),
-      issueRead: (opts) => invoke("keyline.github.issueRead", opts),
-      prRead: (opts) => invoke("keyline.github.prRead", opts),
-      issueSearch: (queryOrOpts) => invoke("keyline.github.issueSearch", typeof queryOrOpts === "string" ? { query: queryOrOpts } : queryOrOpts),
-      issueCreate: (opts) => invoke("keyline.github.issueCreate", opts),
-      issueComment: (opts) => invoke("keyline.github.issueComment", opts),
     }),
     apple: Object.freeze({
       status: (opts) => invoke("keyline.apple.status", opts),
@@ -2054,7 +2078,7 @@ rl.on("line", (line) => {
           storage: __createManagedStorage(payload.dataDir),
           secrets: __createHostSecrets(perms),
           exec: __createHostExec(perms),
-          keyline: __createHostKeyline(),
+          keyline: __createHostKeyline(payload.providerMethods),
           clipboard: {
             writeText: async (text) => {
               if (!perms.has("clipboard:write")) {
@@ -2128,6 +2152,7 @@ export async function runMicroToolSandbox(
   }
   const resolvedDir = realpathSync(tool.packageDir);
   const manifest = options.manifestOverride ?? readMicroToolManifest(resolvedDir);
+  if (manifest.headless === false) throw new Error("此小工具只提供交互面板，请使用 keyline_render_tool 打开。");
   const entryPath = realpathSync(join(resolvedDir, manifest.entry));
   if (!entryPath.startsWith(resolvedDir + sep)) {
     throw new Error("小工具入口脚本越界。");
@@ -2207,6 +2232,7 @@ export async function runMicroToolSandbox(
     slug: tool.slug,
     actor: options.actor ?? "human",
     permissions: [...declaredPermissions],
+    providerMethods: providerMethods(),
   };
 
   return new Promise<MicroToolExecutionOutput>((resolveRun, rejectRun) => {
@@ -2773,7 +2799,7 @@ rl.on("line", (line) => {
           storage: __createManagedStorage(req.dataDir),
           secrets: __createHostSecrets(perms),
           exec: __createHostExec(perms),
-          keyline: __createHostKeyline(),
+          keyline: __createHostKeyline(req.providerMethods),
           update: __pushUpdate,
         });
         process.stdout.write(JSON.stringify({ id: "__boot__", ok: true }) + "\\n");
@@ -2845,6 +2871,7 @@ export interface A2UISessionUpdateEvent {
 
 interface LiveA2UISession {
   id: string;
+  sourceOrgId?: string | null;
   toolId: string;
   slug: string;
   declaredPermissions: Set<string>;
@@ -2867,6 +2894,7 @@ export class MicroToolA2UISessionManager {
   private readonly secretStore?: MicroToolSecretStore;
   private readonly onSessionUpdate?: (event: A2UISessionUpdateEvent) => void;
   private readonly hostApiBridge?: MicroToolHostApiBridge;
+  private readonly onSessionClose?: (sessionId: string) => void;
   private reqCounter = 0;
 
   constructor(
@@ -2875,12 +2903,14 @@ export class MicroToolA2UISessionManager {
     secretStore?: MicroToolSecretStore,
     onSessionUpdate?: (event: A2UISessionUpdateEvent) => void,
     hostApiBridge?: MicroToolHostApiBridge,
+    onSessionClose?: (sessionId: string) => void,
   ) {
     this.nodePath = nodePath;
     this.rootDataDir = rootDataDir;
     this.secretStore = secretStore;
     this.onSessionUpdate = onSessionUpdate;
     this.hostApiBridge = hostApiBridge;
+    this.onSessionClose = onSessionClose;
   }
 
   private pruneIdle() {
@@ -2930,6 +2960,7 @@ export class MicroToolA2UISessionManager {
       secretStore?: MicroToolSecretStore;
       hostApiBridge?: MicroToolHostApiBridge;
       onUpdate?: (event: A2UISessionUpdateEvent) => void;
+      sourceOrgId?: string | null;
       manifestOverride?: MicroToolManifest;
     } = {},
   ): Promise<A2UIResponse> {
@@ -3006,6 +3037,7 @@ export class MicroToolA2UISessionManager {
     const sessionId = randomUUID();
     const session: LiveA2UISession = {
       id: sessionId,
+      sourceOrgId: options.sourceOrgId,
       toolId: tool.id,
       slug: tool.slug,
       declaredPermissions,
@@ -3021,6 +3053,7 @@ export class MicroToolA2UISessionManager {
       if (session.closed) return;
       session.closed = true;
       this.sessions.delete(sessionId);
+      this.onSessionClose?.(sessionId);
       for (const entry of session.pending.values()) {
         clearTimeout(entry.timer);
         entry.reject(new Error(reason));
@@ -3083,6 +3116,7 @@ export class MicroToolA2UISessionManager {
                 throw new Error("当前运行环境未挂载 Keyline 本体宿主接口。");
               }
               res = await bridge({
+                sourceOrgId: options.sourceOrgId,
                 method: methodName,
                 params: isPlainObject(msg.params) ? msg.params : {},
                 tool,
@@ -3156,6 +3190,7 @@ export class MicroToolA2UISessionManager {
       toolId: tool.id,
       slug: tool.slug,
       permissions: [...declaredPermissions],
+      providerMethods: providerMethods(),
     })}\n`);
 
     await bootPromise;
@@ -3172,6 +3207,14 @@ export class MicroToolA2UISessionManager {
       sessionId,
       durationMs: Math.max(1, Date.now() - startedAt),
     };
+  }
+
+  assertSourcePickerSession(id: string, toolId: string, orgId: string | null) {
+    const session = this.sessions.get(id);
+    if (!session || session.closed || session.toolId !== toolId || session.sourceOrgId !== orgId ||
+        !session.declaredPermissions.has("keyline:sources:read")) {
+      throw new Error("当前工具、授权或工作区已变更，请重新打开工具选择。");
+    }
   }
 
   async dispatchAction(sessionId: string, action: A2UIUserAction): Promise<A2UIResponse> {
@@ -3199,6 +3242,7 @@ export class MicroToolA2UISessionManager {
     if (!session) return;
     session.closed = true;
     this.sessions.delete(sessionId);
+    this.onSessionClose?.(sessionId);
     for (const entry of session.pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(new Error("小工具交互会话已关闭。"));

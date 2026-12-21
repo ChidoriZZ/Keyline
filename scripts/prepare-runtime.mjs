@@ -1,3 +1,4 @@
+import { optionalKits } from "./optional-kits.mjs";
 import { build } from "esbuild";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -80,7 +81,6 @@ const runtimeBuildOptions = {
 const builtinSkillIds = [
   "data-charts",
   "mermaid-diagrams",
-  "feishu-liaison",
   "keyline-micro-tools",
   "keyline-partner-admin",
   "keyline-connectors",
@@ -97,6 +97,8 @@ const compiled = await Promise.all([
     },
     define: {
       ...runtimeBuildOptions.define,
+      KEYLINE_DEV_REHEARSAL: JSON.stringify(process.env.KEYLINE_HOSTS_DEV === "1" && process.platform === "darwin"),
+      KEYLINE_OPTIONAL_KITS: JSON.stringify(optionalKits(process.env.KEYLINE_OFFICIAL_KITS_DIR)),
       KEYLINE_BUILTIN_SKILLS: JSON.stringify(builtinSkillIds.map((id) =>
         readFileSync(path.join("packages", "agent", "skills", id, "SKILL.md"), "utf8"))),
     },
@@ -119,8 +121,10 @@ rmSync(builtinSkillsDest, { recursive: true, force: true });
 if (existsSync(builtinSkillsSrc)) {
   cpSync(builtinSkillsSrc, builtinSkillsDest, { recursive: true, force: true });
 }
-// Clean up any stale curated-skills folder left over from older builds.
-rmSync(path.join(resources, "curated-skills"), { recursive: true, force: true });
+// Remove obsolete skill directories left by older builds.
+for (const obsolete of ["curated-skills", "plugin-skills"]) {
+  rmSync(path.join(resources, obsolete), { recursive: true, force: true });
+}
 
 const packages = new Set(["node_modules/tinyld"]);
 for (const input of compiled.flatMap((result) => Object.keys(result.metafile.inputs))) {
@@ -132,6 +136,7 @@ for (const base of packages) {
   const name = base.replace(/^node_modules\//, "").replace(/[^a-z0-9-]/g, "_");
   if (license) copyFileSync(path.join(base, license), path.join(licenses, name + ".txt"));
 }
+cpSync("node_modules/unpdf/dist/licenses", path.join(licenses, "unpdf"), { recursive: true });
 copyFileSync("runtime/licenses/pi.txt", path.join(licenses, "pi.txt"));
 const piTypeboxLicense = "node_modules/@earendil-works/pi-schema/THIRD_PARTY_NOTICES/typebox-LICENSE";
 if (existsSync(piTypeboxLicense)) {

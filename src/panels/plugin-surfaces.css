@@ -320,55 +320,6 @@ button.kl-plugin-badge:hover {
   background: color-mix(in srgb, var(--keyline-text-primary) 6%, transparent);
 }
 
-.kplugin-status-banner {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 9px 12px;
-  border-radius: 10px;
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.kplugin-status-banner[data-tone="ok"] {
-  background: color-mix(in srgb, var(--keyline-status-success, #22c55e) 11%, transparent);
-  border: 1px solid color-mix(in srgb, var(--keyline-status-success, #22c55e) 26%, transparent);
-  color: color-mix(in srgb, var(--keyline-status-success, #16a34a) 88%, var(--keyline-text-primary));
-}
-
-.kplugin-status-banner[data-tone="error"] {
-  background: color-mix(in srgb, var(--keyline-status-error, #ef4444) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--keyline-status-error, #ef4444) 26%, transparent);
-  color: color-mix(in srgb, var(--keyline-status-error, #dc2626) 90%, var(--keyline-text-primary));
-}
-
-.kplugin-status-banner-copy {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.kplugin-status-banner-dismiss {
-  appearance: none;
-  flex: none;
-  border: 0;
-  padding: 2px 7px;
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  font-family: var(--keyline-font-sans);
-  font-size: 11.5px;
-  font-weight: var(--keyline-font-weight-medium);
-  opacity: 0.78;
-  cursor: pointer;
-  transition: opacity 110ms ease, background-color 110ms ease;
-}
-
-.kplugin-status-banner-dismiss:hover {
-  opacity: 1;
-  background: color-mix(in srgb, currentColor 10%, transparent);
-}
-
 /* Section header & crisp single-line toolbar */
 .kplugin-section-bar {
   margin-right: 4px;
@@ -712,21 +663,16 @@ button.kl-plugin-badge:hover {
 .kplugin-item-icon-wrap {
   position: relative;
   flex: none;
-  display: grid;
-  place-items: center;
   width: 38px;
   height: 38px;
   margin-top: 1px;
-  border-radius: 10px;
-  background: var(--pp-paper-bg, #ffffff);
-  box-shadow: 0 1px 2.5px rgb(0 0 0 / 7%), 0 0 0 0.5px var(--pp-hairline-strong, rgb(0 0 0 / 6%));
 }
 
 .kplugin-item-icon {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  object-fit: cover;
+  width: 100%;
+  height: 100%;
+  border-radius: 10px;
+  object-fit: contain;
   display: block;
 }
 
@@ -961,8 +907,7 @@ button.kl-plugin-badge:hover {
 /* Dark mode polish for subtle elevated tiles & secondary buttons */
 @media (prefers-color-scheme: dark) {
   :root[data-window="agent-workspace"]:not([data-keyline-appearance="light"]) .kplugin-empty-icon,
-  :root[data-window="agent-workspace"]:not([data-keyline-appearance="light"]) .kplugin-cap-icon,
-  :root[data-window="agent-workspace"]:not([data-keyline-appearance="light"]) .kplugin-item-icon-wrap {
+  :root[data-window="agent-workspace"]:not([data-keyline-appearance="light"]) .kplugin-cap-icon {
     background: var(--pp-surface-control, #2e2e32);
     box-shadow: inset 0 0.5px 0 rgb(255 255 255 / 8%), 0 1px 3px rgb(0 0 0 / 28%);
   }
@@ -981,8 +926,7 @@ button.kl-plugin-badge:hover {
 }
 
 :root[data-window="agent-workspace"][data-keyline-appearance="dark"] .kplugin-empty-icon,
-:root[data-window="agent-workspace"][data-keyline-appearance="dark"] .kplugin-cap-icon,
-:root[data-window="agent-workspace"][data-keyline-appearance="dark"] .kplugin-item-icon-wrap {
+:root[data-window="agent-workspace"][data-keyline-appearance="dark"] .kplugin-cap-icon {
   background: var(--pp-surface-control, #2e2e32);
   box-shadow: inset 0 0.5px 0 rgb(255 255 255 / 8%), 0 1px 3px rgb(0 0 0 / 28%);
 }
@@ -1008,6 +952,20 @@ button.kl-plugin-badge:hover {
 
 .kplugin-detail-modal.keyline-modal {
   --keyline-modal-width: 820px;
+  block-size: min(680px, calc(100vh - 76px));
+}
+
+.kplugin-detail-modal .keyline-modal-body,
+.kplugin-detail-modal .kl-pd-shell {
+  flex: 1;
+  min-height: 0;
+}
+
+.kplugin-detail-modal .kl-pd-hero-main {
+  flex-basis: 0;
+  max-height: min(240px, 35vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .kplugin-pd-danger-btn:hover:not(:disabled) {

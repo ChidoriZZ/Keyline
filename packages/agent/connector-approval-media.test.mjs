@@ -1,3 +1,4 @@
+import { providerExports } from "./connectors/provider-test-fixture.mjs";
 import assert from "node:assert/strict";
 import { createCipheriv, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -6,13 +7,8 @@ import { join } from "node:path";
 import { after, describe, it } from "node:test";
 
 import { ConnectorManager } from "./connectors/connector-manager.ts";
-import { dingtalkPlugin, parseDingTalkBotCallback } from "./connectors/plugins/dingtalk-plugin.ts";
-import { feishuPlugin, parseFeishuCardActionEvent, parseFeishuReceiveEvent } from "./connectors/plugins/feishu-plugin.ts";
-import { parseWeChatIlinkMessage, wechatPlugin } from "./connectors/plugins/wechat-plugin.ts";
-import { parseWeComBotCallback, wecomPlugin } from "./connectors/plugins/wecom-plugin.ts";
 import {
-  FEISHU_APPROVAL_CARD_ACTION,
-  buildFeishuApprovalCard,
+  APPROVAL_CARD_ACTION as FEISHU_APPROVAL_CARD_ACTION,
   formatRemoteApprovalPrompt,
   formatRemoteApprovalResolutionNotice,
   parseOwnerApprovalReply,
@@ -20,6 +16,16 @@ import {
 import { AgentEngine } from "./engine.ts";
 import { TeamOrchestrator } from "./orchestrator.ts";
 import { AgentStore } from "./store.ts";
+
+const { dingtalkPlugin, parseDingTalkBotCallback } = providerExports("dingtalk");
+const {
+  feishuPlugin,
+  parseFeishuCardActionEvent,
+  parseFeishuReceiveEvent,
+  buildFeishuApprovalCard,
+} = providerExports("feishu");
+const { parseWeChatIlinkMessage, wechatPlugin } = providerExports("wechat");
+const { parseWeComBotCallback, wecomPlugin } = providerExports("wecom");
 
 const tempDirs = [];
 after(() => {
@@ -118,7 +124,13 @@ describe("Part A: remote-approval pure formatting & parsing", () => {
       approval: { ...approval, status: "rejected", chosenOptionId: "reject" },
       source: "desktop",
     });
-    assert.ok(desktopNotice.includes("✅ 已在桌面端处理"));
+    assert.ok(desktopNotice.includes("已在桌面端驳回"));
+    assert.doesNotMatch(desktopNotice, /✅/);
+    const rejected = formatRemoteApprovalResolutionNotice({
+      shortCode: "#A2", approval: { ...approval, status: "rejected" }, source: "mobile", chosenLabel: "No",
+    });
+    assert.match(rejected, /手机端驳回.*No/);
+    assert.doesNotMatch(rejected, /✅|已通过/);
     assert.ok(desktopNotice.includes("驳回取消"));
   });
 
@@ -427,7 +439,7 @@ describe("Part A+B: ConnectorManager + TeamOrchestrator end-to-end approval sync
 
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(sentMessages.length, 4);
-      assert.ok(sentMessages[3].message.text.includes("✅ 已在桌面端处理"));
+      assert.ok(sentMessages[3].message.text.includes("已在桌面端驳回"));
       assert.ok(sentMessages[3].message.text.includes("#A2"));
       assert.ok(sentMessages[3].message.text.includes("改到下周一"));
 
@@ -1834,7 +1846,12 @@ describe("Part D: Unified Delayed Single-Channel Remote Approval Routing", () =>
     const dir = mkdtempSync(join(tmpdir(), "kl-ext-send-atomic-"));
     const dbPath = join(dir, "agent.sqlite");
     const store = new AgentStore(dbPath);
-    const engine = new AgentEngine(store, async () => { throw new Error("unused"); }, () => {});
+    const secrets = new Map();
+    const engine = new AgentEngine(store, async (method, params) => {
+      if (method === "connector.secret_set") { secrets.set(params.key, params.value); return; }
+      if (method === "connector.secret_get") return secrets.get(params.key) ?? null;
+      throw new Error("unused");
+    }, () => {});
     try {
       let shouldFailSend = true;
       const sentFeishu = [];
@@ -1876,6 +1893,8 @@ describe("Part D: Unified Delayed Single-Channel Remote Approval Routing", () =>
           outboundPolicy: "require_approval",
         });
 
+        // Enable the binding without starting a network stream in this fixture.
+        store.connectors.setBindingEnabled(conn.binding.id,true);
         const approval = await engine.handle("approval_create", {
           channelId: "channel:general",
           agentId: partner.id,

@@ -1,3 +1,5 @@
+import { legacyThreadReference, BUILTIN_CONNECTOR_PLATFORM_CATALOG } from "./plugins/bundled-catalog.ts";
+
 export type BuiltinConnectorPlatform =
   | "feishu"
   | "dingtalk"
@@ -21,7 +23,7 @@ export const BUILTIN_CONNECTOR_PLATFORMS: readonly BuiltinConnectorPlatform[] = 
 ] as const;
 
 const BUILTIN_PLATFORM_SET = new Set<string>(BUILTIN_CONNECTOR_PLATFORMS);
-export const EXTERNAL_CONNECTOR_PLATFORM_RE = /^ext:[a-z0-9][a-z0-9._-]{1,47}$/;
+export const EXTERNAL_CONNECTOR_PLATFORM_RE = /^ext:[a-z0-9][a-z0-9._-]{1,47}(?::[a-zA-Z0-9][a-zA-Z0-9._-]{0,63})?$/;
 
 export function isBuiltinConnectorPlatform(value: string): value is BuiltinConnectorPlatform {
   return BUILTIN_PLATFORM_SET.has(value);
@@ -36,6 +38,7 @@ export function isValidConnectorPlatformId(value: string): value is ConnectorPla
 }
 
 export interface DynamicConnectorPlatformRegistryEntry {
+  canSendProactive?: boolean;
   platform: ExternalConnectorPlatform;
   name: string;
   shortName: string;
@@ -60,22 +63,16 @@ export function getDynamicPlatformMetadata(platform: string): DynamicConnectorPl
 }
 
 export function isImChatPlatform(platform: ConnectorPlatform): boolean {
-  if (
-    platform === "feishu"
-    || platform === "dingtalk"
-    || platform === "wechat"
-    || platform === "wecom"
-  ) {
-    return true;
-  }
-  return dynamicPlatformRegistry.get(platform)?.role === "im_chat";
+  return platformRole(platform) === "im_chat";
+}
+
+function platformRole(platform: ConnectorPlatform) {
+  return dynamicPlatformRegistry.get(platform)?.role ??
+    BUILTIN_CONNECTOR_PLATFORM_CATALOG.find(m => m.platform === platform)?.role;
 }
 
 export function isAccountBridgePlatform(platform: ConnectorPlatform): boolean {
-  if (platform === "github") {
-    return true;
-  }
-  return dynamicPlatformRegistry.get(platform)?.role === "account_bridge";
+  return platformRole(platform) === "account_bridge";
 }
 export type ConnectorMode =
   | "interactive"
@@ -259,8 +256,7 @@ export interface ConnectorSecretPayload {
   caldavUsername?: string;
   caldavPassword?: string;
   appPassword?: string;
-  // Notion / Linear
-  notionToken?: string;
+  // Linear
   linearApiKey?: string;
   apiToken?: string;
   // External connector extension secrets
@@ -280,6 +276,8 @@ export interface PlatformEndpointConfig {
   ownerDmTitle?: string;
   ownerDmReplyContext?: Record<string, unknown>;
   userOAuthAuthorizedAt?: number;
+  /** Changes on interactive authorization, never on an access-token refresh. */
+  userOAuthGrantId?: string;
   userOAuthScopes?: string[];
   robotCode?: string;
   // GitHub
@@ -312,8 +310,7 @@ export interface PlatformEndpointConfig {
   mailbox?: string;
   caldavUrl?: string;
   caldavUsername?: string;
-  // Notion / Linear
-  notionApiBase?: string;
+  // Linear
   linearApiUrl?: string;
   // External connector extension config fields
   [key: string]: unknown;
@@ -337,6 +334,8 @@ export interface PlatformEndpoint {
   createdAt: number;
   updatedAt: number;
 }
+
+export type ConnectorStatusUpdate = Pick<PlatformEndpoint, "id" | "status" | "lastError" | "updatedAt">;
 
 export interface PlatformEndpointUpsertInput {
   endpointId?: string;
@@ -507,6 +506,11 @@ export interface ReferencedExternalContextMessage {
 }
 
 export interface NormalizedInboundEvent {
+  /** Optional for existing IM and feed adapters. Version is monotonic per source/object. */
+  sourceId?: string;
+  resourceId?: string;
+  resourceVersion?: number;
+  filters?: Record<string, string | string[]>;
   externalEventId: string;
   externalMessageId?: string;
   platform: ConnectorPlatform;
@@ -593,8 +597,7 @@ export function isExternalMessageInThread(params: {
   replyContext?: Record<string, unknown>;
 }): boolean {
   if (params.replyContext?.inThread === true) return true;
-  if (typeof params.replyContext?.feishuThreadId === "string" && params.replyContext.feishuThreadId.trim()) return true;
-  return typeof params.externalThreadId === "string" && params.externalThreadId.startsWith("omt_");
+  return legacyThreadReference(params.replyContext, params.externalThreadId);
 }
 
 export interface OutboundTarget {
@@ -608,6 +611,8 @@ export interface OutboundTarget {
    * - `new_topic`: send a standalone top-level message / new topic directly to `externalChatId` without quoting
    */
   replyMode?: ConnectorReplyMode;
+  /** Opt in to a verified single-target reply. Never downgrade it to a chat post. */
+  strictReply?: { requestId: string; platform: ConnectorPlatform; beforeDispatch?: () => void };
   sourceKind?: ConnectorSourceKind;
   replyContext?: Record<string, unknown>;
 }
@@ -634,6 +639,7 @@ export interface ConnectorCardActionEvent {
   operatorUserId?: string;
   externalChatId?: string;
   externalMessageId?: string;
+  externalThreadId?: string;
   token?: string;
   timestamp: number;
 }
@@ -761,6 +767,13 @@ export interface ConnectorSidecarStatus {
 }
 
 export interface ConnectorPlatformMeta {
+  canSendProactive?: boolean;
+  pushAliases?: readonly string[];
+  defaultPushTarget?: string;
+  verifySendsMessage?: boolean;
+  identityField?: string;
+  typingIndicator?: boolean;
+  shortQrPoll?: boolean;
   platform: ConnectorPlatform;
   name: string;
   shortName: string;
@@ -769,7 +782,9 @@ export interface ConnectorPlatformMeta {
   capabilities: readonly string[];
   role: ConnectorPlatformRole;
   identities?: readonly ConnectorIdentityKind[];
+  /** Old clients may have native platforms. External providers always set this to false. */
   isBuiltin: boolean;
+  providerApi?: number;
   iconDataUrl?: string;
   supportsQrOnboarding?: boolean;
   supportsRemoteApproval?: boolean;
@@ -834,17 +849,53 @@ export interface DiscoveredExternalChat {
   metadata?: Record<string, unknown>;
 }
 
+/** Internal, first-party connector adapter only. Never serialize it or register it as an RPC method. */
+export interface BundledConnectorContext {
+  endpoint: PlatformEndpoint;
+  secrets: ConnectorSecretPayload;
+  saveSecrets: (patch: ConnectorSecretPayload) => Promise<void>;
+  patchEndpointConfig: (patch: Partial<PlatformEndpoint["config"]>) => void;
+  fetchImpl?: typeof fetch;
+}
+
 export interface ConnectorPluginContext {
+  /** Optional services for in-process, trusted adapters only. */
+  fetchImpl?: typeof fetch;
+  saveSecrets?: (patch: ConnectorSecretPayload) => Promise<void>;
+  patchEndpointConfig?: (patch: Partial<PlatformEndpointConfig>) => void;
   endpoint: PlatformEndpoint;
   secrets: ConnectorSecretPayload;
   getCursor: (cursorKey: string) => string | null;
   setCursor: (cursorKey: string, value: string) => void;
   onStatus?: (status: ConnectorEndpointStatus, detail?: string) => void;
+  /** Surface partial progress only after the host has committed the healthy sources. */
+  onPollWarning?: (message: string) => void;
   onChatDiscovered?: (chat: DiscoveredExternalChat) => Promise<void> | void;
   onCardAction?: (action: ConnectorCardActionEvent) => Promise<ConnectorCardActionResult | void>;
 }
 
+export interface ConnectorRemoteCards {
+  approval?(params: import("./remote-approval.ts").RemoteApprovalCardParams): Record<string, unknown>;
+  handoff?(params: import("./remote-task-control.ts").RemoteMatterHandoffCardParams): Record<string, unknown>;
+  isMessageId?(id: string): boolean;
+}
+
 export interface ConnectorPlugin {
+  /** Verification that reaches a recipient requires explicit outbound approval. */
+  readonly defaultPushTarget?: string;
+  readonly accountOnly?: boolean;
+  readonly verifySendsMessage?: boolean;
+  /** A subscription may have its own read-only identity. Never use a send test to obtain it. */
+  readonly subscriptionSlug?: string;
+  readonly webhookHistory?: boolean;
+  readonly webhookSigningKey?: boolean;
+  subscriptionIdentity?(endpoint: PlatformEndpoint): {externalAppId:string; externalActorId:string};
+  supportsWebhook?(slug: string, sourceId: string): boolean;
+  readWebhookEvent?(ctx: ConnectorPluginContext, sourceId: string, resourceId: string,
+    onUnavailable?: () => void): Promise<NormalizedInboundEvent | null>;
+  previewVerification?(ctx: ConnectorPluginContext): { target: string; summary: string };
+  proactiveContext?(metadata: Record<string, unknown>): Record<string, unknown>;
+  readonly remoteCards?: ConnectorRemoteCards;
   readonly platform: ConnectorPlatform;
   readonly label: string;
   readonly capabilities: ConnectorCapabilities;

@@ -1,9 +1,9 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { PartnerAvatar } from "../../panels/PartnerAvatar.tsx";
 import { useI18n } from "../../shared/i18n.ts";
+import { WorkspaceLoading } from "../../shared/WorkspaceLoading.tsx";
 import { buildMobilePartnerRows, formatMobileTime } from "./mobile-helpers.ts";
 import {
-  ChevronDownIcon,
   MobileNavBar,
   PartnersTabIcon,
   RefreshIcon,
@@ -21,11 +21,11 @@ export interface MobileChatTarget {
 export function MobilePartnersTab({
   store,
   onOpenChat,
-  onOpenOrgSwitcher,
+  leading,
 }: {
   store: MobileWorkspaceStore;
   onOpenChat: (target: MobileChatTarget) => void;
-  onOpenOrgSwitcher: () => void;
+  leading: ReactNode;
 }) {
   const { tr } = useI18n();
   const [showSearch, setShowSearch] = useState(false);
@@ -56,26 +56,8 @@ export function MobilePartnersTab({
   return (
     <>
       <MobileNavBar
-        left={
-          store.activeOrg ? (
-            <button
-              type="button"
-              className="m-org-pill-btn"
-              onClick={onOpenOrgSwitcher}
-              aria-label={tr("切换工作空间", "Switch workspace")}
-            >
-              <span className="m-org-dot" style={{ background: store.activeOrg.color || "var(--m-text)" }} />
-              <span>{store.activeOrg.name}</span>
-              <ChevronDownIcon />
-            </button>
-          ) : null
-        }
+        left={leading}
         title={tr("伙伴", "Partners")}
-        subtitle={
-          store.onlineWorkstations.length > 0
-            ? tr("{n} 台电脑在线", "{n} desktop online", { n: store.onlineWorkstations.length })
-            : tr("云端排队模式", "Cloud queue mode")
-        }
         right={
           <>
             <button
@@ -129,21 +111,19 @@ export function MobilePartnersTab({
       )}
 
       {store.loading ? (
-        <div className="m-empty">
-          <span className="m-spinner" />
-          <p>{tr("正在同步伙伴列表…", "Loading Partners…")}</p>
-        </div>
+        <WorkspaceLoading label={tr("正在读取伙伴列表", "Loading partners")} />
       ) : partners.length === 0 ? (
         <div className="m-empty">
           <div className="m-empty-icon">
             <PartnersTabIcon active />
           </div>
-          <h3>{query ? tr("没有匹配的伙伴", "No matching Partners") : tr("还没有可用伙伴", "No Partners Yet")}</h3>
+          <h3>{query ? tr("没有匹配的伙伴", "No matching Partners") : store.workstationOnline
+            ? tr("还没有可用伙伴", "No Partners Yet")
+            : tr("暂无可查看的伙伴记录", "No saved partners")}</h3>
           <p>
-            {tr(
-              "在桌面端 Keyline 登录同一账号后，你配置的全部数字伙伴与对话记录会同步到这里。",
-              "Sign in with the same account on Keyline Desktop to sync all your AI Partners and chats here.",
-            )}
+            {store.workstationOnline
+              ? tr("打开所选电脑上的 Keyline，配置伙伴后即可在这里对话。", "Set up a partner on the selected computer to chat here.")
+              : tr("电脑上线后会重新读取伙伴列表。", "Partners will reload when the computer reconnects.")}
           </p>
         </div>
       ) : (

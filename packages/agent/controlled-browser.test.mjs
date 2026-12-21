@@ -8,6 +8,7 @@ import vm from "node:vm";
 import {
   buildClickScript,
   buildPageMetaScript,
+  buildReferenceSnapshotScript,
   buildScrollScript,
   buildSnapshotScript,
   buildTypeScript,
@@ -51,6 +52,15 @@ function createFakeEmbeddedDriver() {
       }
       pages.set(tabId, page);
       return { url: page.url, title: page.title };
+    },
+    async readLocation(tabId) { return pages.get(tabId); },
+    async readReference(tabId, selector) {
+      const page = pages.get(tabId);
+      calls.push(["readReference", tabId, selector]);
+      return {
+        url: page.url, title: page.title, textExcerpt: selector ? "提交" : "页面内容", elements: [],
+        ...(selector ? { target: { cssSelector: selector, tagName: "button" } } : {}),
+      };
     },
     async snapshot(tabId) {
       calls.push(["snapshot", tabId]);
@@ -334,16 +344,84 @@ test("User interaction auto-pauses only the touched agent tab while other agents
   assert.equal(agent2Res.ok, true);
   assert.equal(agent1Resolved, false);
 
-  // User hands tab1 back -> Agent 1 resumes and completes
+  // Handback invalidates the old intent even when the URL did not change.
   await manager.resumeFromHuman(tab1.tabId);
-  const agent1Res = await agent1Pending;
-  assert.equal(agent1Res.ok, true);
-  assert.equal(agent1Resolved, true);
+  await assert.rejects(agent1Pending, /browser_snapshot/);
+  assert.equal(agent1Resolved, false);
+  await assert.rejects(manager.click({ ref: "e1", context: ctx1 }), /browser_snapshot/);
+  await manager.snapshot({ context: ctx1 });
+  assert.equal((await manager.click({ ref: "e1", context: ctx1 })).ok, true);
 
   // Completing run-1 transitions tab1 to idle without closing it
   manager.markRunCompleted("run-1");
   assert.equal(manager.getSnapshot().tabs.find((t) => t.tabId === tab1.tabId)?.controlState, "idle");
   assert.equal(manager.getSnapshot().tabs.find((t) => t.tabId === tab2.tabId)?.controlState, "agent");
+});
+
+test("stopping or closing a manual takeover cancels queued actions; a changed page requires a fresh snapshot", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({ driver });
+  const context = { actor: "agent", agentId: "a", channelId: "chat" };
+  const { tabId } = await manager.open({ url: "https://studio.example/work", context });
+  manager.beginManualTakeover(tabId);
+  const click = assert.rejects(manager.click({ tabId, context, ref: "e1" }), /已停止/);
+  await assert.rejects(manager.closeTab({ tabId, context }), /接管/);
+  await manager.cancelTakeover(tabId);
+  await click;
+
+  manager.beginManualTakeover(tabId);
+  const type = assert.rejects(manager.type({ tabId, context, ref: "e2", text: "draft" }), /browser_snapshot/);
+  // A login redirect can finish before native navigation notifications arrive.
+  driver.pages.get(tabId).url = "https://studio.example/other";
+  await manager.resumeFromHuman(tabId);
+  await type;
+  assert.equal((await manager.snapshot({ tabId, context })).url, "https://studio.example/other");
+
+  manager.beginManualTakeover(tabId);
+  const closed = assert.rejects(manager.click({ tabId, context, ref: "e3" }), /关闭/);
+  await manager.closeTab({ tabId, context: { actor: "human" } });
+  await closed;
+  assert.equal(driver.calls.some(([name]) => name === "click" || name === "type"), false);
+});
+
+test("login approval shares a manual pause, blocks concurrent commands, and releases only on approval", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({
+    driver,
+    requestTakeoverApproval: async () => ({ status: "approved", chosenOptionId: "resume" }),
+  });
+  const context = { actor: "agent", agentId: "a", channelId: "chat", runId: "run" };
+  const { tabId } = await manager.open({ url: "https://studio.example/", context });
+  const params = { ...context, tabId, reason: "login", summary: "请登录" };
+  manager.beginManualTakeover(tabId);
+  const reading = manager.snapshot({ tabId, context });
+  const takeover = manager.requestHumanTakeover(params);
+  await assert.rejects(manager.requestHumanTakeover(params), /等待人工接管/);
+  assert.equal((await takeover).resumed, true);
+  assert.equal((await reading).tabId, tabId);
+  assert.equal(manager.getSnapshot().tabs[0].controlState, "agent");
+
+  let decide;
+  const rejected = new ControlledBrowserManager({
+    driver,
+    requestTakeoverApproval: (_, __, created) => new Promise(resolve => {
+      decide = resolve;
+      created({ id: "approval" });
+    }),
+    resolveApproval: (id, status, note, chosenOptionId) => {
+      assert.equal(id, "approval");
+      decide({ status, note, chosenOptionId });
+    },
+  });
+  const fresh = await rejected.open({ url: "https://studio.example/login", context });
+  const login = rejected.requestHumanTakeover({ ...params, tabId: fresh.tabId });
+  const click = assert.rejects(rejected.click({ context, ref: "e1" }), /已停止/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(driver.calls.some(([name]) => name === "click"), false);
+  await rejected.cancelTakeover(fresh.tabId);
+  assert.equal((await login).cancelled, true);
+  await click;
+  assert.equal(rejected.getSnapshot().tabs[0].controlState, "idle");
 });
 
 test("Native meta updates and target=_blank new_tab inherit parent tab ownership", async () => {
@@ -461,6 +539,162 @@ test("requestHumanTakeover reveals exact tab and integrates with TeamOrchestrato
   assert.equal(manager.getSnapshot().awaitingTakeoverCount, 0);
 });
 
+test("rapid conversation clicks reuse one native preview in order without reloading identical URLs", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({ driver, hostCall: async () => ({}) });
+  const chat = { channelId: "chat", agentId: "p" };
+  const urls = ["https://canvas.example/a#one", "https://canvas.example/a#two", "https://other.example/b"];
+  const results = await Promise.all(urls.map((url) => manager.openPreview(url, chat)));
+  const { tabId } = results[0];
+  assert.deepEqual(results.map((r) => r.isNewTab), [true, false, false]);
+  assert.deepEqual(results.map((r) => r.tabId), [tabId, tabId, tabId]);
+  assert.equal((await manager.openPreview(urls[2], chat)).tabId, tabId);
+  assert.deepEqual(driver.calls, [
+    ["createTab", tabId, urls[0]],
+    ["navigate", tabId, "url", urls[1]],
+    ["navigate", tabId, "url", urls[2]],
+  ]);
+  assert.equal(manager.getStatus().tabs[0].preview, true);
+  await manager.closeTab({ tabId, context: { actor: "human" } });
+  assert.notEqual((await manager.openPreview(urls[0], chat)).tabId, tabId);
+  await assert.rejects(manager.openPreview(urls[1], {}));
+  await assert.rejects(manager.openPreview("file:///local", chat));
+});
+
+test("previews cannot replace a manual tab, a partner's page or a different conversation", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({ driver, hostCall: async () => ({}) });
+  const chat = { channelId: "same", agentId: "p" };
+  const agent = await manager.open({ url: "https://example.com/agent", context: chat });
+  const manual = await manager.open({ url: "https://example.com/manual", newTab: true, context: { ...chat, actor: "human" } });
+  const preview = await manager.openPreview("https://example.com/chat", chat);
+  const task = await manager.openPreview("https://example.com/task", { rootTaskId: "same", taskId: "sub" });
+  const other = await manager.openPreview("https://example.com/other", { ...chat, channelId: "other" });
+  assert.equal((await manager.openPreview("https://example.com/root", { taskId: "same" })).tabId, task.tabId);
+  assert.equal((await manager.openPreview("https://example.com/next", chat)).tabId, preview.tabId);
+  assert.equal(driver.pages.size, 5);
+  for (const tab of [agent, manual, other]) assert.equal(driver.pages.get(tab.tabId).url, tab.url);
+  assert.equal(manager.getStatus().tabs.filter((tab) => tab.preview).length, 3);
+});
+
+test("activating a tab preserves reuse, while keeping it or interacting with the page protects it", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({ driver, hostCall: async () => ({}) });
+  const open = (name) => manager.openPreview("https://example.com/" + name, { channelId: "c" });
+  const a = await open("a");
+  manager.activateTab(a.tabId);
+  assert.equal((await open("b")).tabId, a.tabId);
+  assert.ok(!manager.keepTab(a.tabId).tabs[0].preview);
+  const c = await open("c");
+  assert.notEqual(c.tabId, a.tabId);
+  await manager.handleNativeEvent({ type: "user_edit", tabId: c.tabId });
+  assert.ok(!manager.getStatus().tabs.some((tab) => tab.preview));
+  const d = await open("d");
+  assert.notEqual(d.tabId, c.tabId);
+  await manager.handleNativeEvent({ type: "user_interact", tabId: d.tabId });
+  assert.ok(!manager.getStatus().tabs.some((tab) => tab.preview));
+  assert.notEqual((await open("e")).tabId, d.tabId);
+  assert.equal(driver.pages.get(d.tabId).url, d.url);
+  assert.equal(driver.pages.get(c.tabId).url, c.url);
+  assert.equal(driver.pages.get(a.tabId).url, "https://example.com/b");
+});
+
+test("manual toolbar navigation keeps the tab, background load events do not", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({ driver, hostCall: async () => ({}) });
+  for (const action of ["back", "forward", "url", "reload", "stop"]) {
+    const { tabId, url } = await manager.openPreview("https://example.com/" + action, { taskId: "t" });
+    await manager.handleNativeEvent({ type: "meta", tabId, url, title: "Ready", isLoading: false });
+    assert.equal(manager.getStatus().tabs.find((t) => t.tabId === tabId).preview, true);
+    await manager.navigate({ action, tabId, url: "https://example.com/typed", context: { actor: "human" } });
+    assert.ok(!manager.getStatus().tabs.some((tab) => tab.preview));
+  }
+  assert.equal(driver.pages.size, 5);
+});
+
+test("deferred interaction checks keep the page on interaction, failure, or manual keep while checking", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({ driver, hostCall: async () => ({}) });
+  const open = (name) => manager.openPreview("https://example.com/" + name, { taskId: "t" });
+  driver.hasPreviewInteraction = async () => false;
+  const a = await open("a");
+  assert.equal((await open("b")).tabId, a.tabId);
+  driver.hasPreviewInteraction = async () => true;
+  const c = await open("c");
+  assert.notEqual(c.tabId, a.tabId);
+  driver.hasPreviewInteraction = async () => { throw new Error("unavailable"); };
+  const d = await open("d");
+  assert.notEqual(d.tabId, c.tabId);
+  driver.hasPreviewInteraction = async (id) => { manager.keepTab(id); return false; };
+  assert.notEqual((await open("e")).tabId, d.tabId);
+  assert.equal(driver.pages.size, 4);
+});
+
+test("implicit opens respect the requested profile even when a private tab was most recently used", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({ driver, hostCall: async () => ({}) });
+  const context = { agentId: "p", channelId: "chat" };
+  const url = "https://canvas.example/art";
+  const first = await manager.open({ url, context });
+  const work = await manager.open({ url, context, profileId: "work" });
+  const temp = await manager.open({ url, context, profileId: "ephemeral" });
+  assert.equal(new Set([first.tabId, work.tabId, temp.tabId]).size, 3);
+  assert.equal((await manager.open({ url, context })).tabId, first.tabId);
+  assert.equal((await manager.open({ url, context, profileId: "work" })).tabId, work.tabId);
+  assert.equal((await manager.open({ url, context, tabId: temp.tabId })).tabId, temp.tabId);
+  await assert.rejects(manager.open({ url, context, tabId: work.tabId, profileId: "default" }), /配置不一致/);
+  assert.equal((await manager.snapshot({ context })).tabId, temp.tabId);
+  assert.equal((await manager.open({ url, context, profileId: "default", reveal: true })).tabId, first.tabId);
+});
+
+test("presenting a scoped work product keeps the current viewport, manual control and page state intact", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({
+    driver, hostCall: async () => ({}),
+    requestTakeoverApproval: async () => assert.fail("no approval for showing a page"),
+  });
+  const context = { agentId: "p1", channelId: "chat", taskId: "child", rootTaskId: "matter" };
+  const url = "https://studio.example/work?project=1&token=private#frame";
+  const human = await manager.open({ url, context: { actor: "human" } });
+  const work = await manager.open({ context, url });
+  const scratch = await manager.open({ context, url: "https://search.example", newTab: true });
+  assert.equal(driver.revealed.length, 0);
+  assert.equal(manager.visibleContext(context), undefined);
+  manager.setVisibleTab(human.tabId);
+  assert.equal(manager.visibleContext(context), undefined);
+  manager.setVisibleTab(work.tabId);
+  const hint = manager.visibleContext(context);
+  assert.ok(hint.includes(work.tabId));
+  assert.ok(hint.includes("studio.example"));
+  assert.doesNotMatch(hint, /private|project=|frame/);
+  assert.equal(manager.visibleContext({ ...context, rootTaskId: "other" }), undefined);
+  assert.equal(manager.visibleContext({ ...context, agentId: "p2" }), undefined);
+  const reused = await manager.open({ context, url, reveal: true });
+  assert.equal(reused.isNewTab, false);
+  assert.equal(reused.tabId, work.tabId);
+  assert.equal(driver.calls.some(([key]) => key === "navigate"), false);
+  assert.equal(driver.revealed[0].reason, "present");
+  assert.equal(driver.revealed[0].rootTaskId, "matter");
+  assert.equal(manager.getStatus().activeTabId, human.tabId);
+  assert.equal(manager.getStatus().awaitingTakeoverCount, 0);
+  const lookup = await manager.open({ context, url: "https://research.example/" });
+  assert.notEqual(lookup.tabId, work.tabId);
+  assert.equal(driver.revealed.length, 1);
+  assert.equal(driver.pages.get(work.tabId).url, url);
+  const next = await manager.open({ context, url: "https://studio.example/work?project=2", reveal: true });
+  assert.notEqual(work.tabId, next.tabId);
+  assert.notEqual(scratch.tabId, next.tabId);
+  const other = await manager.open({ context: { ...context, agentId: "p2" }, url, reveal: true });
+  assert.notEqual(other.tabId, work.tabId);
+  manager.beginManualTakeover(work.tabId);
+  await manager.switchTab({ context, tabId: work.tabId, reveal: true });
+  assert.equal(manager.getStatus().tabs.find(t => t.tabId === work.tabId).controlState, "human");
+  const shot = await manager.screenshot({ context: { actor: "human" }, tabId: work.tabId });
+  assert.equal(shot.tabId, work.tabId);
+  manager.setVisibleTab(null);
+  assert.equal(manager.visibleContext(context), undefined);
+});
+
 test("LocalMcpBridge exposes multi-tab embedded browser tools and enforces per-grant isolation", async (t) => {
   const dir = tempDir(t);
   const store = new AgentStore(dir);
@@ -546,6 +780,17 @@ test("LocalMcpBridge exposes multi-tab embedded browser tools and enforces per-g
   })).content[0].text);
 
   assert.notEqual(opened1.tabId, opened2.tabId);
+  assert.equal(driver.revealed.length, 0);
+  assert.equal(openSchema.properties.reveal.type, "boolean");
+  const shown = await callMcp(grant1, "tools/call", {
+    name: "browser_open", arguments: { url: "https://task1.example.com", reveal: true },
+  });
+  assert.equal(JSON.parse(shown.content[0].text).sidebarLink, "keyline://browser/tab/" + opened1.tabId);
+  const switched = await callMcp(grant1, "tools/call", {
+    name: "browser_tabs", arguments: { action: "switch", tabId: opened1.tabId, reveal: true },
+  });
+  assert.equal(JSON.parse(switched.content[0].text).sidebarLink, "keyline://browser/tab/" + opened1.tabId);
+  assert.deepEqual(driver.revealed.map(r => r.tabId), [opened1.tabId, opened1.tabId]);
 
   const tabs1 = JSON.parse((await callMcp(grant1, "tools/call", {
     name: "browser_list_tabs",
@@ -553,6 +798,33 @@ test("LocalMcpBridge exposes multi-tab embedded browser tools and enforces per-g
   })).content[0].text).tabs;
   assert.equal(tabs1.length, 1);
   assert.equal(tabs1[0].tabId, opened1.tabId);
+
+  // Referencing a human tab grants only the requested read to this conversation.
+  const url = "https://studio.example/board?work=1";
+  const user = await manager.open({ url, newTab: true, context: { actor: "human" } });
+  const args = { scopeId: "task:task-mcp-1", tabId: user.tabId, url, selector: "#send", elementLabel: "提交" };
+  const ref = manager.createReference(args);
+  assert.equal(driver.calls.filter(([name]) => name === "readReference").length, 0);
+  const snapshotRequest = { name: "browser_snapshot", arguments: { tabId: ref.id } };
+  const response = await callMcp(grant1, "tools/call", snapshotRequest);
+  const resolved = JSON.parse(response.content[0].text);
+  assert.equal(resolved.target.cssSelector, "#send");
+  assert.equal(resolved.textExcerpt, "提交");
+  assert.equal(resolved.tabId, ref.id);
+  await assert.rejects(callMcp(grant2, "tools/call", snapshotRequest), /引用已失效/);
+  driver.readSelection = async () => ({ url, selection: "只读取这一段" });
+  const quote = await manager.quoteCurrentSelection({ scopeId: args.scopeId, tabId: user.tabId, url });
+  const selectionRequest = { name: "browser_snapshot", arguments: { tabId: quote.id } };
+  const selection = await callMcp(grant1, "tools/call", selectionRequest);
+  assert.equal(JSON.parse(selection.content[0].text).textExcerpt, "只读取这一段");
+  await assert.rejects(callMcp(grant2, "tools/call", selectionRequest), /引用已失效/);
+  await assert.rejects(callMcp(grant1, "tools/call", {
+    name: "browser_click", arguments: { tabId: ref.id, selector: "#send" },
+  }), /不存在|无权/);
+  await assert.rejects(callMcp(grant1, "tools/call", {
+    name: "browser_snapshot", arguments: { tabId: user.tabId },
+  }), /无权/);
+  assert.equal(driver.calls.some(([method]) => method === "click"), false);
 
   // Grant 1 trying to snapshot Grant 2's tab should error cleanly
   await assert.rejects(
@@ -562,6 +834,130 @@ test("LocalMcpBridge exposes multi-tab embedded browser tools and enforces per-g
     }),
     /无权操作/,
   );
+});
+
+test("reference snapshots read only the requested node and never set data attributes or read form values", () => {
+  const url = "https://studio.example/test";
+  const selector = "#product";
+  const node = {
+    localName: "button", innerText: "查看详情", getAttribute: () => null, closest: () => null,
+    getBoundingClientRect: () => ({ x: 30, y: 32, width: 100, height: 54 }), querySelectorAll: () => [],
+  };
+  const document = {
+    title: "产品图",
+    body: { ...node, localName: "body", innerText: "周围的内容" },
+    querySelectorAll: (q) => q === selector ? [node] : [],
+  };
+  const read = (target) => vm.runInNewContext(buildReferenceSnapshotScript(target), { document, location: { href: url }, URL });
+  assert.equal(JSON.parse(read()).textExcerpt, "周围的内容");
+  const element = JSON.parse(read(selector));
+  assert.equal(element.target.cssSelector, selector);
+  assert.equal(element.textExcerpt, "查看详情");
+  assert.doesNotMatch(JSON.stringify(element), /周围的内容/);
+  assert.equal(read("#gone"), null);
+  node.currentSrc = "https://studio.example/image.jpg";
+  assert.equal(JSON.parse(read(selector)).target.resourceUrl, node.currentSrc);
+  node.currentSrc = "data:image/png;base64,AAAA";
+  assert.equal(JSON.parse(read(selector)).target.resourceUrl, undefined);
+  Object.assign(node, { localName: "input", value: "secret", closest: () => node });
+  assert.doesNotMatch(read(selector), /secret|查看详情/);
+  document.querySelectorAll = () => [node, node];
+  assert.equal(read(selector), null);
+});
+
+test("toolbar captures only selected text and permits a page mention only for an explicitly empty selection", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({ driver });
+  const url = "https://studio.example/work?token=secret";
+  const context = { actor: "agent", agentId: "a", channelId: "chat" };
+  const { tabId } = await manager.openPreview(url, context);
+  const args = { scopeId: "channel:chat", url, tabId };
+  await assert.rejects(manager.quoteCurrentSelection(args), /无法读取/);
+  let activeElement;
+  let selected = { isCollapsed: false, toString: () => "  选中的段落  " };
+  const webview = new EmbeddedWebViewDriver(async (method, params) => {
+    assert.equal(method, "browser_tab_eval");
+    assert.equal(params.tabId, tabId);
+    return { result: vm.runInNewContext(params.script, {
+      document: { activeElement }, window: { location: { href: url }, getSelection: () => selected },
+    }) };
+  });
+  driver.readSelection = id => webview.readSelection(id);
+  const ref = await manager.quoteCurrentSelection(args);
+  assert.equal(ref.source, "selection");
+  assert.doesNotMatch(JSON.stringify(ref), /token|secret/);
+  const quoted = await manager.snapshot({ tabId: ref.id, context });
+  assert.equal(quoted.textExcerpt, "选中的段落");
+  assert.equal(quoted.url,"https://studio.example");
+  assert.doesNotMatch(JSON.stringify(quoted),/token|secret|work/);
+  await assert.rejects(manager.screenshot({ tabId: ref.id, context }), /选文或元素/);
+  assert.equal(driver.calls.some(([method]) => method === "readReference"), false);
+  selected = { isCollapsed: true };
+  assert.equal((await manager.quoteCurrentSelection(args)).source, "page");
+  activeElement = { closest: selector => selector.includes("input") };
+  await assert.rejects(manager.quoteCurrentSelection(args), /无法读取/);
+  activeElement = null;
+  selected = { isCollapsed: false, toString: () => "   " };
+  await assert.rejects(manager.quoteCurrentSelection(args), /无法读取/);
+  selected = { isCollapsed: false, toString: () => "文".repeat(2401) };
+  await assert.rejects(manager.quoteCurrentSelection(args), /超过/);
+  driver.readSelection = async () => {
+    await manager.handleNativeEvent({ type: "meta", tabId, url: "https://studio.example/next" });
+    await manager.handleNativeEvent({ type: "meta", tabId, url });
+    return { url, selection: "" };
+  };
+  await assert.rejects(manager.quoteCurrentSelection(args), /网页已变更/);
+});
+
+test("web mentions resolve on demand without switching focus, opening a tab or consuming takeovers", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const mgr = new ControlledBrowserManager({ driver });
+  const url = "https://studio.example/work?id=123&token=secret";
+  const { tabId } = await mgr.openPreview(url, { channelId: "chat" });
+  const args = { tabId, url, scopeId: "channel:chat" };
+  const ref = mgr.createReference(args);
+  assert.deepEqual(mgr.createReference(args), ref);
+  assert.doesNotMatch(JSON.stringify(ref), /token|secret|id=123/);
+  assert.throws(() => mgr.createReference({ ...args, url: url + "2" }), /已失效/);
+  const selection = mgr.createReference({ ...args, selection: "标题中选中的文字" });
+  const ctx = { actor: "agent", agentId: "p", channelId: "chat" };
+  const current = await mgr.openPreview("https://second.example", { channelId: "chat" });
+  assert.notEqual(current.tabId, tabId);
+  assert.equal((await mgr.snapshot({ tabId: selection.id, context: ctx })).textExcerpt, "标题中选中的文字");
+  await assert.rejects(mgr.screenshot({ tabId: selection.id, context: ctx }), /选文或元素/);
+  await assert.rejects(mgr.snapshot({ tabId: ref.id, context: { ...ctx, channelId: "other" } }), /已失效/);
+  assert.ok(!driver.calls.some(([kind]) => kind === "readReference"));
+  assert.equal((await mgr.snapshot({ tabId: ref.id, context: ctx })).textExcerpt, "页面内容");
+  assert.equal((await mgr.screenshot({ tabId: ref.id, context: ctx })).mimeType, "image/png");
+  assert.equal(mgr.getStatus().activeTabId, current.tabId);
+  assert.equal(mgr.getStatus().tabs.find(t => t.tabId === tabId).owner.kind, "user");
+  assert.equal(driver.revealed.length, 0);
+  driver.pages.get(tabId).url = "https://new.example/";
+  await assert.rejects(mgr.snapshot({ tabId: ref.id, context: ctx }), /已失效/);
+  await assert.rejects(mgr.screenshot({ tabId: ref.id, context: ctx }), /已失效/);
+  await mgr.handleNativeEvent({ type: "meta", tabId, url: "https://new.example/" });
+  await mgr.handleNativeEvent({ type: "meta", tabId, url });
+  await assert.rejects(mgr.snapshot({ tabId: selection.id, context: ctx }), /已失效/);
+});
+
+test("new-task references bind only to the created matter and are invalidated during in-flight reads", async () => {
+  const { formatBrowserReference } = await import("./browser/references.ts");
+  const driver = createFakeEmbeddedDriver();
+  const mgr = new ControlledBrowserManager({ driver });
+  const url = "https://studio.example/";
+  const { tabId } = await mgr.open({ url, context: { actor: "human" } });
+  const ref = mgr.createReference({ tabId, url, scopeId: "new" });
+  const params = { tabId: ref.id, context: { taskId: "child", rootTaskId: "root" } };
+  await assert.rejects(mgr.snapshot(params), /已失效/);
+  mgr.bindNewTaskReferences(formatBrowserReference(ref), "root");
+  mgr.bindNewTaskReferences(formatBrowserReference(ref), "other");
+  await assert.rejects(mgr.snapshot({ ...params, context: { taskId: "other" } }), /已失效/);
+  assert.equal((await mgr.snapshot(params)).textExcerpt, "页面内容");
+  driver.readReference = async () => {
+    await mgr.closeAll();
+    return { url, title: "closed", elements: [], textExcerpt: "must not be delivered" };
+  };
+  await assert.rejects(mgr.snapshot(params), /已失效/);
 });
 
 test("ControlledBrowserManager preserves conversation scope on human-opened tabs and supports closeAll", async () => {
@@ -871,4 +1267,64 @@ test("live browser_takeover resumes in-turn without creating a duplicate continu
   const xray = store.getMatterXray(matter.id);
   assert.equal(xray.matter.matterPhase, "running");
   assert.equal(xray.matter.bossSummary, "已完成网页接管，伙伴正在继续执行");
+});
+
+test("run end and revocation cancel waiters immediately, even if the user hands back later", async () => {
+  for (const finish of ["cancelRun","markRunCompleted"]) {
+    const driver = createFakeEmbeddedDriver();
+    const manager = new ControlledBrowserManager({ driver });
+    const context = { agentId:"a", channelId:"chat", runId:"run" };
+    const { tabId } = await manager.open({url:"https://studio.example/work",context});
+    manager.beginManualTakeover(tabId);
+    const pending = assert.rejects(manager.click({context, ref:"e1"}),/已结束|已撤销/);
+    const reading = assert.rejects(manager.snapshot({context}),/已结束|已撤销/);
+    manager[finish]("run");
+    await Promise.all([pending,reading]);
+    await manager.resumeFromHuman(tabId);
+    if (finish === "markRunCompleted") assert.equal(manager.getStatus().tabs[0].controlState,"idle");
+    assert.equal(driver.calls.some(([name])=>name==="click"),false);
+    const renewed = {...context,runId:finish==="cancelRun"?"run":"next"};
+    await manager.snapshot({context:renewed});
+    assert.ok((await manager.click({context:renewed,ref:"e1"})).ok);
+  }
+});
+
+test("stopped runs cannot reacquire the page and manual popups never become an agent target", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({ driver });
+  const context = {agentId:"a",taskId:"one",rootTaskId:"root",runId:"run"};
+  const {tabId} = await manager.open({url:"https://studio.example/work",context});
+  const sibling = {...context,taskId:"two"};
+  assert.deepEqual(manager.listTabs(sibling),[]);
+  await assert.rejects(manager.snapshot({context:sibling,tabId}),/无权/);
+  manager.beginManualTakeover(tabId);
+  await manager.handleNativeEvent({type:"new_tab",parentTabId:tabId,url:"https://studio.example/login"});
+  const child = manager.getStatus().tabs.find(t=>t.tabId!==tabId);
+  assert.equal(child.owner.kind,"user");
+  assert.equal(manager.listTabs(context).length,1);
+  await assert.rejects(manager.click({tabId:child.tabId,context,ref:"e1"}),/无权/);
+  const pending = assert.rejects(manager.click({context,ref:"e1"}),/停止/);
+  await manager.cancelTakeover(tabId);
+  await pending;
+  await assert.rejects(manager.snapshot({context}),/停止/);
+  await assert.rejects(manager.type({context,ref:"e1",text:"draft"}),/停止/);
+  assert.equal(driver.calls.some(([name])=>name==="click" || name==="type"),false);
+});
+
+test("suppressed review times out without unlocking; stale approval cannot survive a same-URL handback", async () => {
+  const driver = createFakeEmbeddedDriver();
+  const manager = new ControlledBrowserManager({driver,presentationTimeoutMs:10});
+  const context={agentId:"a",channelId:"c",runId:"run"};
+  const {tabId,url} = await manager.open({url:"https://studio.example/work",context,reveal:true});
+  const expectedRevision=manager.actionRevision(tabId);
+  manager.beginReceiptReview(tabId,context.runId);
+  await assert.rejects(manager.snapshot({tabId,context}),/尚未显示/);
+  assert.equal(manager.getStatus().tabs[0].controlState,"human");
+  manager.setVisibleTab(tabId);
+  const read=manager.snapshot({tabId,context});
+  await manager.resumeFromHuman(tabId);
+  await read;
+  await assert.rejects(manager.click({tabId,context,ref:"e1",expectedUrl:url,expectedRevision}),/审批期间/);
+  await assert.rejects(manager.type({tabId,context,ref:"e1",text:"test",expectedUrl:url+"/other"}),/审批期间/);
+  assert.equal(driver.calls.some(([name])=>name==="click"||name==="type"),false);
 });

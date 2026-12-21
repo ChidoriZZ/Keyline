@@ -1,3 +1,4 @@
+import { exportPluginPreferences, importPluginPreferences, type PluginPreferences } from "./plugins/capability-preferences.ts";
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:crypto";
 import {
   existsSync,
@@ -51,6 +52,7 @@ import type {
   TaskSchedule,
   ToolRegistryRecord,
 } from "./protocol.ts";
+import { DEFAULT_AGENT_ID } from "./protocol.ts";
 import type {
   ConnectorOutboundPolicy,
   ConnectorPlatform,
@@ -168,7 +170,9 @@ interface EncryptedSecretsEnvelopeV1 {
   count: number;
 }
 
+
 interface BackupV2WorkspacePayload {
+  pluginPreferences?: PluginPreferences;
   organizations: Array<Pick<Organization, "id" | "name" | "slug" | "workspaceDir">>;
   projects: Array<{
     id: string;
@@ -277,6 +281,7 @@ interface BackupV2WorkspacePayload {
       | "toolInputJson"
       | "toolGateMode"
       | "onlyNotifyOnChange"
+      | "setupRequired" | "useSavedPrompt" | "variableValues"
       | "enabled"
     >
   >;
@@ -674,9 +679,6 @@ export async function collectWorkspaceBackupV2Entries(
       ...(a.description ? { description: a.description } : {}),
       systemPrompt: a.systemPrompt,
       ...(a.runtimeProviderId ? { runtimeProviderId: a.runtimeProviderId } : {}),
-      ...(a.fallbackRuntimeProviderIds?.length
-        ? { fallbackRuntimeProviderIds: [...a.fallbackRuntimeProviderIds] }
-        : {}),
       ...(typeof cleanOverride?.model === "string" && cleanOverride.model.trim()
         ? { runtimeModel: cleanOverride.model.trim() }
         : {}),
@@ -799,6 +801,9 @@ export async function collectWorkspaceBackupV2Entries(
     ...(s.toolInputJson ? { toolInputJson: s.toolInputJson } : {}),
     ...(s.toolGateMode ? { toolGateMode: s.toolGateMode } : {}),
     ...(s.onlyNotifyOnChange ? { onlyNotifyOnChange: true } : {}),
+    ...(s.setupRequired?.length ? { setupRequired: s.setupRequired } : {}),
+    ...(s.useSavedPrompt ? { useSavedPrompt: true } : {}),
+    ...(s.variableValues ? { variableValues: s.variableValues } : {}),
     enabled: s.enabled,
   }));
   counts.schedules = schedules.length;
@@ -902,8 +907,6 @@ export async function collectWorkspaceBackupV2Entries(
       description: tool.description,
       version: tool.version,
       sourceKind: tool.sourceKind,
-      ...(tool.scopeMode ? { scopeMode: tool.scopeMode } : {}),
-      ...(tool.projectId ? { projectId: tool.projectId } : {}),
       permissions: [...tool.permissions],
       ...(tool.inputSchema ? { inputSchema: tool.inputSchema } : {}),
       showInLauncher: tool.showInLauncher,
@@ -922,6 +925,7 @@ export async function collectWorkspaceBackupV2Entries(
   }
 
   const workspace: BackupV2WorkspacePayload = {
+    pluginPreferences: exportPluginPreferences(store, agents.map(a => a.id)),
     organizations,
     projects,
     agents,
@@ -1196,7 +1200,7 @@ export async function restoreFullWorkspaceBackupArchive(
   const decoded = decodeArchiveInput(input);
 
   if (decoded.kind === "json_v1") {
-    const v1: WorkspaceBackupRestoreResult = restoreWorkspaceBackup(store, decoded.rawJson!);
+    const v1: WorkspaceBackupRestoreResult = restoreWorkspaceBackup(store, decoded.rawJson!, input.syncOptions);
     return {
       format: "json_v1",
       conflictMode,
@@ -1550,6 +1554,12 @@ async function restoreParsedWorkspaceBackupV2(
   const agentIdMap = new Map<string, string>();
 
   for (const agent of workspace.agents ?? []) {
+    // The unscoped fallback is already seeded by AgentStore, never clone it into a personal chat.
+    if (syncOptions && !agent.orgId && agent.id === DEFAULT_AGENT_ID) {
+      agentIdMap.set(agent.id, DEFAULT_AGENT_ID);
+      skipped += 1;
+      continue;
+    }
     const targetOrg = mapOrgId(agent.orgId);
     const match = existingAgents.find(
       (a) => a.id === agent.id || (a.name === agent.name && (!targetOrg || a.orgId === targetOrg)),
@@ -1602,8 +1612,6 @@ async function restoreParsedWorkspaceBackupV2(
           // If provider id is malformed, skip silently
         }
       }
-      const validFallbacks = (agent.fallbackRuntimeProviderIds ?? [])
-        .filter((pid) => existingProviders.some((p) => p.id === pid));
       const resolvedAgentCwd = resolveRestoredPath(agent.defaultCwd, match?.defaultCwd);
       const saved = store.workspace.upsertAgent({
         ...(match ? { id: match.id } : {}),
@@ -1613,7 +1621,6 @@ async function restoreParsedWorkspaceBackupV2(
         ...(agent.description ? { description: agent.description } : {}),
         systemPrompt: agent.systemPrompt,
         ...(validProviderId ? { runtimeProviderId: validProviderId } : {}),
-        ...(validFallbacks.length ? { fallbackRuntimeProviderIds: validFallbacks } : {}),
         ...(agent.runtimeModel ? { runtimeOverride: { model: agent.runtimeModel } } : {}),
         ...(resolvedAgentCwd ? { defaultCwd: resolvedAgentCwd } : {}),
         ...(agent.workspacePolicy ? { workspacePolicy: agent.workspacePolicy } : {}),
@@ -2009,7 +2016,6 @@ async function restoreParsedWorkspaceBackupV2(
         mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
         writeFileSync(target, data, { mode: 0o600 });
       }
-      const mappedProjectId = tool.projectId ? projectIdMap.get(tool.projectId) : undefined;
       const imported = importMicroToolPackage(
         sourceDir,
         rootToolsDir,
@@ -2017,8 +2023,6 @@ async function restoreParsedWorkspaceBackupV2(
       );
       store.workspace.upsertTool({
         ...imported,
-        ...(tool.scopeMode ? { scopeMode: tool.scopeMode } : {}),
-        ...(mappedProjectId ? { projectId: mappedProjectId } : {}),
         showInLauncher: tool.showInLauncher,
         enabled: tool.enabled,
       });
@@ -2123,6 +2127,9 @@ async function restoreParsedWorkspaceBackupV2(
         ...(sched.toolInputJson ? { toolInputJson: sched.toolInputJson } : {}),
         ...(sched.toolGateMode ? { toolGateMode: sched.toolGateMode } : {}),
         ...(sched.onlyNotifyOnChange ? { onlyNotifyOnChange: true } : {}),
+        ...(sched.setupRequired?.length ? { setupRequired: sched.setupRequired } : {}),
+        ...(sched.useSavedPrompt ? { useSavedPrompt: true } : {}),
+        ...(sched.variableValues ? { variableValues: sched.variableValues } : {}),
       });
       if (disableIncomingAutomations || !sched.enabled) store.background.setScheduleEnabled(created.id, false, Date.now());
       restored.schedules += 1;
@@ -2217,6 +2224,11 @@ async function restoreParsedWorkspaceBackupV2(
     } catch (err) {
       warnings.push(`部分凭据写回系统钥匙串失败：${err instanceof Error ? err.message : String(err)}`);
     }
+  }
+
+  if (workspace.pluginPreferences) {
+    const count = importPluginPreferences(store,workspace.pluginPreferences,agentIdMap);
+    if (count) warnings.push("备份中的插件授权已保留为待确认记录，需在本机核对账号并重新授权。");
   }
 
   syncOptions?.onIdMaps?.({

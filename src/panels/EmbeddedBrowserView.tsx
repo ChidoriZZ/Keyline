@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
@@ -14,11 +15,12 @@ import type {
   BrowserTakeoverReason,
   BrowserWorkspaceSnapshot,
 } from "../../packages/agent/protocol.ts";
-import type {
-  BrowserElementPickerPollResult,
-  BrowserPickedElement,
-} from "../../packages/agent/browser/types.ts";
-import { reviewQueueStore } from "../shared/review-queue";
+import type { BrowserElementPickerPollResult } from "../../packages/agent/browser/types.ts";
+import { dispatchImageArea, matchesDispatch, type BrowserDispatchEvent } from "../shared/browser-dispatch";
+import { getLinkPreferences, linkHostname, setSiteDispatchEnabled, subscribeLinkPreferences } from "../shared/browser-link-preferences";
+import { BrowserCapture, type BrowserCaptureSource } from "./BrowserCapture";
+import { browserScopeId, isConversationTab, quoteBrowserView } from "../shared/browser-collaboration";
+import { createBrowserReference } from "../shared/browser-reference";
 import "./review-queue.css";
 import {
   addQuickSiteItem,
@@ -46,6 +48,7 @@ import {
 import { requestBrowserFavicons } from "../shared/browser-favicons";
 import {
   claimBrowserViewport,
+  ownsBrowserViewport,
   releaseBrowserViewport,
   syncBrowserViewport,
 } from "../shared/browser-viewport";
@@ -78,7 +81,7 @@ type BrowserDrawerTab = "groups" | "bookmarks" | "history" | "actions";
 export interface EmbeddedBrowserViewProps {
   snapshot: BrowserWorkspaceSnapshot | null;
   onSnapshotChange?: (next: BrowserWorkspaceSnapshot) => void;
-  /** Conversation stream scope (task or partner) that hosts this sidebar browser. */
+  /** Conversation stream scope (task or partner) that hosts the built-in browser. */
   scope: BrowserConversationScope;
   /** True when the hosting conversation sidebar is expanded fullscreen. */
   fullscreen?: boolean;
@@ -244,6 +247,8 @@ export function EmbeddedBrowserView({
 }: EmbeddedBrowserViewProps) {
   const { tr, locale } = useI18n();
   const omniboxIme = useImeCompositionGuard();
+  const mac = navigator.platform.startsWith("Mac");
+  const shortcut = mac ? "⌘" : "Ctrl+";
   const ownerTokenRef = useRef<symbol>(Symbol("embedded-browser-viewport"));
   const shellRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -267,14 +272,19 @@ export function EmbeddedBrowserView({
   const [bookmarkQuery, setBookmarkQuery] = useState("");
   const [expandedFolders, setExpandedFolders] = useState<Record<string, boolean>>({});
   const [activeBarFolderId, setActiveBarFolderId] = useState<string | null>(null);
+  const [pendingFolder, setPendingFolder] = useState<string | null>(null);
+  const folderButtonRef = useRef<HTMLButtonElement | null>(null);
   const [historyQuery, setHistoryQuery] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [domModalOpen, setDomModalOpen] = useState(false);
   const [designModeTabId, setDesignModeTabId] = useState<string | null>(null);
-  const [pickedElement, setPickedElement] = useState<BrowserPickedElement | null>(null);
-  const [pickedComment, setPickedComment] = useState("");
-  const pickedInputRef = useRef<HTMLInputElement | null>(null);
+  const [capture, setCapture] = useState<BrowserCaptureSource | null>(null);
+  const [capturing, setCapturing] = useState(false);
+  const onPickedElement = useEffectEvent((tabId: string, picked: NonNullable<BrowserElementPickerPollResult["picked"]>) => {
+    if (!activeTab || activeTab.tabId !== tabId || activeTab.url !== picked.url) return;
+    quoteReference({ element: picked });
+  });
 
   useEffect(() => {
     if (!designModeTabId) return;
@@ -291,9 +301,7 @@ export function EmbeddedBrowserView({
         if (!active) return;
         if (res?.picked) {
           setDesignModeTabId(null);
-          setPickedElement(res.picked);
-          setPickedComment("");
-          requestAnimationFrame(() => pickedInputRef.current?.focus());
+          onPickedElement(designModeTabId, res.picked);
           return;
         }
         if (res?.cancelled || !res?.active) {
@@ -554,14 +562,6 @@ export function EmbeddedBrowserView({
     [scope, allTabs],
   );
 
-  // If a specifically requested tab (e.g., takeover jump) lives outside current scope, reveal all tabs
-  useEffect(() => {
-    if (!preferredTabId) return;
-    if (allTabs.some((t) => t.tabId === preferredTabId) && !scopedTabs.some((t) => t.tabId === preferredTabId)) {
-      setSplitFilterActive(false);
-    }
-  }, [preferredTabId, allTabs, scopedTabs]);
-
   const visibleTabs = useMemo(
     () => (splitFilterActive ? scopedTabs : allTabs),
     [splitFilterActive, scopedTabs, allTabs],
@@ -653,15 +653,57 @@ export function EmbeddedBrowserView({
     [activeTab?.url, library.bookmarks],
   );
 
-  // Native WKWebView viewport geometry sync
+  const [dispatchSites, setDispatchSites] = useState(() => getLinkPreferences().dispatchDisabled);
+  useEffect(() => subscribeLinkPreferences(() => setDispatchSites(getLinkPreferences().dispatchDisabled)), []);
+  const dispatchDisabled = Boolean(dispatchSites?.includes(linkHostname(activeTab?.url ?? "") ?? ""));
+  const displayedId = activeTab?.tabId;
+  const captureKey = JSON.stringify([scopeIdentity, displayedId, activeTab?.url]);
+  const lastKey = useRef(captureKey);
+  lastKey.current = captureKey;
+  const [quoteFeedback, setQuoteFeedback] = useState("");
+  useEffect(() => {
+    if (!quoteFeedback) return;
+    const timer = window.setTimeout(() => setQuoteFeedback(""), 1800);
+    return () => window.clearTimeout(timer);
+  }, [quoteFeedback]);
+  useEffect(() => {
+    setQuoteFeedback("");
+    setCapture(null);
+    setDesignModeTabId(null);
+  }, [captureKey]);
+  const quote = (snippet: string, image: File) => {
+    if (lastKey.current !== captureKey) return;
+    if (quoteBrowserView({ scopeId: browserScopeId(scope), snippet, image })) {
+      setCapture(null);
+      setError("");
+    } else {
+      setError(tr("无法加入当前对话，请检查输入框和附件数量。", "Check the composer and attachment limit, then try again."));
+    }
+  };
+
+  // Native viewport geometry and visibility sync
   const drawerOccludesWebView = Boolean(drawerTab && drawerUsesOverlay);
   const shouldShowNativeWebView = Boolean(
     activeTab
     && !isBlankBrowserUrl(activeTab.url)
     && !occluded
+    && !capture
     && !domModalOpen
     && !drawerOccludesWebView,
   );
+
+  const visiblePartnerTab = shouldShowNativeWebView && activeTab && activeTab.owner.kind === "agent"
+    && isConversationTab(activeTab, scope) ? activeTab.tabId : null;
+  useEffect(() => {
+    if (!visiblePartnerTab) return;
+    const report = (tabId: string | null) => {
+      void invoke("agent_workspace_rpc", { method: "browser_visible_tab", args: { tabId } }).catch(() => {});
+    };
+    const update = () => report(document.hidden ? null : visiblePartnerTab);
+    update();
+    document.addEventListener("visibilitychange", update);
+    return () => { document.removeEventListener("visibilitychange", update); report(null); };
+  }, [visiblePartnerTab]);
 
   useEffect(() => {
     const owner = ownerTokenRef.current;
@@ -669,7 +711,7 @@ export function EmbeddedBrowserView({
 
     const pushBounds = (force = false) => {
       const el = viewportRef.current;
-      if (!shouldShowNativeWebView || !el || !activeTab) {
+      if (document.hidden || !shouldShowNativeWebView || !el || !activeTab) {
         syncBrowserViewport(owner, {
           visible: false,
           x: 0,
@@ -689,6 +731,8 @@ export function EmbeddedBrowserView({
         width: rect.width,
         height: rect.height,
         activeTabId: visible ? activeTab.tabId : null,
+        bookmarked: activeTabBookmarked,
+        dispatchDisabled,
       }, force);
     };
 
@@ -705,18 +749,23 @@ export function EmbeddedBrowserView({
       });
     };
 
-    const ro = new ResizeObserver(scheduleBounds);
+    // The divider already batches changes per animation frame. Send the measured
+    // viewport immediately so a shrinking native page cannot cover the divider.
+    const ro = new ResizeObserver(() => pushBounds(false));
     if (viewportRef.current) {
       ro.observe(viewportRef.current);
     }
+    const onVisibility = () => pushBounds(true);
+    document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("resize", scheduleBounds, { passive: true });
 
     return () => {
       if (rafId !== 0) cancelAnimationFrame(rafId);
       ro.disconnect();
+      document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("resize", scheduleBounds);
     };
-  }, [shouldShowNativeWebView, activeTab?.tabId, drawerTab, drawerUsesOverlay, fullscreen, showBookmarksBar, omniboxPanelOpen]);
+  }, [shouldShowNativeWebView, activeTab?.tabId, activeTabBookmarked, dispatchDisabled, drawerTab, drawerUsesOverlay, fullscreen, showBookmarksBar, omniboxPanelOpen]);
 
   // Release viewport cleanly on unmount
   useEffect(() => {
@@ -906,6 +955,17 @@ export function EmbeddedBrowserView({
     folder: BookmarkTreeNode,
     anchorEl: HTMLElement,
   ) => {
+    const revealFolder = () => {
+      setBookmarkQuery("");
+      setExpandedFolders((prev) => ({
+        ...prev,
+        [folder.bucket + "::" + folder.path[0]]: true,
+        [folder.id]: true,
+      }));
+      setPendingFolder(folder.id);
+      openDrawerTab("bookmarks");
+    };
+    if (!mac) return revealFolder();
     const rect = anchorEl.getBoundingClientRect();
     setActiveBarFolderId(folder.id);
     try {
@@ -921,11 +981,22 @@ export function EmbeddedBrowserView({
         handleOpenSavedUrl(selection.url, Boolean(selection.openInNewTab));
       }
     } catch {
-      openDrawerTab("bookmarks");
+      revealFolder();
     } finally {
       setActiveBarFolderId((prev) => (prev === folder.id ? null : prev));
     }
-  }, [handleOpenSavedUrl, openDrawerTab]);
+  }, [handleOpenSavedUrl, mac, openDrawerTab]);
+
+  useEffect(() => {
+    if (!pendingFolder || drawerTab !== "bookmarks" || renderedDrawerTab !== "bookmarks") return;
+    const frame = requestAnimationFrame(() => {
+      const button = folderButtonRef.current;
+      button?.focus({ preventScroll: true });
+      button?.scrollIntoView({ block: "nearest" });
+      setPendingFolder(null);
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [pendingFolder, drawerTab, renderedDrawerTab]);
 
   const isTreeFolderExpanded = useCallback((node: BookmarkTreeNode, depth: number): boolean => {
     if (bookmarkQuery.trim()) return true;
@@ -946,6 +1017,8 @@ export function EmbeddedBrowserView({
       <div key={node.id} className="eb-tree-node" data-depth={String(depth)}>
         <button
           type="button"
+          ref={node.id === pendingFolder ? folderButtonRef : undefined}
+          aria-expanded={expanded}
           className="eb-folder-header"
           onClick={() => toggleTreeFolder(node, depth)}
         >
@@ -988,7 +1061,7 @@ export function EmbeddedBrowserView({
               <div
                 key={bm.id}
                 className="eb-group-row eb-lib-row eb-tree-bookmark"
-                title={tr("{title}\n{url}\n点击打开 · ⌘ 点击新页签", "{title}\n{url}\nClick to open · ⌘-Click for new tab", { title: bm.title, url: bm.url })}
+                title={tr("{title}\n{url}\n点击打开 · {key} 点击新页签", "{title}\n{url}\nClick to open · {key}-Click for new tab", { key: mac ? "⌘" : "Ctrl", title: bm.title, url: bm.url })}
                 onClick={(e) => handleOpenSavedUrl(bm.url, e.metaKey || e.ctrlKey)}
               >
                 <BrowserFavicon
@@ -1042,12 +1115,90 @@ export function EmbeddedBrowserView({
     );
   };
 
-  // Handle native browser keyboard shortcuts forwarded from WKWebView (⌘T, ⌘W, ⌘L)
+  function capturePage(request?: BrowserDispatchEvent) {
+    if (!shouldShowNativeWebView || !activeTab || capturing || designModeTabId) return;
+    const imageArea = dispatchImageArea(request?.image);
+    if (request?.action === "image" && !imageArea) return;
+    setCapturing(true);
+    setError("");
+    void invoke<{ base64: string }>("agent_workspace_rpc", {
+      method: "browser_capture_view", args: { tabId: activeTab.tabId },
+    }).then(({ base64 }) => {
+      if (lastKey.current === captureKey) {
+        setCapture({ tabId: activeTab.tabId, title: activeTab.title, url: activeTab.url, base64,
+          quick: Boolean(request), imageArea });
+      }
+    }).catch((err) => setError(errorText(err))).finally(() => setCapturing(false));
+  }
+
+  function quoteReference(target?: Pick<BrowserDispatchEvent, "selection" | "element">) {
+    if (!activeTab) return;
+    const scopeId = browserScopeId(scope);
+    setQuoteFeedback("");
+    void createBrowserReference(activeTab, scopeId, target ?? { preferSelection: true }).then((reference) => {
+      if (lastKey.current !== captureKey) return;
+      if (!quoteBrowserView({ scopeId, reference })) {
+        setError(tr("无法加入当前对话，请检查输入框。", "Check the composer and try again."));
+        return;
+      }
+      setError("");
+      setQuoteFeedback(reference.source === "selection" ? tr("已引用选文", "Selection added")
+        : reference.source === "element" ? tr("已引用元素", "Element added") : tr("已引用网页", "Page added"));
+    }).catch((err) => {
+      if (lastKey.current === captureKey) setError(errorText(err));
+    });
+  }
+
+  function toggleBookmark() {
+    if (activeTab) toggleCurrentPageBookmark(activeTab.url, displayTabTitle(activeTab, tr));
+  }
+
+  const dispatchBrowserAction = useEffectEvent((request: BrowserDispatchEvent) => {
+    if (!activeTab || !shouldShowNativeWebView || document.hidden || dispatchDisabled
+        || !ownsBrowserViewport(ownerTokenRef.current) || !matchesDispatch(activeTab, request)) return;
+    if (designModeTabId) {
+      setError(tr("请先按 Esc 退出元素点选。", "Press Esc to exit element picking first."));
+      return;
+    }
+    // A long press is handled by the same global gesture as other apps, so
+    // the native page never receives a mouse down. Keep it on an actual action.
+    if (activeTab.preview && ["capture", "image", "bookmark"].includes(request.action)) {
+      void runRpc("browser_tab_keep", { tabId: activeTab.tabId });
+    }
+    switch (request.action) {
+      case "capture":
+      case "image":
+        capturePage(request);
+        break;
+      case "quote":
+        quoteReference({ selection: request.selection });
+        break;
+      case "element":
+        if (request.element) quoteReference({ element: request.element });
+        break;
+      case "bookmark": toggleBookmark(); break;
+      case "disable":
+        if (!setSiteDispatchEnabled(activeTab.url, false)) {
+          setError(tr("未能保存网站偏好。", "Could not save this site preference."));
+        }
+        break;
+    }
+  });
+
+  useEffect(() => {
+    let live = true;
+    const subscription = listen<BrowserDispatchEvent>("browser-quick-dispatch", ({ payload }) => {
+      if (live) dispatchBrowserAction(payload);
+    }).catch(() => undefined);
+    return () => { live = false; void subscription.then((stop) => stop?.()); };
+  }, []);
+
+  // Forwarded by WKWebView or the WebView2 accelerator handler.
   useEffect(() => {
     let mounted = true;
     let unlisten: UnlistenFn | undefined;
     void listen<NativeShortcutEvent>("browser-shortcut", ({ payload }) => {
-      if (!mounted || !payload?.key) return;
+      if (!mounted || !payload?.key || (payload.tabId && payload.tabId !== activeTab?.tabId)) return;
       if (payload.key === "t") {
         void handleNewTab("");
       } else if (payload.key === "w" && activeTab) {
@@ -1067,10 +1218,10 @@ export function EmbeddedBrowserView({
     };
   }, [activeTab, handleNewTab, handleCloseTab]);
 
-  // Also handle ⌘T / ⌘L / ⌘W when focus is inside the embedded browser chrome or when sidebar is fullscreen
+  // Handle the same shortcuts when the browser toolbar has focus or the sidebar is fullscreen.
   useEffect(() => {
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (!e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (!(mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) || e.altKey || e.shiftKey) return;
       if (occluded || domModalOpen) return;
       const activeEl = document.activeElement;
       const focusInsideBrowser = Boolean(activeEl && shellRef.current?.contains(activeEl));
@@ -1090,7 +1241,7 @@ export function EmbeddedBrowserView({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [fullscreen, occluded, domModalOpen, activeTab, handleNewTab, handleCloseTab]);
+  }, [mac, fullscreen, occluded, domModalOpen, activeTab, handleNewTab, handleCloseTab]);
 
   // Grouped tabs for the inline Tab Groups drawer
   const groupedTabs = useMemo(() => {
@@ -1153,9 +1304,17 @@ export function EmbeddedBrowserView({
         data-active={isActive ? "true" : undefined}
         data-owner={tab.owner.kind}
         data-group-color={isAgent ? String(tab.owner.groupColorIndex ?? 0) : undefined}
-        title={tabOwnerTooltip(tab, tr)}
+        data-preview={tab.preview || undefined}
+        title={tab.preview
+          ? tr("双击保留此页签", "Double-click to keep this tab") + "\n" + tabOwnerTooltip(tab, tr)
+          : tabOwnerTooltip(tab, tr)}
+        onDoubleClick={(event) => {
+          if (!tab.preview || (event.target as Element).closest("button")) return;
+          void runRpc("browser_tab_keep", { tabId: tab.tabId });
+        }}
         onClick={() => { void handleActivateTab(tab.tabId); }}
         onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
             void handleActivateTab(tab.tabId);
@@ -1206,7 +1365,7 @@ export function EmbeddedBrowserView({
       <button
         type="button"
         className="eb-icon-btn"
-        title={tr("新建页签 (⌘T)", "New tab (⌘T)")}
+        title={tr("新建页签 ({key}T)", "New tab ({key}T)", { key: shortcut })}
         aria-label={tr("新建页签", "New tab")}
         onClick={() => { void handleNewTab(""); }}
       >
@@ -1288,7 +1447,7 @@ export function EmbeddedBrowserView({
           <button
             type="button"
             className="eb-icon-btn"
-            title={tr("后退 (⌘[)", "Back (⌘[)")}
+            title={mac ? tr("后退 (⌘[)", "Back (⌘[)") : tr("后退 (Alt+←)", "Back (Alt+←)")}
             aria-label={tr("后退", "Back")}
             disabled={!activeTab?.canGoBack}
             onClick={() => { void handleNavigate("back"); }}
@@ -1300,7 +1459,7 @@ export function EmbeddedBrowserView({
           <button
             type="button"
             className="eb-icon-btn"
-            title={tr("前进 (⌘])", "Forward (⌘])")}
+            title={mac ? tr("前进 (⌘])", "Forward (⌘])") : tr("前进 (Alt+→)", "Forward (Alt+→)")}
             aria-label={tr("前进", "Forward")}
             disabled={!activeTab?.canGoForward}
             onClick={() => { void handleNavigate("forward"); }}
@@ -1312,7 +1471,7 @@ export function EmbeddedBrowserView({
           <button
             type="button"
             className="eb-icon-btn"
-            title={activeTab?.isLoading ? tr("停止加载", "Stop loading") : tr("刷新 (⌘R)", "Reload (⌘R)")}
+            title={activeTab?.isLoading ? tr("停止加载", "Stop loading") : tr("刷新 ({key}R)", "Reload ({key}R)", { key: shortcut })}
             aria-label={activeTab?.isLoading ? tr("停止加载", "Stop loading") : tr("刷新", "Reload")}
             disabled={!activeTabHasLivePage}
             onClick={() => { void handleNavigate(activeTab?.isLoading ? "stop" : "reload"); }}
@@ -1378,8 +1537,8 @@ export function EmbeddedBrowserView({
                 type="button"
                 className="eb-omnibox-star"
                 data-bookmarked={designModeTabId === activeTab.tabId ? "true" : undefined}
-                title={designModeTabId === activeTab.tabId ? tr("退出页面元素点选（Design Mode）", "Exit element picker (Design Mode)") : tr("点选页面元素添加批注（指哪改哪）", "Pick a page element to annotate (Point & Edit)")}
-                aria-label={tr("点选页面元素添加批注", "Pick a page element to annotate")}
+                title={designModeTabId === activeTab.tabId ? tr("退出元素点选", "Exit element picker") : tr("点选网页元素并引用到对话", "Pick an element to reference in chat")}
+                aria-label={tr("引用网页元素", "Reference a page element")}
                 aria-pressed={designModeTabId === activeTab.tabId}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
@@ -1390,13 +1549,14 @@ export function EmbeddedBrowserView({
                       args: { tabId: activeTab.tabId },
                     }).catch(() => {});
                   } else {
-                    setPickedElement(null);
-                    setPickedComment("");
                     void invoke<{ ok?: boolean }>("agent_workspace_rpc", {
                       method: "browser_element_picker_start",
                       args: { tabId: activeTab.tabId },
                     }).then((res) => {
-                      if (res?.ok) setDesignModeTabId(activeTab.tabId);
+                      if (res?.ok && lastKey.current === captureKey) setDesignModeTabId(activeTab.tabId);
+                      else if (res?.ok) void invoke("agent_workspace_rpc", {
+                        method: "browser_element_picker_stop", args: { tabId: activeTab.tabId },
+                      }).catch(() => {});
                     }).catch(() => {});
                   }
                 }}
@@ -1409,48 +1569,27 @@ export function EmbeddedBrowserView({
               <button
                 type="button"
                 className="eb-omnibox-star"
-                title={tr("引用当前网页或选中内容到输入框", "Quote current page or selection to composer")}
-                aria-label={tr("引用当前网页到对话", "Quote current page to conversation")}
+                title={tr("截图或框选后引用到对话", "Capture a view or region for the conversation")}
+                aria-label={tr("截图引用", "Quote screenshot")}
+                disabled={!shouldShowNativeWebView || capturing || Boolean(designModeTabId)}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  void invoke<{ markdownSnippet?: string; title?: string; url?: string }>("agent_workspace_rpc", {
-                    method: "browser_extract_context",
-                    args: { tabId: activeTab.tabId },
-                  }).then((ctx) => {
-                    if (ctx?.markdownSnippet) {
-                      window.dispatchEvent(new CustomEvent("keyline:quote-browser-context", {
-                        detail: { snippet: ctx.markdownSnippet, title: ctx.title, url: ctx.url },
-                      }));
-                    }
-                  }).catch(() => {});
-                }}
+                onClick={() => { capturePage(); }}
               >
-                <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M13 3H3v8h3v2.5L9.5 11H13V3Z" />
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinejoin="round">
+                  <path d="M1.5 5h3l1.4-2h4.2l1.4 2h3v8h-13Z" /><circle cx="8" cy="9" r="2.4" />
                 </svg>
               </button>
               <button
                 type="button"
                 className="eb-omnibox-star"
-                title={tr("定时监控此页面变化（仅在内容变化时通知）", "Monitor this page on a schedule (notify only on changes)")}
-                aria-label={tr("监控此页变化", "Monitor page changes")}
+                title={quoteFeedback || tr("引用选中文本，未选择时引用当前网页", "Quote selected text, or the page if nothing is selected")}
+                aria-label={quoteFeedback || tr("引用选文或当前网页到对话", "Quote selection or page in chat")}
+                disabled={!shouldShowNativeWebView || capturing || Boolean(designModeTabId)}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  void invoke("agent_workspace_rpc", {
-                    method: "browser_watch_page",
-                    args: {
-                      url: activeTab.url,
-                      title: displayTabTitle(activeTab, tr),
-                      cadence: "daily",
-                      ...(scope?.channelId ? { channelId: scope.channelId } : {}),
-                      ...(scope?.agentId ? { agentId: scope.agentId } : {}),
-                    },
-                  }).catch(() => {});
-                }}
+                onClick={() => quoteReference()}
               >
                 <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M1.6 8s2.4-4.2 6.4-4.2S14.4 8 14.4 8s-2.4 4.2-6.4 4.2S1.6 8 1.6 8Z" />
-                  <circle cx="8" cy="8" r="1.9" />
+                  <path d={quoteFeedback ? "M2.5 8l3.5 3.5 7.5-7.5" : "M13 3H3v8h3v2.5L9.5 11H13V3Z"} />
                 </svg>
               </button>
               <button
@@ -1460,9 +1599,7 @@ export function EmbeddedBrowserView({
                 title={activeTabBookmarked ? tr("取消收藏此页", "Remove bookmark") : tr("收藏此页到书签", "Bookmark this page")}
                 aria-label={activeTabBookmarked ? tr("取消收藏此页", "Remove bookmark") : tr("收藏此页到书签", "Bookmark this page")}
                 onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  toggleCurrentPageBookmark(activeTab.url, displayTabTitle(activeTab, tr));
-                }}
+                onClick={() => { toggleBookmark(); }}
               >
                 {activeTabBookmarked ? (
                   <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
@@ -1514,7 +1651,7 @@ export function EmbeddedBrowserView({
                     type="button"
                     className="eb-bm-bar-item eb-bm-bar-folder"
                     data-active={isFolderOpen ? "true" : undefined}
-                    title={tr("{name}（{count} 项）\n点击展开多级菜单 · ⌘ 点击菜单项新页签打开", "{name} ({count} items)\nClick to open menu · ⌘-Click an item to open in new tab", { name: entry.name, count: entry.node.totalCount })}
+                    title={mac ? tr("{name}（{count} 项）\n点击展开多级菜单 · ⌘ 点击菜单项新页签打开", "{name} ({count} items)\nClick to open menu · ⌘-Click an item to open in new tab", { name: entry.name, count: entry.node.totalCount }) : tr("在书签侧栏展开 {name}（{count} 项）", "Show {name} in bookmarks ({count} items)", { name: entry.name, count: entry.node.totalCount })}
                     onClick={(e) => {
                       void handleOpenBookmarkBarFolderMenu(entry.node, e.currentTarget);
                     }}
@@ -1534,7 +1671,7 @@ export function EmbeddedBrowserView({
                   key={bm.id}
                   type="button"
                   className="eb-bm-bar-item"
-                  title={tr("{title}\n{url}\n点击打开 · ⌘ 点击新建页签", "{title}\n{url}\nClick to open · ⌘-Click for new tab", { title: bm.title, url: bm.url })}
+                  title={tr("{title}\n{url}\n点击打开 · {key} 点击新建页签", "{title}\n{url}\nClick to open · {key}-Click for new tab", { key: mac ? "⌘" : "Ctrl", title: bm.title, url: bm.url })}
                   onClick={(e) => handleOpenSavedUrl(bm.url, e.metaKey || e.ctrlKey)}
                 >
                   <BrowserFavicon
@@ -1559,10 +1696,10 @@ export function EmbeddedBrowserView({
         </div>
       )}
 
-      {/* In-Flow Design Mode Status & Picked Element Annotation Card (always above WKWebView) */}
+      {/* Element picker status stays above the native webview */}
       {designModeTabId && activeTab?.tabId === designModeTabId && (
         <div className="kl-browser-picker-bar" role="status">
-          <span>{tr("指哪改哪已开启：点击下方网页任意元素即可添加定点修订批注（按 Esc 退出）", "Point & Edit active: click any element below to add a targeted revision note (press Esc to exit)")}</span>
+          <span>{tr("点击网页元素即可引用到对话，按 Esc 退出", "Click an element to reference it in chat. Press Esc to exit.")}</span>
           <button
             type="button"
             className="kl-review-dock-link"
@@ -1577,82 +1714,6 @@ export function EmbeddedBrowserView({
           >
             {tr("退出点选", "Exit Picker")}
           </button>
-        </div>
-      )}
-
-      {pickedElement && (
-        <div className="kl-browser-picked-card" role="region" aria-label={tr("网页元素批注", "Web element annotation")}>
-          <div className="kl-browser-picked-head">
-            <span className="kl-review-kind-pill" data-kind="web_element">{tr("网页元素", "Web Element")}</span>
-            <span className="kl-browser-picked-selector" title={pickedElement.cssSelector}>
-              {pickedElement.cssSelector || `<${pickedElement.tagName}>`}
-            </span>
-            {pickedElement.rect.width > 0 && (
-              <span className="kl-browser-picked-meta">
-                {pickedElement.rect.width}×{pickedElement.rect.height}
-              </span>
-            )}
-            <button
-              type="button"
-              className="kl-review-item-remove"
-              aria-label={tr("取消元素批注", "Cancel element annotation")}
-              onClick={() => {
-                setPickedElement(null);
-                setPickedComment("");
-              }}
-            >
-              ×
-            </button>
-          </div>
-          {pickedElement.textPreview && (
-            <div className="kl-review-item-excerpt">“{pickedElement.textPreview}”</div>
-          )}
-          <form
-            className="kl-browser-picked-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!pickedComment.trim()) return;
-              reviewQueueStore.add({
-                locator: {
-                  kind: "web_element",
-                  url: pickedElement.url || activeTab?.url || "",
-                  pageTitle: pickedElement.pageTitle || activeTab?.title || undefined,
-                  cssSelector: pickedElement.cssSelector,
-                  tagName: pickedElement.tagName,
-                  textPreview: pickedElement.textPreview || undefined,
-                  outerHtmlSnippet: pickedElement.outerHtmlSnippet || undefined,
-                  computedStyles: pickedElement.computedStyles,
-                  rect: pickedElement.rect,
-                },
-                comment: pickedComment.trim(),
-              });
-              setPickedElement(null);
-              setPickedComment("");
-            }}
-          >
-            <input
-              ref={pickedInputRef}
-              type="text"
-              className="kl-review-inline-input"
-              placeholder={tr("告诉伙伴这个元素要怎么改（如：圆角改 8px、间距调宽）…", "Tell Partner how to change this element (e.g., 8px radius, wider spacing)…")}
-              value={pickedComment}
-              onChange={(e) => setPickedComment(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") {
-                  e.preventDefault();
-                  setPickedElement(null);
-                  setPickedComment("");
-                }
-              }}
-            />
-            <button
-              type="submit"
-              className="kl-sel-popover-trigger"
-              disabled={!pickedComment.trim()}
-            >
-              {tr("加入修订篮", "Add to Review Queue")}
-            </button>
-          </form>
         </div>
       )}
 
@@ -1706,9 +1767,11 @@ export function EmbeddedBrowserView({
             ) : (
               <>
                 <strong>{tr("你正在手动操作", "Manual control active")}</strong>
-                {tr("（{agent}已暂停，完成后点击交还即可继续）", " ({agent} is paused; click Hand Back when done to resume)", {
-                  agent: activeTab.owner.agentName || tr("伙伴", "Partner"),
-                })}
+                {activeTab.owner.runId
+                  ? tr("（{agent}已暂停，交还后将重新读取网页）", " ({agent} is paused and will reread the page after handback)", {
+                      agent: activeTab.owner.agentName || tr("伙伴", "Partner"),
+                    })
+                  : tr("（当前没有正在等待的任务）", " (No active task is waiting)") }
               </>
             )}
           </span>
@@ -1717,16 +1780,16 @@ export function EmbeddedBrowserView({
               type="button"
               className="eb-strip-btn"
               data-tone="primary"
-              disabled={busy}
+              disabled={busy || (activeTab.controlState === "awaiting_human" && !activeTab.pendingApprovalId)}
               onClick={() => { void runRpc("browser_takeover_resume", { tabId: activeTab.tabId }); }}
             >
-              {activeTab.controlState === "awaiting_human" ? tr("已完成，交还继续", "Done, Hand Back") : tr("交还继续", "Hand Back")}
+              {activeTab.controlState === "awaiting_human" ? tr("已完成，交还继续", "Done, Hand Back") : activeTab.owner.runId ? tr("交还继续", "Hand Back") : tr("完成查看", "Done")}
             </button>
             <button
               type="button"
               className="eb-strip-btn"
               data-tone="ghost"
-              disabled={busy}
+              disabled={busy || (activeTab.controlState === "awaiting_human" && !activeTab.pendingApprovalId)}
               onClick={() => { void runRpc("browser_takeover_resume", { tabId: activeTab.tabId, cancel: true }); }}
             >
               {tr("停止", "Stop")}
@@ -1745,9 +1808,16 @@ export function EmbeddedBrowserView({
       {/* Main Live Stage: Native WKWebView Viewport + Responsive Side/Overlay Drawer */}
       <div ref={stageRef} className="eb-stage">
         <div ref={viewportRef} className="eb-viewport">
+          {capture && capture.tabId === displayedId && (
+            <BrowserCapture source={capture} onCancel={() => { setCapture(null); setError(""); }}
+              onAccept={(file, description) => quote(description, file)} />
+          )}
           {(!activeTab || isBlankBrowserUrl(activeTab.url)) && (
             <EmbeddedBrowserStartPage
               compact={!isWideStage}
+              scope={scope}
+              startTabId={activeTab?.tabId}
+              onPluginOpened={applySnapshot}
               busy={busy}
               allTabs={allTabs}
               awaitingTabs={groupedTabs.awaiting}
@@ -1770,7 +1840,7 @@ export function EmbeddedBrowserView({
           data-overlay={drawerUsesOverlay ? "true" : undefined}
           aria-hidden={!drawerTab}
           onTransitionEnd={(e) => {
-            if (e.propertyName === "width" && viewportRef.current && shouldShowNativeWebView && activeTab) {
+            if (!document.hidden && e.propertyName === "width" && viewportRef.current && shouldShowNativeWebView && activeTab) {
               const rect = viewportRef.current.getBoundingClientRect();
               const visible = rect.width >= 8 && rect.height >= 8;
               syncBrowserViewport(ownerTokenRef.current, {
@@ -1780,6 +1850,8 @@ export function EmbeddedBrowserView({
                 width: rect.width,
                 height: rect.height,
                 activeTabId: visible ? activeTab.tabId : null,
+                bookmarked: activeTabBookmarked,
+                dispatchDisabled,
               }, false);
             }
           }}
@@ -1890,6 +1962,7 @@ export function EmbeddedBrowserView({
                           <div
                             key={tab.tabId}
                             className="eb-group-row"
+                            data-preview={tab.preview || undefined}
                             data-active={tab.tabId === activeTab?.tabId ? "true" : undefined}
                             onClick={() => { void handleActivateTab(tab.tabId); }}
                           >
@@ -2032,7 +2105,7 @@ export function EmbeddedBrowserView({
                         <div
                           key={entry.url}
                           className="eb-group-row eb-lib-row"
-                          title={tr("{title}\n{url}\n点击打开 · ⌘ 点击新页签", "{title}\n{url}\nClick to open · ⌘-Click for new tab", { title: entry.title, url: entry.url })}
+                          title={tr("{title}\n{url}\n点击打开 · {key} 点击新页签", "{title}\n{url}\nClick to open · {key}-Click for new tab", { key: mac ? "⌘" : "Ctrl", title: entry.title, url: entry.url })}
                           onClick={(e) => handleOpenSavedUrl(entry.url, e.metaKey || e.ctrlKey)}
                         >
                           <BrowserFavicon
@@ -2107,7 +2180,7 @@ export function EmbeddedBrowserView({
                       <circle cx="8" cy="8" r="2.2" />
                       <path d="M8 2.2v1.5m0 8.6v1.5M2.2 8h1.5m8.6 0h1.5M3.9 3.9l1.1 1.1m6 6 1.1 1.1M12.1 3.9 11 5m-6 6-1.1 1.1" />
                     </svg>
-                    <span>{tr("浏览器设置…", "Browser Settings…")}</span>
+                    <span>{tr("内置浏览器设置…", "Built-in Browser Settings…")}</span>
                   </button>
                 </div>
               )}

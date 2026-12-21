@@ -5,8 +5,11 @@ import {
   buildPageMetaScript,
   buildPollElementPickerScript,
   buildReadDiagnosticsScript,
+  buildReferenceSnapshotScript,
   buildScrollScript,
+  buildSelectionScript,
   buildSnapshotScript,
+  buildVerifyTextScript,
   buildStartElementPickerScript,
   buildStopElementPickerScript,
   buildTypeScript,
@@ -17,10 +20,12 @@ import {
   type BrowserClickTarget,
   type BrowserDiagnosticsResult,
   type BrowserElementPickerPollResult,
+  type BrowserHostTab,
   type BrowserNavigateAction,
   type BrowserPageContextResult,
   type BrowserPageLocation,
   type BrowserPageSnapshot,
+  type BrowserSnapshotOptions,
   type BrowserScreenshotResult,
   type BrowserScrollDirection,
   type BrowserScrollResult,
@@ -57,6 +62,9 @@ function delay(ms: number): Promise<void> {
 
 export class EmbeddedWebViewDriver implements EmbeddedBrowserDriver {
   private readonly hostCall: BrowserHostCall;
+  // Allocate distinct ref ranges across navigations and tabs. A new document
+  // has a fresh window object, but a previous turn may still contain "e1".
+  private nextRef = 0;
 
   constructor(hostCall: BrowserHostCall) {
     this.hostCall = hostCall;
@@ -67,14 +75,20 @@ export class EmbeddedWebViewDriver implements EmbeddedBrowserDriver {
     return unwrapEvalJson<T>(raw, fallback);
   }
 
-  private async readLocation(tabId: string): Promise<BrowserPageLocation> {
+  async readLocation(tabId: string): Promise<BrowserPageLocation> {
     return this.evalJson<BrowserPageLocation>(tabId, buildPageMetaScript(), { url: "", title: "" });
+  }
+
+  async readSelection(tabId: string) {
+    return this.evalJson<{ url: string; selection: string | null }>(
+      tabId, buildSelectionScript(), { url: "", selection: null },
+    );
   }
 
   async createTab(
     tabId: string,
     url: string,
-    opts?: { waitForSettle?: boolean; profileId?: string },
+    opts?: { waitForSettle?: boolean; profileId?: string; preview?: boolean },
   ): Promise<BrowserPageLocation> {
     const safeUrl = assertSafeHttpUrl(url, true);
     const res = await this.hostCall("browser_tab_create", {
@@ -82,12 +96,20 @@ export class EmbeddedWebViewDriver implements EmbeddedBrowserDriver {
       url: safeUrl,
       waitForSettle: opts?.waitForSettle ?? true,
       ...(opts?.profileId ? { profileId: opts.profileId } : {}),
+      ...(opts?.preview ? { preview: true } : {}),
     }) as { url?: string; title?: string } | null;
     return {
       url: typeof res?.url === "string" && res.url ? res.url : safeUrl,
       title: typeof res?.title === "string" ? res.title : "",
     };
   }
+
+  // Also check WebView2's local marker before reuse in case the interaction
+  // notification is still in transit. If the check fails, keep the page.
+  readonly hasPreviewInteraction = process.platform === "win32" ? async (tabId: string) => {
+    const state = await this.evalJson(tabId, "({ used: window.__keylinePreviewUsed !== false })", { used: true });
+    return state.used !== false;
+  } : undefined;
 
   async navigate(
     tabId: string,
@@ -110,11 +132,29 @@ export class EmbeddedWebViewDriver implements EmbeddedBrowserDriver {
 
   async snapshot(
     tabId: string,
-    opts?: { maxElements?: number; maxTextChars?: number },
+    opts?: BrowserSnapshotOptions,
   ): Promise<BrowserPageSnapshot> {
+    const refBase = this.nextRef;
+    this.nextRef += 200;
     return this.evalJson<BrowserPageSnapshot>(
       tabId,
-      buildSnapshotScript(opts),
+      buildSnapshotScript(opts, false, refBase),
+      { url: "", title: "", textExcerpt: "", elements: [], error: "页面尚未就绪，请稍后重试。" },
+    );
+  }
+
+  async verifyText(tabId: string, text: string) {
+    const result = await this.evalJson<{ found?: boolean }>(tabId, buildVerifyTextScript(text), {});
+    return typeof result.found === "boolean" ? result.found : null;
+  }
+
+  async readReference(tabId: string, selector?: string, maxElements?: number, opts: BrowserSnapshotOptions = {}) {
+    const focused = !selector || opts.mode || opts.selector || opts.offset || opts.maxTextChars;
+    const script = focused
+      ? buildSnapshotScript({ ...opts, selector: selector || opts.selector }, true)
+      : buildReferenceSnapshotScript(selector, maxElements);
+    return this.evalJson<BrowserPageSnapshot>(
+      tabId, script,
       { url: "", title: "", textExcerpt: "", elements: [] },
     );
   }
@@ -218,11 +258,22 @@ export class EmbeddedWebViewDriver implements EmbeddedBrowserDriver {
   }
 
   async closeTab(tabId: string): Promise<void> {
-    await this.hostCall("browser_tab_close", { tabId }).catch(() => {});
+    const result = await this.hostCall("browser_tab_close", { tabId }) as { ok?: boolean } | null;
+    if (result?.ok !== true) throw new Error("内置浏览器未确认关闭页签，请重试。");
   }
 
   async closeAllTabs(): Promise<void> {
-    await this.hostCall("browser_tab_close_all", {}).catch(() => {});
+    const result = await this.hostCall("browser_tab_close_all", {}) as { ok?: boolean } | null;
+    if (result?.ok !== true) throw new Error("内置浏览器未确认关闭全部页签，请重试。");
+  }
+
+  async listHostTabs(): Promise<BrowserHostTab[]> {
+    const result = await this.hostCall("browser_tab_list", {});
+    if (!Array.isArray(result) || result.some((tab) => !tab || typeof tab.tabId !== "string"
+      || typeof tab.url !== "string" || typeof tab.title !== "string")) {
+      throw new Error("内置浏览器返回的页签清单无效。");
+    }
+    return result;
   }
 
   async revealTab(payload: BrowserTabRevealPayload): Promise<void> {

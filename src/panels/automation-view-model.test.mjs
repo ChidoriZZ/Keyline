@@ -1,9 +1,11 @@
+import "../plugins/provider-ui-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  automationTaskHistoryRefreshKey,
   buildAutomationStarterScenarios,
   classifyShortcutCategory,
   countAutomationMattersByRule,
@@ -239,8 +241,10 @@ test("mergeAutomationTriggeredMatters, filterAutomationTriggeredMatters, and cou
   assert.equal(getMatterAutomationRuleKey(fetchedOlderWatcher), "watcher:watch:w1");
   assert.equal(getMatterAutomationSource(liveManual), null);
 
+  staleFetchedSched.automationDelivery = { taskId: liveSched.task.id, status: "unknown", updatedAt: 4_001 };
   const merged = mergeAutomationTriggeredMatters([liveSched, liveManual], [staleFetchedSched, fetchedOlderWatcher]);
   assert.deepEqual(merged.map((m) => m.task.id), ["m-sched-1", "m-watch-1"]);
+  assert.equal(merged[0].automationDelivery.status, "unknown");
   assert.equal(merged[0].bossSummary, "最新实时摘要", "live matter takes precedence over fetched copy");
 
   const counts = countAutomationMattersByRule(merged);
@@ -266,22 +270,47 @@ test("mergeAutomationTriggeredMatters, filterAutomationTriggeredMatters, and cou
   assert.equal(formatAutomationTriggerTime(new Date(2026, 10, 8, 8, 0, 0).getTime(), now), "11月8日 08:00");
 });
 
+test("automation history refresh follows run transitions without following streamed output", () => {
+  const schedule = { id: "rule", projectId: "project", nextAt: 200, updatedAt: 100 };
+  const otherSchedule = { id: "elsewhere", projectId: "elsewhere", nextAt: 400, updatedAt: 100 };
+  const running = { id: "run", scheduleId: schedule.id, projectId: "project", status: "running", updatedAt: 150 };
+  const otherRun = { id: "other", projectId: "elsewhere", scheduleId: otherSchedule.id, status: "running" };
+  const earlier = { id: "earlier", scheduleId: schedule.id, projectId: "project", status: "completed" };
+  const completed = { ...running, status: "completed", disposition: "closed", finishedAt: 180 };
+  const key = (tasks, schedules = [schedule, otherSchedule]) =>
+    automationTaskHistoryRefreshKey(tasks, schedules, "project", "schedule:rule");
+  const initial = key([running, otherRun, earlier]);
+
+  assert.equal(key([earlier, { ...otherRun, status: "failed" }, { ...running, updatedAt: 160, text: "流式更新" }]), initial);
+  assert.notEqual(key([completed, otherRun, earlier]), initial);
+  assert.notEqual(key([running, otherRun, earlier], [{ ...schedule, nextAt: 300 }, otherSchedule]), initial);
+  assert.notEqual(key([{ ...running, id: "newer" }, otherRun, earlier]), initial);
+});
+
 test("automation stage defaults to triggered tasks view, exposes config switcher, and supports inline task detail drill-down", () => {
   const viewsSrc = fs.readFileSync(path.join(repoRoot, "src/panels/PaperclipViews.tsx"), "utf8");
+  const workspaceSrc = fs.readFileSync(path.join(repoRoot, "src/panels/AutomationsWorkspaceView.tsx"), "utf8");
+  const windowSrc = fs.readFileSync(path.join(repoRoot, "src/panels/AgentWorkspaceWindow.tsx"), "utf8");
   const autoSrc = fs.readFileSync(path.join(repoRoot, "src/panels/AutomationCenterView.tsx"), "utf8");
+  const historySrc = fs.readFileSync(path.join(repoRoot, "src/panels/useAutomationTaskHistory.ts"), "utf8");
   const rustSrc = fs.readFileSync(path.join(repoRoot, "src-tauri/src/agent.rs"), "utf8");
 
   assert.match(viewsSrc, /useState<AutomationStageViewMode>\("tasks"\)/);
   assert.match(viewsSrc, /aria-label=(?:"自动化视图模式"|\{tr\("自动化视图模式",)/);
   assert.match(viewsSrc, />(?:\s*运行任务\s*|\s*\{tr\("运行任务",[^}]*\}\s*)</);
   assert.match(viewsSrc, />(?:\s*规则配置\s*|\s*\{tr\("规则配置",[^}]*\}\s*)</);
-  assert.match(viewsSrc, /method:\s*"automation_tasks_list"/);
+  assert.match(historySrc, /method:\s*"automation_tasks_list"/);
+  assert.match(historySrc, /paginated:\s*true/);
+  assert.equal(windowSrc.match(/recentBackgroundTasks=\{bundle\.allTasks \?\? \[\]\}/g)?.length, 2);
+  assert.match(viewsSrc, /taskHistory=\{focusedAutomationRule \? ruleHistory\.controls : scopeHistory\.controls\}/);
+  assert.match(workspaceSrc, /taskHistory=\{focusedRule \? ruleHistory\.controls : scopeHistory\.controls\}/);
   assert.match(viewsSrc, /className="pp-auto-back-btn"/);
   assert.match(viewsSrc, /automationDetailMatterId && renderMatterDetail/);
   assert.match(viewsSrc, /onBack:\s*\(\) => setAutomationDetailMatterId\(null\)/);
   assert.match(autoSrc, /if \(viewMode === "tasks"\)/);
   assert.match(autoSrc, /pp-auto-focus-card/);
   assert.match(autoSrc, /pp-auto-task-row/);
+  assert.match(autoSrc, /加载更早的运行记录/);
   assert.match(rustSrc, /"automation_tasks_list",/);
 });
 
@@ -391,6 +420,9 @@ test("partitionAutomationRulesForSidebar and filterUnifiedAutomationRules group 
   assert.equal(getUnifiedAutomationRuleTitle(rules[0]), "发布巡检");
   assert.equal(getUnifiedAutomationRuleProjectId(rules[0]), "p-active");
   assert.match(formatAutomationRuleRailSubtitle(rules[0]), /每天|每小时|工作日|每周|单次/);
+  const paused = { ...rules[0], enabled: false };
+  assert.match(formatAutomationRuleRailSubtitle(paused), /已暂停/);
+  assert.match(formatAutomationRuleRailSubtitle({ ...paused, schedule: { ...paused.schedule, setupRequired: ["input"] } }), /待配置/);
   assert.match(formatAutomationRuleRailSubtitle(rules[1]), /下载文件夹/);
   assert.match(formatAutomationRuleRailSubtitle(rules[3]), /org\/keyline.*已暂停/);
 
@@ -447,7 +479,7 @@ test("automations is promoted to primary sidebar nav (Cmd+4) with dedicated work
 
   // Global task-rail footer button is removed while project-scoped Tools & Automations dock remains
   assert.doesNotMatch(viewsSrc, /footer=\{!selectedProject \?/);
-  assert.match(viewsSrc, /工具与自动化/);
+  assert.match(viewsSrc, /指令与自动化/);
   assert.match(viewsSrc, /if \(automationsActive && selectedProject\) return \{ kind: "automations" \};/);
 });
 

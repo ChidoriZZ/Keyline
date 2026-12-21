@@ -9,12 +9,16 @@ import type {
   MatterDisposition,
   MatterDocument,
   MatterSummary,
+  MatterWaitingMeta,
   MatterXray,
   Organization,
   Snapshot,
   TaskProject,
 } from "../../../packages/agent/protocol.ts";
+import { useNotice } from "../../shared/FloatingNotice";
+import { withPendingApprovals } from "../../shared/matter-attention.ts";
 import { useI18n } from "../../shared/i18n.ts";
+import { deviceDisplayName } from "../../shared/cloud-presentation.ts";
 import {
   cloudBridge,
   isDesktopWorkstationDevice,
@@ -23,6 +27,8 @@ import {
 import {
   mergePendingApprovals,
 } from "./mobile-helpers.ts";
+import { shortComputerName } from "../../shared/workstation-presentation.ts";
+import { mobileDraftKey, type MobileSession } from "./mobile-session.ts";
 import type { MobileUploadedAttachment } from "./MobilePrimitives.tsx";
 
 interface WorkspaceBundlePayload {
@@ -41,13 +47,7 @@ interface WorkspaceBundlePayload {
   activeWakeupWatches?: ActiveWakeupWatchSummary[];
 }
 
-export interface MobileToastMessage {
-  id: number;
-  text: string;
-  tone: "info" | "ok" | "error";
-}
-
-export function useMobileWorkspace() {
+export function useMobileWorkspace(session: MobileSession, { silentInitialSync = false } = {}) {
   const { tr } = useI18n();
   const bridge = useSyncExternalStore(cloudBridge.subscribeState, cloudBridge.getSnapshot);
 
@@ -66,28 +66,16 @@ export function useMobileWorkspace() {
   const [activeAsyncCommands, setActiveAsyncCommands] = useState<ActiveAsyncCommandSummary[]>([]);
   const [activeWakeupWatches, setActiveWakeupWatches] = useState<ActiveWakeupWatchSummary[]>([]);
   const [activeRunCountsByAgent, setActiveRunCountsByAgent] = useState<Record<string, number>>({});
-  const [toast, setToast] = useState<MobileToastMessage | null>(null);
+  const showNotice = useNotice();
   const [workspaceVersion, setWorkspaceVersion] = useState(0);
 
-  const toastTimerRef = useRef<number | null>(null);
   const debounceRefreshRef = useRef<number | null>(null);
   const activeOrgIdRef = useRef<string | null>(null);
   activeOrgIdRef.current = activeOrgId;
 
   const showToast = useCallback((text: string, tone: "info" | "ok" | "error" = "info") => {
-    const id = Date.now() + Math.random();
-    setToast({ id, text, tone });
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => {
-      setToast((curr) => (curr?.id === id ? null : curr));
-    }, tone === "error" ? 4200 : 2800);
-  }, []);
-
-  const dismissToast = useCallback(() => {
-    setToast(null);
-  }, []);
+    showNotice(text, { tone: tone === "ok" ? "success" : tone });
+  }, [showNotice]);
 
   const applyBundle = useCallback((bundle: WorkspaceBundlePayload | null | undefined) => {
     if (!bundle || typeof bundle !== "object") return;
@@ -120,7 +108,7 @@ export function useMobileWorkspace() {
     } catch (err) {
       if (!opts?.silent) {
         showToast(
-          err instanceof Error ? err.message : tr("同步工作台失败，请稍后重试", "Failed to sync workspace"),
+          err instanceof Error ? err.message : tr("读取电脑记录失败，请稍后重试", "Failed to load workspace"),
           "error",
         );
       }
@@ -131,7 +119,8 @@ export function useMobileWorkspace() {
   }, [applyBundle, showToast, tr]);
 
   useEffect(() => {
-    void refreshWorkspace({ silent: false });
+    // Team invitations and account benefits do not require an online workstation.
+    void refreshWorkspace({ silent: silentInitialSync });
     const scheduleRefresh = () => {
       if (debounceRefreshRef.current !== null) return;
       debounceRefreshRef.current = window.setTimeout(() => {
@@ -148,17 +137,14 @@ export function useMobileWorkspace() {
         window.clearTimeout(debounceRefreshRef.current);
         debounceRefreshRef.current = null;
       }
-      if (toastTimerRef.current !== null) {
-        window.clearTimeout(toastTimerRef.current);
-        toastTimerRef.current = null;
-      }
     };
-  }, [refreshWorkspace, bridge.session?.user.id]);
+  }, [refreshWorkspace, bridge.session?.user.id, silentInitialSync]);
 
   const pendingApprovals = useMemo(
     () => mergePendingApprovals(bundleApprovals, bridge.pendingApprovals),
     [bundleApprovals, bridge.pendingApprovals],
   );
+  const displayedMatters = useMemo(() => withPendingApprovals(matters, pendingApprovals), [matters, pendingApprovals]);
 
   const workstations = useMemo(
     () => bridge.devices.filter((d) => isDesktopWorkstationDevice(d)),
@@ -175,9 +161,13 @@ export function useMobileWorkspace() {
     [bridge.devices],
   );
 
+  const workstationOnline = !!bridge.workstation?.online;
+  const workstationName = bridge.workstation ? deviceDisplayName(bridge.workstation) : "";
+  const queuedMessage = tr("已排队，等待「{name}」上线后执行", "Queued until {name} comes online", { name: workstationName });
+  const availableOrganizations = useMemo(() => organizations.filter((o) => !o.archived), [organizations]);
   const activeOrg = useMemo(
-    () => organizations.find((o) => o.id === activeOrgId) ?? organizations[0] ?? null,
-    [organizations, activeOrgId],
+    () => availableOrganizations.find((o) => o.id === activeOrgId) ?? availableOrganizations[0] ?? null,
+    [availableOrganizations, activeOrgId],
   );
 
   const agentsById = useMemo(
@@ -195,7 +185,7 @@ export function useMobileWorkspace() {
         showToast(tr("已切换至「{name}」", "Switched to “{name}”", { name: target.name }), "ok");
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : tr("切换工作空间失败", "Failed to switch workspace"), "error");
+      showToast(err instanceof Error ? err.message : tr("切换工作区失败", "Failed to switch workspace"), "error");
     }
   }, [organizations, refreshWorkspace, showToast, tr]);
 
@@ -216,7 +206,6 @@ export function useMobileWorkspace() {
 
   const createMatter = useCallback(async (params: {
     text: string;
-    title?: string;
     ownerAgentId?: string;
     projectId?: string;
     attachments?: MobileUploadedAttachment[];
@@ -228,7 +217,6 @@ export function useMobileWorkspace() {
     }>("matter_create", {
       requestId: crypto.randomUUID(),
       text: params.text,
-      ...(params.title?.trim() ? { title: params.title.trim() } : {}),
       ...(params.ownerAgentId ? { ownerAgentId: params.ownerAgentId } : {}),
       ...(params.projectId ? { projectId: params.projectId } : {}),
       ...(activeOrgIdRef.current ? { orgId: activeOrgIdRef.current } : {}),
@@ -238,13 +226,13 @@ export function useMobileWorkspace() {
     const queued = Boolean(res?.queued);
     showToast(
       queued
-        ? tr("任务已入队，电脑上线后自动执行", "Task queued until a desktop comes online")
+        ? queuedMessage
         : tr("任务已创建并下发执行", "Task created and dispatched"),
       "ok",
     );
     void refreshWorkspace({ silent: true });
     return { taskId, queued };
-  }, [refreshWorkspace, showToast, tr]);
+  }, [queuedMessage, refreshWorkspace, showToast, tr]);
 
   const fetchMatterXray = useCallback(async (taskId: string): Promise<MatterXray> => {
     return cloudBridge.invokeCloudWorkspaceRpc<MatterXray>("matter_xray", { taskId });
@@ -262,10 +250,10 @@ export function useMobileWorkspace() {
       ...(params.attachments && params.attachments.length > 0 ? { attachments: params.attachments } : {}),
     });
     if (res?.queued) {
-      showToast(tr("补充指令已入队，等待电脑上线续跑", "Follow-up queued until a computer comes online"), "info");
+      showToast(queuedMessage, "info");
     }
     void refreshWorkspace({ silent: true });
-  }, [refreshWorkspace, showToast, tr]);
+  }, [queuedMessage, refreshWorkspace, showToast]);
 
   const stopMatter = useCallback(async (taskId: string) => {
     await cloudBridge.invokeCloudWorkspaceRpc("matter_stop_turn", { taskId });
@@ -273,20 +261,22 @@ export function useMobileWorkspace() {
     void refreshWorkspace({ silent: true });
   }, [refreshWorkspace, showToast, tr]);
 
-  const setMatterDisposition = useCallback(async (taskId: string, disposition: MatterDisposition) => {
-    await cloudBridge.invokeCloudWorkspaceRpc("matter_set_disposition", { taskId, disposition });
-    showToast(
-      disposition === "closed"
-        ? tr("任务已标记完成", "Marked task complete")
-        : tr("任务状态已更新", "Task status updated"),
-      "ok",
-    );
+  const setMatterDisposition = useCallback(async (taskId: string, disposition: MatterDisposition, waitingMeta?: MatterWaitingMeta) => {
+    await cloudBridge.invokeCloudWorkspaceRpc("matter_set_disposition", {
+      taskId, disposition, source: "mobile",
+      ...(disposition === "waiting" && waitingMeta ? { waitingMeta } : {}),
+    });
     void refreshWorkspace({ silent: true });
-  }, [refreshWorkspace, showToast, tr]);
+  }, [refreshWorkspace]);
 
   const markMatterViewed = useCallback(async (taskId: string) => {
     try {
-      await cloudBridge.invokeCloudWorkspaceRpc("matter_mark_viewed", { taskId });
+      const updated = await cloudBridge.invokeCloudWorkspaceRpc<MatterSummary | null>("matter_mark_viewed", { taskId });
+      const viewedAt = updated?.lastViewedAt;
+      if (!viewedAt || updated?.task?.id !== taskId) return;
+      // Only merge the receipt. A newer reply can arrive while the request is in flight.
+      setMatters(prev => prev.map(m => m.task.id === taskId && (m.lastViewedAt ?? 0) < viewedAt
+        ? { ...m, lastViewedAt: viewedAt } : m));
     } catch {
       // ignore non-critical view ack error
     }
@@ -310,10 +300,10 @@ export function useMobileWorkspace() {
       ...(params.attachments && params.attachments.length > 0 ? { attachments: params.attachments } : {}),
     });
     if (res?.queued) {
-      showToast(tr("消息已入队，电脑上线后伙伴将自动回复", "Message queued until desktop comes online"), "info");
+      showToast(queuedMessage, "info");
     }
     void refreshWorkspace({ silent: true });
-  }, [refreshWorkspace, showToast, tr]);
+  }, [queuedMessage, refreshWorkspace, showToast]);
 
   const stopDirectRun = useCallback(async (channelId: string) => {
     await cloudBridge.invokeCloudWorkspaceRpc("stop", { channelId });
@@ -392,8 +382,11 @@ export function useMobileWorkspace() {
 
   const kickDevice = useCallback(async (dev: CloudDevice) => {
     await cloudBridge.kickDevice(dev.deviceId);
-    showToast(tr("已下线设备「{name}」", "Signed out “{name}”", { name: dev.name }), "ok");
+    showToast(tr("已下线设备「{name}」", "Signed out “{name}”", { name: deviceDisplayName(dev) }), "ok");
   }, [showToast, tr]);
+
+  const setDeviceRemark = useCallback((deviceId: string, remark: string) =>
+    cloudBridge.setDeviceRemark(deviceId, remark), []);
 
   const logout = useCallback(async () => {
     await cloudBridge.logout();
@@ -409,7 +402,17 @@ export function useMobileWorkspace() {
     loading,
     refreshing,
     workspaceVersion,
-    organizations,
+    draftSlot: (kind: "new" | "chat" | "task", id: string) => ({
+      cache: session.drafts,
+      key: mobileDraftKey(bridge.workstation?.deviceId ?? "", activeOrgId, kind, id),
+    }),
+    availableOrganizations,
+    canSwitchOrganization: workstationOnline && availableOrganizations.length > 1,
+    workstationOnline,
+    workstationName,
+    computerLabel: bridge.workstation ? shortComputerName(bridge.workstation, workstations) : "",
+    supportsDeviceRemarks: cloudBridge.supportsDeviceRemarks,
+    setDeviceRemark,
     activeOrgId,
     activeOrg,
     projects,
@@ -417,7 +420,7 @@ export function useMobileWorkspace() {
     agentsById,
     secretaryAgentId,
     channels,
-    matters,
+    matters: displayedMatters,
     documents,
     pendingApprovals,
     liveRuns,
@@ -427,9 +430,7 @@ export function useMobileWorkspace() {
     workstations,
     onlineWorkstations,
     otherDevices,
-    toast,
     showToast,
-    dismissToast,
     refreshWorkspace,
     switchOrganization,
     uploadFiles,

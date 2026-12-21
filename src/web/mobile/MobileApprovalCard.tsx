@@ -11,7 +11,9 @@ import {
   resolveApprovalOptions,
 } from "../../shared/approval-presentation.ts";
 import { useI18n } from "../../shared/i18n.ts";
-import { formatMobileTime } from "./mobile-helpers.ts";
+import { deviceDisplayName } from "../../shared/cloud-presentation.ts";
+import { formatMobileTime, mobileCardSummary } from "./mobile-helpers.ts";
+import { FileIcon } from "./MobilePrimitives.tsx";
 import type { MobileWorkspaceStore } from "./mobile-workspace-store.ts";
 
 export function MobileApprovalCard({
@@ -36,22 +38,26 @@ export function MobileApprovalCard({
     () => resolvedOptions.filter((o) => !isRejectApprovalOption(o)),
     [resolvedOptions],
   );
-  const showChoiceList = detail.shouldRenderChoiceList || nonRejectOptions.length >= 2;
+  // Desktop orders secondary actions before the primary action. A radio list
+  // must never turn that order into consent to all future sends.
+  const outgoing = detail.isConnectorExternalSend || (approval.actionKind === "external_send"
+    && nonRejectOptions.some(opt => opt.id === "approve_and_auto_send"));
+  const onceId = outgoing
+    ? nonRejectOptions.find(opt => opt.id === "approve_send")?.id
+      ?? nonRejectOptions.find(opt => opt.id !== "approve_and_auto_send")?.id
+    : undefined;
+  const showChoiceList = detail.shouldRenderChoiceList || nonRejectOptions.length >= 2
+    || (outgoing && !onceId);
   const orderedChoices = useMemo(
-    () => (showChoiceList ? orderDecisionChoicesForList(nonRejectOptions, detail.recommendedOptionId) : []),
-    [showChoiceList, detail.recommendedOptionId, nonRejectOptions],
+    () => showChoiceList ? orderDecisionChoicesForList(nonRejectOptions, outgoing ? onceId : detail.recommendedOptionId) : [],
+    [showChoiceList, outgoing, onceId, detail.recommendedOptionId, nonRejectOptions],
   );
-
-  const defaultChoiceId = useMemo(() => {
-    if (orderedChoices.length > 0) {
-      return detail.recommendedOptionId && orderedChoices.some((o) => o.id === detail.recommendedOptionId)
-        ? detail.recommendedOptionId
-        : orderedChoices[0]?.id ?? "";
-    }
-    return pickRemoteApproveOptionId(resolvedOptions) ?? "";
-  }, [orderedChoices, detail.recommendedOptionId, resolvedOptions]);
-
-  const [selectedOptionId, setSelectedOptionId] = useState<string>(defaultChoiceId);
+  const [choice, setChoice] = useState<string>();
+  const defaultChoice = outgoing ? onceId : orderedChoices[0]?.id;
+  const selectedOptionId = orderedChoices.find(opt => opt.id === (choice ?? defaultChoice))?.id;
+  const approvalOptionId = showChoiceList ? selectedOptionId : pickRemoteApproveOptionId(resolvedOptions);
+  const isSecretInput = approval.actionKind === "secret_input";
+  const canApprove = !isSecretInput && Boolean(approvalOptionId);
   const [showNote, setShowNote] = useState(false);
   const [note, setNote] = useState("");
   const [submitting, setSubmitting] = useState<"approved" | "rejected" | null>(null);
@@ -62,24 +68,24 @@ export function MobileApprovalCard({
     ?? (typeof (approval as unknown as Record<string, unknown>).agentName === "string"
       ? String((approval as unknown as Record<string, unknown>).agentName)
       : undefined);
-  const requestDeviceName = typeof (approval as unknown as Record<string, unknown>).requestDeviceName === "string"
-    ? String((approval as unknown as Record<string, unknown>).requestDeviceName)
-    : undefined;
-  const isSecretInput = approval.actionKind === "secret_input";
+  const remote = approval as ApprovalRequest & { requestDeviceId?: string; sourceDeviceId?: string; requestDeviceName?: string };
+  const origin = store.bridge.devices.find(device => device.deviceId === (remote.requestDeviceId ?? remote.sourceDeviceId));
+  const requestDeviceName = origin ? deviceDisplayName(origin)
+    : typeof remote.requestDeviceName === "string" ? remote.requestDeviceName : undefined;
   const linkedMatterId = approval.rootTaskId || approval.taskId;
 
   const handleAction = async (status: "approved" | "rejected") => {
-    if (submitting) return;
+    if (submitting || !store.workstationOnline || (status === "approved" && !canApprove)) return;
     setSubmitting(status);
     try {
       const chosenOptionId = status === "approved"
-        ? (orderedChoices.length > 0 ? selectedOptionId : pickRemoteApproveOptionId(resolvedOptions))
+        ? approvalOptionId
         : pickRemoteRejectOptionId(resolvedOptions);
       await store.resolveApproval({
         approval,
         status,
         ...(chosenOptionId ? { chosenOptionId } : {}),
-        ...(note.trim() ? { note: note.trim() } : {}),
+        ...(!outgoing && note.trim() ? { note: note.trim() } : {}),
       });
       onResolved?.();
     } catch (err) {
@@ -132,9 +138,18 @@ export function MobileApprovalCard({
         </div>
       )}
 
-      {(approval.summary || detail.instantSummary || detail.reason) && (
+      {outgoing ? (
+        <div className="m-approval-summary m-approval-outgoing">
+          {detail.initialDraftText || (!detail.outboundFileNames?.length && approval.summary)}
+          {!!detail.outboundFileNames?.length && (
+            <ul className="m-approval-files" aria-label={tr("附件", "Attachments")}>
+              {detail.outboundFileNames.map((file, index) => <li key={index}><FileIcon /><span>{file}</span></li>)}
+            </ul>
+          )}
+        </div>
+      ) : (approval.summary || detail.instantSummary || detail.reason) && (
         <p className="m-approval-summary">
-          {approval.summary || detail.instantSummary || detail.reason}
+          {mobileCardSummary(approval.summary || detail.instantSummary || detail.reason || "")}
         </p>
       )}
 
@@ -206,20 +221,21 @@ export function MobileApprovalCard({
                 role="radio"
                 aria-checked={selected}
                 className={`m-approval-option${selected ? " is-selected" : ""}`}
-                onClick={() => setSelectedOptionId(opt.id)}
+                disabled={submitting !== null || !store.workstationOnline}
+                onClick={() => setChoice(opt.id)}
               >
                 <span className="m-radio" aria-hidden="true" />
                 <div className="m-cell-body">
                   <div className="m-cell-top">
-                    <span className="m-cell-title" style={{ whiteSpace: "normal", fontSize: 14.5 }}>
+                    <span className="m-cell-title">
                       {opt.label}
                     </span>
-                    {opt.recommended && (
+                    {!outgoing && opt.recommended && (
                       <span className="m-pill is-ready">{tr("推荐", "Recommended")}</span>
                     )}
                   </div>
                   {opt.description && (
-                    <span className="m-cell-sub" style={{ whiteSpace: "normal" }}>
+                    <span className="m-cell-sub">
                       {opt.description}
                     </span>
                   )}
@@ -230,72 +246,68 @@ export function MobileApprovalCard({
         </div>
       )}
 
-      {!isSecretInput && (
-        showNote ? (
-          <input
-            type="text"
-            className="m-approval-note-input"
-            placeholder={tr("补充审批说明（可选）", "Optional approval note")}
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            disabled={submitting !== null}
-          />
-        ) : (
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+      {!isSecretInput && !outgoing && showNote && (
+        <input
+          autoFocus
+          type="text"
+          className="m-approval-note-input"
+          placeholder={tr("补充审批说明（可选）", "Optional approval note")}
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+          disabled={!store.workstationOnline || submitting !== null}
+        />
+      )}
+      {((!isSecretInput && !outgoing && !showNote) || (linkedMatterId && onOpenMatter)) && (
+        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          {!isSecretInput && !outgoing && !showNote && (
             <button
               type="button"
               className="m-text-link-btn"
+              disabled={submitting !== null || !store.workstationOnline}
               onClick={() => setShowNote(true)}
             >
-              + {tr("添加说明备注", "Add note")}
+              + {tr("添加说明", "Add note")}
             </button>
-            {linkedMatterId && onOpenMatter && (
-              <button
-                type="button"
-                className="m-text-link-btn"
-                onClick={() => onOpenMatter(linkedMatterId)}
-              >
-                {tr("查看关联任务 →", "Open Task →")}
-              </button>
-            )}
-          </div>
-        )
-      )}
-
-      {isSecretInput && linkedMatterId && onOpenMatter && (
-        <div style={{ display: "flex", justifyContent: "flex-end" }}>
-          <button
-            type="button"
-            className="m-text-link-btn"
-            onClick={() => onOpenMatter(linkedMatterId)}
-          >
-            {tr("查看关联任务 →", "Open Task →")}
-          </button>
+          )}
+          {linkedMatterId && onOpenMatter && (
+            <button
+              type="button"
+              className="m-text-link-btn"
+              style={{ marginInlineStart: "auto" }}
+              disabled={submitting !== null}
+              onClick={() => onOpenMatter(linkedMatterId)}
+            >
+              {tr("查看关联任务 →", "Open Task →")}
+            </button>
+          )}
         </div>
       )}
 
+      {!store.workstationOnline && <p className="m-approval-summary">{tr("请等「{name}」上线后再审批。", "Wait for {name} to be online before reviewing.", { name: store.workstationName })}</p>}
       <div className={`m-approval-actions${isSecretInput ? " is-single" : ""}`}>
         <button
           type="button"
           className="m-btn m-btn-danger-soft"
-          disabled={submitting !== null}
+          disabled={!store.workstationOnline || submitting !== null}
           onClick={() => { void handleAction("rejected"); }}
         >
-          {submitting === "rejected" ? <span className="m-spinner is-sm" /> : tr("拒绝", "Reject")}
+          {submitting === "rejected" ? <span className="m-spinner is-sm" /> : outgoing ? tr("取消发送", "Cancel send") : tr("拒绝", "Reject")}
         </button>
 
         {!isSecretInput && (
           <button
             type="button"
             className="m-btn m-btn-primary"
-            disabled={submitting !== null || (orderedChoices.length > 0 && !selectedOptionId)}
+            disabled={!store.workstationOnline || submitting !== null || !canApprove}
             onClick={() => { void handleAction("approved"); }}
           >
             {submitting === "approved"
               ? <span className="m-spinner is-sm" />
-              : orderedChoices.length > 0
-                ? tr("确认选择", "Confirm Choice")
-                : tr("批准执行", "Approve")}
+              : outgoing
+                ? approvalOptionId === "approve_and_auto_send"
+                  ? tr("发送并开启自动发送", "Send & enable auto-send")
+                  : tr("仅发送这次", "Send once")
+                : orderedChoices.length > 0 ? tr("确认选择", "Confirm Choice") : tr("批准执行", "Approve")}
           </button>
         )}
       </div>

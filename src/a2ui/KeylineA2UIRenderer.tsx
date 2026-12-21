@@ -1,3 +1,5 @@
+import { extractTableBytes } from "../shared/tool-table-import.ts";
+import { fileDropExtensions, readTextDrop, type TextDropFile } from "../shared/tool-file-batch.ts";
 import { invoke } from "@tauri-apps/api/core";
 import {
   createContext,
@@ -14,6 +16,7 @@ import {
 } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { PauseCircleGlyph } from "../shared/MatterStatusGlyph";
 import {
   Button,
   CapsuleSelect,
@@ -82,6 +85,8 @@ export interface A2UIResolvedActionState {
 }
 
 export interface KeylineA2UIRendererProps {
+  rememberDrop?: (file: File) => string | undefined;
+  pickHistory?: (accept: (files: File[]) => Promise<void>, limit?:number, extensions?:string[], bytes?:number) => void;
   surface: A2UISurfaceState;
   onDataChange: (nextDataModel: Record<string, unknown>) => void;
   onUserAction: (action: A2UIUserAction) => void;
@@ -127,12 +132,7 @@ function renderActionKindGlyph(kind: A2UIInlineActionKind | "muted", size = 11.5
         </svg>
       );
     case "wait":
-      return (
-        <svg className="a2ui-btn-glyph" width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <circle cx="8" cy="8" r="5.6" />
-          <path d="M8 5.1v3.1l2.1 1.2" />
-        </svg>
-      );
+      return <PauseCircleGlyph className="a2ui-btn-glyph" size={size} />;
     case "new_task":
       return (
         <svg className="a2ui-btn-glyph" width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -465,7 +465,7 @@ function JsonTreeNode({
             aria-expanded={expanded}
             onClick={() => setExpanded((e) => !e)}
           >
-            {expanded ? "▾" : "▸"}
+            <span className="keyline-disclosure-chevron" aria-hidden="true" />
           </button>
         )} />
         <span className="a2ui-tok-key">{name}</span>
@@ -640,24 +640,13 @@ function inferFileMime(file: File, accept?: "image" | "text" | "any"): string {
   }
 }
 
-function extractDroppedFile(dataTransfer: DataTransfer | null): File | null {
-  if (!dataTransfer) return null;
-  if (dataTransfer.files && dataTransfer.files.length > 0) {
-    return dataTransfer.files[0] ?? null;
-  }
-  if (dataTransfer.items) {
-    for (const item of Array.from(dataTransfer.items)) {
-      if (item.kind === "file") {
-        const file = item.getAsFile();
-        if (file) return file;
-      }
-    }
-  }
-  return null;
-}
-
 function A2UIFileDropView({
   accept,
+  multiple,
+  maxFiles,
+  maxBytes,
+  extractTables,
+  extensions,
   label,
   hint,
   previewSrc,
@@ -666,7 +655,11 @@ function A2UIFileDropView({
   onClear,
   footer,
   onFileData,
+  rememberDrop,
+  pickHistory,
 }: {
+  rememberDrop?: KeylineA2UIRendererProps["rememberDrop"];
+  pickHistory?: KeylineA2UIRendererProps["pickHistory"];
   accept?: "image" | "text" | "any";
   label?: string;
   hint?: string;
@@ -675,11 +668,23 @@ function A2UIFileDropView({
   clearLabel?: string;
   onClear?: () => void;
   footer?: ReactNode;
-  onFileData: (payload: { name: string; mime: string; base64?: string; text?: string }) => void;
+  multiple?: boolean;
+  maxFiles?: number;
+  maxBytes?: number;
+  extractTables?: boolean;
+  extensions?: string[];
+  onFileData: (payload: { name: string; mime: string; base64?: string; text?: string } | { files: TextDropFile[] }) => void;
 }) {
   const { tr } = useI18n();
   const [dragging, setDragging] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  const batch = accept === "text" && multiple === true;
+  const [reading, setReading] = useState(false);
+  const [fileError, setFileError] = useState("");
+  const readId = useRef(0);
+  useEffect(() => () => { readId.current++; }, []);
+  const fileTypes = batch ? fileDropExtensions(extensions).map(ext => "." + ext).join(",") : "";
 
   const readBrowserFile = useCallback((file: File) => {
     const reader = new FileReader();
@@ -720,7 +725,38 @@ function A2UIFileDropView({
     return () => window.removeEventListener("paste", onPaste);
   }, [accept, readBrowserFile]);
 
+  const readFiles = async (files: File[]) => {
+    if (!files.length || reading) return;
+    setFileError("");
+    if (!batch) {
+      if (files.length > 1) {
+        setFileError(tr("该工具每次只接收一份文件，请重新选择。", "Select a single file for this tool."));
+      } else {
+        readBrowserFile(files[0]);
+      }
+      return;
+    }
+    const id = ++readId.current;
+    setReading(true);
+    try {
+      const contents = await readTextDrop(files, {
+        maxFiles, maxBytes, extensions, extract: extractTables ? extractTableBytes : undefined,
+      });
+      if (id === readId.current) {
+        if (rememberDrop) contents.forEach((entry, index) => {
+          if (!entry.error) entry.dropId = rememberDrop(files[index]);
+        });
+        onFileData({ files: contents });
+      }
+    } catch (error) {
+      if (id === readId.current) setFileError(error instanceof Error ? error.message : String(error));
+    } finally {
+      if (id === readId.current) setReading(false);
+    }
+  };
+
   const handleClick = async () => {
+    if (reading) return;
     if (pickNativeImage) {
       try {
         const picked = await invoke<{ name: string; mime: string; base64: string } | null>("tool_pick_image");
@@ -760,19 +796,30 @@ function A2UIFileDropView({
     e.preventDefault();
     e.stopPropagation();
     setDragging(false);
-    const file = extractDroppedFile(e.dataTransfer);
-    if (file) readBrowserFile(file);
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (!files.length) {
+      for (const item of Array.from(e.dataTransfer.items ?? [])) {
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }
+    }
+    void readFiles(files);
   };
 
+  // WebKit flattens nested buttons. Let the two choices be siblings in the accessibility tree.
+  const separateActions = Boolean(batch && pickHistory);
+  const titleClass = previewSrc ? "a2ui-empty-desc" : "a2ui-empty-title";
+  const fileLabel = label || tr("拖入或点击选择文件", "Drop a file here or click to choose");
   return (
     <div
-      role="button"
-      tabIndex={0}
+      role={separateActions ? "group" : "button"}
+      tabIndex={separateActions ? undefined : 0}
       className="a2ui-filedrop"
+      aria-busy={reading}
       data-dragging={dragging ? "true" : undefined}
       data-has-preview={previewSrc ? "true" : undefined}
       data-has-footer={footer ? "true" : undefined}
-      onClick={() => { void handleClick(); }}
+      onClick={e => { if (e.target !== inputRef.current) void handleClick(); }}
       onKeyDown={(e) => {
         if (e.target !== e.currentTarget) return;
         if (e.key === "Enter" || e.key === " ") {
@@ -791,12 +838,14 @@ function A2UIFileDropView({
       <input
         ref={inputRef}
         type="file"
-        accept={accept === "image" ? "image/*" : accept === "text" ? ".txt,.json,.md,.csv,.log,.xml,.yaml,.yml" : undefined}
+        multiple={batch}
+        disabled={reading}
+        accept={fileTypes || (accept === "image" ? "image/*" : accept === "text" ? ".txt,.json,.md,.csv,.tsv,.log,.xml,.yaml,.yml" : undefined)}
         style={{ display: "none" }}
         onChange={(e) => {
-          const file = e.target.files?.[0];
+          const files = Array.from(e.target.files ?? []);
           e.target.value = "";
-          if (file) readBrowserFile(file);
+          void readFiles(files);
         }}
       />
       {previewSrc && onClear && (
@@ -820,10 +869,22 @@ function A2UIFileDropView({
       ) : (
         <div className="a2ui-empty-icon">{renderGlyph(accept === "image" ? "image" : "text")}</div>
       )}
-      <div className={previewSrc ? "a2ui-empty-desc" : "a2ui-empty-title"}>
-        {label || tr("拖入或点击选择文件", "Drop a file here or click to choose")}
-      </div>
-      {hint && <div className="a2ui-empty-desc">{hint}</div>}
+      {separateActions
+        ? <button className={titleClass + " work-local-button"} type="button" disabled={reading}>{fileLabel}</button>
+        : <div className={titleClass}>{fileLabel}</div>}
+      {batch && pickHistory && !reading && (
+        <button className="work-pick-button" type="button" aria-haspopup="dialog"
+          onClick={event => {
+            event.stopPropagation();
+            event.currentTarget.focus({ preventScroll: true });
+            pickHistory(readFiles, maxFiles, extensions, maxBytes);
+          }}>
+          {tr("引用历史材料","Use previous files")}
+        </button>
+      )}
+      {reading ? <div role="status">{tr("正在读取文件…", "Reading files…")}</div>
+        : fileError ? <div role="alert" className="a2ui-secret-error">{fileError}</div>
+        : hint && <div className="a2ui-empty-desc">{hint}</div>}
       {footer && (
         <div
           className="a2ui-stage-footer"
@@ -1076,6 +1137,8 @@ function A2UICollapsibleView({
 }
 
 export function KeylineA2UIRenderer({
+  rememberDrop,
+  pickHistory,
   surface,
   onDataChange,
   onUserAction,
@@ -2052,11 +2115,18 @@ export function KeylineA2UIRenderer({
         return (
           <A2UIFileDropView
             key={comp.id}
+            rememberDrop={rememberDrop}
+            pickHistory={pickHistory}
             accept={comp.accept}
             label={label}
             hint={hint}
             previewSrc={previewSrc}
             pickNativeImage={comp.pickNativeImage}
+            multiple={comp.multiple}
+            maxFiles={comp.maxFiles}
+            maxBytes={comp.maxBytes}
+            extractTables={comp.extractTables}
+            extensions={comp.extensions}
             clearLabel={coerceA2UIText(comp.clearLabel)}
             onClear={comp.clearAction ? () => triggerAction(comp.id, comp.clearAction!, dm) : undefined}
             footer={footerNodes.length > 0 ? footerNodes : undefined}

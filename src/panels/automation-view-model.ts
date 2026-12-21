@@ -1,10 +1,11 @@
+import type { RepositoryWatcher, RepositoryWatchEventType, RepositoryWatchReplyMode } from "../plugins/watcher.ts";
+import { message, repositoryProvider } from "../plugins/provider-ui.ts";
+import { automationSource, automationSources } from "../plugins/automation.ts";
 import type {
   AutomationRuleKind,
   AutomationTaskSource,
+  BackgroundTask,
   FolderWatcher,
-  GitHubWatcher,
-  GitHubWatchEventType,
-  GitHubWatchReplyMode,
   MatterSummary,
   QuickAction,
   SignalFlowRule,
@@ -107,21 +108,27 @@ export function parseAutomationRuleKey(
   return null;
 }
 
+export function repositoryWatcherTitle(starter=false) {
+  const ui=repositoryProvider();
+  return ui ? message(starter ? ui.starter : ui.label) : tr("仓库监听","Repository Watcher");
+}
+
 export function formatAutomationRuleKindLabel(kind: AutomationRuleKind): string {
   switch (kind) {
     case "schedule": return tr("定时执行", "Scheduled");
     case "watcher": return tr("文件夹监听", "Folder Watcher");
-    case "github_watcher": return tr("GitHub 监听", "GitHub Watcher");
+    case "github_watcher": return repositoryWatcherTitle();
     case "signal_flow": return tr("事件触发", "Event Trigger");
   }
 }
 
 export function formatSignalSourceKindLabel(kind: SignalSourceKind): string {
   switch (kind) {
-    case "feishu_bitable": return tr("飞书多维表格", "Feishu Bitable");
+    default: return automationSource(kind)?.label() ?? kind;
+    // The receiver can inspect a portable rule before installing its provider.
+    case "feishu_bitable": return automationSource(kind)?.label() ?? tr("飞书多维表格", "Feishu Base");
     case "connector_event": return tr("外部渠道消息", "Channel Message");
     case "micro_tool": return tr("小工具轮询", "Micro-Tool Poll");
-    case "github_repo": return tr("GitHub 仓库", "GitHub Repo");
     case "web_url": return tr("网页变更", "Webpage Change");
     case "folder": return tr("本地目录", "Local Folder");
     case "webhook": return tr("Webhook 回调", "Webhook");
@@ -155,6 +162,27 @@ export function getMatterAutomationRuleKey(
   return source ? formatAutomationRuleKey(source.kind, source.ruleId) : null;
 }
 
+export function automationTaskHistoryRefreshKey(
+  recentTasks: readonly BackgroundTask[],
+  schedules: readonly TaskSchedule[],
+  projectId?: string,
+  ruleKey?: string | null,
+): string {
+  const inProject = (target?: string) => !projectId
+    || (projectId === "__unassigned__" ? !target : projectId === target);
+  const runStates = recentTasks.flatMap(task => {
+    if ((task.taskKind && task.taskKind !== "matter") || !inProject(task.projectId)) return [];
+    const key = getMatterAutomationRuleKey({ task });
+    if (!key || (ruleKey && key !== ruleKey)) return [];
+    return [[task.id, task.runId, task.status, task.matterPhase, task.disposition, task.finishedAt] as const];
+  }).sort(([a], [b]) => a.localeCompare(b));
+  const scheduleStates = schedules.flatMap(schedule => {
+    if (!inProject(schedule.projectId) || (ruleKey && ruleKey !== formatAutomationRuleKey("schedule", schedule.id))) return [];
+    return [[schedule.id, schedule.nextAt, schedule.updatedAt] as const];
+  }).sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify([runStates, scheduleStates]);
+}
+
 export function mergeAutomationTriggeredMatters(
   liveMatters: readonly MatterSummary[],
   fetchedMatters: readonly MatterSummary[],
@@ -168,14 +196,17 @@ export function mergeAutomationTriggeredMatters(
   // Prefer liveMatters so streaming status / unread / activeAsyncCommands stay fresh.
   for (const m of liveMatters) {
     if (getMatterAutomationSource(m)) {
-      byId.set(m.task.id, m);
+      const receipt = byId.get(m.task.id)?.automationDelivery;
+      byId.set(m.task.id, receipt && (!m.automationDelivery || receipt.updatedAt >= m.automationDelivery.updatedAt)
+        ? { ...m, automationDelivery: receipt } : m);
     }
   }
   return Array.from(byId.values()).sort((a, b) => {
     const aTime = a.task.scheduledAt ?? a.task.createdAt;
     const bTime = b.task.scheduledAt ?? b.task.createdAt;
     if (aTime !== bTime) return bTime - aTime;
-    return b.task.updatedAt - a.task.updatedAt;
+    if (a.task.id === b.task.id) return 0;
+    return a.task.id < b.task.id ? 1 : -1;
   });
 }
 
@@ -288,25 +319,12 @@ export interface AutomationStarterScenario {
 export type UnifiedAutomationRule =
   | { readonly kind: "schedule"; readonly id: string; readonly enabled: boolean; readonly schedule: TaskSchedule }
   | { readonly kind: "watcher"; readonly id: string; readonly enabled: boolean; readonly watcher: FolderWatcher }
-  | { readonly kind: "github_watcher"; readonly id: string; readonly enabled: boolean; readonly githubWatcher: GitHubWatcher }
+  | { readonly kind: "github_watcher"; readonly id: string; readonly enabled: boolean; readonly repositoryWatcher: RepositoryWatcher }
   | { readonly kind: "signal_flow"; readonly id: string; readonly enabled: boolean; readonly flow: SignalFlowRule };
 
 function getBaseStarterScenarios(): AutomationStarterScenario[] {
   return [
-    {
-      id: "feishu-bitable-flow",
-      kind: "signal_flow",
-      badge: tr("连线流", "Signal Flow"),
-      title: tr("飞书表格自动接单并收尾回写", "Auto-handle Feishu Bitable rows & sync status"),
-      description: tr(
-        "定时增量检测飞书多维表格中待排查记录，去重立项修复并在你拍板后回写状态",
-        "Poll Feishu Bitable for rows pending investigation, deduplicate and create tasks, and write back status after your approval",
-      ),
-      prompt: tr(
-        "盯住飞书多维表格里状态为待排查的记录，自动建任务修复并在收尾时提 PR 并把状态改为待验证",
-        "Watch Feishu Bitable for rows marked pending investigation, automatically create tasks to fix them, open a PR when done, and update the status to pending verification",
-      ),
-    },
+    ...automationSources.flatMap(source => source.starter ? [source.starter()] : []),
     {
       id: "morning-brief",
       kind: "schedule",
@@ -390,29 +408,21 @@ export function formatWatcherExtensionsLabel(extensions: readonly string[] | und
   });
 }
 
-export function formatGitHubWatchEventsLabel(events?: readonly GitHubWatchEventType[]): string {
-  const labels: Record<GitHubWatchEventType, string> = {
-    issues_opened: tr("新 Issue", "New Issues"),
-    issue_comments: tr("Issue 评论", "Issue Comments"),
-    pr_opened: tr("新 PR", "New PRs"),
-    pr_comments: tr("PR 评论", "PR Comments"),
-  };
-  const out = (events ?? []).map((e) => labels[e]).filter(Boolean);
-  return out.length ? out.join(" / ") : tr("Issue 动态", "Issue Activity");
+export function formatRepositoryWatchEventsLabel(events?: readonly RepositoryWatchEventType[]): string {
+  const labels=repositoryProvider()?.events;
+  const out=(events??[]).map(key=>labels?.[key] ? message(labels[key]) : key);
+  return out.length ? out.join(" / ") : tr("仓库动态","Repository Activity");
 }
 
-export function formatGitHubReplyModeLabel(mode: GitHubWatchReplyMode): string {
-  switch (mode) {
-    case "auto_reply": return tr("自动回复", "Auto-reply");
-    case "notify_only": return tr("仅分析提醒", "Analyze & Notify Only");
-    default: return tr("审批后回复", "Reply After Approval");
-  }
+export function formatRepositoryReplyModeLabel(mode: RepositoryWatchReplyMode): string {
+  const label = repositoryProvider()?.replyModes[mode];
+  return label ? message(label) : mode;
 }
 
 export function sortUnifiedAutomationRules(
   schedules: readonly TaskSchedule[],
   watchers: readonly FolderWatcher[],
-  githubWatchers: readonly GitHubWatcher[] = [],
+  repositoryWatchers: readonly RepositoryWatcher[] = [],
   signalFlows: readonly SignalFlowRule[] = [],
 ): UnifiedAutomationRule[] {
   const items: UnifiedAutomationRule[] = [
@@ -434,24 +444,24 @@ export function sortUnifiedAutomationRules(
       enabled: Boolean(watcher.enabled),
       watcher,
     })),
-    ...githubWatchers.map((githubWatcher) => ({
+    ...repositoryWatchers.map((repositoryWatcher) => ({
       kind: "github_watcher" as const,
-      id: `github_watcher:${githubWatcher.id}`,
-      enabled: Boolean(githubWatcher.enabled),
-      githubWatcher,
+      id: `github_watcher:${repositoryWatcher.id}`,
+      enabled: Boolean(repositoryWatcher.enabled),
+      repositoryWatcher,
     })),
   ];
   const ruleTime = (rule: UnifiedAutomationRule): number => {
     if (rule.kind === "signal_flow") return rule.flow.updatedAt ?? rule.flow.createdAt ?? 0;
     if (rule.kind === "schedule") return rule.schedule.updatedAt ?? rule.schedule.createdAt ?? 0;
     if (rule.kind === "watcher") return rule.watcher.updatedAt ?? rule.watcher.createdAt ?? 0;
-    return rule.githubWatcher.updatedAt ?? rule.githubWatcher.createdAt ?? 0;
+    return rule.repositoryWatcher.updatedAt ?? rule.repositoryWatcher.createdAt ?? 0;
   };
   const ruleTitle = (rule: UnifiedAutomationRule): string => {
     if (rule.kind === "signal_flow") return rule.flow.title;
     if (rule.kind === "schedule") return rule.schedule.title;
     if (rule.kind === "watcher") return rule.watcher.title;
-    return rule.githubWatcher.title;
+    return rule.repositoryWatcher.title;
   };
   return items.sort((a, b) => {
     if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
@@ -473,14 +483,14 @@ export function getUnifiedAutomationRuleTitle(rule: UnifiedAutomationRule): stri
   if (rule.kind === "watcher") {
     return rule.watcher.title.trim() || formatWatcherFolderLabel(rule.watcher.folderPath) || tr("文件夹监听", "Folder Watcher");
   }
-  return rule.githubWatcher.title.trim() || rule.githubWatcher.repo.trim() || tr("GitHub 监听", "GitHub Watcher");
+  return rule.repositoryWatcher.title.trim() || rule.repositoryWatcher.repo.trim() || repositoryWatcherTitle();
 }
 
 export function getUnifiedAutomationRuleProjectId(rule: UnifiedAutomationRule): string | undefined {
   if (rule.kind === "signal_flow") return rule.flow.projectId || undefined;
   if (rule.kind === "schedule") return rule.schedule.projectId || undefined;
   if (rule.kind === "watcher") return rule.watcher.projectId || undefined;
-  return rule.githubWatcher.projectId || undefined;
+  return rule.repositoryWatcher.projectId || undefined;
 }
 
 export function formatAutomationRuleRailSubtitle(rule: UnifiedAutomationRule): string {
@@ -489,10 +499,11 @@ export function formatAutomationRuleRailSubtitle(rule: UnifiedAutomationRule): s
     summary = `${formatSignalSourceKindLabel(rule.flow.source.kind)} → ${formatSignalTargetKindLabel(rule.flow.target.kind)}`;
   } else if (rule.kind === "schedule") {
     summary = describeScheduleRule(rule.schedule);
+    if (rule.schedule.setupRequired?.length) return tr("{summary} · 待配置", "{summary} · Setup required", { summary });
   } else if (rule.kind === "watcher") {
     summary = `${formatWatcherFolderLabel(rule.watcher.folderPath)} · ${formatWatcherExtensionsLabel(rule.watcher.extensions)}`;
   } else {
-    summary = `${rule.githubWatcher.repo} · ${formatGitHubWatchEventsLabel(rule.githubWatcher.events)}`;
+    summary = `${rule.repositoryWatcher.repo} · ${formatRepositoryWatchEventsLabel(rule.repositoryWatcher.events)}`;
   }
   return rule.enabled ? summary : tr("{summary} · 已暂停", "{summary} · Paused", { summary });
 }
@@ -519,7 +530,7 @@ export function filterUnifiedAutomationRules(params: {
         ? rule.schedule.targetAgentId
         : rule.kind === "watcher"
           ? rule.watcher.targetAgentId
-          : rule.githubWatcher.targetAgentId;
+          : rule.repositoryWatcher.targetAgentId;
     const agentName = targetAgentId ? (agentNamesById?.get(targetAgentId) ?? "") : "";
     const haystacks: string[] = [
       getUnifiedAutomationRuleTitle(rule),
@@ -538,7 +549,7 @@ export function filterUnifiedAutomationRules(params: {
     } else if (rule.kind === "watcher") {
       haystacks.push(rule.watcher.folderPath, rule.watcher.promptTemplate);
     } else {
-      haystacks.push(rule.githubWatcher.repo, rule.githubWatcher.promptTemplate);
+      haystacks.push(rule.repositoryWatcher.repo, rule.repositoryWatcher.promptTemplate);
     }
     return haystacks.some((s) => s.toLowerCase().includes(normalized));
   });

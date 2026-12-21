@@ -115,6 +115,8 @@ test("upgrading an existing pre-v11 database creates a rolling pre-migration bac
   for (let i = 0; i < MAX_PRE_MIGRATION_BACKUPS + 2; i += 1) {
     const raw = new DatabaseSync(dbPath);
     raw.exec("PRAGMA user_version = 10;");
+    raw.prepare("UPDATE agents SET fallback_runtime_provider_ids_json = ? WHERE org_id = ?")
+      .run(JSON.stringify(["rt:codex"]), org.id);
     raw.exec("DROP TABLE IF EXISTS schema_migrations;");
     raw.exec("DROP TABLE IF EXISTS schema_meta;");
     raw.close();
@@ -126,6 +128,9 @@ test("upgrading an existing pre-v11 database creates a rolling pre-migration bac
       assert.ok(upgraded.migrationReport.backupPath);
       assert.equal(upgraded.db.prepare("PRAGMA foreign_key_check").all().length, 0);
       assert.equal(upgraded.workspace.findOrganization(org.id)?.name, "老版本工作区");
+      const legacyAgent = upgraded.db.prepare("SELECT fallback_runtime_provider_ids_json FROM agents WHERE org_id = ?").get(org.id);
+      assert.equal(legacyAgent.fallback_runtime_provider_ids_json, "[]");
+      assert.equal(upgraded.workspace.listAgents(false, org.id)[0]?.fallbackRuntimeProviderIds, undefined);
     } finally {
       upgraded.close();
     }
@@ -162,4 +167,292 @@ test("architecture guardrail: no sub-store initialize() runs ALTER TABLE or star
     assert.doesNotMatch(initBody, /ALTER TABLE/i, `${rel} initialize() must not run ALTER TABLE — use packages/agent/migrations/`);
     assert.doesNotMatch(initBody, /BEGIN\s+IMMEDIATE|BEGIN\s+TRANSACTION|"BEGIN"/i, `${rel} initialize() must not start a nested transaction`);
   }
+});
+
+test("v22 upgrades rules and older runs without inventing comparison evidence", t => {
+  const dir = makeTempDir(t);
+  const before = new AgentStore(dir);
+  const at = Date.now();
+  const rule = before.background.createSchedule({
+    requestId: "legacy-rule", title: "旧巡检", text: "核对", startsAt: at + 1,
+    cadence: "daily", timeZone: "Asia/Shanghai", onlyNotifyOnChange: true,
+  }, at);
+  before.background.recordScheduleResultFingerprint(rule.id, "legacy-result", false, at);
+  const task = before.background.runScheduleNow(rule.id, at);
+  before.db.exec(`
+    DROP TABLE schedule_run_results;
+    ALTER TABLE task_schedules DROP COLUMN result_config_revision;
+    DELETE FROM schema_migrations WHERE version > 21;
+    UPDATE schema_meta SET value = '21' WHERE key = 'schema_version';
+    PRAGMA user_version = 21;
+  `);
+  before.close();
+
+  const upgraded = new AgentStore(dir);
+  try {
+    assert.deepEqual(upgraded.migrationReport.appliedVersions, [22]);
+    assert.equal(upgraded.background.schedule(rule.id).lastResultHash, "legacy-result");
+    assert.equal(upgraded.background.task(task.id).scheduleId, rule.id);
+    assert.equal(upgraded.db.prepare("SELECT COUNT(*) AS n FROM schedule_run_results").get().n, 0);
+    assert.equal(upgraded.materializeSchedules(at + 1), true);
+    assert.equal(upgraded.db.prepare("SELECT COUNT(*) AS n FROM schedule_run_results").get().n, 1);
+  } finally {
+    upgraded.close();
+  }
+});
+
+test("v11 upgrade retires the builtin clipboard tool and preserves unrelated pins", (t) => {
+  const dir = makeTempDir(t);
+  const store = new AgentStore(dir);
+  const toolId = "keyline.clipboard-history";
+  store.db.prepare(`INSERT INTO tool_registry (id, slug, title, source_kind, created_at, updated_at)
+    VALUES (?, ?, 'Clipboard History', 'builtin', 1, 1)`).run(toolId, toolId);
+  store.workspace.setLauncherPins([toolId, "keep-this-pin"]);
+  store.db.exec("DELETE FROM schema_migrations WHERE version >= 12; PRAGMA user_version = 11;");
+  store.close();
+
+  const upgraded = new AgentStore(dir);
+  try {
+    assert.equal(upgraded.workspace.findTool(toolId), undefined);
+    assert.deepEqual(upgraded.workspace.getLauncherPins(), ["keep-this-pin"]);
+  } finally {
+    upgraded.close();
+  }
+});
+
+test("v13 to v14 keeps published connector identities, bindings, records and cursors intact with an old-reader backup", (t) => {
+  const dir = makeTempDir(t);
+  const seed = new AgentStore(dir);
+  const platform = "ext:keyline-connector-notion";
+  const ep = seed.connectors.upsertEndpoint({ platform, label: "Notion 1.0" });
+  const org = seed.workspace.upsertOrganization({ name: "legacy" });
+  const agent = seed.workspace.upsertAgent({ orgId: org.id, name: "legacy" });
+  seed.db.prepare("INSERT INTO partner_bindings(id,agent_id,endpoint_id,created_at,updated_at) VALUES('test',?,?,1,1)")
+    .run(agent.id, ep.id);
+  seed.connectors.setCursor(ep.id, "poll_cursor", "v1-ok");
+  const { record } = seed.connectors.recordEventIdempotent({
+    endpointId: ep.id, externalEventId: "notion:legacy", sourceKind: "feed", text: "before", triageLevel: "P2",
+  });
+  seed.db.exec(`DROP TABLE connector_webhooks; DROP TABLE connector_inbox;
+    DELETE FROM schema_migrations WHERE version>13;
+    UPDATE schema_meta SET value='13' WHERE key='schema_version';
+    PRAGMA user_version=13;`);
+  seed.close();
+  const store = new AgentStore(dir);
+  try {
+    assert.ok(store.migrationReport.appliedVersions.includes(14));
+    const before = new DatabaseSync(store.migrationReport.backupPath, { readOnly: true });
+    try {
+      assert.equal(before.prepare("PRAGMA user_version").get().user_version, 13);
+      assert.equal(before.prepare("SELECT id FROM external_events").get().id, record.id);
+    } finally {
+      before.close();
+    }
+    assert.equal(store.connectors.getEndpoint(ep.id).credentialKey, ep.credentialKey);
+    assert.equal(store.connectors.listBindingsForEndpoint(ep.id)[0]?.id, "test");
+    assert.equal(store.connectors.getCursor(ep.id, "poll_cursor"), "v1-ok");
+    assert.equal(store.connectors.listEvents({ endpointId: ep.id })[0].id, record.id);
+    assert.equal(store.connectors.inbox.pending(ep.id).length, 0);
+    assert.equal(store.connectors.inbox.webhook(ep.id), undefined);
+    assert.deepEqual(store.db.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally {
+    store.close();
+  }
+});
+
+test("v14 webhook, cursor, pending event and verified identity survive v15 source migration", async t => {
+  const { CONNECTOR_INBOX_V14 } = await import("./connectors/connector-inbox.ts");
+  const dir = makeTempDir(t);
+  const old = new AgentStore(dir);
+  const ep = old.connectors.upsertEndpoint({platform:"ext:example",label:"Account"});
+  old.connectors.updateEndpointIdentity(ep.id,{externalAppId:"tenant",externalActorId:"actor"});
+  old.connectors.setCursor(ep.id,"poll_cursor","2026-01-01");
+  old.db.exec(`DROP TABLE connector_webhooks;
+    DROP TABLE connector_delivered_flows;
+    DROP TABLE connector_resource_heads;
+    DELETE FROM schema_migrations WHERE version>14;
+    UPDATE schema_meta SET value='14' WHERE key='schema_version';
+    PRAGMA user_version=14;`);
+  old.db.exec(CONNECTOR_INBOX_V14);
+  const sub = {subscription_id:"hook-one", cloud_origin:"https://example.org",cloud_user:"owner",source:"alpha",actor:"actor",workspace:"tenant"};
+  old.connectors.inbox.subscribe(ep.id,sub);
+  old.connectors.inbox.synced(ep.id,"hook-one",true);
+  old.db.prepare("INSERT INTO connector_inbox(endpoint_id,event_id,payload,received_at) VALUES (?,?,?,1)").run(ep.id,"first","{}");
+  old.close();
+  const store = new AgentStore(dir);
+  t.after(() => store.close());
+  assert.ok(store.migrationReport.appliedVersions.includes(15));
+  assert.equal(store.connectors.inbox.webhook(ep.id,"alpha").verified,1);
+  assert.equal(store.connectors.getEndpoint(ep.id).externalActorId,"actor");
+  assert.equal(store.connectors.getCursor(ep.id,"poll_cursor"),"2026-01-01");
+  store.connectors.inbox.subscribe(ep.id,{...sub,source:"beta",subscription_id:"hook-two"});
+  assert.equal(store.connectors.inbox.subscriptions(ep.id).length,2);
+  assert.equal(store.connectors.inbox.pending(ep.id)[0].event_id,"first");
+  assert.deepEqual(store.db.prepare("PRAGMA foreign_key_check").all(), []);
+});
+
+test("v16 recovers plugin rules from their channel, suspends orphans and preserves global rules", async t => {
+  const {handleCapabilityFlow} = await import("./plugins/capability-flows.ts");
+  const dir = makeTempDir(t);
+  const old = new AgentStore(dir);
+  const org = old.workspace.upsertOrganization({name:"Original workspace"});
+  old.workspace.setActiveOrganizationId(org.id);
+  const partner = old.workspace.upsertAgent({orgId:org.id,name:"Reader",description:"Read test pages"});
+  const channel = old.workspace.ensureAgentDirectChannel(partner);
+  const other = old.workspace.upsertOrganization({name:"Another workspace"});
+  old.workspace.setActiveOrganizationId(other.id);
+  const save = channelId => handleCapabilityFlow(old.signalFlows, "plugin_capability_flow_upsert", {
+    agentId:partner.id, channelId, endpointId:"ep:ext:sample:123", slug:"sample", actionId:"page.read",
+    enabled:true, paramsTemplate:{pageId:"{{payload.externalMessageId}}"},
+  }, () => {}, channel.orgId).id;
+  const valid = save(channel.id), orphan = save("channel:gone");
+  const global = old.signalFlows.upsertFlow({title:"Shared",source:{kind:"webhook"},target:{kind:"create_matter"}});
+  old.db.exec(`UPDATE signal_flow_rules SET org_id=NULL;
+    DELETE FROM schema_migrations WHERE version>15;
+    UPDATE schema_meta SET value='15' WHERE key='schema_version';
+    PRAGMA user_version=15;`);
+  old.close();
+  const store = new AgentStore(dir);
+  t.after(() => store.close());
+  assert.ok(store.migrationReport.appliedVersions.includes(16));
+  assert.ok(store.migrationReport.backupPath);
+  assert.equal(store.signalFlows.getFlow(valid).orgId,channel.orgId);
+  assert.equal(store.signalFlows.getFlow(valid).enabled,true);
+  assert.equal(store.signalFlows.getFlow(orphan).enabled,false);
+  assert.deepEqual(store.signalFlows.listFlows({orgId:"unrelated"}).map(r=>r.id),[global.id]);
+  assert.deepEqual(store.db.prepare("PRAGMA foreign_key_check").all(),[]);
+});
+
+test("v20 adds empty local delivery receipts without inferring acceptance from v19 result hashes", t => {
+  const dir = makeTempDir(t);
+  const old = new AgentStore(dir);
+  const { id } = old.createSchedule({
+    requestId: "legacy", title: "旧规则", text: "检查库存", startsAt: Date.now() + 3600000,
+    cadence: "daily", timeZone: "Asia/Shanghai", notifyConnectorBindingId: "old-binding",
+  });
+  old.background.recordScheduleResultFingerprint(id, "not-a-receipt", false, Date.now());
+  const before = old.background.schedule(id);
+  old.db.exec(`
+    DROP TABLE automation_deliveries;
+    DELETE FROM schema_migrations WHERE version > 19;
+    UPDATE schema_meta SET value='19' WHERE key='schema_version';
+    PRAGMA user_version=19;
+  `);
+  old.close();
+  const migrated = new AgentStore(dir);
+  t.after(() => migrated.close());
+  assert.ok(migrated.migrationReport.backupPath);
+  assert.ok(migrated.migrationReport.appliedVersions.includes(20));
+  assert.deepEqual(migrated.background.schedule(id), before);
+  assert.deepEqual(migrated.db.prepare("SELECT * FROM automation_deliveries").all(), []);
+  assert.deepEqual(migrated.db.prepare("PRAGMA foreign_key_check").all(), []);
+});
+
+test("v19 keeps v18 paused schedules and change baselines intact", (t) => {
+  const dir = makeTempDir(t);
+  const old = new AgentStore(dir);
+  const { id } = old.createSchedule({
+    requestId: "legacy", title: "存量规则", text: "核对库存", startsAt: Date.now() + 3600000,
+    cadence: "daily", timeZone: "Asia/Shanghai", onlyNotifyOnChange: true,
+  });
+  old.setScheduleEnabled(id, false);
+  old.background.recordScheduleToolOutputHash(id, "prior", false, Date.now());
+  const before = old.background.schedule(id);
+  old.db.exec(`
+    ALTER TABLE task_schedules DROP COLUMN schedule_config_json;
+    DELETE FROM schema_migrations WHERE version > 18;
+    UPDATE schema_meta SET value='18' WHERE key='schema_version';
+    PRAGMA user_version=18;
+  `);
+  old.close();
+  const migrated = new AgentStore(dir);
+  t.after(() => migrated.close());
+  assert.ok(migrated.migrationReport.backupPath);
+  assert.ok(migrated.migrationReport.appliedVersions.includes(19));
+  assert.deepEqual(migrated.background.schedule(id), before);
+  assert.deepEqual(migrated.db.prepare("PRAGMA foreign_key_check").all(), []);
+});
+
+test("v18 adds durable partner creation to v17 without changing existing matter state", t => {
+  const dir = makeTempDir(t);
+  const old = new AgentStore(dir);
+  const task = old.createBackgroundTask({ requestId: "v17-demo", title: "保留", text: "历史事项" });
+  old.db.exec(`
+    ALTER TABLE background_tasks DROP COLUMN partner_creation_json;
+    DELETE FROM schema_migrations WHERE version > 17;
+    UPDATE schema_meta SET value='17' WHERE key='schema_version';
+    PRAGMA user_version=17;
+  `);
+  old.close();
+  const migrated = new AgentStore(dir);
+  t.after(() => migrated.close());
+  assert.ok(migrated.migrationReport.backupPath);
+  assert.ok(migrated.migrationReport.appliedVersions.includes(18));
+  assert.deepEqual(migrated.background.task(task.id), task);
+  assert.equal(migrated.db.prepare("PRAGMA foreign_key_check").all().length, 0);
+});
+
+test("v17 backs up an older endpoint table, keeps original account across restarts and refuses swapped actors", t => {
+  const dir = makeTempDir(t);
+  const old = new AgentStore(dir);
+  const source = old.connectors.upsertEndpoint({platform:"feishu",identityKind:"bot",label:"Original",
+    externalAppId:"app:1",enabled:true,config:{ownerDmChatId:"original-chat"}});
+  old.db.exec(`
+    DROP TABLE connector_chat_origins;
+    ALTER TABLE platform_endpoints RENAME COLUMN external_actor_id TO bot_open_id;
+    UPDATE platform_endpoints SET bot_open_id='original-bot';
+    DELETE FROM schema_migrations WHERE version>16;
+    UPDATE schema_meta SET value='16' WHERE key='schema_version';
+    PRAGMA user_version=16;
+  `);
+  old.close();
+  const migrated = new AgentStore(dir);
+  assert.ok(migrated.migrationReport.backupPath);
+  assert.ok(migrated.migrationReport.appliedVersions.includes(17));
+  assert.equal(migrated.connectors.getEndpoint(source.id).externalActorId,"original-bot");
+  assert.equal(migrated.connectors.getEndpoint(source.id).credentialKey,source.credentialKey);
+  migrated.connectors.updateEndpointIdentity(source.id,{externalActorId:"replacement-bot"});
+  migrated.close();
+  const reopened = new AgentStore(dir);
+  t.after(() => reopened.close());
+  assert.deepEqual(reopened.migrationReport.appliedVersions,[]);
+  assert.equal(reopened.connectors.matchesChatOrigin(reopened.connectors.getEndpoint(source.id)),false);
+  assert.deepEqual(reopened.db.prepare("PRAGMA foreign_key_check").all(),[]);
+});
+
+test("v21 indexes legacy task originals without reading blobs, retains inputs and prunes deleted tasks", (t) => {
+  const dir = makeTempDir(t);
+  const old = new AgentStore(dir);
+  const org = old.workspace.upsertOrganization({ name: "在库工作区", activate: true });
+  const original = old.createBackgroundTask({
+    requestId: "legacy-source", orgId: org.id, title: "报价", text: "比价",
+    attachments: [{ name: "供应商.txt", mimeType: "text/plain", base64: "YWJj" }],
+  });
+  for (const source of ["background_tasks", "agent_mailbox"]) {
+    for (const event of ["insert", "update", "delete"]) {
+      old.db.exec(`DROP TRIGGER work_history_${source}_${event}`);
+    }
+  }
+  old.db.exec(`
+    DROP TABLE work_history_inputs;
+    DROP TABLE work_history_terms;
+    DROP TABLE work_history_snapshots;
+    DROP TABLE work_history_files;
+    DELETE FROM schema_migrations WHERE version > 20;
+    UPDATE schema_meta SET value='20' WHERE key='schema_version';
+    PRAGMA user_version=20;
+  `);
+  old.close();
+  const migrated = new AgentStore(dir);
+  t.after(() => migrated.close());
+  assert.ok(migrated.migrationReport.backupPath);
+  assert.ok(migrated.migrationReport.appliedVersions.includes(21));
+  assert.equal(migrated.db.prepare("SELECT COUNT(hash) AS n FROM work_history_files").get().n, 0);
+  const link = migrated.db.prepare("SELECT task_id,artifact_id FROM work_history_inputs").get();
+  assert.equal(link.task_id, original.id);
+  assert.equal(link.artifact_id, original.attachmentIds[0]);
+  assert.deepEqual(migrated.background.task(original.id).attachmentIds, original.attachmentIds);
+  migrated.db.prepare("DELETE FROM background_tasks WHERE id=?").run(original.id);
+  assert.equal(migrated.db.prepare("SELECT COUNT(*) AS n FROM work_history_inputs").get().n, 0);
+  assert.deepEqual(migrated.db.prepare("PRAGMA foreign_key_check").all(), []);
 });

@@ -1,0 +1,333 @@
+import type { AgentTool, AgentToolResult } from "@earendil-works/pi-agent-core";
+import type { McpToolDescriptor } from "./mcp/types.ts";
+import { boundText, errorMessage } from "./protocol.ts";
+import type { RuntimeLaunchRequest, RuntimeMcpEndpoint } from "./runtime-adapter.ts";
+import {
+  buildRuntimePermissionOptions,
+  classifyKeylineNativeMcpPermission,
+  classifyPluginTool,
+  type PauseableTimeout,
+} from "./runtime-permissions.ts";
+
+import { piBudget } from "./pi-policy.ts";
+import { unpackToolResult, type ToolResponse } from "./pi-tool-result.ts";
+
+const DISCOVER = "keyline_find_tools";
+const GATEWAY = new Set(["keyline_toolset_help", "keyline_toolset_read", "keyline_toolset_exec"]);
+const MAX_INITIAL_BYTES = 6_000;
+const MAX_RESULT_BYTES = 10_240;
+
+const DENIED = "该工具操作未获授权，已停止执行。";
+
+function redact(text: string, token?: string): string {
+  return (token ? text.replaceAll(token, "[已隐藏]") : text)
+    .replace(/\bBearer\s+[^\s"',}]+/gi, "Bearer [已隐藏]")
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}/g, "[已隐藏]")
+    .replace(/("(?:access[_-]?token|refresh[_-]?token|token|api[_-]?key|password|secret|authorization|cookie)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi, '$1"[已隐藏]"');
+}
+
+function textResult(text: string, isError = false): AgentToolResult {
+  return { content: [{ type: "text", text }], details: undefined, isError };
+}
+
+// Only a run-scoped LocalMcpBridge (or its local broker) can see the host grant.
+// Neither the cloud fetch function nor a model-supplied address participates here.
+async function rpc<T>(endpoint: RuntimeMcpEndpoint, signal: AbortSignal, method: string, params = {}): Promise<T> {
+  if (!/^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(endpoint.url) || !endpoint.token) {
+    throw new Error("本机工具授权地址无效。");
+  }
+  const response = await fetch(endpoint.url, {
+    method: "POST", signal, redirect: "error",
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + endpoint.token },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  if (!response.ok) throw new Error("本机工具连接或授权已失效。");
+  const packet = await response.json() as { error?: { message?: string }; result?: T };
+  if (packet.error || !packet.result) throw new Error(packet.error?.message || "本机工具未返回结果。");
+  return packet.result;
+}
+
+// Native descriptions are English. Pick common Chinese intents locally instead
+// of paying for a separate model request to identify a tool.
+const INTENTS = new Map<string, RegExp>([
+  ["project_list_files", /文件|修复|代码|仓库|项目|issue/],
+  ["project_read_file", /文件|修复|代码|仓库|项目|issue/],
+  ["project_write_file", /修改|修复|代码|仓库|项目|issue/],
+  ["shell", /shell|命令|终端|脚本|编[译码]|构建|代码|运行|测试|仓库|修复|\b(?:cli|git|gh|node|npm|python3?|bash|pwd|ls)\b/],
+  ["external_mcp_list", /mcp|外部工具|已挂载/],
+  ["external_mcp_call", /mcp|外部工具|已挂载/],
+  ["edit_document", /修改|更改|修订|替换|改成|改为|改一下|编辑文档|edit_document|replace/],
+  ["create_document", /文档|工作簿|表格|纪要|简报|幻灯片|制作|汇报|报告|word|excel|ppt|docx|xlsx|pdf/],
+  ["analyze_data", /分析|汇总|排序|筛选|统计|分组|清洗|订单|csv|xlsx|json/],
+  ["read_document", /附件|读取|查看|核对|提取|文档|表格|报告|docx|pdf|pptx|xlsx|csv/],
+  ["organize_files", /打包|整理文件|整理附件|归类|压缩包|转换|zip/],
+  ["view_image", /截图|图片|看图|裁剪|识图|图像|放大/],
+  ["browser_open", /浏览器|网站|网页|https?:/],
+  ["browser_snapshot", /浏览器|网站|网页|https?:|页面|快照/],
+  ["browser_screenshot", /网页截图|浏览器截图|截屏|截图/],
+  ["browser_scroll", /滚动|下翻|上翻|下拉|翻页/],
+  ["browser_click", /点击|点选/],
+  ["browser_type", /填写|输入框|填表/],
+  ["memory_search", /记忆|还记得|偏好|之前提到/],
+  ["memory_write", /记住|记下来|忘掉/],
+  ["skill_read", /浏览器|网页|技能|\$[a-z]/],
+  ["keyline_list_tools", /小工具|微工具/],
+  ["keyline_run_tool", /小工具|微工具/],
+  ["team_list_agents", /伙伴|团队成员/],
+  ["project_wiki_read", /资料库|项目文档/],
+  ["artifact_list", /附件|上传的文件/],
+  ["artifact_read", /附件|上传的文件/],
+]);
+
+function rank(tool: McpToolDescriptor, query: string) {
+  const name = tool.name.toLowerCase();
+  const terms = query.split(/[^\p{L}\d_-]+/u).filter(t => t.length > 1).slice(0, 48);
+  if (terms.includes(name)) return 100;
+  if (INTENTS.get(name)?.test(query)) return 50;
+  const description = tool.description.toLowerCase();
+  return terms.reduce((score, term) => score + (name.includes(term) ? 3 : term.length > 3 && description.includes(term) ? 1 : 0), 0);
+}
+
+function signature(name: string, input: unknown): string {
+  const payload = JSON.stringify(input, (_, value) => value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)))
+    : value);
+  return name + ":" + payload;
+}
+
+function approvalDenied(text: string, failed: boolean): boolean {
+  if (failed) return /用户(?:已)?(?:拒绝|未批准|取消)|主人(?:已)?拒绝|user (?:denied|rejected)/i.test(text);
+  try {
+    const result = JSON.parse(text);
+    return result?.approved === false || result?.status === "rejected"
+      || (typeof result?.message === "string" && /用户(?:已)?(?:拒绝|未批准|取消)/.test(result.message));
+  } catch { return false; }
+}
+
+export class PiTools {
+  private readonly catalog = new Map<string, McpToolDescriptor>();
+  private readonly initial: AgentTool[] = [];
+  private readonly discovered = new Map<string, AgentTool>();
+  private readonly repeats = new Map<string, number>();
+  private calls = 0;
+  private readonly limit: number;
+  readonly deliveries = new Map<string, string>();
+  private readonly changedAt = new Map<string, number>();
+  private changes = 0;
+  stopped?: string;
+  handoff?: string;
+
+  private readonly request: RuntimeLaunchRequest;
+  private readonly signal: AbortSignal;
+  private readonly timer: PauseableTimeout;
+
+  constructor(request: RuntimeLaunchRequest, signal: AbortSignal, timer: PauseableTimeout) {
+    this.request = request;
+    this.limit = piBudget(request).tools;
+    this.signal = signal;
+    this.timer = timer;
+  }
+
+  async load(hasRecentFiles = false) {
+    const { mcpEndpoint, prompt, quickMode } = this.request;
+    if (!mcpEndpoint || quickMode) return;
+    const { tools } = await rpc<{ tools: McpToolDescriptor[] }>(mcpEndpoint, this.signal, "tools/list");
+    const query = [prompt, ...this.request.attachments.map(a => a.name.split(".").pop())].join(" ").toLowerCase();
+    for (const tool of tools) {
+      if (tool.name === DISCOVER || !/^[a-zA-Z0-9_-]{1,64}$/.test(tool.name) || !tool.inputSchema) continue;
+      this.catalog.set(tool.name, tool);
+    }
+    // Keep the native, permission-filtered gateway available. Add direct matches
+    // without sending every plugin's full schema on every model request.
+    const focused = /_document|analyze_data|organize_files|文档|表格|汇总|统计|纪要|简报|幻灯片|打包|转换|pdf|ppt|docx|xlsx|excel|word|csv|zip|识图|图片|图像/.test(query);
+    const tabular = this.request.attachments.some(a => /\.(xlsx|csv|tsv|json)$/i.test(a.name))
+      && /汇总|筛选|分组|统计|排序/.test(query) && !/ppt|docx|pdf|word|多表|图表/.test(query);
+    const canDeferGateway = focused && !/网页|浏览器|https?:|工具包/.test(query);
+    // The foreground desk can require a tracked handoff for formal work.
+    // Make its schema visible before the first call, not after a failed guess.
+    const handoff = this.request.piForegroundDesk && !tabular
+      && /纪要|简报|汇报|报告|幻灯片|演示稿|ppt|docx|word|pdf|后台任务/.test(query);
+    // With only inline source material the writer verifies its own output.
+    // Leave the reader discoverable for further inspection or recovery.
+    const inlineDraft = !hasRecentFiles && !this.request.attachments.length
+      && /生成|创建|制作|整理|写成|撰写|做成|create_document/.test(query)
+      && !/附件|读取|回读|查看|提取|检查内容|核对内容|对照|对比|修改|修订|read_document/.test(query)
+      && this.catalog.get("create_document")?.annotations && INTENTS.get("create_document")!.test(query);
+    const ranked = [...this.catalog.values()].map(tool => ({
+      tool, score: handoff && tool.name === "matter_create" && tool.annotations ? 100
+        : GATEWAY.has(tool.name) ? (focused ? 1 : 1_000) : rank(tool, query),
+    })).sort((a, b) => b.score - a.score);
+    let remaining = MAX_INITIAL_BYTES;
+    const deferred: string[] = [];
+    for (const { tool, score } of ranked) {
+      const size = Buffer.byteLength(JSON.stringify(tool));
+      // analyze_data can export a verified workbook itself. Defer the general
+      // writer and reader until the model explicitly asks for custom layout.
+      const defer = (inlineDraft && tool.name === "read_document") ||
+        (tabular && ["create_document", "read_document"].includes(tool.name)
+          && !query.includes(tool.name) && this.catalog.get("analyze_data")?.annotations);
+      const full = this.initial.length >= 7 || (size > remaining && score < 50) || (score === 0 && ranked.length > 7);
+      if (defer || (GATEWAY.has(tool.name) ? canDeferGateway : full)) {
+        deferred.push(tool.name);
+        continue;
+      }
+      this.initial.push(this.wrap(tool));
+      remaining -= size;
+    }
+    if (deferred.length) this.initial.push(this.findTool(deferred));
+    this.initial.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  hasNative(name: string) {
+    return !!this.catalog.get(name)?.annotations;
+  }
+
+  current() {
+    return [...this.initial, ...this.discovered.values()];
+  }
+
+  private findTool(names: string[]): AgentTool {
+    return {
+      name: DISCOVER, label: "查找工具",
+      description: "按名称或关键词加载最多 4 个已授权工具，下轮可直接调用。可选工具含 " + boundText(names.sort().join(", "), 1_500),
+      parameters: { type: "object", properties: { query: { type: "string", minLength: 1, maxLength: 256 } }, required: ["query"], additionalProperties: false },
+      execute: async (_, args) => {
+        const query = String((args as { query: string }).query).trim().toLowerCase();
+        const selected = names.map(name => this.catalog.get(name)!)
+          .map(tool => ({ tool, score: rank(tool, query) }))
+          .filter(item => item.score > 0).sort((a, b) => b.score - a.score).slice(0, 4);
+        for (const { tool } of selected) {
+          this.discovered.delete(tool.name);
+          this.discovered.set(tool.name, this.wrap(tool));
+        }
+        while (this.discovered.size > 6) this.discovered.delete(this.discovered.keys().next().value!);
+        return textResult(selected.length
+          ? "已加载 " + selected.map(({ tool }) => tool.name).join(", ")
+          : "没有匹配项。请换用简短关键词，或查看 keyline_toolset_help 可用的工具包。");
+      },
+    };
+  }
+
+  private wrap(tool: McpToolDescriptor): AgentTool {
+    return {
+      name: tool.name, label: tool.name, description: boundText(tool.description, 750),
+      parameters: tool.inputSchema,
+      execute: async (_, args) => {
+        this.signal.throwIfAborted();
+        if (this.stopped) return textResult(this.stopped, true);
+        const endpoint = this.request.mcpEndpoint!;
+        let text: string;
+        let failed: boolean;
+        let images: Awaited<ReturnType<typeof unpackToolResult>>["images"] = [];
+        try {
+          const call = (name: string, input: unknown) => rpc<ToolResponse>(
+            endpoint, this.signal, "tools/call", { name, arguments: input },
+          );
+          const result = await call(tool.name, args);
+          failed = !!result.isError;
+          const actual = tool.annotations && /^keyline_toolset_(exec|read)$/.test(tool.name)
+            ? String((args as Record<string, unknown>).tool) : tool.name;
+          const canView = tool.annotations && this.catalog.get("view_image")?.annotations?.readOnlyHint;
+          ({ text, images } = await unpackToolResult(actual, result, canView ? id => call("view_image", { id }) : undefined));
+          if (!failed && tool.annotations) {
+            if ((actual === "matter_create" || actual === "secretary_create_matter")
+                && this.request.piForegroundDesk && !this.request.sessionTaskScope) {
+              const receipt = JSON.parse(text);
+              if (typeof receipt?.matterId === "string" && receipt.matterId.trim()
+                  && typeof receipt.ownerAgentId === "string" && receipt.ownerAgentId.trim()
+                  && receipt.matterPhase === "planning" && receipt.ok !== false) {
+                const owner = typeof receipt.ownerName === "string"
+                  ? boundText(redact(receipt.ownerName, endpoint.token).replace(/\s+/g, " ").trim(), 90) : "";
+                this.handoff = owner ? `已启动后台任务，由${owner}负责。完成后可在任务中查看结果。`
+                  : "已启动后台任务，完成后可在任务中查看结果。";
+              }
+            }
+            if (/^browser_(open|click|type|navigate|scroll|tabs)$/.test(actual)) {
+              const receipt = JSON.parse(text);
+              if (receipt?.ok === false) failed = true;
+              else this.changes++;
+              if (receipt?.verification && receipt.verification.textFound !== true)
+                text += "\n尚未确认结果，请重新读取快照。不要重复提交。";
+            }
+            if (["create_document", "edit_document", "organize_files", "analyze_data"].includes(actual)) {
+              const out = JSON.parse(text);
+              if (out.savedAndChecked && out.artifact?.id) this.deliveries.set(out.artifact.id, out.artifact.name);
+            }
+          }
+        } catch (err) {
+          this.signal.throwIfAborted();
+          text = errorMessage(err, endpoint.token);
+          failed = true;
+        }
+        if (approvalDenied(text, failed)) {
+          this.stopped = DENIED;
+          return textResult(DENIED, true);
+        }
+        const safe = redact(text, endpoint.token);
+        const clipped = boundText(safe, MAX_RESULT_BYTES);
+        const output = textResult(clipped === safe ? safe : clipped + "\n[内容已截短。如需更多，请缩小范围或分页读取。]", failed);
+        output.content.push(...images);
+        return output;
+      },
+    };
+  }
+
+  async before(name: string, args: unknown) {
+    this.signal.throwIfAborted();
+    if (this.handoff) return { block: true, terminate: true, reason: "已交接后台，跳过重复的前台操作。" };
+    if (this.stopped) return this.block(this.stopped);
+    const gateway = this.hasNative(name) && /^keyline_toolset_(read|exec)$/.test(name)
+      ? args as Record<string, unknown> : undefined;
+    const actual = gateway ? String(gateway.tool) : name;
+    const key = signature(actual, gateway ? gateway.input ?? {} : args);
+    const scroll = this.hasNative(name) && actual === "browser_scroll";
+    // A fresh snapshot after page interaction is not a polling loop.
+    const browserRead = this.hasNative(name) && (actual === "browser_snapshot" || actual === "browser_screenshot");
+    if (browserRead && this.changedAt.get(key) !== this.changes) {
+      this.repeats.delete(key);
+      this.changedAt.set(key, this.changes);
+    }
+    const count = (this.repeats.get(key) ?? 0) + 1;
+    this.repeats.set(key, count);
+    if (++this.calls > this.limit || count > (scroll ? 8 : 2)) {
+      return this.block("已停止重复或过多的工具调用，请缩小任务范围后继续。");
+    }
+    if (name === DISCOVER) return;
+    const tool = this.catalog.get(name);
+    if (!tool) return this.block(DENIED);
+    const mode = this.request.executionSafetyMode ?? this.request.agent.executionSafetyMode ?? "workspace_write";
+    // Only native descriptors have host annotations. Plugin authority comes from
+    // the run's grant lookup, never from arguments or a trusted-looking name.
+    // These built-ins apply the live grant and action-specific approvals in the host.
+    // Never authorize a plugin or external tool based on its name alone.
+    const hosted = tool.annotations && ["shell", "external_mcp_list", "external_mcp_call", "project_list_files", "project_read_file", "project_write_file"].includes(name);
+    if (hosted && (mode === "readonly" || (this.request.externalTrustScope ?? "owner") !== "owner")) return this.block(DENIED);
+    const decision = hosted ? { decision: "allow" as const, actionKind: "extension_write" as const } : tool.annotations
+      ? classifyKeylineNativeMcpPermission(name, mode, { server: "keyline", toolName: name, arguments: args })
+      : classifyPluginTool(name, mode, this.request.resolvePluginToolRisk);
+    if (decision?.decision === "reject") return this.block(DENIED);
+    const read = tool.annotations ? (tool.annotations.readOnlyHint || (name === "analyze_data"
+      && (args as Record<string,unknown>).export === undefined)) : this.request.resolvePluginToolRisk?.(name) === "read";
+    if (count > 1 && !read && !scroll && name !== "external_mcp_list") return this.block("检测到相同的写入请求，已停止以避免重复执行。");
+    if (read || decision?.decision === "allow") return; // Native writes use the host's own approval cards.
+    if (mode === "readonly" || !this.request.onPermissionRequest) return this.block(DENIED);
+    this.timer.pause();
+    try {
+      const result = await this.request.onPermissionRequest({
+        actionKind: decision?.actionKind ?? "extension_write", title: "允许调用 " + name + "？",
+        options: buildRuntimePermissionOptions({ allowSession: false }),
+        detail: { engine: "Keyline AI", toolName: name, toolInput: boundText(redact(JSON.stringify(args), this.request.mcpEndpoint?.token), 4_000) },
+      });
+      if (result !== "approved" && (typeof result === "string" || result?.status !== "approved")) return this.block(DENIED);
+    } catch {
+      return this.block(DENIED);
+    } finally {
+      this.timer.resume();
+    }
+  }
+
+  private block(reason: string) {
+    this.stopped = reason;
+    return { block: true, terminate: true, reason };
+  }
+}

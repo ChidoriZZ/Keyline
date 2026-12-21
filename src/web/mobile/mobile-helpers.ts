@@ -1,3 +1,4 @@
+import { renderInlineBlocksForExternalText, stripAgentDirectives } from "../../../packages/agent/text-sanitize.ts";
 import type {
   ActiveAsyncCommandSummary,
   AgentProfile,
@@ -8,6 +9,7 @@ import type {
   MatterSummary,
   TaskProject,
 } from "../../../packages/agent/protocol.ts";
+import { matterAttention } from "../../shared/matter-attention.ts";
 import {
   countPendingChatApprovalsByChannel,
   normalizeApprovalRequests,
@@ -16,6 +18,7 @@ import { getIntlLocale, tr } from "../../shared/i18n.ts";
 import {
   isMatterUnseen,
   partitionTaskRailMatters,
+  selectTaskRailMatters,
   resolveMatterInteractionState,
 } from "../../shared/matter-disposition.ts";
 import {
@@ -39,6 +42,12 @@ export interface MobileMatterStatusPresentation {
   label: string;
   tone: "warn" | "accent" | "info" | "muted" | "ok";
   unseen: boolean;
+}
+
+// Only transform assistant summaries, never the original user request or command.
+export function mobileCardSummary(raw: string): string {
+  if (!/```[ \t]*(?:a2ui(?:-tool)?|keyline-(?:a2ui|tool|card|snippet))\b/i.test(raw)) return raw;
+  return renderInlineBlocksForExternalText(raw).replace(/\*\*(.+?)\*\*/g, "$1") || stripAgentDirectives(raw);
 }
 
 export function formatMobileTime(ts: number | undefined, nowMs = Date.now()): string {
@@ -138,6 +147,7 @@ export function describeMobileMatterStatus(
 
 export function filterMobileMatters(params: {
   matters: readonly MatterSummary[];
+  pendingApprovalsByMatter?: ReadonlyMap<string, ApprovalRequest>;
   filter: MobileTaskFilter;
   projectId: string;
   query: string;
@@ -146,7 +156,8 @@ export function filterMobileMatters(params: {
   items: MatterSummary[];
   counts: Record<MobileTaskFilter, number>;
 } {
-  const { matters, filter, projectId, query, agentsById } = params;
+  const { filter, projectId, query, agentsById } = params;
+  const matters = selectTaskRailMatters(params.matters);
   const scopedByProject = projectId === "all"
     ? [...matters]
     : projectId === "unassigned"
@@ -157,7 +168,8 @@ export function filterMobileMatters(params: {
   const searched = normalizedQuery
     ? scopedByProject.filter((m) => {
         const owner = agentsById.get(m.ownerAgentId || m.task.ownerAgentId || "");
-        const haystack = `${m.task.title} ${m.bossSummary ?? ""} ${m.task.text ?? ""} ${owner?.name ?? ""}`.toLowerCase();
+        const attention = matterAttention(m, params.pendingApprovalsByMatter?.get(m.task.id));
+        const haystack = `${m.task.title} ${m.bossSummary ?? ""} ${m.task.text ?? ""} ${owner?.name ?? ""} ${attention?.text ?? ""}`.toLowerCase();
         return haystack.includes(normalizedQuery);
       })
     : scopedByProject;

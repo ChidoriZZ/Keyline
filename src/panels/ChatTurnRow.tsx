@@ -1,3 +1,5 @@
+import { partnerCreationReply } from "../../packages/agent/partner-creation-reply";
+import { stripProactiveHints } from "../../packages/agent/text-sanitize.ts";
 import { memo, useMemo, useState } from "react";
 import { Button, Tooltip } from "../../packages/ui/index.js";
 import type {
@@ -30,6 +32,8 @@ import { AgentRunError } from "./AgentRunError";
 import { RuntimeRecoveryCard } from "./RuntimeRecoveryCard";
 import { MATTER_PHASE_META, type CliLogEntry } from "./PaperclipViews";
 import { PartnerAvatar } from "./PartnerAvatar";
+import { browserReferenceName, copyableBrowserText, splitBrowserReferences } from "../shared/composer-syntax";
+import { formatBrowserReference, type BrowserReference } from "../../packages/agent/browser/references";
 import { UserMessageText } from "./UserMessageText";
 import {
   StreamCard,
@@ -139,6 +143,8 @@ export const ChatTurnRow = memo(function ChatTurnRow({
   const { tr } = useI18n();
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
+  const [editRefs, setEditRefs] = useState<BrowserReference[]>([]);
+  const editText = [editDraft.trim(), editRefs.map(formatBrowserReference).join("\n")].filter(Boolean).join("\n\n");
   const [resendingEdit, setResendingEdit] = useState(false);
 
   const { prompts, visibleReplies, combinedReplyText } = useMemo(() => {
@@ -148,8 +154,10 @@ export const ChatTurnRow = memo(function ChatTurnRow({
       const m = runMessages[i]!;
       if (m.role === "user") {
         nextPrompts.push(m);
-      } else if (m.role === "assistant" && (m.text.trim().length > 0 || (m.attachments?.length ?? 0) > 0)) {
-        nextVisibleReplies.push(m);
+      } else if (m.role === "assistant") {
+        // The same visible body feeds the transcript, copy action and external-send preview.
+        const text = stripProactiveHints(m.text, run.status === "running");
+        if (text.trim() || m.attachments?.length) nextVisibleReplies.push(text === m.text ? m : { ...m, text });
       }
     }
     const combined = logs && logs.length > 0
@@ -160,7 +168,7 @@ export const ChatTurnRow = memo(function ChatTurnRow({
       visibleReplies: nextVisibleReplies,
       combinedReplyText: combined,
     };
-  }, [runMessages, logs]);
+  }, [runMessages, logs, run.status]);
 
   const visibleArtifacts = useMemo(
     () => dedupeTurnArtifacts(run.artifacts, {
@@ -175,7 +183,7 @@ export const ChatTurnRow = memo(function ChatTurnRow({
     [runAgentName],
   );
 
-  const runDurationLabel = formatRunElapsedDuration(run);
+  const runDurationLabel = formatRunElapsedDuration(run, tr);
   const hasAssistantTurn = run.status === "running"
     || visibleReplies.length > 0
     || (run.thinking?.length ?? 0) > 0
@@ -192,6 +200,7 @@ export const ChatTurnRow = memo(function ChatTurnRow({
   return (
     <div
       className="agent-turn pp-paperclip-turn"
+      data-nav-turn={prompts.length ? run.id : undefined}
       data-historical={isHistorical ? "true" : undefined}
     >
       {prompts.map((msg) => {
@@ -245,6 +254,18 @@ export const ChatTurnRow = memo(function ChatTurnRow({
               if (editingMsgId === msg.id) {
                 return (
                   <div className="pp-user-inline-edit">
+                    {editRefs.length > 0 && (
+                      <div className="agent-composer-chips">
+                        {editRefs.map((ref) => (
+                          <span key={ref.id} className="agent-composer-chip" data-kind="browser" title={ref.host}>
+                            <span className="agent-composer-chip-label">@{browserReferenceName(ref)}</span>
+                            <button type="button" className="agent-composer-chip-remove" disabled={resendingEdit}
+                              aria-label={tr("移除引用 {label}", "Remove reference {label}", { label: ref.label })}
+                              onClick={() => setEditRefs((refs) => refs.filter((r) => r.id !== ref.id))}>×</button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <textarea
                       className="pp-user-inline-edit-textarea"
                       value={editDraft}
@@ -255,10 +276,10 @@ export const ChatTurnRow = memo(function ChatTurnRow({
                         if (e.key === "Escape" && !resendingEdit) {
                           e.preventDefault();
                           setEditingMsgId(null);
-                        } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && editDraft.trim() && onEditResend) {
+                        } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && editText && onEditResend) {
                           e.preventDefault();
                           setResendingEdit(true);
-                          void Promise.resolve(onEditResend(run, editDraft.trim()))
+                          void Promise.resolve(onEditResend(run, editText))
                             .then(() => setEditingMsgId(null))
                             .finally(() => setResendingEdit(false));
                         }
@@ -291,11 +312,11 @@ export const ChatTurnRow = memo(function ChatTurnRow({
                         <Button
                           variant="filled"
                           size="small"
-                          disabled={resendingEdit || !editDraft.trim()}
+                          disabled={resendingEdit || !editText}
                           onClick={() => {
-                            if (!onEditResend || !editDraft.trim()) return;
+                            if (!onEditResend || !editText) return;
                             setResendingEdit(true);
-                            void Promise.resolve(onEditResend(run, editDraft.trim()))
+                            void Promise.resolve(onEditResend(run, editText))
                               .then(() => setEditingMsgId(null))
                               .finally(() => setResendingEdit(false));
                           }}
@@ -342,7 +363,9 @@ export const ChatTurnRow = memo(function ChatTurnRow({
                               cleanBody,
                               Boolean(msg.attachments?.length),
                             );
-                            setEditDraft(body || cleanBody);
+                            const edit = splitBrowserReferences(body || cleanBody);
+                            setEditDraft(edit.body);
+                            setEditRefs(edit.refs);
                             setEditingMsgId(msg.id);
                           }}
                         >
@@ -363,7 +386,7 @@ export const ChatTurnRow = memo(function ChatTurnRow({
                         className="pp-msg-action-btn pp-msg-icon-btn"
                         data-copied={copiedMsgId === msg.id || undefined}
                         aria-label={copiedMsgId === msg.id ? tr("已复制", "Copied") : tr("复制", "Copy")}
-                        onClick={() => { void onCopyMessage(msg.id, cleanBody); }}
+                        onClick={() => { void onCopyMessage(msg.id, copyableBrowserText(cleanBody)); }}
                       >
                         <CopyActionIcon copied={copiedMsgId === msg.id} />
                       </button>
@@ -524,6 +547,8 @@ export const ChatTurnRow = memo(function ChatTurnRow({
 
           {/* Inline Top-Level Matter Status Cards Spawned by Secretary Triage */}
           {runMatters.map((matter) => {
+            if (matter.task.partnerCreation && visibleReplies.some(({ text }) =>
+              text.includes(partnerCreationReply(matter.task.id, matter.task.partnerCreation?.replyRunId)))) return null;
             const owner = agentsById.get(matter.ownerAgentId);
             const phaseMeta = MATTER_PHASE_META[matter.matterPhase] ?? MATTER_PHASE_META.running;
             return (
@@ -629,6 +654,7 @@ export const ChatTurnRow = memo(function ChatTurnRow({
             <RuntimeRecoveryCard
               status={run.status}
               error={run.error}
+              currentProviderId={run.runtimeProviderId ?? runProvider?.id}
               onContinue={() => onRecoverRun(
                 run,
                 prompts.map((p) => p.text.trim()).filter(Boolean).join("\n"),

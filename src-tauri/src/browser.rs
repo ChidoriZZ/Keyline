@@ -1,3 +1,7 @@
+pub(crate) mod dispatch;
+#[cfg(any(target_os = "windows", test))]
+pub(crate) mod viewport;
+
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Condvar, Mutex, OnceLock},
@@ -5,9 +9,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{bounded, unbounded, RecvTimeoutError, Sender};
+#[cfg(target_os = "macos")]
+use crossbeam_channel::RecvTimeoutError;
+use crossbeam_channel::{bounded, unbounded, Sender};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, Url};
+#[cfg(target_os = "macos")]
+use tauri::Manager;
+use tauri::{AppHandle, Emitter, Url};
 
 #[cfg(target_os = "macos")]
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -32,6 +40,7 @@ extern "C" {
         tab_id_utf8: *const c_char,
         url_utf8: *const c_char,
         profile_id_utf8: *const c_char,
+        preview: c_int,
     );
     fn keyline_browser_navigate_tab(
         tab_id_utf8: *const c_char,
@@ -40,6 +49,7 @@ extern "C" {
     );
     fn keyline_browser_close_tab(tab_id_utf8: *const c_char);
     fn keyline_browser_close_all_tabs();
+    fn keyline_browser_list_tabs(ctx: *mut c_void, cb: EvalCallback);
     fn keyline_browser_sync_viewport(
         host_wkwebview: *mut c_void,
         visible: c_int,
@@ -266,6 +276,13 @@ pub(crate) fn initialize(app: &AppHandle) {
                 let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
                 match kind {
                     "shortcut" => {
+                        #[cfg(target_os = "windows")]
+                        if event.get("key").and_then(Value::as_str) == Some("l") {
+                            use tauri::Manager;
+                            if let Some(win) = handle.get_webview_window(crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL) {
+                                let _ = win.set_focus();
+                            }
+                        }
                         let _ = handle.emit_to(
                             crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL,
                             "browser-shortcut",
@@ -280,7 +297,7 @@ pub(crate) fn initialize(app: &AppHandle) {
                         );
                         enqueue_sidecar(event);
                     }
-                    "new_tab" | "user_interact" => {
+                    "new_tab" | "user_interact" | "user_edit" => {
                         enqueue_sidecar(event);
                     }
                     "favicon_hint" => {
@@ -342,6 +359,10 @@ pub(crate) fn is_url_safe(raw: &str) -> Result<Url, String> {
 }
 
 pub(crate) fn tab_eval(app: &AppHandle, tab_id: &str, script: &str) -> Result<Value, String> {
+    tab_eval_with_timeout(app, tab_id, script, Duration::from_secs(10))
+}
+
+fn tab_eval_with_timeout(app: &AppHandle, tab_id: &str, script: &str, timeout: Duration) -> Result<Value, String> {
     if tab_id.trim().is_empty() {
         return Err(crate::i18n::tr("缺少目标页签 ID（tabId）。", "Missing target tab ID (tabId).").into());
     }
@@ -365,7 +386,7 @@ pub(crate) fn tab_eval(app: &AppHandle, tab_id: &str, script: &str) -> Result<Va
             keyline_browser_eval_tab(c_tab_id.as_ptr(), c_script.as_ptr(), ctx, eval_trampoline);
         }
         let result = rx
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(timeout)
             .map_err(|err| match err {
                 RecvTimeoutError::Timeout => crate::i18n::tr(
                     "内置浏览器脚本执行超时（10 秒）。",
@@ -383,7 +404,7 @@ pub(crate) fn tab_eval(app: &AppHandle, tab_id: &str, script: &str) -> Result<Va
 
     #[cfg(target_os = "windows")]
     {
-        crate::platform::webview_browser::tab_eval(app, tab_id, script)
+        crate::platform::webview_browser::tab_eval(app, tab_id, script, timeout)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -506,6 +527,7 @@ pub(crate) fn tab_create(
     raw_url: &str,
     wait_for_settle: bool,
     profile_id: Option<&str>,
+    preview: bool,
 ) -> Result<Value, String> {
     if tab_id.trim().is_empty() {
         return Err(crate::i18n::tr("缺少目标页签 ID（tabId）。", "Missing target tab ID (tabId).").into());
@@ -542,9 +564,14 @@ pub(crate) fn tab_create(
                 )
                 .to_owned()
             })?;
-        let (tx, rx) = bounded::<Result<(), String>>(1);
+        let (tx, rx) = bounded(1);
+        let timeout = Duration::from_secs(5);
+        let deadline = Instant::now() + timeout;
         workspace
             .with_webview(move |wv| {
+                if Instant::now() >= deadline {
+                    return;
+                }
                 unsafe {
                     keyline_browser_create_tab(
                         wv.inner(),
@@ -553,9 +580,10 @@ pub(crate) fn tab_create(
                         c_profile
                             .as_ref()
                             .map_or(std::ptr::null(), |s| s.as_ptr()),
+                        if preview { 1 } else { 0 },
                     );
                 }
-                let _ = tx.try_send(Ok(()));
+                let _ = tx.try_send(());
             })
             .map_err(|e| {
                 if crate::i18n::is_en() {
@@ -564,17 +592,19 @@ pub(crate) fn tab_create(
                     format!("无法访问 Keyline 主窗口 WebView：{e}")
                 }
             })?;
-        let _ = rx.recv_timeout(Duration::from_secs(5));
+        rx.recv_deadline(deadline).map_err(|_| {
+            crate::i18n::tr("等待原生浏览器创建页签超时。", "Timed out creating the native browser tab.").to_owned()
+        })?;
     }
 
     #[cfg(target_os = "windows")]
     {
-        crate::platform::webview_browser::tab_create(app, tab_id, parsed_url, profile_id)?;
+        crate::platform::webview_browser::tab_create(app, tab_id, parsed_url, profile_id, preview)?;
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (app, profile_id);
+        let _ = (app, profile_id, preview);
         return Err(crate::i18n::tr(
             "当前平台暂未实现内嵌多页签 WebView。",
             "Embedded multi-tab WebView is not implemented on this platform.",
@@ -690,11 +720,10 @@ pub(crate) fn tab_close(app: &AppHandle, tab_id: &str) -> Result<Value, String> 
     }
     #[cfg(target_os = "macos")]
     {
-        if let Ok(c_tab_id) = CString::new(tab_id) {
-            unsafe {
-                keyline_browser_close_tab(c_tab_id.as_ptr());
-            }
-        }
+        let c_tab_id = CString::new(tab_id).map_err(|_| {
+            crate::i18n::tr("页签 ID 包含无效字符。", "Tab ID contains invalid characters.").to_owned()
+        })?;
+        wait_for_native_close(app, move || unsafe { keyline_browser_close_tab(c_tab_id.as_ptr()) })?;
     }
     #[cfg(target_os = "windows")]
     {
@@ -706,9 +735,7 @@ pub(crate) fn tab_close(app: &AppHandle, tab_id: &str) -> Result<Value, String> 
 pub(crate) fn tab_close_all(app: &AppHandle) -> Result<Value, String> {
     let _ = app;
     #[cfg(target_os = "macos")]
-    unsafe {
-        keyline_browser_close_all_tabs();
-    }
+    wait_for_native_close(app, || unsafe { keyline_browser_close_all_tabs() })?;
     #[cfg(target_os = "windows")]
     {
         crate::platform::webview_browser::tab_close_all(app);
@@ -716,7 +743,39 @@ pub(crate) fn tab_close_all(app: &AppHandle) -> Result<Value, String> {
     Ok(json!({ "ok": true }))
 }
 
+#[cfg(target_os = "macos")]
+fn wait_for_native_close(app: &AppHandle, close: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    let (tx, rx) = bounded(1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    app.run_on_main_thread(move || {
+        if Instant::now() >= deadline {
+            return;
+        }
+        close();
+        let _ = tx.try_send(());
+    }).map_err(|err| err.to_string())?;
+    rx.recv_deadline(deadline).map_err(|_| {
+        crate::i18n::tr("等待原生浏览器关闭页签超时，请重试。", "Timed out closing native browser tabs. Please try again.").to_owned()
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn tab_list() -> Result<Value, String> {
+    let (tx, rx) = bounded::<Result<Value, String>>(1);
+    let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+    unsafe { keyline_browser_list_tabs(ctx, eval_trampoline) };
+    rx.recv_timeout(Duration::from_secs(5)).map_err(|_| {
+        crate::i18n::tr("读取原生浏览器页签超时。", "Timed out listing native browser tabs.").to_owned()
+    })?
+}
+
 pub(crate) fn reveal_tab(app: &AppHandle, payload: Value) -> Result<Value, String> {
+    if payload.get("reason").and_then(Value::as_str) == Some("present") {
+        // A partner's optional preview must never summon the app or steal focus.
+        app.emit_to(crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL, "browser-present-tab", payload)
+            .map_err(|e| e.to_string())?;
+        return Ok(json!({ "ok": true }));
+    }
     let handle = app.clone();
     let payload_for_main = payload.clone();
     let (tx, rx) = bounded::<Result<(), String>>(1);
@@ -750,7 +809,10 @@ pub(crate) fn browser_viewport_sync(
     width: f64,
     height: f64,
     active_tab_id: Option<String>,
+    dispatch_disabled: Option<bool>,
+    bookmarked: Option<bool>,
 ) -> Result<(), String> {
+    dispatch::sync(visible && active_tab_id.is_some(), dispatch_disabled.unwrap_or(false), bookmarked.unwrap_or(false));
     #[cfg(target_os = "macos")]
     {
         let Some(workspace) = app.get_webview_window(crate::launcher::AGENT_WORKSPACE_WINDOW_LABEL)
@@ -776,9 +838,9 @@ pub(crate) fn browser_viewport_sync(
             })
             .map_err(|e| {
                 if crate::i18n::is_en() {
-                    format!("Failed to sync embedded browser viewport: {e}")
+                    format!("Failed to sync built-in browser viewport: {e}")
                 } else {
-                    format!("同步内嵌浏览器视口失败：{e}")
+                    format!("同步内置浏览器视口失败：{e}")
                 }
             })?;
         Ok(())
@@ -816,7 +878,7 @@ pub(crate) async fn browser_popup_bookmark_menu(
     app: AppHandle,
     x: f64,
     y: f64,
-    mut folder: Value,
+    folder: Value,
 ) -> Result<Option<BookmarkMenuSelection>, String> {
     #[cfg(target_os = "macos")]
     {
@@ -830,6 +892,7 @@ pub(crate) async fn browser_popup_bookmark_menu(
                     )
                     .to_owned()
                 })?;
+            let mut folder = folder;
             crate::browser_favicons::attach_menu_icon_paths(&app, &mut folder);
             let serialized = serde_json::to_string(&folder).map_err(|e| {
                 if crate::i18n::is_en() {
@@ -904,7 +967,8 @@ pub(crate) async fn browser_popup_bookmark_menu(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (app, x, y, folder);
-        Ok(None)
+        // A cancelled native menu returns None. Unsupported platforms must open the drawer.
+        Err(crate::i18n::tr("请使用书签侧栏。", "Use the bookmarks drawer.").into())
     }
 }
 

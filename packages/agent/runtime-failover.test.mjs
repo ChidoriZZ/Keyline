@@ -9,6 +9,8 @@ import {
   isFailoverEligibleError,
   resolveProviderChain,
 } from "./runtime-failover.ts";
+import { RuntimePoolScheduler } from "./runtime-pool.ts";
+import { runtimeEngineKey } from "./runtime-catalog.ts";
 import { RuntimeQuotaService } from "./runtime-quota.ts";
 import { AgentStore } from "./store.ts";
 
@@ -20,6 +22,109 @@ function makeMockCli(dir, name, scriptBody) {
 }
 
 describe("runtime failover & retry-with-runtime", () => {
+  it("starts Codex on credits and only switches for a spending cap, exhausted credits or a 429", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "keyline-codex-credits-"));
+    const store = new AgentStore(dir);
+    const engine = new AgentEngine(store, async () => ({ output: null }), () => {});
+    try {
+      const fixture = join(dir, "quota.json");
+      const codex = store.workspace.upsertProvider({
+        id: "rt:codex", name: "Codex", kind: "cli_process", preset: "codex", available: true,
+        command: makeMockCli(dir, "mock-codex.mjs", `
+          import { readFileSync } from "node:fs";
+          import { createInterface } from "node:readline";
+          const { rateLimits, rejectTurn } = JSON.parse(readFileSync(${JSON.stringify(fixture)}, "utf8"));
+          const send = (frame) => console.log(JSON.stringify({ jsonrpc: "2.0", ...frame }));
+          const threadId = "thread-credits";
+          const turnId = "turn-credits";
+          createInterface({ input: process.stdin }).on("line", (line) => {
+            const { id, method } = JSON.parse(line);
+            const reply = (result) => send({ id, result });
+            const notify = (method, params) => send({ method, params });
+            if (method === "initialize") reply({ userAgent: "codex/test" });
+            else if (method === "account/read") reply({ account: { type: "chatgpt", planType: "pro" } });
+            else if (method === "account/rateLimits/read") {
+              reply({ rateLimits, ordinaryUsageAllowed: rateLimits.primary.usedPercent < 100 });
+            } else if (method === "thread/start") reply({ thread: { id: threadId } });
+            else if (method === "turn/start") {
+              reply({ turn: { id: turnId, status: "inProgress", items: [] } });
+              notify("account/rateLimits/updated", { rateLimits });
+              if (!rejectTurn) {
+                notify("item/agentMessage/delta", { threadId, turnId, itemId: "message", delta: "CODEX" });
+              }
+              notify("turn/completed", {
+                threadId, turn: { id: turnId, items: [], status: rejectTurn ? "failed" : "completed",
+                  error: rejectTurn ? { message: "HTTP 429 rate limit exceeded" } : null },
+              });
+            } else if (id != null) reply({});
+          });
+        `),
+        config: { argsTemplate: ["exec", "--json", "-"], mcpInjectMode: "none" },
+      });
+      const backup = store.workspace.upsertProvider({
+        id: "rt:backup", name: "Backup", kind: "cli_process", preset: "custom", available: true,
+        command: makeMockCli(dir, "backup.mjs", 'console.log("BACKUP");'),
+        config: {},
+      });
+      const agent = store.workspace.upsertAgent({
+        name: "Codex 额度回归", runtimeProviderId: codex.id, workspacePolicy: "isolated_dir",
+      });
+      await engine.handle("runtime_pool_settings_update", {
+        engineKey: runtimeEngineKey(codex),
+        failoverPolicy: { backupEngineKeys: [runtimeEngineKey(backup)], reservePercent: 10 },
+      });
+
+      const run = async (title, expectedProviders) => {
+        const matter = await engine.handle("matter_create", { title, text: "请继续任务", ownerAgentId: agent.id });
+        const deadline = Date.now() + 12_000;
+        let task = store.getMatterXray(matter.task.id).matter.task;
+        while (Date.now() < deadline && !["completed", "failed"].includes(task.status)) {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          task = store.getMatterXray(matter.task.id).matter.task;
+        }
+        assert.equal(task.status, "completed", task.error);
+        const starts = store.db.prepare("SELECT payload FROM events WHERE kind = 'started' AND run_id = ? ORDER BY seq")
+          .all(task.runId).map(({ payload }) => JSON.parse(payload).provider);
+        assert.deepEqual(starts, expectedProviders, title);
+        assert.equal(task.result.text, starts.at(-1) === codex.id ? "CODEX" : "BACKUP");
+      };
+      const readQuota = async ({ balance = "41447.49", usedPercent = 100, spendControlReached = false, rejectTurn = false } = {}) => {
+        writeFileSync(fixture, JSON.stringify({
+          rejectTurn,
+          rateLimits: {
+            primary: { usedPercent, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 3600 },
+            credits: { hasCredits: true, balance },
+            spendControlReached,
+            rateLimitReachedType: usedPercent === 100 ? "rate_limit_reached" : null,
+          },
+        }));
+        const [snapshot] = await engine.handle("runtime_quota_status", { providerId: codex.id, force: true });
+        return snapshot;
+      };
+
+      const credits = await readQuota();
+      await run("正积分，7 天窗口耗尽", [codex.id]);
+      assert.equal(credits.windows[0]?.remainingPercent, 0);
+      assert.ok(!credits.limitReached);
+      assert.equal(engine.runtimeQuota.getQuickHealth(codex).status, "warning");
+      await run("额度推送和回合完成后仍使用积分", [codex.id]);
+
+      assert.equal((await readQuota({ usedPercent: 15, spendControlReached: true })).limitReached, true);
+      await run("支出上限，周期窗口尚有余额", [backup.id]);
+      assert.equal((await readQuota({ balance: "0" })).limitReached, true);
+      await run("积分与周期窗口均耗尽", [backup.id]);
+
+      await readQuota({ rejectTurn: true });
+      await run("Codex 运行中返回 429", [codex.id, backup.id]);
+      assert.match((await readQuota()).rateLimitAlert?.message ?? "", /429/);
+      await run("真实限流期间事前切换", [backup.id]);
+    } finally {
+      await engine.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("classifies failover-eligible errors and promotes healthy fallback in preflight resolution", () => {
     assert.equal(isFailoverEligibleError("HTTP 429 Too Many Requests: rate limit exceeded"), true);
     assert.equal(isFailoverEligibleError("Unauthorized: invalid api key"), true);
@@ -59,7 +164,234 @@ describe("runtime failover & retry-with-runtime", () => {
     assert.match(handoff, /实现登录接口/);
   });
 
-  it("persists fallbackRuntimeProviderIds, fails over mid-run on 429 keeping workspace state, and supports matter_retry_with_runtime", async () => {
+  it("prefers backups at the quota threshold but keeps healthy main slots for automatic retries", () => {
+    const provider = (id, preset, config = {}) => ({
+      id, preset, config, name: id, kind: "cli_process", available: true, createdAt: 1, updatedAt: 1,
+    });
+    const main = provider("rt:gemini", "gemini");
+    const extra = provider("rt:gemini:paid", "gemini", { authMode: "api_key" });
+    const firstBackup = provider("rt:codex", "codex");
+    const otherBackup = provider("rt:claude", "claude");
+    const health = new Map();
+    const scheduler = new RuntimePoolScheduler();
+    const policy = {
+      backupEngineKeys: ["preset:codex", "preset:claude"],
+      reservePercent: 20,
+    };
+    const resolve = (overrides = {}, failoverPolicy = policy) => scheduler.resolveEngineProviderChain({
+      primaryProviderId: main.id,
+      allProviders: [main, extra, firstBackup, otherBackup],
+      poolSettings: { byPreset: {}, failoverByEngine: { "preset:gemini": failoverPolicy } },
+      getHealth: (runtime) => health.get(runtime.id),
+      advanceCursor: false,
+      ...overrides,
+    });
+
+    assert.equal(resolve().chain[0].id, main.id, "missing quota data does not enable the threshold");
+    health.set(main.id, { status: "ok", maxUsedPercent: 79 });
+    health.set(extra.id, { status: "ok", maxUsedPercent: 79 });
+    assert.equal(resolve().chain[0].id, main.id, "21% remaining stays on the main engine");
+    health.set(main.id, { status: "ok", maxUsedPercent: 80 });
+    assert.deepEqual(resolve().chain, [extra, firstBackup, otherBackup, main],
+      "a sibling above the threshold runs first, and the slot at 20% remains a last resort");
+    health.set(extra.id, { status: "ok", maxUsedPercent: 81 });
+    const reserved = resolve();
+    assert.deepEqual(reserved.chain, [firstBackup, otherBackup, main, extra]);
+    assert.match(reserved.preflightSwitch.reason, /20%/);
+    assert.deepEqual(resolve({ primaryProviderId: extra.id, pinProviderSlot: true }).chain,
+      [firstBackup, otherBackup, extra], "19% remaining still allows the pinned slot after backups fail");
+    assert.equal(resolve({}, { ...policy, reservePercent: 0 }).chain[0].id, main.id);
+
+    const manualPolicy = { ...policy, preferredEngineKey: "preset:claude" };
+    assert.deepEqual(resolve({}, manualPolicy).chain, [otherBackup, firstBackup]);
+    assert.equal(resolve({ overrideProviderId: main.id }, manualPolicy).chain[0].id, main.id);
+
+    health.set(firstBackup.id, { status: "rate_limited" });
+    assert.deepEqual(resolve().chain, [otherBackup, main, extra, firstBackup],
+      "only healthy backups take priority over low-quota slots");
+    health.set(otherBackup.id, { status: "unavailable" });
+    assert.ok(resolve({}, manualPolicy).chain.every((runtime) => runtime.preset !== "gemini"),
+      "manual mode preserves the main quota even if all backups are unavailable");
+    assert.deepEqual(resolve().chain, [main, extra, firstBackup, otherBackup],
+      "automatic routing can still run when neither backup is healthy");
+    health.delete(firstBackup.id);
+    health.set(main.id, { status: "rate_limited", maxUsedPercent: 100 });
+    assert.deepEqual(resolve().chain, [firstBackup, extra, otherBackup],
+      "an exhausted slot cannot serve as a low-quota fallback");
+    health.set(main.id, { status: "ok", maxUsedPercent: 10 });
+    assert.equal(resolve().chain[0].id, main.id, "automatic routing returns after quota recovers");
+  });
+
+  for (const scenario of ["no backup", "switch on error", "return to low-quota main", "quoted warning"]) {
+    it(`handles an Antigravity credit warning delivered as a successful reply: ${scenario}`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "keyline-agy-credits-"));
+      const store = new AgentStore(dir);
+      const engine = new AgentEngine(store, async () => ({ output: null }), () => {});
+      try {
+        const quoted = scenario === "quoted warning";
+        const lowMain = scenario === "return to low-quota main";
+        const warning = "\n⚠ Your AI credits balance is too low to continue.\n";
+        const script = makeMockCli(dir, "mock-agy.mjs", `
+          import { createInterface } from "node:readline";
+          const send = (value) => console.log(JSON.stringify(value));
+          const warning = ${JSON.stringify(warning)};
+          if (process.argv.includes("--help")) {
+            console.log(${lowMain} ? "print" : "  acp  Agent Client Protocol");
+          } else if (!process.argv.includes("acp")) {
+            send({ event: "result", result: { status: "SUCCESS", response: warning } });
+          } else {
+            createInterface({ input: process.stdin }).on("line", (line) => {
+              const { id, method } = JSON.parse(line);
+              const reply = result => send({ jsonrpc: "2.0", id, result });
+              if (method === "initialize") reply({ protocolVersion: 1 });
+              else if (method === "session/new") reply({ sessionId: "agy-test" });
+              else if (method === "session/prompt") {
+                const chunks = ${quoted} ? [warning, "这是上游返回的提示。"]
+                  : ${scenario === "no backup"} ? [warning] : [warning.slice(0, 9), warning.slice(9)];
+                for (const text of chunks) {
+                  send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "agy-test",
+                    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+                }
+                reply({ stopReason: "end_turn" });
+              } else if (id != null) reply({});
+            });
+          }
+        `);
+        const agy = store.workspace.upsertProvider({
+          id: "rt:agy", name: "Antigravity", kind: "cli_process", preset: "agy",
+          command: script, config: {}, available: true,
+        });
+        const other = store.workspace.upsertProvider({
+          id: "rt:other", name: "Other", kind: "cli_process", preset: "custom", available: true,
+          command: makeMockCli(dir, "other.mjs", `
+            import { readFileSync } from "node:fs";
+            const prompt = readFileSync(0, "utf8");
+            if (!prompt.includes("继续本轮任务")) throw new Error("Missing original task");
+            console.log(prompt.includes("Your AI credits") ? "LEAKED" : "CONTINUED");
+          `),
+          config: { promptMode: "stdin" },
+        });
+        const [main, backup] = lowMain ? [other, agy] : [agy, other];
+        if (lowMain) {
+          engine.runtimeQuota.recordStreamQuota(main.id, {
+            windows: [{ id: "weekly", label: "7 天", usedPercent: 80, remainingPercent: 20, status: "warning" }],
+          });
+        }
+        if (scenario !== "no backup") {
+          await engine.handle("runtime_pool_settings_update", {
+            engineKey: runtimeEngineKey(main),
+            failoverPolicy: { backupEngineKeys: [runtimeEngineKey(backup)], reservePercent: lowMain ? 20 : 0 },
+          });
+        }
+        const agent = store.workspace.upsertAgent({
+          name: "接力测试", runtimeProviderId: main.id, workspacePolicy: "isolated_dir",
+        });
+        const matter = await engine.handle("matter_create", {
+          title: "测试额度接力", text: "继续本轮任务", ownerAgentId: agent.id,
+        });
+        const deadline = Date.now() + 12_000;
+        let task = store.getMatterXray(matter.task.id).matter.task;
+        while (Date.now() < deadline && !["completed", "failed"].includes(task.status)) {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          task = store.getMatterXray(matter.task.id).matter.task;
+        }
+        const switches = store.db.prepare("SELECT payload FROM events WHERE kind = 'runtime_failover' AND run_id = ? ORDER BY seq")
+          .all(task.runId).map(({ payload }) => JSON.parse(payload)).map((e) => [e.stage, e.fromProviderId, e.toProviderId]);
+        if (scenario === "no backup") {
+          assert.equal(task.status, "failed");
+          assert.match(task.error, /AI 积分不足/);
+          assert.ok(!task.result?.text?.includes("Your AI credits"));
+          assert.deepEqual(switches, []);
+        } else if (quoted) {
+          assert.equal(task.status, "completed", task.error);
+          assert.equal(task.result.text, warning.trimStart() + "这是上游返回的提示。");
+          assert.deepEqual(switches, []);
+        } else {
+          assert.equal(task.status, "completed", task.error);
+          assert.equal(task.result.text, "CONTINUED");
+          assert.deepEqual(switches, [
+            ...(lowMain ? [["preflight", other.id, agy.id]] : []),
+            ["mid_run", agy.id, other.id],
+          ]);
+        }
+        assert.equal(engine.runtimeQuota.getQuickHealth(agy).status, quoted ? "ok" : "rate_limited");
+      } finally {
+        await engine.close();
+        store.close();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("applies the backup model to the CLI and started events for manual, quota and mid-run switches", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "keyline-backup-model-"));
+    const store = new AgentStore(dir);
+    const engine = new AgentEngine(store, async () => ({ output: null }), () => {});
+    try {
+      const provider = (name, script) => store.workspace.upsertProvider({
+        id: `rt:${name}`, name, kind: "cli_process", preset: "custom", available: true,
+        command: makeMockCli(dir, `${name}.mjs`, script),
+        config: { model: `${name}-default`, argsTemplate: ["{{model}}", "{{prompt}}"], promptMode: "arg" },
+      });
+      const main = provider("main", `
+        if (process.argv[2] !== "partner-model") throw new Error("Unexpected main model");
+        console.error("HTTP 429 rate limit exceeded");
+        process.exit(1);
+      `);
+      const backup = provider("backup", 'console.log("received:" + process.argv[2]);');
+      const backupKey = runtimeEngineKey(backup);
+      const agent = store.workspace.upsertAgent({
+        name: "备用模型测试", runtimeProviderId: main.id, runtimeOverride: { model: "partner-model" },
+        workspacePolicy: "isolated_dir",
+      });
+
+      const check = async (mode, model) => {
+        await engine.handle("runtime_pool_settings_update", {
+          engineKey: runtimeEngineKey(main),
+          failoverPolicy: {
+            backupEngineKeys: [backupKey], backupModels: { [backupKey]: model },
+            reservePercent: mode === "quota" ? 20 : 0,
+            ...(mode === "manual" ? { preferredEngineKey: backupKey } : {}),
+          },
+        });
+        const matter = await engine.handle("matter_create", {
+          title: `测试备用模型 ${mode}`, text: "请确认执行模型", ownerAgentId: agent.id,
+        });
+        const deadline = Date.now() + 12_000;
+        let task = store.getMatterXray(matter.task.id).matter.task;
+        while (Date.now() < deadline && !["completed", "failed"].includes(task.status)) {
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          task = store.getMatterXray(matter.task.id).matter.task;
+        }
+        assert.equal(task.status, "completed", task.error);
+        const expected = model || "backup-default";
+        assert.equal(task.result.text, `received:${expected}`, mode);
+        const starts = store.db.prepare("SELECT payload FROM events WHERE kind = 'started' AND run_id = ? ORDER BY seq")
+          .all(task.runId).map(({ payload }) => JSON.parse(payload));
+        assert.deepEqual(starts.map((e) => [e.provider, e.model]), [
+          ...(mode === "mid_run" ? [[main.id, "partner-model"]] : []),
+          [backup.id, expected],
+        ], mode);
+        assert.equal(store.workspace.getAgent(agent.id).runtimeOverride.model, "partner-model");
+        assert.equal(store.workspace.getProvider(main.id).config.model, "main-default");
+        assert.equal(store.workspace.getProvider(backup.id).config.model, "backup-default");
+      };
+
+      await check("manual", "selected-manual");
+      await check("manual", "");
+      engine.runtimeQuota.recordStreamQuota(main.id, {
+        windows: [{ id: "week", label: "7 天", usedPercent: 80, remainingPercent: 20, status: "warning" }],
+      });
+      await check("quota", "selected-quota");
+      await check("mid_run", "selected-on-error");
+    } finally {
+      await engine.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the engine settings for mid-run 429 and subsequent agents while preserving explicit retries", async () => {
     const dir = mkdtempSync(join(tmpdir(), "keyline-failover-"));
     const store = new AgentStore(dir);
     const engine = new AgentEngine(store, async () => ({ output: null }), () => {});
@@ -97,14 +429,21 @@ describe("runtime failover & retry-with-runtime", () => {
         available: true,
       });
 
+      const engineKey = runtimeEngineKey(p1);
+      const backupKey = runtimeEngineKey(p2);
+      const settings = await engine.handle("runtime_pool_settings_update", {
+        engineKey,
+        failoverPolicy: { backupEngineKeys: [backupKey], reservePercent: 5 },
+      });
+      assert.deepEqual(settings.settings.failoverByEngine[engineKey], { backupEngineKeys: [backupKey], reservePercent: 5 });
+
       const agent = store.workspace.upsertAgent({
         id: "agent:failover-dev",
         name: "接力测试伙伴",
         runtimeProviderId: p1.id,
-        fallbackRuntimeProviderIds: [p2.id],
         workspacePolicy: "isolated_dir",
       });
-      assert.deepEqual(store.workspace.getAgent(agent.id).fallbackRuntimeProviderIds, [p2.id]);
+      assert.equal(store.workspace.getAgent(agent.id).fallbackRuntimeProviderIds, undefined);
 
       const matter = await engine.handle("matter_create", {
         title: "测试限流接力",
@@ -126,6 +465,25 @@ describe("runtime failover & retry-with-runtime", () => {
       // Verify failover mail logged on timeline
       const mails = store.workspace.listMail({ rootTaskId: rootId, limit: 20 });
       assert.ok(mails.some((m) => m.subject.includes("引擎自动接力")), "Expected failover status mail on timeline");
+
+      const secondAgent = store.workspace.upsertAgent({
+        name: "同引擎伙伴",
+        runtimeProviderId: p1.id,
+        workspacePolicy: "isolated_dir",
+      });
+      const second = await engine.handle("matter_create", {
+        title: "测试其他伙伴共用引擎冷却状态",
+        text: "请完成另一个测试",
+        ownerAgentId: secondAgent.id,
+      });
+      const secondDeadline = Date.now() + 12_000;
+      let secondTask = store.getMatterXray(second.task.id).matter.task;
+      while (Date.now() < secondDeadline && !["completed", "failed"].includes(secondTask.status)) {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        secondTask = store.getMatterXray(second.task.id).matter.task;
+      }
+      assert.equal(secondTask.status, "completed", secondTask.error);
+      assert.match(secondTask.result?.text ?? "", /BACKUP_COMPLETED:fresh/);
 
       // Now test explicit "换引擎重做" (matter_retry_with_runtime)
       const retried = await engine.handle("matter_retry_with_runtime", {

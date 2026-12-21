@@ -1,7 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "../../packages/ui/index.js";
+import type { HumanAnswer, HumanChallenge } from "../../packages/agent/human-verification.ts";
+import { HumanVerification } from "./HumanVerification";
 import type { CloudStatusSnapshotView } from "./cloud-presentation";
 import { useI18n } from "./i18n";
 import "./account-auth-modal.css";
@@ -10,7 +12,16 @@ function workspaceRpc<T>(method: string, args: Record<string, unknown> = {}) {
   return invoke<T>("agent_workspace_rpc", { method, args });
 }
 
+export type OAuthResult = CloudStatusSnapshotView | { challenge: HumanChallenge; message: string };
+
+interface OAuthVerification {
+  challenge: HumanChallenge;
+  exchange: (human?: HumanAnswer) => Promise<OAuthResult>;
+  onComplete: (status: CloudStatusSnapshotView) => void;
+}
+
 interface SendEmailCodeRpcResult {
+  challenge?: HumanChallenge;
   sent: boolean;
   expiresInSeconds?: number;
   devCode?: string;
@@ -21,6 +32,8 @@ interface SendEmailCodeRpcResult {
 }
 
 export interface OpenAccountAuthOptions {
+  /** A sign-in opened from a native <dialog> must join the browser's top layer too. */
+  nativeDialog?: boolean;
   contextHint?: string;
   onSuccess?: (status: CloudStatusSnapshotView) => void;
 }
@@ -49,15 +62,16 @@ export function subscribeKeylineAccountAuthModal(
   return () => window.removeEventListener(OPEN_AUTH_EVENT, listener);
 }
 
-export interface AccountAuthModalProps {
+export interface AccountAuthModalProps extends OpenAccountAuthOptions {
+  oauthVerification?: OAuthVerification;
   open: boolean;
-  contextHint?: string;
   onClose: () => void;
-  onSuccess?: (status: CloudStatusSnapshotView) => void;
 }
 
 export function AccountAuthModal({
   open,
+  nativeDialog,
+  oauthVerification,
   contextHint,
   onClose,
   onSuccess,
@@ -75,11 +89,21 @@ export function AccountAuthModal({
   const [serverUrlInput, setServerUrlInput] = useState("");
 
   const [busy, setBusy] = useState(false);
+  const [verification, setVerification] = useState<{ challenge: HumanChallenge } | OAuthVerification>();
+  const requestSequence = useRef(0);
   const [sendingCode, setSendingCode] = useState(false);
   const [codeCooldown, setCodeCooldown] = useState(0);
   const [infoHint, setInfoHint] = useState("");
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
+
+  const layerRef = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const layer = layerRef.current;
+    if (!open || !layer) return;
+    layer.showModal();
+    return () => layer.close();
+  }, [open, nativeDialog]);
 
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const inviteInputRef = useRef<HTMLInputElement | null>(null);
@@ -99,6 +123,9 @@ export function AccountAuthModal({
   }, []);
 
   useEffect(() => {
+    requestSequence.current++;
+    setSendingCode(false);
+    setVerification(open ? oauthVerification : undefined);
     if (!open) return;
     setError("");
     setNotice("");
@@ -114,12 +141,13 @@ export function AccountAuthModal({
       emailInputRef.current?.focus();
     }, 60);
     return () => clearTimeout(timer);
-  }, [open, refreshMeta]);
+  }, [open, oauthVerification, refreshMeta]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !busy) {
+        e.preventDefault();
         onClose();
       }
     };
@@ -184,7 +212,7 @@ export function AccountAuthModal({
     }
   };
 
-  const handleSendCode = async () => {
+  const handleSendCode = async (human?: HumanAnswer) => {
     const cleanEmail = email.trim();
     if (!cleanEmail || !SIMPLE_EMAIL_RE.test(cleanEmail)) {
       setInfoHint("");
@@ -202,6 +230,7 @@ export function AccountAuthModal({
       return;
     }
 
+    const request = ++requestSequence.current;
     setSendingCode(true);
     setError("");
     setNotice("");
@@ -209,10 +238,18 @@ export function AccountAuthModal({
     try {
       const res = await workspaceRpc<SendEmailCodeRpcResult>("cloud_auth_send_code", {
         email: cleanEmail,
+        ...(human ? { human } : {}),
         ...(cleanInvite ? { inviteCode: cleanInvite } : {}),
         ...(effectiveServerUrl ? { serverUrl: effectiveServerUrl } : {}),
       });
 
+      if (request !== requestSequence.current) return;
+      if (!res.sent && res.challenge) {
+        setVerification({ challenge: res.challenge });
+        if (human) setError(tr("图形验证码错误或已过期，请重试。", "Incorrect or expired image code. Please try again."));
+        return;
+      }
+      setVerification(undefined);
       if (!res.sent && res.inviteCodeRequired) {
         setInviteRequiredForEmail(normalizedEmail);
         setIsNewUserFlow(true);
@@ -258,6 +295,8 @@ export function AccountAuthModal({
         codeInputRef.current?.focus();
       }, 30);
     } catch (failure) {
+      if (request !== requestSequence.current) return;
+      setVerification(undefined);
       const msg = typeof failure === "string"
         ? failure
         : tr("发送验证码失败，请稍后重试。", "Failed to send verification code. Please try again later.");
@@ -280,13 +319,35 @@ export function AccountAuthModal({
       }
       setError(msg);
     } finally {
-      setSendingCode(false);
+      if (request === requestSequence.current) setSendingCode(false);
+    }
+  };
+
+  const handleVerification = async (human?: HumanAnswer) => {
+    if (!verification || !("exchange" in verification)) return handleSendCode(human);
+    const { exchange } = verification;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await exchange(human);
+      if ("challenge" in result) {
+        setVerification({ ...verification, challenge: result.challenge });
+        if (human) setError(tr("图形验证码错误或已过期，请重试。", "Incorrect or expired image code. Please try again."));
+        return;
+      }
+      verification.onComplete(result);
+      onClose();
+    } catch (failure) {
+      setVerification(undefined);
+      setError(typeof failure === "string" ? failure : tr("请重新发起第三方登录。", "Please restart third-party sign-in."));
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (busy) return;
+    if (busy || sendingCode) return;
     const cleanEmail = email.trim();
     if (!cleanEmail || !SIMPLE_EMAIL_RE.test(cleanEmail)) {
       setInfoHint("");
@@ -385,8 +446,8 @@ export function AccountAuthModal({
     >
       <div
         className="kl-auth-dialog"
-        role="dialog"
-        aria-modal="true"
+        role={nativeDialog ? undefined : "dialog"}
+        aria-modal={nativeDialog ? undefined : "true"}
         aria-labelledby="kl-auth-title"
       >
         <button
@@ -409,10 +470,15 @@ export function AccountAuthModal({
           </div>
           <h2 id="kl-auth-title" className="kl-auth-title">{tr("登录 Keyline 账号", "Sign In to Keyline")}</h2>
           <p className="kl-auth-subtitle">
-            {contextHint || tr("一个账号，连通云同步、同事工位与团队协作", "One account for Cloud Sync, Colleague Desks, and Team Collaboration")}
+            {contextHint || tr("登录后可使用免费 AI 额度、加入团队和接收分享", "Sign in for a free AI allowance, team membership and shared resources")}
           </p>
         </div>
 
+        {verification ? (
+          <HumanVerification key={verification.challenge.id} desktop oauth={"exchange" in verification}
+            challenge={verification.challenge} busy={busy || sendingCode} error={error}
+            onVerify={handleVerification} onBack={() => { setVerification(undefined); setError(""); }} />
+        ) : <>
         <form className="kl-auth-form" onSubmit={(e) => void handleSubmit(e)}>
           <div className="kl-auth-field">
             <label className="kl-auth-label" htmlFor="kl-auth-email">{tr("邮箱地址", "Email Address")}</label>
@@ -438,7 +504,7 @@ export function AccountAuthModal({
                   }
                 }
               }}
-              disabled={busy}
+              disabled={busy || sendingCode}
             />
           </div>
 
@@ -468,7 +534,7 @@ export function AccountAuthModal({
                     }
                   }
                 }}
-                disabled={busy}
+                disabled={busy || sendingCode}
               />
             </div>
           )}
@@ -490,7 +556,7 @@ export function AccountAuthModal({
                   setCode(e.target.value.replace(/\D/g, "").slice(0, 6));
                   if (error) setError("");
                 }}
-                disabled={busy}
+                disabled={busy || sendingCode}
               />
               <button
                 type="button"
@@ -507,7 +573,7 @@ export function AccountAuthModal({
           {!error && infoHint && <div className="kl-auth-feedback is-info" role="status">{infoHint}</div>}
           {!error && !infoHint && notice && <div className="kl-auth-feedback is-notice" role="status">{notice}</div>}
 
-          <button type="submit" className="kl-auth-submit" disabled={busy}>
+          <button type="submit" className="kl-auth-submit" disabled={busy || sendingCode}>
             {primaryLabel}
           </button>
         </form>
@@ -521,7 +587,7 @@ export function AccountAuthModal({
                   key={p.provider}
                   variant="capsule"
                   size="small"
-                  disabled={busy}
+                  disabled={busy || sendingCode}
                   onClick={() => void handleOAuth(p.provider)}
                 >
                   {p.provider === "github" ? tr("GitHub 继续", "Continue with GitHub") : tr("Google 继续", "Continue with Google")}
@@ -551,6 +617,7 @@ export function AccountAuthModal({
                 <button
                   type="button"
                   className="kl-auth-inline-link"
+                  disabled={busy || sendingCode}
                   onClick={() => setServerUrlInput(cloudStatus.defaultServerUrl)}
                 >
                   {tr("恢复官方默认", "Reset to Default")}
@@ -564,12 +631,12 @@ export function AccountAuthModal({
                 placeholder="https://keyline.iheytang.com"
                 value={serverUrlInput}
                 onChange={(e) => setServerUrlInput(e.target.value)}
-                disabled={busy}
+                disabled={busy || sendingCode}
               />
               <button
                 type="button"
                 className="kl-auth-send-code"
-                disabled={busy}
+                disabled={busy || sendingCode}
                 onClick={() => void handleSaveServerUrl()}
               >
                 {tr("保存", "Save")}
@@ -577,9 +644,23 @@ export function AccountAuthModal({
             </div>
           </div>
         )}
+        </>}
       </div>
     </div>
   );
 
-  return typeof document !== "undefined" ? createPortal(modalNode, document.body) : modalNode;
+  const content = nativeDialog ? (
+    <dialog
+      ref={layerRef}
+      className="kl-auth-top-layer"
+      aria-labelledby="kl-auth-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) onClose();
+      }}
+    >
+      {modalNode}
+    </dialog>
+  ) : modalNode;
+  return typeof document !== "undefined" ? createPortal(content, document.body) : content;
 }

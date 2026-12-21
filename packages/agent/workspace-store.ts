@@ -1,3 +1,5 @@
+import { parseMaterialInput } from "./material-input.ts";
+import { parseToolRecommendation } from "./tool-recommendation.ts";
 import { randomUUID } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -31,7 +33,7 @@ import {
   type TaskProject, type TaskProjectInput,
   type QuickAction, type QuickActionAcceptsInput, type QuickActionInput, type QuickActionKind, type QuickActionRunMode, type QuickActionTransform,
   type ReviewVerdict, type RuntimeKind, type RuntimePreset, type RuntimeProviderInput, type RuntimeProviderRecord,
-  type TaskReview, type ToolEmbedRecord, type ToolRegistryInput, type ToolRegistryRecord, type ToolScopeMode, type ToolSourceKind, type WorkspacePolicy,
+  type TaskReview, type ToolEmbedRecord, type ToolRegistryInput, type ToolRegistryRecord, type ToolSourceKind, type WorkspacePolicy,
 } from "./protocol.ts";
 import {
   RUNTIME_KINDS,
@@ -1681,10 +1683,9 @@ export class WorkspaceStore {
     const unlinkedSchedules = Number(this.db.prepare("UPDATE task_schedules SET project_id = NULL WHERE project_id = ?").run(cleanId).changes);
     const unlinkedWatchers = Number(this.db.prepare("UPDATE folder_watchers SET project_id = NULL WHERE project_id = ?").run(cleanId).changes)
       + Number(this.db.prepare("UPDATE github_watchers SET project_id = NULL WHERE project_id = ?").run(cleanId).changes);
-    const unlinkedTools = Number(this.db.prepare("UPDATE tool_registry SET project_id = NULL, scope_mode = 'global' WHERE project_id = ?").run(cleanId).changes);
     const unlinkedQuickActions = Number(this.db.prepare("UPDATE quick_actions SET project_id = NULL WHERE project_id = ?").run(cleanId).changes);
     this.db.prepare("DELETE FROM task_projects WHERE id = ?").run(cleanId);
-    return { deleted: true, unlinkedTasks, unlinkedSchedules, unlinkedWatchers, unlinkedTools, unlinkedQuickActions };
+    return { deleted: true, unlinkedTasks, unlinkedSchedules, unlinkedWatchers, unlinkedTools: 0, unlinkedQuickActions };
   }
 
   // --- Runtime Providers ---
@@ -1804,25 +1805,6 @@ export class WorkspaceStore {
           }
           updateAgent.run(replacement, nextOverride ? JSON.stringify(nextOverride) : null, at, row.id);
           migratedAgentCount += 1;
-        }
-      }
-
-      // Prune fallback references across all agents
-      const allAgents = this.db.prepare(
-        "SELECT id, runtime_provider_id, fallback_runtime_provider_ids_json FROM agents WHERE fallback_runtime_provider_ids_json IS NOT NULL",
-      ).all() as Array<{ id: string; runtime_provider_id: string; fallback_runtime_provider_ids_json: string }>;
-      const updateFallbacks = this.db.prepare(
-        "UPDATE agents SET fallback_runtime_provider_ids_json = ?, updated_at = ? WHERE id = ?",
-      );
-      for (const row of allAgents) {
-        try {
-          const parsed = JSON.parse(row.fallback_runtime_provider_ids_json);
-          if (Array.isArray(parsed) && parsed.includes(providerId)) {
-            const filtered = parsed.filter((pid) => typeof pid === "string" && pid !== providerId && pid !== row.runtime_provider_id);
-            updateFallbacks.run(JSON.stringify(filtered), at, row.id);
-          }
-        } catch {
-          // Ignore malformed JSON
         }
       }
 
@@ -1991,11 +1973,11 @@ export class WorkspaceStore {
     const name = assertText(input.name, "伙伴名称", 120);
     const description = assertText(input.description ?? "", "伙伴简介", 1_024, true);
     const existingRow = this.db.prepare(
-      "SELECT org_id, slug, role_title, reports_to_agent_id, avatar_json, runtime_provider_id, fallback_runtime_provider_ids_json, skill_ids_json, extension_ids_json, mcp_policy_json, context_rules_json, execution_safety_mode, is_secretary, monthly_budget_usd, sort_order FROM agents WHERE id = ?",
+      "SELECT org_id, slug, role_title, reports_to_agent_id, avatar_json, runtime_provider_id, skill_ids_json, extension_ids_json, mcp_policy_json, context_rules_json, execution_safety_mode, is_secretary, monthly_budget_usd, sort_order FROM agents WHERE id = ?",
     )
       .get(id) as {
         org_id?: string | null; slug?: string; role_title?: string | null; reports_to_agent_id?: string | null;
-        avatar_json?: string; runtime_provider_id?: string; fallback_runtime_provider_ids_json?: string | null;
+        avatar_json?: string; runtime_provider_id?: string;
         skill_ids_json?: string; extension_ids_json?: string; mcp_policy_json?: string;
         context_rules_json?: string | null; execution_safety_mode?: ExecutionSafetyMode | null; is_secretary?: number; monthly_budget_usd?: number | null;
         sort_order?: number | null;
@@ -2030,11 +2012,7 @@ export class WorkspaceStore {
       : null;
     const defaultCwd = assertOptionalPath(input.defaultCwd, "默认工作目录");
     const runtimeOverride = input.runtimeOverride ? JSON.stringify(normalizeJsonObject(input.runtimeOverride, "执行器覆盖参数")) : null;
-    const fallbackRuntimeProviderIds = input.fallbackRuntimeProviderIds !== undefined
-      ? [...new Set(assertStringArray(input.fallbackRuntimeProviderIds, "备选执行引擎列表"))].filter((pid) => pid !== runtimeProviderId)
-      : existingRow?.fallback_runtime_provider_ids_json
-        ? parseJson<string[]>(existingRow.fallback_runtime_provider_ids_json, []).filter((pid) => pid !== runtimeProviderId)
-        : [];
+
     const existingAvatar = existingRow?.avatar_json
       ? parseJson<AgentAvatar>(existingRow.avatar_json, { icon: "sparkles" })
       : undefined;
@@ -2146,16 +2124,15 @@ export class WorkspaceStore {
     }
 
     this.db.prepare(`INSERT INTO agents
-      (id, org_id, slug, name, role_title, reports_to_agent_id, description, avatar_json, runtime_provider_id, fallback_runtime_provider_ids_json, runtime_override_json, system_prompt,
+      (id, org_id, slug, name, role_title, reports_to_agent_id, description, avatar_json, runtime_provider_id, runtime_override_json, system_prompt,
        default_cwd, workspace_policy, skill_ids_json, extension_ids_json, mcp_policy_json, context_rules_json, memory_mode, execution_safety_mode,
        max_concurrency, is_secretary, monthly_budget_usd, sort_order, is_builtin, archived, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         org_id = COALESCE(excluded.org_id, agents.org_id),
         slug = excluded.slug, name = excluded.name, role_title = excluded.role_title,
         reports_to_agent_id = excluded.reports_to_agent_id, description = excluded.description,
         avatar_json = excluded.avatar_json, runtime_provider_id = excluded.runtime_provider_id,
-        fallback_runtime_provider_ids_json = excluded.fallback_runtime_provider_ids_json,
         runtime_override_json = excluded.runtime_override_json, system_prompt = excluded.system_prompt,
         default_cwd = excluded.default_cwd, workspace_policy = excluded.workspace_policy,
         skill_ids_json = excluded.skill_ids_json, extension_ids_json = excluded.extension_ids_json,
@@ -2165,7 +2142,7 @@ export class WorkspaceStore {
         is_secretary = excluded.is_secretary, monthly_budget_usd = excluded.monthly_budget_usd,
         sort_order = excluded.sort_order,
         updated_at = excluded.updated_at`)
-      .run(id, finalOrgId, slug, name, finalRoleTitle, finalReportsTo, description, JSON.stringify(avatar), runtimeProviderId, JSON.stringify(fallbackRuntimeProviderIds), runtimeOverride,
+      .run(id, finalOrgId, slug, name, finalRoleTitle, finalReportsTo, description, JSON.stringify(avatar), runtimeProviderId, runtimeOverride,
         systemPrompt, defaultCwd, workspacePolicy, JSON.stringify(skillIds), JSON.stringify(extensionIds),
         JSON.stringify(mcpPolicy), finalContextRulesJson, memoryMode, executionSafetyMode, maxConcurrency, finalIsSecretary, finalMonthlyBudget, finalSortOrder, at, at);
     const saved = this.getAgent(id);
@@ -2666,6 +2643,19 @@ export class WorkspaceStore {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, channel.id, input.taskId ?? null, rootTaskId, input.fromAgentId ?? null, input.toAgentId ?? null,
         input.kind, subject, body, JSON.stringify(artifactIds), JSON.stringify(metadata), hopCount, at);
+    // Match the user-confirmed positions to actual persisted IDs, including fan-out and real-time follow-ups.
+    if (rootTaskId && input.kind==="boss_instruction" && !input.fromAgentId && Array.isArray(metadata.workRelations)) {
+      const bind = this.db.prepare(`UPDATE work_history_inputs SET previous_id=?,batch=?
+        WHERE task_id=? AND origin=? AND artifact_id=? AND (? IS NULL OR EXISTS (
+          SELECT 1 FROM work_history_inputs old WHERE old.task_id=? AND old.artifact_id=?))`);
+      for (const link of metadata.workRelations) {
+        const file = input.artifactIds?.[link?.index];
+        if (!file || !Number.isSafeInteger(link.index)) continue;
+        const previous = typeof link.previousId==="string" && link.previousId!==file ? link.previousId : null;
+        const batch = typeof link.batch==="string" ? link.batch : null;
+        bind.run(previous,batch,rootTaskId,"mail:"+id,file,previous,rootTaskId,previous);
+      }
+    }
     this.touchChannel(channel.id, at);
     const row = this.db.prepare("SELECT * FROM agent_mailbox WHERE id = ?").get(id) as MailboxRow;
     return mailFromRow(row);
@@ -2959,6 +2949,24 @@ export class WorkspaceStore {
     return rows.map(quickActionFromRow);
   }
 
+  // Updating an instruction must not round-trip the entire editor model. In
+  // particular, preserve hidden bindings, run mode, capabilities and unknown
+  // synced fields as-is. The caller commits its local undo entry in the same
+  // AgentStore transaction.
+  replaceInstruction(
+    target: { kind: "partner" | "shortcut"; id: string; orgId: string; projectId?: string; updatedAt: number },
+    body: string, at: number,
+  ): void {
+    const result = target.kind === "partner"
+      ? this.db.prepare(`UPDATE agents SET system_prompt=?, updated_at=?
+          WHERE id=? AND org_id=? AND archived=0 AND updated_at=?`)
+        .run(assertText(body, "角色指令", 32_768, true), at, target.id, target.orgId, target.updatedAt)
+      : this.db.prepare(`UPDATE quick_actions SET prompt_template=?, updated_at=?
+          WHERE id=? AND project_id IS ? AND kind='agent_prompt' AND updated_at=?`)
+        .run(assertText(body, "提示词模板", 16_000), at, target.id, target.projectId ?? null, target.updatedAt);
+    if (result.changes !== 1) throw new Error("内容已变更，请刷新后重新确认。");
+  }
+
   upsertQuickAction(input: QuickActionInput, at = Date.now()): QuickAction {
     const id = input.id ? assertId(input.id, "快捷动作标识") : `qa:${randomUUID().slice(0, 8)}`;
     const existing = this.db.prepare("SELECT * FROM quick_actions WHERE id = ?")
@@ -3190,7 +3198,6 @@ export class WorkspaceStore {
 
   listTools(filter: {
     sourceKind?: ToolSourceKind;
-    projectId?: string | null;
     enabledOnly?: boolean;
     showInLauncherOnly?: boolean;
     query?: string;
@@ -3200,12 +3207,6 @@ export class WorkspaceStore {
     if (filter.sourceKind) {
       clauses.push("source_kind = ?");
       params.push(filter.sourceKind);
-    }
-    if (filter.projectId === null) {
-      clauses.push("project_id IS NULL");
-    } else if (typeof filter.projectId === "string" && filter.projectId.trim()) {
-      clauses.push("project_id = ?");
-      params.push(filter.projectId.trim());
     }
     if (filter.enabledOnly) {
       clauses.push("enabled = 1");
@@ -3279,41 +3280,9 @@ export class WorkspaceStore {
     const id = existing?.id ?? (input.id?.trim() || (sourceKind === "builtin" ? slug : `tool:${slug}`));
     const description = boundText(String(input.description ?? existing?.description ?? "").trim(), 500);
     const version = boundText(String(input.version ?? existing?.version ?? "1.0.0").trim() || "1.0.0", 32);
-    let projectId: string | null = existing?.projectId ?? null;
-    let scopeMode: ToolScopeMode = existing?.scopeMode ?? (existing?.projectId ? "project" : "global");
-    if (sourceKind === "builtin") {
-      projectId = null;
-      scopeMode = "global";
-    } else {
-      if (input.projectId !== undefined) {
-        if (input.projectId === null || (typeof input.projectId === "string" && !input.projectId.trim())) {
-          projectId = null;
-          if (!input.scopeMode && scopeMode === "project") {
-            scopeMode = "global";
-          }
-        } else {
-          const cleanPid = assertId(input.projectId, "所属项目标识");
-          if (!this.findProject(cleanPid)) {
-            throw new Error(`找不到所属项目：${cleanPid}`);
-          }
-          projectId = cleanPid;
-          if (!input.scopeMode) {
-            scopeMode = "project";
-          }
-        }
-      }
-      if (input.scopeMode !== undefined) {
-        if (!["global", "project", "project_bound"].includes(input.scopeMode)) {
-          throw new Error(`不支持的工具归属模式：${String(input.scopeMode)}`);
-        }
-        scopeMode = input.scopeMode;
-        if (scopeMode === "global" || scopeMode === "project_bound") {
-          projectId = null;
-        } else if (scopeMode === "project" && !projectId) {
-          throw new Error("单项目专属工具必须指定所属项目。");
-        }
-      }
-    }
+    // Keep legacy columns for older clients. A tool is installed once, keyed by slug.
+    const scopeMode = "global";
+    const projectId = null;
     const authorAgentId = input.authorAgentId ?? existing?.authorAgentId ?? null;
     const sourceRef = input.sourceRef ?? existing?.sourceRef ?? null;
     const packageDir = input.packageDir ?? existing?.packageDir ?? null;
@@ -3330,7 +3299,15 @@ export class WorkspaceStore {
     const keywordsJson = keywords && keywords.length > 0 ? JSON.stringify(keywords) : null;
     const triggersJson = triggers && triggers.length > 0 ? JSON.stringify(triggers) : null;
     const defaultWindowSizeJson = defaultWindowSize ? JSON.stringify(defaultWindowSize) : null;
-    const inputSchemaJson = JSON.stringify(input.inputSchema ?? existing?.inputSchema ?? {});
+    // Store the package declaration as a private JSON Schema annotation, never a model argument.
+    // Full package imports clear a removed declaration. UI-only edits retain the current one.
+    const materialInput = Object.hasOwn(input, "materialInput") ? parseMaterialInput(input.materialInput) : existing?.materialInput;
+    const recommendation = Object.hasOwn(input, "recommendation") ? parseToolRecommendation(input.recommendation) : existing?.recommendation;
+    const inputSchemaJson = JSON.stringify({
+      ...(input.inputSchema ?? existing?.inputSchema ?? {}),
+      "x-keyline-material-input": materialInput,
+      "x-keyline-recommendation": recommendation,
+    });
     const outputSchemaJson = JSON.stringify(input.outputSchema ?? existing?.outputSchema ?? {});
     const permissions = Array.isArray(input.permissions)
       ? [...new Set(input.permissions.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map((p) => p.trim()))]
@@ -3376,40 +3353,6 @@ export class WorkspaceStore {
     return this.getTool(id);
   }
 
-  setToolProject(id: string, projectId: string | null, at = Date.now()): ToolRegistryRecord {
-    return this.setToolScope(id, projectId && projectId.trim() ? "project" : "global", projectId, at);
-  }
-
-  setToolScope(
-    id: string,
-    scopeMode: ToolScopeMode,
-    projectId?: string | null,
-    at = Date.now(),
-  ): ToolRegistryRecord {
-    const existing = this.getTool(id);
-    if (!["global", "project", "project_bound"].includes(scopeMode)) {
-      throw new Error(`不支持的工具归属模式：${String(scopeMode)}`);
-    }
-    if (existing.sourceKind === "builtin" && scopeMode !== "global") {
-      throw new Error("内置小工具始终为日常通用，不支持改为项目工具。");
-    }
-    let nextProjectId: string | null = null;
-    if (scopeMode === "project") {
-      const candidate = projectId !== undefined ? projectId : existing.projectId ?? null;
-      if (!candidate || !candidate.trim()) {
-        throw new Error("单项目专属工具必须指定所属项目。");
-      }
-      const cleanPid = assertId(candidate, "所属项目标识");
-      if (!this.findProject(cleanPid)) {
-        throw new Error(`找不到所属项目：${cleanPid}`);
-      }
-      nextProjectId = cleanPid;
-    }
-    this.db.prepare("UPDATE tool_registry SET scope_mode = ?, project_id = ?, updated_at = ? WHERE id = ?")
-      .run(scopeMode, nextProjectId, at, existing.id);
-    return this.getTool(existing.id);
-  }
-
   setToolEnabled(id: string, enabled: boolean, at = Date.now()): ToolRegistryRecord {
     const existing = this.getTool(id);
     this.db.prepare("UPDATE tool_registry SET enabled = ?, updated_at = ? WHERE id = ?")
@@ -3449,12 +3392,12 @@ export class WorkspaceStore {
     return { deleted: true };
   }
 
-  syncBuiltinTools(items: BuiltinToolSyncItem[], at = Date.now()): ToolRegistryRecord[] {
+  syncBuiltinTools(items: BuiltinToolSyncItem[], at = Date.now(), pruneMissing = items.length > 0): ToolRegistryRecord[] {
     const seen = new Set<string>();
     for (const item of items) {
       const id = String(item.id ?? "").trim();
       const title = String(item.title ?? "").trim();
-      if (!id || !title) continue;
+      if (!id || !title || id === "keyline.clipboard-history") continue;
       seen.add(id);
       const existing = this.findTool(id);
       this.upsertTool({
@@ -3474,7 +3417,7 @@ export class WorkspaceStore {
         enabled: existing ? existing.enabled : (item.enabled ?? true),
       }, at);
     }
-    if (seen.size > 0) {
+    if (pruneMissing) {
       const currentBuiltins = this.listTools({ sourceKind: "builtin" });
       for (const tool of currentBuiltins) {
         if (!seen.has(tool.id)) {
@@ -3495,7 +3438,6 @@ export class WorkspaceStore {
       toolId: string;
       title?: string;
       subtitle?: string;
-      projectId?: string;
       input: Record<string, unknown>;
       fallbackMarkdown?: string;
     },
@@ -3506,7 +3448,6 @@ export class WorkspaceStore {
     if (!toolId) throw new Error("缺少工具标识（toolId）。");
     const title = input.title?.trim() ? input.title.trim().slice(0, 160) : undefined;
     const subtitle = input.subtitle?.trim() ? input.subtitle.trim().slice(0, 240) : undefined;
-    const projectId = input.projectId?.trim() ? input.projectId.trim().slice(0, 120) : undefined;
     const fallbackMarkdown = input.fallbackMarkdown?.trim()
       ? input.fallbackMarkdown.trim().slice(0, 16_000)
       : undefined;
@@ -3534,7 +3475,7 @@ export class WorkspaceStore {
       toolId,
       title ?? null,
       subtitle ?? null,
-      projectId ?? null,
+      null,
       inputJson,
       fallbackMarkdown ?? null,
       at,
@@ -3556,7 +3497,6 @@ export class WorkspaceStore {
       toolId,
       ...(title ? { title } : {}),
       ...(subtitle ? { subtitle } : {}),
-      ...(projectId ? { projectId } : {}),
       input: inputObj,
       ...(fallbackMarkdown ? { fallbackMarkdown } : {}),
       createdAt: at,
@@ -3567,7 +3507,7 @@ export class WorkspaceStore {
     const cleanId = String(id ?? "").trim();
     if (!cleanId) return undefined;
     const row = this.db.prepare(`
-      SELECT id, tool_id, title, subtitle, project_id, input_json, fallback_markdown, created_at
+      SELECT id, tool_id, title, subtitle, input_json, fallback_markdown, created_at
       FROM tool_embeds
       WHERE id = ?
     `).get(cleanId) as {
@@ -3575,7 +3515,6 @@ export class WorkspaceStore {
       tool_id: string;
       title: string | null;
       subtitle: string | null;
-      project_id: string | null;
       input_json: string;
       fallback_markdown: string | null;
       created_at: number;
@@ -3595,7 +3534,6 @@ export class WorkspaceStore {
       toolId: row.tool_id,
       ...(row.title ? { title: row.title } : {}),
       ...(row.subtitle ? { subtitle: row.subtitle } : {}),
-      ...(row.project_id ? { projectId: row.project_id } : {}),
       input: parsedInput,
       ...(row.fallback_markdown ? { fallbackMarkdown: row.fallback_markdown } : {}),
       createdAt: row.created_at,
@@ -4634,13 +4572,11 @@ function toolRegistryFromRow(row: ToolRegistryRow): ToolRegistryRecord {
       contextRules = normalizeContextRules(JSON.parse(row.context_rules_json));
     } catch { /* ignore */ }
   }
-  const scopeMode: ToolScopeMode = row.source_kind === "builtin"
-    ? "global"
-    : row.scope_mode === "project_bound"
-      ? "project_bound"
-      : row.project_id
-        ? "project"
-        : "global";
+  const inputSchema = safeJsonRecord(row.input_schema_json);
+  const materialInput = parseMaterialInput(inputSchema["x-keyline-material-input"]);
+  delete inputSchema["x-keyline-material-input"];
+  const recommendation = parseToolRecommendation(inputSchema["x-keyline-recommendation"]);
+  delete inputSchema["x-keyline-recommendation"];
   const keywords = safeJsonStringArray(row.keywords_json);
   const triggers = safeJsonStringArray(row.triggers_json).filter((t): t is MicroToolTriggerIntent =>
     (MICRO_TOOL_TRIGGER_INTENTS as readonly string[]).includes(t),
@@ -4661,8 +4597,7 @@ function toolRegistryFromRow(row: ToolRegistryRow): ToolRegistryRecord {
     description: row.description,
     sourceKind: row.source_kind,
     version: row.version,
-    scopeMode,
-    ...(scopeMode === "project" && row.project_id ? { projectId: row.project_id } : {}),
+    scopeMode: "global",
     ...(row.author_agent_id ? { authorAgentId: row.author_agent_id } : {}),
     ...(row.source_ref ? { sourceRef: row.source_ref } : {}),
     ...(row.package_dir ? { packageDir: row.package_dir } : {}),
@@ -4670,7 +4605,9 @@ function toolRegistryFromRow(row: ToolRegistryRow): ToolRegistryRecord {
     ...(keywords.length > 0 ? { keywords } : {}),
     ...(triggers.length > 0 ? { triggers } : {}),
     ...(defaultWindowSize ? { defaultWindowSize } : {}),
-    inputSchema: safeJsonRecord(row.input_schema_json),
+    inputSchema,
+    ...(materialInput ? { materialInput } : {}),
+    ...(recommendation ? { recommendation } : {}),
     outputSchema: safeJsonRecord(row.output_schema_json),
     permissions: safeJsonStringArray(row.permissions_json),
     ...(contextRules ? { contextRules } : {}),

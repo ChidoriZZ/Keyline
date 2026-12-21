@@ -29,7 +29,7 @@ metadata:
   - **零等待首帧**：在同步 `init()` 中直接用同步 `ctx.storage.get(key, fallback)`、`readFileSync` 或 `node:sqlite` (`DatabaseSync`) 读取本地缓存并立即返回完整界面（有缓存则展示上次结果 + 轻量「正在刷新…」状态；首次无缓存则渲染清晰的加载骨架/空状态，绝不让用户干等宿主通用加载页）。
   - **异步数据自行处理并推送**：若需要调用网络接口、`ctx.keyline.*` 本体接口、`ctx.exec` 或 `ctx.secrets`，在同步 `init()` 中启动后台异步函数（不 `await`，如 `void refreshInBackground(ctx)`），完成后写入本地缓存并调用 `ctx.update(nextSurface)` 推送最新面板；有多路数据源时可先到先推（渐进呈现），务必用自增序号防旧请求覆盖新结果，并用 `try / catch` 兜底异常通过 `ctx.update(...)` 呈现友好错误。
 - **优先直连 Keyline 本体 Host SDK（`ctx.keyline.*`）**：
-  - 需要读取/检索项目任务、关联任务并点击直达、读写项目 Wiki/文档、全局检索、查看或触发自动化，或复用 Keyline 已授权的飞书/GitHub/Apple 日历提醒时，**直接在 `manifest.json` 声明最小必要 `keyline:*` 权限并调用 `await ctx.keyline.*`**（完整接口目录见 `references/manifest-and-runtime.md`），**严禁**退化为让用户手动粘贴 `keyline://task/...` 链接或重复配置飞书/GitHub 令牌。
+  - 需要读取/检索项目任务、关联任务并点击直达、读写项目 Wiki/文档、全局检索、查看或触发自动化，或复用 Keyline 已授权的连接器或系统日历提醒时，**直接在 `manifest.json` 声明最小必要 `keyline:*` 权限并调用 `await ctx.keyline.*`**（完整接口目录见 `references/manifest-and-runtime.md`），**严禁**退化为让用户手动粘贴 `keyline://task/...` 链接或重复配置插件令牌。
   - A2UI 面板中的 `open_url` effect 与 `Markdown`/`Table` 链接原生支持 `keyline://task/<id>`、`keyline://task/new?...`、`keyline://doc/<id>`、`keyline://artifact/<id>`、`keyline://agent/<id>`、`keyline://tool/<id>`、`keyline://inbox` 内部跳转（内嵌面板与独立置顶窗均可用）。
   - **新建任务走原生弹窗（禁止静默建任务）**：从小工具发起新任务时，使用 A2UI effect `{ type: "open_new_task", text?, projectId?, agentId? }`（或 `open_url` 传 `keyline://task/new?...`）直接拉起 Keyline 原生「新建任务」弹窗并自动预填内容与归属项目，由用户确认派发（免写权限）。
   - **交互不卡死**：`onAction` 遇到耗时刷新时，也推荐先立即返回「刷新中」界面，再在后台完成后调用 `ctx.update(...)`，避免面板其他按钮在刷新期间被全局禁用。
@@ -40,24 +40,21 @@ metadata:
 
 0. **前置权限与按需工具包检查（禁止降级替代）**：
    - 若 `keyline_list_tools` 已挂载但未见 `keyline_test_micro_tool` / `keyline_save_micro_tool` / `keyline_import_tool_package`，说明已拥有权限、开发类接口收纳在按需包中：先调用 `keyline_toolset_help({ toolset: "micro_tool_dev" })` 查看签名，再用 `keyline_toolset_read` / `keyline_toolset_exec` 当轮直接调用（无需重新申请权限）。
-   - 若当前工具列表连 `keyline_list_tools` 都未挂载（或 `keyline_toolset_help` 提示缺少 `extensions` 权限），说明本伙伴尚未开启「Keyline 小工具与扩展」权限（属于伙伴权限开关，与桌面端或飞书主人单聊无关）。**严禁擅自降级输出独立 HTML 网页、外部脚本或源码 ZIP 压缩包**，也严禁归咎于“当前飞书会话没有接口”；必须第一时间调用 `boss_request_capability({ capability: "extensions", reason: "...", nextStep: "..." })` 弹出原生一键开通卡，主人点按开通后 Keyline 宿主会自动加载小工具接口并无缝继续完成开发与安装。
+   - 若当前工具列表连 `keyline_list_tools` 都未挂载（或 `keyline_toolset_help` 提示缺少 `extensions` 权限），说明本伙伴尚未开启「Keyline 小工具与扩展」权限（属于伙伴权限开关，与桌面端或外部渠道主人单聊无关）。**严禁擅自降级输出独立 HTML 网页、外部脚本或源码 ZIP 压缩包**，也严禁归咎于“当前外部会话没有接口”；必须第一时间调用 `boss_request_capability({ capability: "extensions", reason: "...", nextStep: "..." })` 弹出原生一键开通卡，主人点按开通后 Keyline 宿主会自动加载小工具接口并无缝继续完成开发与安装。
 1. **查重与定位**：先调 `keyline_list_tools(includeDisabled: true)` 检查是否已有同名工具，并获取全局 `sourcesRootDir` / `dataRootDir` 及各工具当前 `sourceDir` / `dataDir`。迭代已有工具时直接在其 `sourceDir` 修改并递增 `version`。
 2. **选择形态**：
    - **单文件纯 Node 22 工具**（零外部依赖、无需 `process:exec`）：优先使用 `ui: "a2ui"` 构建极简原生交互面板（1～2 个高频主操作，禁止输出原始 HTML），简单单次转换用 `ui: "schema"`。可直接在 `{{micro_tool_sources_dir}}/<slug>/` 编写，或直接调 `keyline_test_micro_tool` + `keyline_save_micro_tool`（保存时会自动同步源码至 `{{micro_tool_sources_dir}}/<slug>/`）。
    - **多文件插件包 / Python / 外部命令白名单 / 自定义图标**：必须在 `{{micro_tool_sources_dir}}/<slug>/` 内按 `.ktool` v2 规范组织 `manifest.json`、`command.mjs` 及附属脚本。A2UI 工具建议同时导出 `export default async function run(input, ctx)` 以支持伙伴无头调用。
 3. **编写清单与实现**：参照 `references/manifest-and-runtime.md` 写好 `manifest.json`（`schemaVersion: 2`、最小权限与 `exec` 白名单）和 `command.mjs`；需要交互面板时参照 `references/a2ui-components.md`。
 4. **沙箱自测**：
-   - 多文件包：调用 `keyline_test_micro_tool({ sourceDir: "{{micro_tool_sources_dir}}/<slug>", input, mode: "a2ui" | "schema", testAction?, waitForUpdateMs?, projectId? })` 在真实 Node `--permission` 沙箱与隔离临时数据目录中验证零报错（确认 `init` 为同步秒开、如需验证后台 `ctx.update(...)` 异步推送可传 `waitForUpdateMs`；只读 `ctx.keyline.*` 接口在沙盒试跑中实时可用，写操作会被安全拦截提示直至安装；同时支持面板与无头调用时，建议分别测 `mode: "a2ui"` 与 `mode: "schema"`）。
+   - 多文件包：调用 `keyline_test_micro_tool({ sourceDir: "{{micro_tool_sources_dir}}/<slug>", input, mode: "a2ui" | "schema", testAction?, waitForUpdateMs? })` 在真实 Node `--permission` 沙箱与隔离临时数据目录中验证零报错（确认 `init` 为同步秒开、如需验证后台 `ctx.update(...)` 异步推送可传 `waitForUpdateMs`；只读 `ctx.keyline.*` 接口在沙盒试跑中实时可用，写操作会被安全拦截提示直至安装；同时支持面板与无头调用时，建议分别测 `mode: "a2ui"` 与 `mode: "schema"`）。
    - 单文件草稿：传 `slug`、`title`、`code` 调用 `keyline_test_micro_tool`。
-5. **校验、原生安装/升级与提交**：
-   - 多文件包：先调 `keyline_inspect_tool_package({ sourceDir })` 校验清单与风险级别，再调 `keyline_import_tool_package({ sourceDir, projectId? })` 原生安装或升级（含高风险权限如 `process:exec` / `fs:write` / `net:write` / `keyline:*:write` / `keyline:tools:call` 时自动弹 Keyline 原生审批卡，严禁桌面操控点界面）。
-   - 单文件包：调 `keyline_save_micro_tool({ ..., projectId? })` 直接上架（含高风险权限时同样自动走原生审批卡）。
-   - **作用域判定（三选一）**：
-     - `scopeMode: "project"` + `projectId`：仅服务某个具体项目工作流（如某项目的专属分支看板、发布检查），上架到该项目「工具箱」；务必通过 `ctx.project?.defaultCwd` / `ctx.exec(..., { cwd: "project" })` 读取项目目录，禁止写死本地路径。
-     - `scopeMode: "project_bound"`（不传 `projectId`）：**跨项目复用的通用项目工具**（如通用的 Git 分支管理、需求追踪看板），会自动出现在所有项目的「工具箱」中，运行时由宿主注入当前项目的 `ctx.project` 并自动隔离每个项目的 `ctx.dataDir` / `ctx.storage`。
-     - `scopeMode: "global"`（默认，不传 `projectId`）：跨场景日常通用工具（翻译、编码转换、计算器等）。
+5. **校验、安装到工作台与提交**：
+   - 多文件包：先调 `keyline_inspect_tool_package({ sourceDir })` 校验清单与风险级别，再调 `keyline_import_tool_package({ sourceDir })` 原生安装或升级（含高风险权限如 `process:exec` / `fs:write` / `net:write` / `keyline:*:write` / `keyline:tools:call` 时自动弹 Keyline 原生审批卡，严禁桌面操控点界面）。
+   - 单文件包：调 `keyline_save_micro_tool({ slug, title, code, ... })` 直接上架（含高风险权限时同样自动走原生审批卡）。
+   - 小工具独立安装，数据保存在工具自己的目录。需要处理指定任务、项目或文件时，使用用户选择的输入和获准的宿主接口，不依赖当前对话或项目。
    - 在 `{{micro_tool_sources_dir}}/<slug>/` 内做好该版本的 Git 提交。
 6. **交付、对话流嵌入与日常管理**：
-   - 导出可分享 `.ktool` 压缩包调 `keyline_export_tool_package({ toolId })`；启停、闪派显示、切换作用域（`set_scope` / `set_project`）或卸载调 `keyline_manage_tool`。
-   - 所有 A2UI 面板工具都可通过 `keyline_render_tool({ toolId, input, title?, projectId? })` 直接以交互小窗嵌入对话流（运行时 `ctx.presentation` 为 `"inline"`，独立面板/置顶窗为 `"panel"`），将返回的 `embedSnippet` 原样放入正文对应位置即可。
+   - 导出可分享 `.ktool` 压缩包调 `keyline_export_tool_package({ toolId })`；启停、闪派显示或卸载调 `keyline_manage_tool`。
+   - 所有 A2UI 面板工具都可通过 `keyline_render_tool({ toolId, input, title? })` 直接以交互小窗嵌入对话流（运行时 `ctx.presentation` 为 `"inline"`，独立面板/置顶窗为 `"panel"`），将返回的 `embedSnippet` 原样放入正文对应位置即可。
    - 安装/升级后回复用户时附上返回的 `cardSnippet`（或 `[工具名](keyline://tool/<id>)`），并简明交代用法、源码目录和托管数据目录。

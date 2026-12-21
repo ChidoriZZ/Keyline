@@ -1,4 +1,5 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawnRuntime } from "./runtime-command.ts";
+import { type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import {
   boundText,
@@ -12,6 +13,7 @@ import { isNoiseLogLine, isTransientRetryMessage, parseStructuredCliLine } from 
 import {
   classifyDestructiveCommandRisk,
   classifyRuntimePermissionAction,
+  classifyPluginTool,
   formatRuntimePermissionTitle,
   formatRuntimeTimeoutError,
   isSessionApprovalChoice,
@@ -214,7 +216,7 @@ export async function runClaudeStreamControl(
 
   if (!brokerHandle) {
     const args = buildClaudeControlArgs(baseArgs);
-    child = spawn(executable, args, {
+    child = spawnRuntime(executable, args, {
       cwd: request.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -375,7 +377,9 @@ export async function runClaudeStreamControl(
       ? reqObj.permission_suggestions
       : undefined;
     const described = describeClaudeToolRequest(engineLabel, toolName, toolInput);
-    const classified = classifyRuntimePermissionAction(
+    const pluginName = /^mcp__keyline__([a-zA-Z0-9_]+)$/.exec(toolName)?.[1];
+    const classified = classifyPluginTool(pluginName, safetyMode, request.resolvePluginToolRisk)
+      ?? classifyRuntimePermissionAction(
       `${toolName} ${described.title}`,
       described.kindHint,
       toolInput,

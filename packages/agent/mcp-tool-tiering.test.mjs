@@ -1,3 +1,4 @@
+import "./connectors/provider-test-fixture.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -106,8 +107,9 @@ test("3-tier MCP catalog enforces strict tool-count and schema-size guardrails a
 
   // Connect both Feishu and GitHub endpoints to stress-test maximum connected state
   const feishuRec = store.connectors.upsertPartnerConnector({ agentId: chief.id, platform: "feishu", label: "飞书机器人", enabled: true });
-  store.connectors.upsertPartnerConnector({ agentId: specialist.id, endpointId: feishuRec.endpoint.id, platform: "feishu", label: "飞书机器人", enabled: true });
-  const feishuEp = feishuRec.endpoint;
+  // Each IM account has one active partner. A second binding requires an explicit transfer.
+  assert.throws(() => store.connectors.upsertPartnerConnector({ agentId:specialist.id, endpointId:feishuRec.endpoint.id, platform:"feishu", label:"飞书机器人", enabled:true }),/转绑/);
+  const feishuEp = store.connectors.upsertPartnerConnector({ agentId:specialist.id, platform:"feishu", label:"飞书项目机器人", enabled:true }).endpoint;
   store.connectors.upsertEndpoint({ platform: "github", label: "GitHub 账号", enabled: true });
 
   const bridge = createBridge(store);
@@ -124,7 +126,14 @@ test("3-tier MCP catalog enforces strict tool-count and schema-size guardrails a
     cwd: dir,
     externalTrustScope: "owner",
   });
+  const abort = new AbortController();
+  assert.equal(await chiefChat.waitForCatalog(abort.signal, 5), false);
+  const loaded = chiefChat.waitForCatalog(abort.signal);
   const chiefChatTools = (await rpc(chiefChat.url, chiefChat.token, "tools/list")).result.tools;
+  assert.equal(await loaded, true);
+  assert.equal(await chiefChat.waitForCatalog(abort.signal, 5), true);
+  abort.abort();
+  assert.equal(await chiefChat.waitForCatalog(abort.signal, 5), false);
   const chiefChatBytes = Buffer.byteLength(JSON.stringify(chiefChatTools), "utf8");
   assert.ok(chiefChatTools.length <= 28, `chief normal chat exposed ${chiefChatTools.length} tools (expected <= 28)`);
   assert.ok(chiefChatBytes <= 22_000, `chief normal chat schema is ${chiefChatBytes} bytes (expected <= 22000)`);
@@ -165,6 +174,14 @@ test("3-tier MCP catalog enforces strict tool-count and schema-size guardrails a
   assert.ok(chiefMatterBytes <= 28_000, `default Matter schema is ${chiefMatterBytes} bytes (expected <= 28000)`);
   const chiefMatterNames = new Set(chiefMatterTools.map((x) => x.name));
   assert.ok(chiefMatterNames.has("team_handoff"));
+  const handoff = chiefMatterTools.find((tool) => tool.name === "team_handoff");
+  assert.match(handoff.description, /revision.*only for authorized fixes/);
+  const contextGuide = handoff.inputSchema.properties.contextMode.description;
+  assert.match(contextGuide, /own Matter session by default, including rechecks/);
+  assert.match(contextGuide, /clean only for an explicitly requested fresh session/);
+  const verify = chiefMatterTools.find((tool) => tool.name === "independent_verify");
+  assert.match(verify.description, /explicit fresh assessment.*reviewerAgentId/);
+  assert.doesNotMatch(verify.description, /unpolluted/);
   assert.ok(chiefMatterNames.has("matter_overview_curate"));
   assert.equal(chiefMatterNames.has("matter_create"), false);
 
@@ -445,7 +462,12 @@ test("Isomorphic canonical tools and legacy aliases normalize cleanly without br
 test("detectMcpHotContext promotes browser/feishu/github/project/skills only when relevant", () => {
   assert.deepEqual(detectMcpHotContext({ promptText: "帮我总结这段会议纪要" }), {});
   assert.deepEqual(detectMcpHotContext({ promptText: "打开 https://docs.example.com/guide 看下接口" }), { browser: true });
-  assert.deepEqual(detectMcpHotContext({ promptText: "读一下 https://acme.feishu.cn/docx/abc123" }), { feishu: true });
+  for (const host of ["feishu.cn", "larksuite.com", "larkoffice.com"]) {
+    assert.deepEqual(detectMcpHotContext({ promptText: `读一下 https://acme.${host}/docx/abc123` }), { feishu: true, browser: true });
+  }
+  assert.deepEqual(detectMcpHotContext({ promptText: "飞书多维表格" }), { feishu: true });
+  assert.deepEqual(detectMcpHotContext({ explicitSkillIds: ["feishu-liaison"] }), { feishu: true, unlockedToolsets: ["feishu"] });
+  assert.deepEqual(detectMcpHotContext({ promptText: "https://project.example/path?source=github.com" }), { browser: true });
   assert.deepEqual(detectMcpHotContext({ promptText: "查下 https://github.com/org/repo/pull/42 的 diff" }), { github: true });
   assert.deepEqual(
     detectMcpHotContext({ promptText: "继续", hasActiveBrowserTabs: true, hasProject: true, explicitSkillIds: ["keyline-micro-tools"] }),
@@ -479,4 +501,11 @@ test("Runtime permission classifier allows gateway read/help without false exter
     classifyRuntimePermissionAction("mcp__keyline__boss_ask_decision", "mcp", { title: "t", summary: "s" }, "readonly").decision,
     "allow",
   );
+});
+
+test("sidebar wording promotes the browser tools without tying presentation to a vendor", () => {
+  for (const promptText of ["在内置浏览器展示这个项目", "用内部浏览器", "查看画布", "侧栏浏览器里看看"]) {
+    assert.equal(detectMcpHotContext({ promptText }).browser, true);
+  }
+  assert.equal(detectMcpHotContext({ promptText: "查询生成任务进度" }).browser, undefined);
 });

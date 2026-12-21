@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import type {
+  AgentProfile,
+  RuntimeEngineFailoverPolicy,
   RuntimePoolSettings,
   RuntimePresetPoolPolicy,
   RuntimeProviderRecord,
@@ -11,6 +13,7 @@ import type {
 } from "./protocol.ts";
 import {
   findRuntimeCatalogEntry,
+  runtimeEngineKey,
   RUNTIME_CATALOG_BY_ID,
   type RuntimeOAuthIsolationSpec,
 } from "./runtime-catalog.ts";
@@ -406,6 +409,64 @@ export function normalizePresetPoolPolicy(
   };
 }
 
+export function normalizeEngineFailoverPolicy(raw: unknown, engineKey: string): RuntimeEngineFailoverPolicy {
+  const policy = asRecord(raw);
+  const entries = Array.isArray(policy?.backupEngineKeys) ? policy.backupEngineKeys : [];
+  const backupEngineKeys = [...new Set(entries.filter((key): key is string =>
+    typeof key === "string" && key !== engineKey && /^(?:id|preset):.{1,128}$/.test(key),
+  ))];
+  const reserve = policy?.reservePercent;
+  const reservePercent = typeof reserve === "number" && Number.isFinite(reserve)
+    ? Math.max(0, Math.min(99, Math.round(reserve)))
+    : 0;
+  const preferred = policy?.preferredEngineKey;
+  const rawModels = asRecord(policy?.backupModels);
+  const backupModels: Record<string, string> = {};
+  for (const key of backupEngineKeys) {
+    const rawModel = rawModels?.[key];
+    const model = typeof rawModel === "string" ? rawModel.trim() : "";
+    if (model && model.length <= 160 && !/[\0\r\n]/.test(model)) backupModels[key] = model;
+  }
+  return {
+    backupEngineKeys,
+    ...(Object.keys(backupModels).length ? { backupModels } : {}),
+    reservePercent,
+    ...(typeof preferred === "string" && backupEngineKeys.includes(preferred) ? { preferredEngineKey: preferred } : {}),
+  };
+}
+
+/** Resolve a single attempt without changing the partner or a shared slot's defaults. */
+export function resolveRuntimeAttempt(
+  agent: AgentProfile,
+  provider: RuntimeProviderRecord,
+  bound: RuntimeProviderRecord | undefined,
+  settings: RuntimePoolSettings,
+  routedModel?: string,
+) {
+  const boundKey = bound && runtimeEngineKey(bound);
+  const targetKey = runtimeEngineKey(provider);
+  const sameEngine = provider.id === agent.runtimeProviderId || targetKey === boundKey;
+  // A sibling slot keeps partner overrides. A different engine must never
+  // inherit the original model, arguments or environment.
+  const inherited = sameEngine ? agent.runtimeOverride : undefined;
+  const backupModel = !sameEngine && boundKey
+    ? settings.failoverByEngine?.[boundKey]?.backupModels?.[targetKey]
+    : undefined;
+  const selected = routedModel || backupModel;
+  const runtimeOverride = selected ? { ...inherited, model: selected } : inherited;
+  const attemptAgent = provider.id === agent.runtimeProviderId && runtimeOverride === agent.runtimeOverride
+    ? agent
+    : { ...agent, runtimeProviderId: provider.id, runtimeOverride };
+  const model = (typeof runtimeOverride?.model === "string" && runtimeOverride.model.trim())
+    || (typeof provider.config?.model === "string" && provider.config.model.trim())
+    || undefined;
+  return { agent: attemptAgent, model };
+}
+
+export function isEngineBackupSlot(provider: RuntimeProviderRecord): boolean {
+  return getProviderSlotMeta(provider).poolRole !== "disabled" && isSlotEligibleForAutoPool(provider);
+}
+
 export function normalizeRuntimePoolSettings(
   raw?: Partial<RuntimePoolSettings> | Record<string, unknown> | null,
 ): RuntimePoolSettings {
@@ -419,7 +480,12 @@ export function normalizeRuntimePoolSettings(
       byPreset[clean] = normalizePresetPoolPolicy(policy as Partial<RuntimePresetPoolPolicy>);
     }
   }
-  return { byPreset };
+  const failoverByEngine = Object.fromEntries(
+    Object.entries(asRecord(rec?.failoverByEngine) ?? {})
+      .map(([key, policy]) => [key, normalizeEngineFailoverPolicy(policy, key)] as const)
+      .filter(([, policy]) => policy.backupEngineKeys.length > 0),
+  );
+  return { byPreset, ...(Object.keys(failoverByEngine).length ? { failoverByEngine } : {}) };
 }
 
 export function getPresetPoolPolicy(
@@ -446,6 +512,7 @@ export function mergeRuntimePoolPolicyPatch(
     ...patch,
   });
   return {
+    ...current,
     byPreset: {
       ...current.byPreset,
       [clean]: merged,
@@ -473,10 +540,23 @@ function isProviderHealthy(
 }
 
 function remainingQuotaPercent(health?: RuntimeQuickHealth): number | undefined {
-  if (typeof health?.maxUsedPercent !== "number" || !Number.isFinite(health.maxUsedPercent)) {
+  const used = health?.quotaRoutingUsedPercent === undefined ? health?.maxUsedPercent : health.quotaRoutingUsedPercent;
+  if (typeof used !== "number" || !Number.isFinite(used)) {
     return undefined;
   }
-  return Math.max(0, Math.min(100, 100 - health.maxUsedPercent));
+  return Math.max(0, Math.min(100, 100 - used));
+}
+
+interface RuntimeChainInput {
+  primaryProviderId: string;
+  pinProviderSlot?: boolean;
+  fallbackProviderIds?: readonly string[];
+  overrideProviderId?: string;
+  stickyProviderId?: string;
+  allProviders: readonly RuntimeProviderRecord[];
+  poolSettings?: RuntimePoolSettings;
+  getHealth?: (provider: RuntimeProviderRecord) => RuntimeQuickHealth;
+  advanceCursor?: boolean;
 }
 
 export class RuntimePoolScheduler {
@@ -599,6 +679,80 @@ export class RuntimePoolScheduler {
     return ordered;
   }
 
+  resolveEngineProviderChain(params: Omit<RuntimeChainInput, "fallbackProviderIds">): PooledProviderChainResolution {
+    const bound = params.allProviders.find((provider) => provider.id === params.primaryProviderId);
+    const boundKey = bound && runtimeEngineKey(bound);
+    const policy = boundKey ? params.poolSettings?.failoverByEngine?.[boundKey] : undefined;
+    if (!bound || !policy?.backupEngineKeys.length) return this.resolvePooledProviderChain(params);
+
+    const preferred = params.overrideProviderId ? undefined : policy.preferredEngineKey;
+    const orderedKeys = preferred
+      ? [preferred, ...policy.backupEngineKeys.filter((key) => key !== preferred)]
+      : policy.backupEngineKeys;
+    const backup = orderedKeys.flatMap((key) => {
+      const eligible = params.allProviders.filter((provider) =>
+        runtimeEngineKey(provider) === key && isEngineBackupSlot(provider) && !isSameVendorOAuthFallbackBlocked(bound, provider),
+      );
+      const representative = eligible.find(isPrimaryCatalogProvider) ?? eligible[0];
+      if (!representative) return [];
+      return this.resolvePooledProviderChain({
+        primaryProviderId: representative.id,
+        allProviders: eligible,
+        poolSettings: params.poolSettings,
+        getHealth: params.getHealth,
+        advanceCursor: false,
+      }).chain;
+    });
+
+    if (params.overrideProviderId?.trim()) {
+      return this.resolvePooledProviderChain({ ...params, fallbackProviderIds: backup.map((provider) => provider.id) });
+    }
+
+    const primary = this.resolvePooledProviderChain({ ...params, advanceCursor: false });
+    const healthy = (provider: RuntimeProviderRecord) => isProviderHealthy(provider, params.getHealth?.(provider));
+    const healthyBackup = backup.filter(healthy);
+    if (!preferred && healthyBackup.length === 0) {
+      const resolved = this.resolvePooledProviderChain(params);
+      return { ...resolved, chain: [...resolved.chain, ...backup] };
+    }
+    const reservesQuota = (provider: RuntimeProviderRecord) => {
+      if (!policy.reservePercent) return false;
+      const remaining = remainingQuotaPercent(params.getHealth?.(provider));
+      return remaining !== undefined && remaining <= policy.reservePercent;
+    };
+    const primaryHealthy = primary.chain.filter(healthy);
+    const reservedPrimary = primaryHealthy.filter(reservesQuota);
+
+    // Manual selection excludes the main engine. Automatic reservation only
+    // changes priority: a backup can still fail after a healthy preflight.
+    const chain = preferred
+      ? [...healthyBackup, ...backup.filter((provider) => !healthy(provider))]
+      : [
+          ...primaryHealthy.filter((provider) => !reservedPrimary.includes(provider)),
+          ...healthyBackup,
+          ...reservedPrimary,
+          ...primary.chain.filter((provider) => !healthy(provider) && !reservesQuota(provider)),
+          ...backup.filter((provider) => !healthy(provider)),
+        ];
+    if (!preferred && primaryHealthy[0] === chain[0] && primary.chain[0] === chain[0]) {
+      const resolved = this.resolvePooledProviderChain(params);
+      return { ...resolved, chain };
+    }
+
+    const chosen = chain[0];
+    if (!chosen || runtimeEngineKey(chosen) === boundKey || !healthy(chosen)) return { chain };
+    const fromProvider = primary.preflightSwitch?.fromProvider ?? bound;
+    const reason = preferred
+      ? "手动切换至备用引擎"
+      : reservedPrimary.length > 0
+        ? `主引擎剩余额度已达到 ${policy.reservePercent}% 自动切换阈值`
+        : describeFailoverReason(undefined, params.getHealth?.(fromProvider));
+    return {
+      chain,
+      preflightSwitch: { fromProvider, toProvider: chosen, reason, stage: "preflight" },
+    };
+  }
+
   /**
    * Resolves the ordered execution chain for an agent run, combining:
    * - Same-preset multi-slot rotation pool (unless pinned, single-slot, override, or strategy === "off")
@@ -606,17 +760,7 @@ export class RuntimePoolScheduler {
    * - Fallback-only slots (e.g. pay-as-you-go API key backups)
    * - Cross-engine `fallbackProviderIds` chain (expanding multi-slot fallback engines automatically)
    */
-  resolvePooledProviderChain(params: {
-    primaryProviderId: string;
-    pinProviderSlot?: boolean;
-    fallbackProviderIds?: readonly string[];
-    overrideProviderId?: string;
-    stickyProviderId?: string;
-    allProviders: readonly RuntimeProviderRecord[];
-    poolSettings?: RuntimePoolSettings;
-    getHealth?: (provider: RuntimeProviderRecord) => RuntimeQuickHealth;
-    advanceCursor?: boolean;
-  }): PooledProviderChainResolution {
+  resolvePooledProviderChain(params: RuntimeChainInput): PooledProviderChainResolution {
     const byId = new Map(params.allProviders.map((p) => [p.id, p]));
     const advanceCursor = params.advanceCursor !== false;
 

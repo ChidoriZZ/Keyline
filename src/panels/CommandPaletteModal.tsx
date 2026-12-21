@@ -1,3 +1,4 @@
+import { useProviderUis } from "../plugins/provider-ui";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
@@ -98,7 +99,7 @@ export function CommandPaletteModal({
   petOpen,
   onOpenBrowser,
   onSelectOrg,
-  onOpenOrgSwitcher,
+  onOpenTeams,
   onSelectAgent,
   onSelectProject,
   onSelectMatter,
@@ -133,7 +134,7 @@ export function CommandPaletteModal({
   petOpen: boolean;
   onOpenBrowser?: () => void;
   onSelectOrg?: (orgId: string) => void;
-  onOpenOrgSwitcher?: () => void;
+  onOpenTeams?: () => void;
   onSelectAgent: (agentId: string) => void;
   onSelectProject?: (projectId: string, opts?: { openWiki?: boolean; wikiPath?: string; wikiRootKey?: string }) => void;
   onSelectMatter: (taskId: string) => void;
@@ -220,6 +221,7 @@ export function CommandPaletteModal({
     };
   }, [open, query, canFulltext]);
 
+  const providers = useProviderUis();
   const items = useMemo<CommandPaletteActionItem[]>(() => {
     const q = query.trim().toLowerCase();
     const out: CommandPaletteActionItem[] = [];
@@ -238,7 +240,7 @@ export function CommandPaletteModal({
         ? [{
             id: "cmd:new-project",
             group: quickCommandsGroup,
-            title: tr("新建项目空间", "New Project Workspace"),
+            title: tr("新建项目", "New Project"),
             subtitle: tr("隔离业务目录、AGENTS.md 规范、Wiki 资料库与任务流", "Isolate working folder, AGENTS.md guidelines, Wiki, and task streams"),
             keywords: ["project", "xiangmu", "wiki", "agents", "workspace", "新建项目", "项目", "空间"],
             onSelect: onNewProject,
@@ -317,7 +319,7 @@ export function CommandPaletteModal({
         id: "cmd:automations",
         group: quickCommandsGroup,
         title: tr("打开自动化工作台", "Open Automations Workspace"),
-        subtitle: tr("查看定时执行、文件夹与 GitHub 监听规则及自动拉起的任务", "View scheduled runs, folder & GitHub watchers, and auto-triggered tasks"),
+        subtitle: tr("查看定时执行、文件夹与仓库监听规则及自动拉起的任务", "View scheduled runs, folder & repository watchers, and auto-triggered tasks"),
         shortcut: `${modKey}4`,
         keywords: ["automation", "automations", "schedule", "watcher", "cron", "zidonghua", "自动化", "定时", "监听"],
         onSelect: () => onNavigate("automations"),
@@ -331,17 +333,15 @@ export function CommandPaletteModal({
         keywords: ["marketplace", "market", "template", "remix", "kpack", "share", "广场", "模板", "分享"],
         onSelect: () => onNavigate("marketplace"),
       },
-      ...(onOpenOrgSwitcher
+      ...(onOpenTeams
         ? [{
-            id: "cmd:org-switch",
+            id: "cmd:teams",
             group: quickCommandsGroup,
-            title: tr("切换组织工作区", "Switch Organization Workspace"),
-            subtitle: organizations.length > 1
-              ? tr("当前共 {count} 个组织", "{count} organizations total", { count: organizations.length })
-              : tr("管理或新建组织工作区", "Manage or create organization workspaces"),
+            title: tr("打开团队管理", "Manage teams"),
+            subtitle: tr("管理成员和分享权限，创建或加入团队", "Manage members and sharing permissions, create or join teams"),
             shortcut: isMac ? "⌘⇧O" : "Ctrl+Shift+O",
-            keywords: ["org", "organization", "workspace", "zuzhi", "组织", "空间", "切换"],
-            onSelect: onOpenOrgSwitcher,
+            keywords: ["team", "团队", "我的团队", "团队管理", "团队协作", "云协作", "邀请", "成员", "分享权限"],
+            onSelect: onOpenTeams,
           }]
         : []),
       ...(caps.screenshotOverlay
@@ -368,9 +368,9 @@ export function CommandPaletteModal({
       {
         id: "cmd:browser-settings",
         group: quickCommandsGroup,
-        title: tr("浏览器设置", "Browser Settings"),
+        title: tr("内置浏览器设置", "Built-in Browser Settings"),
         subtitle: tr("统一配置默认搜索引擎、书签栏、常用网站、Chrome 导入与会话数据", "Configure default search engine, bookmarks bar, frequent sites, Chrome import, and session data"),
-        keywords: ["browser", "chrome", "bookmark", "history", "search", "浏览器设置", "书签", "导入"],
+        keywords: ["browser", "chrome", "bookmark", "history", "search", "浏览器设置", "内置浏览器设置", "书签", "导入"],
         onSelect: () => onNavigate("settings", "browser"),
       },
       {
@@ -392,10 +392,26 @@ export function CommandPaletteModal({
       {
         id: "cmd:account",
         group: quickCommandsGroup,
-        title: tr("Keyline 账号与在线设备", "Keyline Account & Online Devices"),
-        subtitle: tr("登录或管理统一的 Keyline 云账号、在线同事工位与跨设备审批", "Sign in or manage your Keyline cloud account, online workstations, and cross-device approvals"),
-        keywords: ["account", "cloud", "login", "device", "zhanghao", "denglu", "账号", "登录", "官方云", "设备", "同事工位"],
+        title: tr("Keyline 账号与我的设备", "Keyline Account & My Devices"),
+        subtitle: tr("登录或管理统一的 Keyline 云账号、我的设备与跨设备审批", "Sign in or manage your Keyline cloud account, online workstations, and cross-device approvals"),
+        keywords: ["account", "cloud", "login", "device", "zhanghao", "denglu", "账号", "登录", "官方云", "设备", "我的设备"],
         onSelect: () => onNavigate("settings", "account"),
+      },
+      {
+        id: "cmd:services",
+        group: quickCommandsGroup,
+        title: tr("打开套餐与用量", "Open Plans & Usage"),
+        subtitle: tr("查看 AI 额度、个人云服务和共享资源", "View your AI allowance, personal cloud and shared resources"),
+        keywords: ["云服务", "增值服务", "套餐", "中转", "额度", "cloud", "services", "plans", "quota"],
+        onSelect: () => onNavigate("settings", "services"),
+      },
+      {
+        id: "cmd:backup",
+        group: quickCommandsGroup,
+        title: tr("备份与恢复", "Backup & Restore"),
+        subtitle: tr("导出资料，或从另一台电脑的备份恢复", "Export your data or restore a backup from another computer"),
+        keywords: ["backup", "restore", "sync", "备份", "恢复", "同步", "换机"],
+        onSelect: () => onNavigate("settings", "backup"),
       },
       {
         id: "cmd:runtimes",
@@ -408,9 +424,10 @@ export function CommandPaletteModal({
       {
         id: "cmd:connections",
         group: quickCommandsGroup,
-        title: tr("管理外部连接（GitHub / 飞书 / 微信）", "Manage Connections (GitHub / Feishu / WeChat)"),
-        subtitle: tr("在软件层统一接入或切换 GitHub、飞书、微信、企微、钉钉等外部连接", "Connect or switch GitHub, Feishu, WeChat, WeCom, DingTalk, and other external connections"),
-        keywords: ["connection", "connections", "connector", "github", "feishu", "wechat", "wecom", "dingtalk", "webhook", "外部连接", "渠道", "飞书", "微信"],
+        title: tr("管理外部连接", "Manage Connections"),
+        subtitle: tr("管理已启用插件的账号与机器人", "Manage accounts and bots from enabled plugins"),
+        keywords: ["connection", "connections", "connector", "外部连接", "渠道",
+          ...providers.flatMap(({platform,ui}) => [platform, ...ui.name, ...ui.settings.name, ...(ui.aliases ?? [])])],
         onSelect: () => onNavigate("settings", "connections"),
       },
       {
@@ -519,7 +536,7 @@ export function CommandPaletteModal({
         title: tr("打开系统设置", "Open Settings"),
         shortcut: `${modKey},`,
         keywords: ["settings", "preferences", "shezhi", "设置", "引擎", "通知"],
-        onSelect: () => onNavigate("settings", "runtimes"),
+        onSelect: () => onNavigate("settings", "general"),
       },
     ];
 
@@ -684,10 +701,10 @@ export function CommandPaletteModal({
         if (!matchesSimple(org.name, org.mission ?? "", ["组织", "org", "organization", "workspace", "switch", "切换"])) continue;
         out.push({
           id: `org:${org.id}`,
-          group: tr("切换组织", "Switch Organization"),
+          group: tr("切换工作区", "Switch workspace"),
           title: tr("切换到「{name}」", "Switch to \"{name}\"", { name: org.name }),
           subtitle: org.mission || org.workspaceDir,
-          badge: tr("组织", "Org"),
+          badge: tr("工作区", "Workspace"),
           onSelect: () => onSelectOrg(org.id),
         });
       }
@@ -783,6 +800,7 @@ export function CommandPaletteModal({
 
     return out;
   }, [
+    providers,
     query,
     canFulltext,
     organizations,
@@ -802,7 +820,7 @@ export function CommandPaletteModal({
     tr,
     locale,
     onSelectOrg,
-    onOpenOrgSwitcher,
+    onOpenTeams,
     onSelectAgent,
     onSelectProject,
     onSelectMatter,

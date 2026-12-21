@@ -1,4 +1,5 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawnRuntime } from "./runtime-command.ts";
+import { type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createInterface } from "node:readline";
 import {
@@ -15,7 +16,7 @@ import {
 } from "./protocol.ts";
 import type { BrokerProcessHandle } from "./runtime-broker-client.ts";
 import type { RuntimeBrokerEvent } from "./runtime-broker-server.ts";
-import { formatToolImageTitlePath, normalizeQuotaTimestampMs } from "./execution-trace.ts";
+import { formatToolImageTitlePath, getCodexQuotaAccess, normalizeQuotaTimestampMs } from "./execution-trace.ts";
 import {
   buildMcpElicitationExactKey,
   buildMcpElicitationServerKey,
@@ -289,7 +290,7 @@ export function buildCodexAppServerSpawnArgs(params: {
       "-c",
       'mcp_servers.keyline.default_tools_approval_mode="approve"',
       "-c",
-      "mcp_servers.keyline.tool_timeout_sec=600",
+      "mcp_servers.keyline.tool_timeout_sec=" + (params.mcpEndpoint.toolTimeoutSeconds ?? 600),
     );
   }
   if (params.mcpInjectMode === "codex_config" && params.extraMcpServers?.length) {
@@ -538,6 +539,7 @@ export function buildCodexMcpElicitationResponse(
 function extractCodexRateLimitEvent(
   snapshot: Record<string, unknown>,
 ): Extract<RuntimeEvent, { type: "rate_limit" }> | undefined {
+  if (typeof snapshot.limitId === "string" && snapshot.limitId !== "codex") return undefined;
   const windows: RuntimeQuotaWindow[] = [];
   const pushWindow = (raw: unknown, fallbackLabel: string, fallbackId: string) => {
     const obj = asRecord(raw);
@@ -567,12 +569,15 @@ function extractCodexRateLimitEvent(
   };
   pushWindow(snapshot.primary, "主额度窗口", "primary");
   pushWindow(snapshot.secondary, "周期额度窗口", "secondary");
-  const limitReached = snapshot.spendControlReached === true || Boolean(snapshot.rateLimitReachedType);
-  if (windows.length === 0 && !limitReached) return undefined;
-  const resetsAt = windows.find((w) => w.resetsAt)?.resetsAt;
+  const codexQuotaAccess = getCodexQuotaAccess(snapshot);
+  const limitReached = codexQuotaAccess !== "credits" && Boolean(snapshot.rateLimitReachedType);
+  if (windows.length === 0 && !codexQuotaAccess && !limitReached) return undefined;
+  const resetsAt = normalizeQuotaTimestampMs(asRecord(snapshot.individualLimit)?.resetsAt)
+    ?? windows.find((w) => w.resetsAt)?.resetsAt;
   return {
     type: "rate_limit",
     windows,
+    ...(codexQuotaAccess ? { codexQuotaAccess } : {}),
     ...(limitReached ? { limitReached: true } : {}),
     ...(resetsAt ? { resetsAt } : {}),
   };
@@ -770,7 +775,7 @@ export async function runCodexViaAppServer(
       quickMode: request.quickMode,
       appendCodexMcpServerFlags,
     });
-    child = spawn(executable, spawnArgs, {
+    child = spawnRuntime(executable, spawnArgs, {
       cwd: request.cwd,
       env,
       stdio: ["pipe", "pipe", "pipe"],

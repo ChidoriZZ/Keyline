@@ -18,6 +18,7 @@ import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node
 import type { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { parseDocument } from "yaml";
+import { observeProviders, providers } from "./connectors/provider-runtime.ts";
 import {
   boundText,
   type LocalDiscoveredSkill,
@@ -412,7 +413,7 @@ function makeSingleDocMeta(instructions: string): Pick<AgentSkill, "fileCount" |
   };
 }
 
-function parseSkill(markdown: unknown, source: AgentSkill["source"]): AgentSkill {
+export function parseSkill(markdown: unknown, source: AgentSkill["source"]): AgentSkill {
   if (typeof markdown !== "string" || Buffer.byteLength(markdown) > MAX_SKILL_BYTES || markdown.includes("\0")) {
     throw new Error("请选择不超过 64 KiB 的 UTF-8 文本技能文件。");
   }
@@ -486,7 +487,6 @@ export function parseSkillFrontmatterPreview(
 export const BUILTIN_DOMAIN_SKILL_IDS = [
   "data-charts",
   "mermaid-diagrams",
-  "feishu-liaison",
 ] as const;
 
 export const BUILTIN_HOST_SKILL_IDS = [
@@ -552,7 +552,7 @@ declare const KEYLINE_BUILTIN_SKILLS: string[];
 const builtinSkillsDir = resolveDefaultBuiltinSkillsDir();
 const documents = typeof KEYLINE_BUILTIN_SKILLS !== "undefined" ? KEYLINE_BUILTIN_SKILLS :
   BUILTIN_SKILL_IDS.map((id) => readFileSync(new URL(`./skills/${id}/SKILL.md`, import.meta.url), "utf8"));
-const builtins = new Map(documents.map((text) => {
+const hostBuiltins = new Map(documents.map((text) => {
   const base = parseSkill(text, "builtin");
   let hydrated = base;
   if (builtinSkillsDir) {
@@ -574,6 +574,18 @@ const builtins = new Map(documents.map((text) => {
   }
   return [hydrated.id, hydrated] as const;
 }));
+
+// Installed providers can preserve old skill IDs while enabled. Overlay their
+// guides at runtime so removing a provider restores any same-named user skill.
+let builtins = hostBuiltins;
+observeProviders(() => {
+  builtins = new Map(hostBuiltins);
+  for (const provider of providers) {
+    for (const skill of provider.legacySkills ?? []) {
+      if (!builtins.has(skill.id)) builtins.set(skill.id, skill);
+    }
+  }
+});
 
 type SkillRow = { id: string; name: string | null; description: string | null; instructions: string | null; enabled: number };
 
@@ -671,7 +683,7 @@ export class SkillStore {
       "UPDATE agent_skills SET name = NULL, description = NULL, instructions = NULL, enabled = 1 WHERE id = ?",
     );
     const deletePromotedSource = this.db.prepare("DELETE FROM agent_skill_sources WHERE skill_id = ?");
-    for (const builtinId of builtins.keys()) {
+    for (const builtinId of hostBuiltins.keys()) {
       clearPromotedDoc.run(builtinId);
       deletePromotedSource.run(builtinId);
     }
@@ -1146,6 +1158,11 @@ export class SkillStore {
   readPackageFile(id: string, relativePath: string, offset = 0): SkillPackageFileContent {
     const skill = this.get(id);
     if (!skill) throw new Error("没有找到这个技能。");
+    return this.readSourceFile(skill,relativePath,offset);
+  }
+
+  readSourceFile(skill:Pick<AgentSkill,"id"|"name"|"instructions"|"description"|"packageDir">,
+    relativePath:string, offset=0):SkillPackageFileContent {
     const safeOffset = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
 
     if (!skill.packageDir || !existsSync(skill.packageDir)) {

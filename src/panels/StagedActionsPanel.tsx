@@ -1,3 +1,4 @@
+import { message, providers } from "../plugins/provider-ui";
 import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -18,14 +19,13 @@ export function getActionTypeLabel(actionType: StagedActionType): string {
   switch (actionType) {
     case "workspace_apply": return tr("应用本地改动", "Apply local changes");
     case "git_create_pr": return tr("推送分支并提 PR", "Push branch & open PR");
-    case "feishu_bitable_update": return tr("更新飞书表格", "Update Feishu Bitable");
-    case "feishu_bitable_create": return tr("新增飞书记录", "Add Feishu record");
-    case "feishu_doc_comment": return tr("飞书文档评论", "Comment on Feishu Doc");
     case "connector_reply": return tr("发送外部消息", "Send external message");
-    case "github_issue_comment": return tr("GitHub 评论", "GitHub comment");
     case "project_wiki_write": return tr("写入项目资料库", "Update Project Library");
     case "micro_tool_run": return tr("运行小工具", "Run Micro-Tool");
-    default: return actionType;
+    default: {
+      const label=providers().find(entry=>entry.ui.staged?.[actionType])?.ui.staged?.[actionType];
+      return label ? message(label) : actionType;
+    }
   }
 }
 
@@ -570,6 +570,7 @@ export interface StagedActionsPanelProps {
   matterId?: string;
   standaloneAction?: StagedActionRecord;
   signalOrigin?: MatterSignalOrigin;
+  onTriggerRule?:()=>void;
   compact?: boolean;
   className?: string;
   refreshSeq?: number;
@@ -589,6 +590,7 @@ export function StagedActionsPanel({
   matterId,
   standaloneAction,
   signalOrigin,
+  onTriggerRule,
   compact = false,
   className,
   refreshSeq = 0,
@@ -1206,6 +1208,8 @@ export function StagedActionsPanel({
     />
   ) : null;
 
+  const isBatchOrigin = signalOrigin?.entityKey.startsWith("batch:"+signalOrigin.sourceId+":") &&
+    signalOrigin.title?.match(/ · 合并处理 (\d+) 条记录$/);
   const showBatchFooter = !standaloneAction && activeActions.length > 1;
   const listToRender = standaloneAction ? actions : activeActions;
 
@@ -1220,9 +1224,10 @@ export function StagedActionsPanel({
             <span className="pp-staged-origin-badge">{tr("触发来源", "Trigger Source")}</span>
             <span className="pp-staged-origin-title">
               {signalOrigin.flowTitle ? `${signalOrigin.flowTitle} · ` : ""}
-              {signalOrigin.title || signalOrigin.entityKey}
+              {isBatchOrigin ? tr("合并处理 {count} 条记录", "Grouped {count} records", {count:isBatchOrigin[1]})
+                : signalOrigin.title || signalOrigin.entityKey}
             </span>
-            {signalOrigin.sourceUrl && (
+            {!isBatchOrigin && signalOrigin.sourceUrl && (
               <button
                 type="button"
                 className="pp-auto-inline-link"
@@ -1232,13 +1237,15 @@ export function StagedActionsPanel({
               </button>
             )}
           </div>
-          {!ignoredOrigin ? (
+          {onTriggerRule ? <button type="button" className="pp-auto-inline-link" onClick={onTriggerRule}>
+            {tr("查看规则","View rule")}
+          </button> : isBatchOrigin ? null : !ignoredOrigin ? (
             <button
               type="button"
               className="pp-staged-muted-btn"
               onClick={() => { void handleIgnoreSignalOrigin(); }}
             >
-              {tr("忽略该来源（不再触发）", "Ignore source (don't trigger again)")}
+              {tr("忽略这条记录", "Ignore source (don't trigger again)")}
             </button>
           ) : (
             <span className="pp-staged-footer-hint">{tr("已标记忽略", "Ignored")}</span>

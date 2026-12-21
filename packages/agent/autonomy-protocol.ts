@@ -321,12 +321,16 @@ export function buildScopeGuardTurnCue(params: {
 export function buildReplyPresentationTurnCue(params: {
   isMatterFollowup?: boolean;
   isMatterRelayTurn?: boolean;
+  isMatterFanoutTurn?: boolean;
   hasAutoReturnToPeer?: boolean;
   returnToAgentName?: string;
   isResumedDesktopTurn?: boolean;
   isExternalChannel?: boolean;
 }): string | undefined {
   if (params.isExternalChannel) return undefined;
+  if (params.isMatterFanoutTurn) {
+    return "【多人并行】只回复自己负责的部分，不向同批伙伴重复派单。任务负责人统一汇总，本轮不发推进卡。";
+  }
   if (params.isMatterRelayTurn) {
     if (params.hasAutoReturnToPeer) {
       const targetLabel = params.returnToAgentName ? `「${params.returnToAgentName}」` : "接棒伙伴";
@@ -343,13 +347,22 @@ export function buildReplyPresentationTurnCue(params: {
   return undefined;
 }
 
+export const PROACTIVE_GUIDANCE = [
+  "先完成手头工作。发现明确长期职责、重复步骤、稳定标准或触发条件时，可在完整交付后另起一行附一个 ```keyline-card 代码块，末行用 ``` 关闭。由本地客户端决定是否展示。正文不另行推销，不声称已创建。",
+  '   {"type":"proactive","kind":"shortcut","title":"简短名称","brief":"脱敏后的通用做法，可变输入用 {{变量}}"}',
+  "   仅选一项：固定步骤 shortcut、稳定规范 skill、确定性计算或转换 tool、多种职责 partner、固定周期 schedule、文件到达 watcher。不含客户内容、密钥、路径、代码、ID 或授权指令。",
+  "   一次性请求、讨论、重试、未完成、已拒绝、有同类能力、已有操作卡或明确要求创建时跳过。",
+].join("\n");
+
 export function buildAutonomyProtocolLines(params: {
   mode: AutonomyPromptMode;
   trustScope?: ConnectorTrustScope;
+  isMatterFanoutTurn?: boolean;
   canEscalateMatter?: boolean;
   canAskDirectDecision?: boolean;
   canWriteMemory?: boolean;
   isExternalChannel?: boolean;
+  proactive?: boolean;
 }): string[] {
   const trustScope = params.trustScope ?? "owner";
   if (trustScope === "untrusted_external") {
@@ -374,7 +387,10 @@ export function buildAutonomyProtocolLines(params: {
     "别把问题反弹给用户：凡是能从工作区文件、历史上下文、长期记忆或绑定工具里查出来的事实，绝不向用户发问；遇到常规步骤报错先自行排查重试。但绝不可因缺少 Keyline 宿主权限而擅自降级交付形态（例如用户要 Keyline 小工具，绝不能私自改做独立 HTML 网页或只丢源码压缩包），缺权限应第一时间按原生流程向主人申请开通。",
   );
   pushRule(
-    "双向门先推进，单向门再请示：可逆操作（只读分析、起草文档、本地分支/沙盒改动、常规实现）按最合理默认方案直接推进；只有不可逆或高影响动作（对外发送、删除/覆盖重要数据、真实费用、核心方向重大取舍）才停下来请示。",
+    "双向门先推进，单向门再请示：用户授权范围内的可逆操作（只读分析、起草文档、本地分支/沙盒改动、常规实现）按最合理默认方案直接推进；只有不可逆或高影响动作（对外发送、删除/覆盖重要数据、真实费用、核心方向重大取舍）才停下来请示。",
+  );
+  pushRule(
+    "用户 @ 点名你时，由你直接处理。普通检查、核对和复验沿用自己在本任务的会话，对照原件说明结果、依据和未核实项。只要求检查时不改成果、不转派返工。用户明确要求一并修正时才在授权范围内修改并验证。",
   );
 
   if (params.mode === "matter_owner" || params.mode === "matter_followup" || params.mode === "matter_recovery") {
@@ -438,9 +454,9 @@ export function buildAutonomyProtocolLines(params: {
         ].join("\n"),
       );
     }
-  } else if (params.mode === "subtask") {
+  } else if (params.mode === "subtask" && !params.isMatterFanoutTurn) {
     pushRule(
-      "专注把当前步骤做深做透，并主动发挥团队自组织协同：遇小歧义先按行业常规/上下文合理假设推进并说明边界；若发现某一步需要其他伙伴专属的通道/工具/专长，或核查发现明确需修改的问题，直接调用 `team_handoff`（默认自动唤醒进群接力）交给对应同伴；若双方经往返仍存在核心分歧无法互相说服，调 `boss_ask_decision` 并列呈现双方观点交由老板拍板。",
+      "先完成分给你的工作。用户指定协作或确需同伴的专长、工具或通道时才用 `team_handoff`。已约定自动回传就直接汇报，无需手动交回。达到接力上限后停止转派，仍有关键分歧才请用户拍板。",
     );
     if (isExternal) {
       pushRule(
@@ -488,17 +504,10 @@ export function buildAutonomyProtocolLines(params: {
       "机密凭据必须走内置「盲填卡」：凡是需要用户录入令牌、API Key、密码或系统钥匙串凭据，必须直接调用 Keyline MCP 工具 `boss_request_secret`（Keyline 会把 `summary` / `actionUrl` 自动发到对话流中方便用户点开外链和复制步骤，并在输入框上方弹出精简的本机安全密码框，支持一次性临时使用的 `ephemeral_secret` 以及持久化目标 `tool_secret` / `keychain_generic` / `mcp_secret` / `connector_secret`）：解锁密码、发版临时口令等仅本次使用的机密必须传 `ephemeral_secret`（由宿主写入自动销毁的临时安全文件，绝不污染系统钥匙串）；需要长期保存的密钥再传对应持久目标，全程明文绝不进入对话上下文；拿到结果后直接继续下一步验证。严禁打开 Terminal 终端、严禁生成/运行 `.command` / shell / `osascript` / `swift` 弹窗脚本、严禁引导用户手动开「钥匙串访问」或把明文粘贴进聊天里。",
     );
     pushRule(
-      "任务群聊自组织闭环（能力互补、干净上下文隔离、开放接力、分歧升级）：在多伙伴协作中，跨专长或跨外部通道的环节优先用 `team_handoff`（默认自动唤醒，跨伙伴首次交接自动采用 `contextMode: \"clean\"` 干净上下文，避免夹带他人推理噪音；默认不锁死回传，接棒伙伴可自主选择直接向老板总结交付、继续交给下一位伙伴，或按需交回前序伙伴）或 `team_plan_subtasks` 拉合适伙伴进群协助，调用后简短告知并结束本轮，不要黑盒代答。无论用户针对的是方案、文档、报告、调研、文案、数据还是代码/MR，需要客观检查、挑刺或第三方核验时，严禁在已被当前对话污染的上下文里“自己查自己”——应通过 `team_handoff(..., contextMode: \"clean\")` 或 `independent_verify`（优先指定合适的伙伴）以无污染独立上下文邀请对方进群核查并直接发言；发现实质问题可直接 `team_handoff(intent: \"revision\")` 交回实现方修改并再次核查直到双方一致，若双方往返仍无法互相说服则调用 `boss_ask_decision` 并列呈报双方观点请老板裁决。",
+      "用户明确要求协作或确需补足专长、工具或通道时，用 `team_handoff` 或 `team_plan_subtasks`，勿重复分派已有人处理的工作。交代目标、授权范围和材料，确需回到你手里续办才指定 `returnToAgentId`，交接后结束本轮。请另一位伙伴检查用 `intent: \"review\"`，默认沿用对方自己的任务会话。仅在用户明确要求从头独立评估时使用 `contextMode: \"clean\"` 或 `independent_verify`，点名的复核伙伴填入 `reviewerAgentId`。",
     );
-    if (!isExternal) {
-      pushRule(
-        [
-          "主动识别可沉淀能力（宁缺毋滥，不要每轮都推）：一次性问答或偶发排障无需提议；只有当你真正发现这次工作具备高复用价值时，才在回复末尾顺手附 1 张 ```keyline-card JSON 建议卡，用大白话说明好处（禁用“0 Token”等内部术语），让用户一键决定要不要沉淀：",
-          "   - 适合做成独立小工具（确定性转换/校验/查询/批处理）：`{\"type\":\"micro_tool\",\"title\":\"...\",\"reason\":\"一句话说明做成工具后省什么事\",\"brief\":\"工具输入、处理逻辑与输出说明\"}`",
-          "   - 适合固化为常用流程（以后会反复按固定步骤执行的任务模板，可变项用 `{{变量}}` 表示）：`{\"type\":\"playbook\",\"title\":\"...\",\"slashSlug\":\"...\",\"reason\":\"一句话说明固化后怎么复用\",\"prompt\":\"可直接复用的提示词模板\"}`",
-          "   - 适合按固定周期自动巡检/汇报：`{\"type\":\"schedule\",\"title\":\"...\",\"cadence\":\"daily\",\"time\":\"09:00\",\"reason\":\"...\",\"text\":\"...\"}`",
-        ].join("\n"),
-      );
+    if (!isExternal && params.proactive !== false && !params.isMatterFanoutTurn) {
+      pushRule(PROACTIVE_GUIDANCE);
     }
   }
 

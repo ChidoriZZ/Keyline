@@ -1,3 +1,4 @@
+import { isValidConnectorPlatformId } from "../connectors/types.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -137,6 +138,8 @@ import {
   type McpToolContext,
 } from "./types.ts";
 
+import { handlePiWorkspace, workspaceTools } from "../pi-workspace.ts";
+
 export async function handleWorkspaceMcpTool(
   ctx: McpToolContext,
   grant: McpRunGrant,
@@ -144,6 +147,7 @@ export async function handleWorkspaceMcpTool(
   args: Record<string, unknown>,
 ): Promise<unknown> {
   const ws = ctx.store.workspace;
+  if (workspaceTools.some(tool => tool.name === name)) return handlePiWorkspace(ctx, grant, name, args);
   switch (name) {
       case "artifact_list": {
         if (typeof args.taskId === "string" && args.taskId.trim()) {
@@ -315,10 +319,10 @@ export async function handleWorkspaceMcpTool(
 
       case "independent_verify": {
         if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("当前信任域不允许发起独立上下文复核。");
+          throw new Error("当前信任域不允许发起独立复核。");
         }
         if (!ctx.callbacks.onIndependentVerify) {
-          throw new Error("当前运行环境暂不支持独立上下文复核。");
+          throw new Error("当前运行环境暂不支持独立复核。");
         }
         const input = normalizeIndependentVerifyInput(args);
         return await ctx.callbacks.onIndependentVerify(grant, input);
@@ -548,9 +552,7 @@ export async function handleWorkspaceMcpTool(
         const trustScope = grant.externalTrustScope ?? "owner";
         const rawPlatform = typeof args.platform === "string" ? args.platform.trim() : "";
         const platform: ConnectorPlatform | "desktop" | undefined =
-          rawPlatform === "desktop" || rawPlatform === "feishu" || rawPlatform === "dingtalk"
-          || rawPlatform === "wechat" || rawPlatform === "wecom" || rawPlatform === "github"
-          || rawPlatform === "webhook" || rawPlatform.startsWith("ext:")
+          rawPlatform === "desktop" || isValidConnectorPlatformId(rawPlatform)
             ? (rawPlatform as ConnectorPlatform | "desktop")
             : undefined;
         const allThreads = ctx.store.listPartnerChannelThreads(grant.agentId, platform);
@@ -571,9 +573,7 @@ export async function handleWorkspaceMcpTool(
         const query = typeof args.query === "string" ? args.query.trim() : "";
         const rawPlatform = typeof args.platform === "string" ? args.platform.trim() : "";
         const platform: ConnectorPlatform | "desktop" | undefined =
-          rawPlatform === "desktop" || rawPlatform === "feishu" || rawPlatform === "dingtalk"
-          || rawPlatform === "wechat" || rawPlatform === "wecom" || rawPlatform === "github"
-          || rawPlatform === "webhook" || rawPlatform.startsWith("ext:")
+          rawPlatform === "desktop" || isValidConnectorPlatformId(rawPlatform)
             ? (rawPlatform as ConnectorPlatform | "desktop")
             : undefined;
         const requestedChannelId = typeof args.channelId === "string" && args.channelId.trim()
@@ -820,7 +820,7 @@ export async function handleWorkspaceMcpTool(
 
         const existingId = typeof args.scheduleId === "string" && args.scheduleId.trim() ? args.scheduleId.trim() : undefined;
         const saved = existingId
-          ? ctx.store.updateSchedule(existingId, schedulePayload)
+          ? (ctx.callbacks.updateSchedule?.(existingId, schedulePayload) ?? ctx.store.updateSchedule(existingId, schedulePayload))
           : ctx.store.createSchedule({ requestId: randomUUID(), ...schedulePayload });
         ctx.callbacks.onMatterChanged?.(grant.channelId);
         return { saved: true, updated: Boolean(existingId), schedule: saved };
@@ -925,9 +925,10 @@ export async function handleWorkspaceMcpTool(
             : {}),
         };
         const existingId = typeof args.watcherId === "string" && args.watcherId.trim() ? args.watcherId.trim() : undefined;
-        const saved = existingId
+        const save = () => existingId
           ? ctx.store.background.updateWatcher(existingId, watcherPayload, Date.now())
           : ctx.store.background.createWatcher(watcherPayload, Date.now());
+        const saved = ctx.callbacks.editTrigger?.("watcher",existingId,save) ?? save();
         ctx.callbacks.onWatchersChanged?.();
         ctx.callbacks.onMatterChanged?.(grant.channelId);
         return { saved: true, updated: Boolean(existingId), watcher: saved };
@@ -1670,6 +1671,9 @@ export async function handleWorkspaceMcpTool(
         //   but cannot schedule shell commands or POST mutations.
         // - non-readonly command_poll auto-allows read-only probes and gates destructive / external-send commands with Keyline approval.
         if (rawKind === "command_poll") {
+          if (grant.piHostMode && grant.piHostMode !== "local") {
+            throw new Error("外部消息或自动触发任务不能注册命令轮询。");
+          }
           if (isReadOnlyAgent) {
             throw new Error("当前伙伴处于只读安全模式（readonly），禁止创建 command_poll 命令行轮询；请改用 http_poll（GET）、connector_event、file_event、webhook_signal 或 timer。");
           }

@@ -1,3 +1,5 @@
+import { useProviderUis } from "../plugins/provider-ui";
+import { approvalHint, REMOTE_APPROVAL_PLATFORM_ZH, getRemoteApprovalPlatformLabel } from "../plugins/notification-display";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -19,6 +21,7 @@ import {
   formatNotificationTestReport,
   type NativeNotificationDeliveryReport,
 } from "../shared/desktop-notifications";
+import { useNotice } from "../shared/FloatingNotice";
 import { useI18n } from "../shared/i18n";
 import { PermissionPromptBanner } from "../shared/PermissionPromptBanner";
 import { usePlatformCapabilities } from "../shared/platform-capabilities";
@@ -37,28 +40,6 @@ import {
 import "./preferences.css";
 
 type TrFn = ReturnType<typeof useI18n>["tr"];
-
-const REMOTE_APPROVAL_PLATFORM_ZH: Record<string, string> = {
-  feishu: "飞书",
-  wechat: "微信",
-  wecom: "企业微信",
-  dingtalk: "钉钉",
-};
-
-function getRemoteApprovalPlatformLabel(platform: string, tr: TrFn): string {
-  switch (platform) {
-    case "feishu":
-      return tr("飞书", "Feishu");
-    case "wechat":
-      return tr("微信", "WeChat");
-    case "wecom":
-      return tr("企业微信", "WeCom");
-    case "dingtalk":
-      return tr("钉钉", "DingTalk");
-    default:
-      return platform;
-  }
-}
 
 const REMOTE_APPROVAL_DELAY_SECONDS_PRESETS = [0, 15, 30, 60] as const;
 
@@ -104,6 +85,7 @@ export function NotificationsPreferences({
   onOpenPermissions: () => void;
   onOpenConnections?: () => void;
 }) {
+  useProviderUis();
   const { tr } = useI18n();
   const caps = usePlatformCapabilities();
   const [enabled, setEnabled] = useState(true);
@@ -120,45 +102,14 @@ export function NotificationsPreferences({
   const [islandSettings, setIslandSettings] = useState<DynamicIslandSettingsRecord>(() => defaultDynamicIslandSettings());
   const [permStatus, setPermStatus] = useState<SystemPermissionStatus | null>(null);
   const [testing, setTesting] = useState(false);
-  const [notice, setNotice] = useState("");
+  const showNotice = useNotice();
   const [error, setError] = useState("");
 
   const [remoteSnap, setRemoteSnap] = useState<RemoteApprovalSettingsSnapshot | null>(null);
   const [remoteBusy, setRemoteBusy] = useState(false);
-  const [remoteNotice, setRemoteNotice] = useState("");
   const [remoteError, setRemoteError] = useState("");
   const [delayDraft, setDelayDraft] = useState<string | undefined>(undefined);
   const mountedRef = useRef(true);
-  const noticeTimerRef = useRef<number | null>(null);
-  const remoteNoticeTimerRef = useRef<number | null>(null);
-
-  const showNotice = useCallback((message: string, durationMs = 2200) => {
-    if (noticeTimerRef.current !== null) {
-      window.clearTimeout(noticeTimerRef.current);
-      noticeTimerRef.current = null;
-    }
-    setNotice(message);
-    if (message) {
-      noticeTimerRef.current = window.setTimeout(() => {
-        noticeTimerRef.current = null;
-        setNotice((curr) => (curr === message ? "" : curr));
-      }, durationMs);
-    }
-  }, []);
-
-  const showRemoteNotice = useCallback((message: string, durationMs = 2000) => {
-    if (remoteNoticeTimerRef.current !== null) {
-      window.clearTimeout(remoteNoticeTimerRef.current);
-      remoteNoticeTimerRef.current = null;
-    }
-    setRemoteNotice(message);
-    if (message) {
-      remoteNoticeTimerRef.current = window.setTimeout(() => {
-        remoteNoticeTimerRef.current = null;
-        setRemoteNotice((curr) => (curr === message ? "" : curr));
-      }, durationMs);
-    }
-  }, []);
 
   const refreshPerm = useCallback(() => {
     void fetchSystemPermissions()
@@ -249,14 +200,15 @@ export function NotificationsPreferences({
     return () => {
       mountedRef.current = false;
       window.removeEventListener("focus", handleFocus);
-      if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
-      if (remoteNoticeTimerRef.current !== null) window.clearTimeout(remoteNoticeTimerRef.current);
       unlisteners.forEach((fn) => fn());
     };
   }, [refreshPerm]);
 
   const petBubbleEnabled = petSettings.bubbleNotifications !== false;
   const islandAlertsEnabled = islandSettings.alertsEnabled !== false;
+  const canTestAlerts = (caps.nativeNotifications && enabled)
+    || (petVisible && petBubbleEnabled)
+    || (islandVisible && islandAlertsEnabled);
   const overlayPriorityLabel = overlayPriority === "pet_first"
     ? tr("桌宠气泡优先", "Desktop Pet First")
     : overlayPriority === "both"
@@ -265,6 +217,26 @@ export function NotificationsPreferences({
 
   const permDenied = permStatus === "denied";
   const permStatusMeta = formatNotificationPermissionStatus(permStatus, tr);
+
+  async function testNotification() {
+    setTesting(true);
+    setError("");
+    try {
+      const report = await invoke<NativeNotificationDeliveryReport>("desktop_notification_test");
+      if (!mountedRef.current) return;
+      const feedback = formatNotificationTestReport(report);
+      if (feedback.permissionDenied) setPermStatus("denied");
+      showNotice(feedback.notice ?? "");
+      if (feedback.error) setError(feedback.error);
+    } catch (failure) {
+      setError(typeof failure === "string" ? failure : tr("发送测试通知失败。", "Failed to send test notification."));
+    } finally {
+      if (mountedRef.current) {
+        setTesting(false);
+        refreshPerm();
+      }
+    }
+  }
 
   async function saveRemoteApprovalSettings(
     patch: {
@@ -288,7 +260,7 @@ export function NotificationsPreferences({
         setRemoteSnap(updated);
         setDelayDraft(undefined);
       }
-      showRemoteNotice(savedMessage, 2000);
+      showNotice(savedMessage);
     } catch (failure) {
       setRemoteError(typeof failure === "string" ? failure : tr("保存手机审批设置失败。", "Failed to save mobile approval settings."));
     } finally {
@@ -343,7 +315,7 @@ export function NotificationsPreferences({
             ? tr("请选择 1 个渠道", "Select 1 channel")
             : candidates.length === 0
               ? tr("暂未连接外部渠道", "No external channels connected")
-              : tr("等待建立老板私聊", "Waiting for direct message with bot");
+              : tr("等待与机器人建立私聊", "Waiting for direct message with bot");
 
   const remoteStatus = !remoteSnap
     ? { active: false, text: tr("读取中…", "Loading…") }
@@ -361,8 +333,8 @@ export function NotificationsPreferences({
             active: false,
             text: tr("未连接外部渠道", "No External Channels"),
             tooltip: tr(
-              "先在「设置 → 外部连接」接入飞书、微信、企业微信或钉钉（无需绑定伙伴），并在私聊发一条消息给机器人即可启用。",
-              "Connect Feishu, WeChat, WeCom, or DingTalk in Settings → Connections (no Partner binding required), then send a direct message to the bot to enable.",
+              "先在「设置 → 外部连接」接入支持远程审批的消息渠道（无需绑定伙伴），并在私聊发一条消息给机器人即可启用。",
+              "Connect a messaging service that supports remote approvals in Settings → Connections (no Partner binding required), then send a direct message to the bot to enable.",
             ),
           }
         : remoteSnap.requiresExplicitSelection
@@ -370,7 +342,7 @@ export function NotificationsPreferences({
               active: false,
               text: tr("需指定 1 个渠道", "Channel Selection Required"),
               tooltip: tr(
-                "检测到多个可用外部渠道；为避免重复刷屏，请在上方明确指定唯一的手机接收渠道。",
+                "检测到多个可用的外部连接，请选择一个接收手机审批通知。",
                 "Multiple external channels detected. To avoid duplicate alerts, select a single mobile channel above.",
               ),
             }
@@ -380,15 +352,7 @@ export function NotificationsPreferences({
                 text: delaySeconds === 0
                   ? tr("已就绪 · 立即同步", "Ready · Instant Sync")
                   : tr("已就绪 · {seconds} 秒后转发", "Ready · Forward after {seconds}s", { seconds: delaySeconds }),
-                tooltip: effectiveCandidate.platform === "feishu"
-                  ? tr(
-                      "飞书将以紧凑交互卡片推送，点击按钮直接拍板并原地刷新状态（需在飞书开放平台开启长连接回调「卡片回传交互」）。",
-                      "Feishu sends compact interactive cards so you can approve directly and refresh status in place (requires long-connection Card Action callback in Feishu Open Platform).",
-                    )
-                  : tr(
-                      "超时转发后，可在手机端直接回复「批准」「驳回」或选项序号完成远程拍板。",
-                      "Once forwarded after timeout, reply Approve, Reject, or an option number on mobile to decide remotely.",
-                    ),
+                tooltip: approvalHint(effectiveCandidate.platform, tr),
               }
             : {
                 active: false,
@@ -405,21 +369,26 @@ export function NotificationsPreferences({
         id="notifications-settings-heading"
         title={tr("通知与提醒", "Notifications & Alerts")}
         description={tr(
-          "管理桌宠气泡提醒与系统横幅通知，并指定审批超时后的唯一手机远程拍板渠道与延时。",
-          "Manage Desktop Pet alert bubbles and system banners, and configure a mobile approval forwarding channel and delay.",
+          "设置灵动岛、桌宠和系统通知的提醒方式，以及手机审批通知的接收渠道和延时。",
+          "Manage Dynamic Island, Desktop Pet and system alerts. Choose where and when to send mobile approval notifications.",
         )}
       />
 
       <SettingsGroup
         title={tr("桌面与系统提醒", "Desktop & System Alerts")}
-        actions={notice ? <span className="settings-saved" role="status">{notice}</span> : undefined}
+        actions={
+          <Button variant="capsule" size="small" disabled={!canTestAlerts || testing} onClick={testNotification}>
+            {testing ? tr("发送中…", "Sending…") : tr("测试通知", "Send Test")}
+          </Button>
+        }
       >
         <SettingsRow
-          label={tr("桌面浮层主提醒通道", "Desktop Overlay Alert Routing")}
+          data-settings-target="alert-routing"
+          label={tr("提醒优先级", "Alert Priority")}
           htmlFor="settings-overlay-priority"
           tooltip={tr(
-            "灵动岛与桌面宠物可同时开启；这里决定提醒优先送达哪一端（或两者同步），未开启任何浮层时自动回退系统原生通知。",
-            "Dynamic Island and Desktop Pet can run side-by-side. Choose which overlay receives alerts first (or sync both); falls back to native system notifications if neither overlay is active.",
+            "灵动岛和桌宠都能提醒时，选择优先显示在哪一处，或同时显示。测试通知也会按此设置发送。",
+            "When both Dynamic Island and Desktop Pet are available, choose one or show alerts on both. Test notifications follow this priority too.",
           )}
         >
           <div className="settings-inline-controls">
@@ -438,9 +407,9 @@ export function NotificationsPreferences({
                     if (mountedRef.current && saved?.overlayPriority) {
                       setOverlayPriority(saved.overlayPriority);
                     }
-                    showNotice(tr("提醒路由已保存", "Alert routing saved"), 1800);
+                    showNotice(tr("提醒优先级已保存", "Alert priority saved"));
                   })
-                  .catch((failure) => setError(typeof failure === "string" ? failure : tr("保存提醒路由失败。", "Failed to save alert routing.")));
+                  .catch((failure) => setError(typeof failure === "string" ? failure : tr("保存提醒优先级失败。", "Failed to save alert priority.")));
               }}
             >
               <option value="island_first">{tr("灵动岛优先（推荐）", "Dynamic Island First (Recommended)")}</option>
@@ -450,11 +419,12 @@ export function NotificationsPreferences({
           </div>
         </SettingsRow>
         <SettingsRow
-          label={tr("灵动岛弹出提醒", "Dynamic Island Alerts")}
+          data-settings-target="island-alerts"
+          label={tr("灵动岛提醒", "Dynamic Island Alerts")}
           htmlFor="settings-island-alerts-enabled"
           tooltip={tr(
-            "灵动岛显示时在刘海区域轻盈滑出审批、交付与插件提醒；关闭或隐藏灵动岛时自动按路由转给桌宠或系统横幅。",
-            "Slide out approval, task, and plugin alerts in the notch while Dynamic Island is visible; routes to Desktop Pet or system banners when hidden or off.",
+            "灵动岛显示时，可在屏幕顶部查看审批、任务交付和插件提醒。",
+            "When Dynamic Island is visible, it can show approvals, task updates and plugin alerts at the top of the screen.",
           )}
         >
           <div className="settings-inline-controls">
@@ -464,14 +434,14 @@ export function NotificationsPreferences({
             >
               {islandAlertsEnabled
                 ? (islandVisible
-                  ? tr("灵动岛显示中 · 已就绪", "Dynamic Island Visible · Ready")
-                  : tr("灵动岛隐藏 · 自动回退", "Dynamic Island Hidden · Fallback"))
+                  ? tr("已就绪", "Ready")
+                  : tr("已开启 · 灵动岛当前隐藏", "On · Dynamic Island hidden"))
                 : tr("已关闭", "Off")}
             </span>
             <SettingsSwitch
               id="settings-island-alerts-enabled"
               checked={islandAlertsEnabled}
-              aria-label={tr("灵动岛弹出提醒", "Dynamic Island alerts")}
+              aria-label={tr("灵动岛提醒", "Dynamic Island alerts")}
               onChange={(event) => {
                 const nextVal = event.target.checked;
                 const nextSettings: DynamicIslandSettingsRecord = {
@@ -487,7 +457,6 @@ export function NotificationsPreferences({
                     if (mountedRef.current && saved) setIslandSettings(saved);
                     showNotice(
                       nextVal ? tr("已开启灵动岛提醒", "Dynamic Island alerts enabled") : tr("已关闭灵动岛提醒", "Dynamic Island alerts disabled"),
-                      1800,
                     );
                   })
                   .catch((failure) => setError(typeof failure === "string" ? failure : tr("保存灵动岛提醒设置失败。", "Failed to save Dynamic Island alert settings.")));
@@ -496,11 +465,12 @@ export function NotificationsPreferences({
           </div>
         </SettingsRow>
         <SettingsRow
-          label={tr("桌宠优先弹出提醒气泡", "Prefer Desktop Pet Alert Bubbles")}
+          data-settings-target="pet-alerts"
+          label={tr("桌宠气泡提醒", "Desktop Pet Bubbles")}
           htmlFor="settings-pet-bubble-notifications"
           tooltip={tr(
-            "桌宠显示时优先在桌宠旁展开轻气泡提醒，不重复刷系统横幅；桌宠隐藏或关闭此项时自动回退系统通知。",
-            "Show lightweight alert bubbles beside the Desktop Pet when visible instead of duplicating system banners; falls back to system notifications when hidden or disabled.",
+            "桌宠显示时，可在它旁边的气泡中查看审批、任务交付和紧急消息。",
+            "When Desktop Pet is visible, it can show approvals, task updates and urgent messages in bubbles.",
           )}
         >
           <div className="settings-inline-controls">
@@ -510,14 +480,14 @@ export function NotificationsPreferences({
             >
               {petBubbleEnabled
                 ? (petVisible
-                  ? tr("桌宠显示中 · 优先走气泡", "Desktop Pet Visible · Bubbles First")
-                  : tr("桌宠隐藏 · 回退系统横幅", "Desktop Pet Hidden · System Banners"))
+                  ? tr("已就绪", "Ready")
+                  : tr("已开启 · 桌宠当前隐藏", "On · Desktop Pet hidden"))
                 : tr("已关闭", "Off")}
             </span>
             <SettingsSwitch
               id="settings-pet-bubble-notifications"
               checked={petBubbleEnabled}
-              aria-label={tr("桌宠优先弹出提醒气泡", "Prefer Desktop Pet alert bubbles")}
+              aria-label={tr("桌宠气泡提醒", "Desktop Pet bubbles")}
               onChange={(event) => {
                 const nextVal = event.target.checked;
                 const nextSettings: DesktopPetSettingsRecord = {
@@ -538,8 +508,7 @@ export function NotificationsPreferences({
                   .then((saved) => {
                     if (mountedRef.current && saved) setPetSettings(saved);
                     showNotice(
-                      nextVal ? tr("已开启桌宠气泡", "Desktop Pet bubbles enabled") : tr("已改为系统通知", "Switched to system notifications"),
-                      1800,
+                      nextVal ? tr("已开启桌宠气泡", "Desktop Pet bubbles enabled") : tr("已关闭桌宠气泡", "Desktop Pet bubbles disabled"),
                     );
                   })
                   .catch((failure) => setError(typeof failure === "string" ? failure : tr("保存桌宠气泡设置失败。", "Failed to save Desktop Pet bubble settings.")));
@@ -550,63 +519,31 @@ export function NotificationsPreferences({
         {caps.nativeNotifications ? (
           <>
             <SettingsRow
-              label={tr("开启系统通知提醒", "Enable System Notifications")}
+              data-settings-target="system-alerts"
+              label={tr("系统通知", "System Notifications")}
               htmlFor="settings-notifications-enabled"
               tooltip={tr(
-                "桌宠隐藏或关闭桌宠气泡时，通过系统横幅弹出提醒并支持点击直达；开启桌宠气泡且桌宠可见时，测试通知也会直接从桌宠弹出。",
-                "Show clickable system banners when the Desktop Pet is hidden or bubbles are off. When Desktop Pet bubbles are enabled and visible, test alerts appear on the pet.",
+                "灵动岛和桌宠都无法显示提醒时，改用系统通知。点击通知即可打开对应页面。",
+                "Use system notifications when neither Dynamic Island nor Desktop Pet can show an alert. Click the notification to open the relevant page.",
               )}
             >
-              <div className="settings-inline-controls">
-                <Button
-                  variant="capsule"
-                  size="small"
-                  disabled={(!enabled && !(petVisible && petBubbleEnabled) && !(islandVisible && islandAlertsEnabled)) || testing}
-                  onClick={() => {
-                    setTesting(true);
-                    setError("");
-                    void invoke<NativeNotificationDeliveryReport>("desktop_notification_test")
-                      .then((report) => {
-                        const feedback = formatNotificationTestReport(report);
-                        if (feedback.permissionDenied) {
-                          setPermStatus("denied");
-                        }
-                        if (feedback.notice) {
-                          showNotice(feedback.notice, 2200);
-                        } else {
-                          showNotice("");
-                        }
-                        if (feedback.error) {
-                          setError(feedback.error);
-                        }
-                      })
-                      .catch((failure) => setError(typeof failure === "string" ? failure : tr("发送测试通知失败。", "Failed to send test notification.")))
-                      .finally(() => {
-                        setTesting(false);
-                        refreshPerm();
-                      });
-                  }}
-                >
-                  {testing ? tr("发送中…", "Sending…") : tr("测试通知", "Send Test")}
-                </Button>
-                <SettingsSwitch
-                  id="settings-notifications-enabled"
-                  checked={enabled}
-                  aria-label={tr("开启系统通知提醒", "Enable system notifications")}
-                  onChange={(event) => {
-                    const next = event.target.checked;
-                    setEnabled(next);
-                    setError("");
-                    void invoke<{ enabled: boolean }>("desktop_notification_set_enabled", { enabled: next })
-                      .then((saved) => {
-                        if (saved) setEnabled(saved.enabled);
-                        showNotice(next ? tr("已开启", "Enabled") : tr("已关闭", "Disabled"), 1800);
-                        if (next) refreshPerm();
-                      })
-                      .catch((failure) => setError(typeof failure === "string" ? failure : tr("保存通知设置失败。", "Failed to save notification settings.")));
-                  }}
-                />
-              </div>
+              <SettingsSwitch
+                id="settings-notifications-enabled"
+                checked={enabled}
+                aria-label={tr("系统通知", "System notifications")}
+                onChange={(event) => {
+                  const next = event.target.checked;
+                  setEnabled(next);
+                  setError("");
+                  void invoke<{ enabled: boolean }>("desktop_notification_set_enabled", { enabled: next })
+                    .then((saved) => {
+                      if (saved) setEnabled(saved.enabled);
+                      showNotice(next ? tr("已开启", "Enabled") : tr("已关闭", "Disabled"));
+                      if (next) refreshPerm();
+                    })
+                    .catch((failure) => setError(typeof failure === "string" ? failure : tr("保存通知设置失败。", "Failed to save notification settings.")));
+                }}
+              />
             </SettingsRow>
             {enabled && permDenied && (
               <div style={{ padding: "8px 14px 10px" }}>
@@ -637,7 +574,8 @@ export function NotificationsPreferences({
           </>
         ) : (
           <SettingsRow
-            label={tr("原生系统通知", "Native System Notifications")}
+            data-settings-target="system-alerts"
+            label={tr("系统通知", "System Notifications")}
             description={tr(
               "当前平台暂不支持原生系统横幅通知，状态会在指挥台、系统托盘和桌面宠物中实时提示。",
               "Native system banners are not supported on this platform. Live status updates still appear in the Workspace, system tray, and Desktop Pet.",
@@ -649,15 +587,12 @@ export function NotificationsPreferences({
       </SettingsGroup>
       {error && <p className="settings-error keyline-error-text" role="alert">{error}</p>}
 
-      <SettingsGroup
-        title={tr("手机远程拍板", "Mobile Remote Approval")}
-        actions={remoteNotice ? <span className="settings-saved" role="status">{remoteNotice}</span> : undefined}
-      >
+      <SettingsGroup title={tr("手机审批通知", "Mobile Approval Notifications")} data-settings-target="mobile-approval">
         <SettingsRow
-          label={tr("超时转发渠道", "Timeout Forwarding Channel")}
+          label={tr("接收渠道", "Delivery Channel")}
           htmlFor="settings-remote-approval-channel"
           tooltip={tr(
-            "直接绑定软件级外部连接（不依赖任何伙伴）；所有审批默认先在桌面通知，超时未处理时唯一转发至此渠道。",
+            "审批先在桌面提醒，超过设定时间还未处理时，会转发到选定的外部连接。无需绑定伙伴。",
             "Binds directly to an app-level connection (independent of any Partner). Approvals notify on desktop first and forward only to this channel if unhandled after the delay.",
           )}
         >
@@ -728,10 +663,10 @@ export function NotificationsPreferences({
 
         {remoteSettings && remoteSettings.mode !== "disabled" && (
           <SettingsRow
-            label={tr("桌面未处理延时", "Desktop Unhandled Delay")}
+            label={tr("转发延时", "Forwarding Delay")}
             htmlFor="settings-remote-approval-delay"
             tooltip={tr(
-              "在电脑前及时处理审批不会打扰手机；设为 0 秒将与桌面同步立即推送（支持 0–{max} 秒）。",
+              "延时内处理审批，手机就不会收到提醒。设为 0 秒时，手机和桌面同时收到提醒。可设为 0–{max} 秒。",
               "Approvals handled promptly at your desk won't disturb your phone. Set to 0s to forward immediately alongside desktop alerts (0–{max}s).",
               { max: MAX_REMOTE_APPROVAL_DELAY_SECONDS },
             )}
@@ -793,13 +728,15 @@ export function NotificationsPreferences({
         {remoteSettings && remoteSettings.mode !== "disabled" && (
           <SettingsRow
             label={tr("离桌同步待处理任务", "Away-from-Desk Task Sync")}
+            htmlFor="settings-remote-approval-handoffs"
             tooltip={tr(
-              "任务本轮交付后若你在电脑端未及时查看，将把简明进展与快捷选项同步到指定手机渠道；在飞书/微信私聊中也支持 /盘面、/简报、/停、/派 等远程指令。",
-              "When a task turn finishes and you haven't viewed it on desktop, syncs a brief summary and quick options to your selected mobile channel. Remote commands like /盘面, /简报, /停, and /派 also work in Feishu/WeChat DMs.",
+              "任务本轮交付后若你在电脑端未及时查看，将把简明进展与快捷选项同步到指定手机渠道；在支持远程指令的渠道私聊中可使用 /盘面、/简报、/停、/派 等远程指令。",
+              "When a task turn finishes and you haven't viewed it on desktop, syncs a brief summary and quick options to your selected mobile channel. Remote commands like /盘面, /简报, /停, and /派 are available in supported direct messages.",
             )}
           >
             <div className="settings-inline-controls">
               <SettingsSwitch
+                id="settings-remote-approval-handoffs"
                 checked={remoteSettings.syncMatterHandoffs !== false}
                 disabled={remoteBusy}
                 onChange={(event) => {

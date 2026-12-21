@@ -7,6 +7,7 @@ import type {
 } from "../../packages/agent/protocol.ts";
 import {
   APPROVAL_ACTION_KIND_LABELS,
+  approvalDraftState,
   extractApprovalDetailSummary,
   formatApprovalDisplayTitle,
   formatApprovalTabLabel,
@@ -17,6 +18,8 @@ import {
   type ApprovalResolveExtra,
   type ApprovalResolveOutcome,
 } from "../shared/approval-presentation.ts";
+import { AgentFileGlyph } from "./AgentGlyph";
+import "./styles/outgoing-approval.css";
 import { ApprovalExternalUrlLink, ApprovalRichText } from "./ApprovalRichText";
 import { SecretBlindInputForm } from "./SecretBlindInputForm";
 import { useI18n } from "../shared/i18n";
@@ -338,6 +341,61 @@ export function ApprovalDetailBlock({
   );
 }
 
+export function ApprovalMessageDraft({
+  text, fallback, files, empty, busy, onChange, onOpenLink,
+}: {
+  text: string;
+  fallback: string;
+  files?: string[];
+  empty: boolean;
+  busy: boolean;
+  onChange: (text: string) => void;
+  onOpenLink?: (href: string) => void;
+}) {
+  const { tr } = useI18n();
+  const [editing, setEditing] = useState(false);
+  const label = tr("即将发送的外部正文", "Outgoing message");
+  return (
+    <div className="pp-decision-draft-box pp-approval-detail-section">
+      <div className="pp-approval-detail-label-row">
+        <span className="pp-approval-detail-label">{tr("待发送正文", "Message")}</span>
+        <button
+          type="button"
+          className="pp-text-link"
+          disabled={busy || (editing && empty)}
+          aria-label={editing ? tr("完成编辑", "Done editing") : tr("编辑发送正文", "Edit message")}
+          onClick={() => setEditing(!editing)}
+        >
+          {editing ? tr("完成", "Done") : tr("编辑", "Edit")}
+        </button>
+      </div>
+      {editing ? (
+        <textarea
+          autoFocus
+          aria-label={label}
+          aria-invalid={empty}
+          className="keyline-input pp-decision-note-input"
+          rows={3}
+          value={text}
+          disabled={busy}
+          onChange={(e) => onChange(e.target.value)}
+          style={{ width: "100%", resize: "vertical", fontFamily: "inherit", lineHeight: 1.5 }}
+        />
+      ) : (
+        <p className="pp-approval-dock-summary" data-keyline-selectable="">
+          <ApprovalRichText text={text.trim() || (files?.length ? "" : fallback)} onOpenLink={onOpenLink} />
+        </p>
+      )}
+      {!!files?.length && (
+        <ul className="pp-draft-files" aria-label={tr("附件", "Attachments")}>
+          {files.map((file, index) => <li key={index}><AgentFileGlyph size={15} /><span>{file}</span></li>)}
+        </ul>
+      )}
+      {empty && <span role="alert">{tr("请输入发送正文，或取消发送。", "Enter a message or cancel sending.")}</span>}
+    </div>
+  );
+}
+
 export function ComposerApprovalDock({
   approvals,
   agentsById,
@@ -374,7 +432,6 @@ export function ComposerApprovalDock({
   const [collapsed, setCollapsed] = useState(false);
   const [note, setNote] = useState("");
   const [rememberPreference, setRememberPreference] = useState(false);
-  const [editingDraft, setEditingDraft] = useState(false);
   const [draftText, setDraftText] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [busyOptionId, setBusyOptionId] = useState<string | null>(null);
@@ -417,7 +474,6 @@ export function ComposerApprovalDock({
   useEffect(() => {
     setNote("");
     setRememberPreference(false);
-    setEditingDraft(false);
     setDraftText(meta?.initialDraftText ?? "");
     setSubmitError("");
   }, [current?.id, meta?.initialDraftText]);
@@ -432,6 +488,7 @@ export function ComposerApprovalDock({
     : (rawKindLabel ?? tr("操作审批", "Action Approval"));
   const displayTitle = formatApprovalDisplayTitle(current, { contextTitle });
   const orderedOptions = resolveApprovalOptions(current);
+  const singleOutgoing = meta.isConnectorExternalSend && approvals.length === 1;
   const choiceListOptions = meta.shouldRenderChoiceList
     ? orderDecisionChoicesForList(current.options ?? orderedOptions, meta.recommendedOptionId)
     : [];
@@ -446,18 +503,18 @@ export function ComposerApprovalDock({
     && (meta.aiExplanation?.status === "ready" || (meta.instantSummary && summaryText.trim() === meta.instantSummary.trim())),
   );
 
+  const draft = approvalDraftState(meta, draftText, note);
   const handleChoose = async (opt: DecisionOption) => {
-    if (busy) return;
+    if (busy || (draft.empty && !isRejectApprovalOption(opt))) return;
     setBusyId(current.id);
     setBusyOptionId(opt.id);
     setSubmitError("");
     const isReject = isRejectApprovalOption(opt);
-    const resolvedNote = meta.isConnectorExternalSend
-      ? (editingDraft && draftText.trim() && draftText.trim() !== meta.initialDraftText ? draftText.trim() : undefined)
-      : (note.trim() || undefined);
-    const extra: ApprovalResolveExtra | undefined = meta.canRememberPreference && rememberPreference
-      ? { rememberPreference: true }
-      : undefined;
+    const resolvedNote = isReject && meta.isConnectorExternalSend ? undefined : draft.note;
+    const extra: ApprovalResolveExtra = {
+      inlineError: true,
+      ...(meta.canRememberPreference && rememberPreference ? { rememberPreference: true } : {}),
+    };
     try {
       const outcome = await onResolve(
         current.id,
@@ -472,7 +529,6 @@ export function ComposerApprovalDock({
       }
       setNote("");
       setRememberPreference(false);
-      setEditingDraft(false);
       setSubmitError("");
     } catch (failure) {
       setSubmitError(
@@ -488,39 +544,62 @@ export function ComposerApprovalDock({
     }
   };
 
+  const badges = (
+    <div className="pp-approval-dock-pills">
+      <span className="pp-approval-pill is-warn">{kindLabel}</span>
+      {meta.questionKindLabel && current.actionKind === "owner_escalation" && (
+        <span className="pp-approval-pill is-accent">{meta.questionKindLabel}</span>
+      )}
+      {meta.reversibilityLabel && (
+        <span className={meta.reversibility === "one_way" ? "pp-approval-pill is-warn" : "pp-approval-pill"}>
+          {meta.reversibilityLabel}
+        </span>
+      )}
+      {showAgentBadge && agent && (
+        <span className="pp-approval-pill">{agent.name}</span>
+      )}
+      {meta.engineLabel && (
+        <span className="pp-approval-pill is-mono">{meta.engineLabel}</span>
+      )}
+    </div>
+  );
+
   return (
     <section
       className={className ? `pp-composer-approval-dock ${className}` : "pp-composer-approval-dock"}
+      data-outgoing={meta.isConnectorExternalSend || undefined}
       data-collapsed={collapsed || undefined}
       aria-label={tr("待处理审批", "Pending approvals")}
     >
       <div className="pp-approval-dock-bar">
-        <div className="pp-approval-dock-tabs" role="tablist" aria-label={tr("审批页签", "Approval tabs")}>
-          {approvals.map((ap, idx) => {
-            const isActive = ap.id === current.id;
-            const tab = formatApprovalTabLabel(ap, { contextTitle });
-            return (
-              <button
-                key={ap.id}
-                type="button"
-                role="tab"
-                className="pp-approval-dock-tab"
-                aria-selected={isActive}
-                title={tab.tooltip}
-                onClick={() => {
-                  setActiveId(ap.id);
-                  setCollapsed(false);
-                }}
-              >
-                <span className="pp-dot" data-state="warn" aria-hidden="true" />
-                {approvals.length > 1 && (
-                  <span className="pp-approval-dock-tab-idx">{idx + 1}</span>
-                )}
-                <span className="pp-approval-dock-tab-label">{tab.tabLabel}</span>
-              </button>
-            );
-          })}
-        </div>
+        {singleOutgoing && !collapsed ? badges : (
+          <div className="pp-approval-dock-tabs" role="tablist" aria-label={tr("审批页签", "Approval tabs")}>
+            {approvals.map((ap, idx) => {
+              const isActive = ap.id === current.id;
+              const tab = formatApprovalTabLabel(ap, { contextTitle });
+              return (
+                <button
+                  key={ap.id}
+                  type="button"
+                  role="tab"
+                  className="pp-approval-dock-tab"
+                  aria-selected={isActive}
+                  title={tab.tooltip}
+                  onClick={() => {
+                    setActiveId(ap.id);
+                    setCollapsed(false);
+                  }}
+                >
+                  <span className="pp-dot" data-state="warn" aria-hidden="true" />
+                  {approvals.length > 1 && (
+                    <span className="pp-approval-dock-tab-idx">{idx + 1}</span>
+                  )}
+                  <span className="pp-approval-dock-tab-label">{tab.tabLabel}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         <div className="pp-approval-dock-controls">
           {approvals.length > 1 && (
@@ -563,28 +642,12 @@ export function ComposerApprovalDock({
       {!collapsed && (
         <div
           className="pp-approval-dock-panel"
-          role="tabpanel"
+          role={singleOutgoing ? undefined : "tabpanel"}
           data-secret={current.actionKind === "secret_input" ? "true" : undefined}
         >
           <div className="pp-approval-dock-scroll" data-keyline-selectable="">
             <div className="pp-approval-dock-heading">
-              <div className="pp-approval-dock-pills">
-                <span className="pp-approval-pill is-warn">{kindLabel}</span>
-                {meta.questionKindLabel && current.actionKind === "owner_escalation" && (
-                  <span className="pp-approval-pill is-accent">{meta.questionKindLabel}</span>
-                )}
-                {meta.reversibilityLabel && (
-                  <span className={meta.reversibility === "one_way" ? "pp-approval-pill is-warn" : "pp-approval-pill"}>
-                    {meta.reversibilityLabel}
-                  </span>
-                )}
-                {showAgentBadge && agent && (
-                  <span className="pp-approval-pill">{agent.name}</span>
-                )}
-                {meta.engineLabel && (
-                  <span className="pp-approval-pill is-mono">{meta.engineLabel}</span>
-                )}
-              </div>
+              {!singleOutgoing && badges}
               <div className="pp-approval-dock-title">{displayTitle}</div>
             </div>
 
@@ -598,33 +661,16 @@ export function ComposerApprovalDock({
             )}
 
             {meta.isConnectorExternalSend ? (
-              <div className="pp-decision-draft-box">
-                <div className="pp-approval-detail-label-row">
-                  <span className="pp-approval-detail-label">{tr("即将发送的外部正文", "Outgoing message")}</span>
-                  <button
-                    type="button"
-                    className="pp-text-link"
-                    disabled={busy}
-                    onClick={() => setEditingDraft((v) => !v)}
-                  >
-                    {editingDraft ? tr("完成编辑", "Done editing") : tr("编辑发送正文", "Edit message")}
-                  </button>
-                </div>
-                {editingDraft ? (
-                  <textarea
-                    className="keyline-input pp-decision-note-input"
-                    rows={3}
-                    value={draftText}
-                    disabled={busy}
-                    onChange={(e) => setDraftText(e.target.value)}
-                    style={{ width: "100%", resize: "vertical", fontFamily: "inherit", lineHeight: 1.5 }}
-                  />
-                ) : (
-                  <p className="pp-approval-dock-summary">
-                    <ApprovalRichText text={draftText || summaryText || ""} onOpenLink={onOpenLink} />
-                  </p>
-                )}
-              </div>
+              <ApprovalMessageDraft
+                key={current.id}
+                text={draftText}
+                fallback={summaryText ?? ""}
+                files={meta.outboundFileNames}
+                empty={draft.empty}
+                busy={busy}
+                onChange={setDraftText}
+                onOpenLink={onOpenLink}
+              />
             ) : (
               summaryText && !hideSummaryInExplainBlock && !(current.actionKind === "secret_input" && meta.secretInput && hideSecretSummary) && (
                 <p className="pp-approval-dock-summary">
@@ -677,7 +723,7 @@ export function ComposerApprovalDock({
                       className="pp-decision-choice-item"
                       data-recommended={isRec ? "true" : undefined}
                       data-destructive={isReject ? "true" : undefined}
-                      disabled={busy}
+                      disabled={busy || (draft.empty && !isRejectApprovalOption(opt))}
                       onClick={() => { void handleChoose(opt); }}
                     >
                       <span className="pp-decision-choice-head">
@@ -774,7 +820,7 @@ export function ComposerApprovalDock({
                         key={opt.id}
                         type="button"
                         className="pp-btn-primary"
-                        disabled={busy}
+                        disabled={busy || (draft.empty && !isRejectApprovalOption(opt))}
                         title={opt.description}
                         onClick={() => { void handleChoose(opt); }}
                       >
@@ -788,7 +834,7 @@ export function ComposerApprovalDock({
                       <Button
                         key={opt.id}
                         variant="glass"
-                        disabled={busy}
+                        disabled={busy || (draft.empty && !isRejectApprovalOption(opt))}
                         data-destructive={opt.tone === "destructive" ? "" : undefined}
                         title={opt.description}
                         onClick={() => { void handleChoose(opt); }}

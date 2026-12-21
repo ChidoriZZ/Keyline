@@ -11,7 +11,9 @@ interface PinnedToolBoot {
   toolId: string;
   title?: string;
   initialInput?: Record<string, unknown>;
-  projectId?: string;
+  workBinding?: import("../shared/work-save.ts").WorkBinding;
+  returnScope?: string;
+  returnOrgId?: string;
   alwaysOnTop?: boolean;
 }
 
@@ -103,7 +105,9 @@ export function PinnedToolWindow() {
             toolId={boot.toolId}
             title={boot.title}
             initialInput={boot.initialInput}
-            projectId={boot.projectId}
+            workBinding={boot.workBinding}
+            returnScope={boot.returnScope}
+            returnOrgId={boot.returnOrgId}
           />
         ) : (
           <div className="a2ui-empty">

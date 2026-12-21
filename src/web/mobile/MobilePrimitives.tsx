@@ -1,7 +1,13 @@
 import {
+  createContext,
+  lazy,
   memo,
+  Suspense,
   useCallback,
+  useContext,
+  useImperativeHandle,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -9,13 +15,20 @@ import {
   type ComponentProps,
   type FormEvent,
   type ReactNode,
+  type Ref,
   type TouchEvent,
 } from "react";
+import { useMobileDraft, type DraftSlot } from "./mobile-draft.ts";
 import { createPortal } from "react-dom";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remend from "remend";
 import { stripAgentDirectives } from "../../../packages/agent/text-sanitize.ts";
+import { A2UIErrorBoundary } from "../../a2ui/A2UIErrorBoundary";
+import { isUnclosedFence, richFenceKind } from "../../panels/agent-markdown-fence.ts";
+import { pendingInlineBlockLabel } from "../../panels/agent-markdown-pending.ts";
+import { applyPrefillFocusToComposer, mergePrefillIntoDraft, type ComposerPrefillOutcome } from "../../shared/composer-prefill.ts";
+import { useNotice } from "../../shared/FloatingNotice";
 import { useI18n } from "../../shared/i18n.ts";
 import {
   getThemeRuntimeSnapshot,
@@ -139,10 +152,11 @@ export function ChevronRightIcon() {
   );
 }
 
-export function PlusIcon() {
+export function PlusIcon({ circled = false }: { circled?: boolean }) {
   return (
     <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" aria-hidden="true">
-      <path d="M10 4.2v11.6M4.2 10h11.6" />
+      {circled && <circle cx="10" cy="10" r="8.4" />}
+      <path d={circled ? "M10 5.8v8.4M5.8 10h8.4" : "M10 4.2v11.6M4.2 10h11.6"} />
     </svg>
   );
 }
@@ -375,16 +389,14 @@ export function MobileUserAvatar({ name }: { name: string }) {
 }
 
 /* ============================================================================
-   Connection Banner & Floating Toast
+   Connection Banner
    ============================================================================ */
 
 export function MobileConnectionBanner({
   wsStatus,
-  onlineWorkstationCount,
   onReconnect,
 }: {
   wsStatus: BridgeWsStatus;
-  onlineWorkstationCount: number;
   onReconnect: () => void;
 }) {
   const { tr } = useI18n();
@@ -406,43 +418,7 @@ export function MobileConnectionBanner({
     );
   }
 
-  if (wsStatus === "connected" && onlineWorkstationCount === 0) {
-    return (
-      <div className="m-conn-banner is-info" role="status">
-        <div className="m-conn-banner-text">
-          <span className="m-live-dot is-off" />
-          <span>
-            {tr(
-              "当前无在线电脑 · 新任务将入队待上线自动执行",
-              "No desktop online · New tasks queue until a computer comes online",
-            )}
-          </span>
-        </div>
-      </div>
-    );
-  }
-
   return null;
-}
-
-export function MobileToastHost({
-  toast,
-  onDismiss,
-}: {
-  toast: { id: number; text: string; tone: "info" | "ok" | "error" } | null;
-  onDismiss: () => void;
-}) {
-  if (!toast) return null;
-  return (
-    <div className="m-toast-wrap" role={toast.tone === "error" ? "alert" : "status"}>
-      <div
-        className={`m-toast${toast.tone === "error" ? " is-error" : toast.tone === "ok" ? " is-ok" : ""}`}
-        onClick={onDismiss}
-      >
-        <span>{toast.text}</span>
-      </div>
-    </div>
-  );
 }
 
 /* ============================================================================
@@ -617,6 +593,34 @@ function MobileCodeCard({ language, code }: { language: string; code: string }) 
   );
 }
 
+const MobileRichBlock = lazy(() => import("./MobileRichBlock.tsx"));
+const MobileMarkdownContext = createContext<{ lines?: string[]; superseded: boolean }>({ superseded: true });
+
+const MobileMarkdownPre: Components["pre"] = ({ node, children, ...props }) => {
+  const { lines, superseded } = useContext(MobileMarkdownContext);
+  const code = node?.children.length === 1 ? node.children[0] : undefined;
+  if (code?.type !== "element" || code.tagName !== "code") return <pre {...props}>{children}</pre>;
+  const classes = code.properties.className;
+  const language = Array.isArray(classes) ? String(classes[0] ?? "").replace(/^language-/, "") : "";
+  const source = code.children.map(part => part.type === "text" ? part.value : "").join("").replace(/\n$/, "");
+  const fallback = <MobileCodeCard language={language} code={source} />;
+  const kind = richFenceKind(language);
+  if (!kind) return fallback;
+
+  const pending = (
+    <p role="status">{pendingInlineBlockLabel(kind === "mermaid" || kind === "vega-lite" ? "visual" : kind, source)}</p>
+  );
+  const line = node?.position?.start.line;
+  if (isUnclosedFence(lines, line, node?.position?.end.line)) return pending;
+  return (
+    <A2UIErrorBoundary resetKey={source} contextLabel="MobileRichBlock" fallback={fallback}>
+      <Suspense fallback={pending}>
+        <MobileRichBlock kind={kind} source={source} line={line} superseded={superseded} fallback={fallback} />
+      </Suspense>
+    </A2UIErrorBoundary>
+  );
+};
+
 const MOBILE_MD_COMPONENTS: Components = {
   a: ({ href, children, ...rest }) => {
     const safeHref = href ? sanitizeExternalHref(href) : null;
@@ -627,21 +631,7 @@ const MOBILE_MD_COMPONENTS: Components = {
       </a>
     );
   },
-  pre: ({ node, children, ...props }) => {
-    const codeNode = node?.children.length === 1 ? node.children[0] : undefined;
-    if (codeNode?.type === "element" && codeNode.tagName === "code") {
-      const cls = codeNode.properties?.className;
-      const rawLang = Array.isArray(cls)
-        ? String(cls[0] ?? "").replace(/^language-/, "")
-        : "";
-      const text = codeNode.children
-        .map((part) => (part.type === "text" ? part.value : ""))
-        .join("")
-        .replace(/\n$/, "");
-      return <MobileCodeCard language={rawLang} code={text} />;
-    }
-    return <pre {...props}>{children}</pre>;
-  },
+  pre: MobileMarkdownPre,
   table: ({ children, ...props }) => (
     <div className="m-md-table-wrap">
       <table {...props}>{children}</table>
@@ -652,22 +642,28 @@ const MOBILE_MD_COMPONENTS: Components = {
 export const MobileMarkdown = memo(function MobileMarkdown({
   text,
   streaming = false,
+  superseded = false,
 }: {
   text: string;
   streaming?: boolean;
+  superseded?: boolean;
 }) {
-  const cleaned = useMemo(() => {
-    const stripped = stripAgentDirectives(text || "");
-    return streaming ? remend(stripped) : stripped;
-  }, [text, streaming]);
+  const stripped = useMemo(() => stripAgentDirectives(text || "", streaming), [text, streaming]);
+  const cleaned = useMemo(() => streaming ? remend(stripped) : stripped, [stripped, streaming]);
+  const context = useMemo(() => ({
+    lines: streaming ? stripped.split("\n") : undefined,
+    superseded: superseded || streaming,
+  }), [stripped, streaming, superseded]);
 
   if (!cleaned.trim()) return null;
 
   return (
     <div className="m-md">
-      <Markdown remarkPlugins={MOBILE_REMARK_PLUGINS} components={MOBILE_MD_COMPONENTS}>
-        {cleaned}
-      </Markdown>
+      <MobileMarkdownContext.Provider value={context}>
+        <Markdown remarkPlugins={MOBILE_REMARK_PLUGINS} components={MOBILE_MD_COMPONENTS}>
+          {cleaned}
+        </Markdown>
+      </MobileMarkdownContext.Provider>
     </div>
   );
 });
@@ -684,6 +680,8 @@ export interface MobileUploadedAttachment {
 }
 
 export function MobileComposer({
+  draftSlot,
+  prefillRef,
   placeholder,
   disabled,
   running,
@@ -692,6 +690,8 @@ export function MobileComposer({
   onStop,
   onUploadFiles,
 }: {
+  draftSlot: DraftSlot;
+  prefillRef?: Ref<(prompt: string) => ComposerPrefillOutcome | void>;
   placeholder: string;
   disabled?: boolean;
   running?: boolean;
@@ -701,12 +701,29 @@ export function MobileComposer({
   onUploadFiles: (files: FileList) => Promise<MobileUploadedAttachment[]>;
 }) {
   const { tr } = useI18n();
-  const [text, setText] = useState("");
-  const [attachments, setAttachments] = useState<MobileUploadedAttachment[]>([]);
+  const showNotice = useNotice();
+  const { draft: { text, attachments }, edit, setAttachments, clearSubmitted } = useMobileDraft(draftSlot);
   const [uploading, setUploading] = useState(false);
   const [sending, setSending] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const lastPrefill = useRef<string | undefined>(undefined);
+  useImperativeHandle(prefillRef, () => (prompt: string) => {
+    if (disabled || sending) return;
+    const merged = mergePrefillIntoDraft(text, prompt, lastPrefill.current);
+    if (!merged) return;
+    lastPrefill.current = merged.nextLastPrefilledText;
+    edit({ text: merged.text });
+    // iOS requires focus in the tap handler. Position the caret after React commits.
+    textareaRef.current?.focus({ preventScroll: true });
+    requestAnimationFrame(() => {
+      if (textareaRef.current === document.activeElement) {
+        applyPrefillFocusToComposer(textareaRef.current, merged.cursorOffset);
+      }
+    });
+    return merged.mode;
+  });
 
   const adjustHeight = useCallback(() => {
     const el = textareaRef.current;
@@ -715,7 +732,7 @@ export function MobileComposer({
     el.style.height = `${Math.min(120, Math.max(24, el.scrollHeight))}px`;
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     adjustHeight();
   }, [text, adjustHeight]);
 
@@ -728,6 +745,8 @@ export function MobileComposer({
       if (uploaded.length > 0) {
         setAttachments((prev) => [...prev, ...uploaded].slice(0, 6));
       }
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : tr("上传附件失败", "Failed to upload attachment"), { tone: "error" });
     } finally {
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -744,11 +763,10 @@ export function MobileComposer({
     setSending(true);
     try {
       await onSend(payloadText, payloadAtts);
-      setText("");
-      setAttachments([]);
-      if (textareaRef.current) {
-        textareaRef.current.style.height = "24px";
-      }
+      clearSubmitted();
+    } catch (err) {
+      // Keep the draft and its attachments if the request did not reach the selected computer.
+      showNotice(err instanceof Error ? err.message : tr("发送失败，请重试", "Failed to send message"), { tone: "error" });
     } finally {
       setSending(false);
     }
@@ -811,7 +829,7 @@ export function MobileComposer({
             placeholder={placeholder}
             value={text}
             disabled={disabled}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => edit({ text: e.target.value })}
           />
         </div>
 

@@ -1,25 +1,30 @@
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Button, Tooltip } from "../../packages/ui/index.js";
+import { Button, Switch, Tooltip } from "../../packages/ui/index.js";
 import type { AutomationDraft } from "../../packages/agent/automation-draft.ts";
 import type { SignalFlowDryRunResult } from "../../packages/agent/protocol.ts";
+import { useNotice } from "../shared/FloatingNotice";
 import { useI18n, tr } from "../shared/i18n";
 import { useImeCompositionGuard } from "../shared/useImeGuard";
+import "./automation-composer.css";
 
-const INSPIRATION_PILLS: readonly { zh: string; en: string }[] = [
+const INSPIRATION_PILLS = [
   {
-    zh: "盯住飞书多维表格里状态为待排查的记录，自动建任务修复并回写待验证",
-    en: "Watch Feishu Bitable records marked To Investigate, auto-create a Task to fix them, and update status to Pending Verification",
+    label: ["跟进表格记录", "Watch table records"],
+    zh: "盯住表格里状态为待排查的记录，自动建任务修复并回写待验证",
+    en: "Watch table records marked To Investigate, auto-create a Task to fix them, and update status to Pending Verification",
   },
   {
+    label: ["工作日简报", "Weekday brief"],
     zh: "工作日 9:00 汇总昨日重要动态",
     en: "Summarize yesterday's key updates every weekday at 9:00",
   },
   {
+    label: ["提取发票金额", "Invoice amounts"],
     zh: "下载文件夹有新 PDF 发票时提取金额",
     en: "Extract invoice amounts whenever a new PDF arrives in Downloads",
   },
-];
+] as const;
 
 function workspaceRpc<T>(method: string, args: Record<string, unknown> = {}) {
   return invoke<T>("agent_workspace_rpc", { method, args });
@@ -42,8 +47,8 @@ function errorMessageText(err: unknown): string {
 export interface AutomationNLComposerProps {
   activeProjectId?: string;
   channelId?: string;
-  hideInspirationPills?: boolean;
-  externalPromptRequest?: { id: number; prompt: string } | null;
+  visible: boolean;
+  renderStarters?: (generate: (prompt: string) => void) => ReactNode;
   onAutomationApplied: (result: { kind: "schedule" | "watcher" | "signal_flow"; title: string }) => Promise<void> | void;
   onFineTuneAutomationDraft: (draft: AutomationDraft) => void;
 }
@@ -51,8 +56,8 @@ export interface AutomationNLComposerProps {
 export function AutomationNLComposer({
   activeProjectId,
   channelId,
-  hideInspirationPills = false,
-  externalPromptRequest,
+  visible,
+  renderStarters,
   onAutomationApplied,
   onFineTuneAutomationDraft,
 }: AutomationNLComposerProps) {
@@ -66,31 +71,11 @@ export function AutomationNLComposer({
   const [dryRunning, setDryRunning] = useState(false);
   const [dryRunResult, setDryRunResult] = useState<SignalFlowDryRunResult | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [successToast, setSuccessToast] = useState<string | null>(null);
+  const showNotice = useNotice();
 
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const toastTimerRef = useRef<number | null>(null);
-  const lastExternalRequestIdRef = useRef<number | null>(null);
+  const dryRunId = useRef(0);
   const ime = useImeCompositionGuard();
-
-  useEffect(() => {
-    return () => {
-      if (toastTimerRef.current !== null) {
-        window.clearTimeout(toastTimerRef.current);
-      }
-    };
-  }, []);
-
-  const showSuccessToast = (message: string) => {
-    setSuccessToast(message);
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => {
-      setSuccessToast(null);
-      toastTimerRef.current = null;
-    }, 3600);
-  };
 
   const buildEffectiveDraft = (): AutomationDraft | null => {
     if (!draft) return null;
@@ -113,12 +98,12 @@ export function AutomationNLComposer({
 
   const handleGenerate = async (overridePrompt?: string) => {
     const text = (overridePrompt ?? prompt).trim();
-    if (!text || drafting || applying) return;
+    if (!text || drafting || applying || draft || (overridePrompt && prompt.trim())) return;
     if (overridePrompt !== undefined) setPrompt(overridePrompt);
     setDrafting(true);
     setError(null);
     setDryRunResult(null);
-    setSuccessToast(null);
+    showNotice("");
     try {
       const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai";
       const result = await workspaceRpc<AutomationDraft>("automation_draft_from_text", {
@@ -136,17 +121,18 @@ export function AutomationNLComposer({
     }
   };
 
-  useEffect(() => {
-    if (!externalPromptRequest || !externalPromptRequest.prompt.trim()) return;
-    if (lastExternalRequestIdRef.current === externalPromptRequest.id) return;
-    lastExternalRequestIdRef.current = externalPromptRequest.id;
-    void handleGenerate(externalPromptRequest.prompt);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [externalPromptRequest]);
+  const clearPreview = () => {
+    // A late dry run must never attach its results to a different draft.
+    dryRunId.current++;
+    setDryRunning(false);
+    setDryRunResult(null);
+    setDraft(null);
+    setError(null);
+  };
 
   const handleApply = async () => {
     const effective = buildEffectiveDraft();
-    if (!effective || applying) return;
+    if (!effective || applying || dryRunning) return;
     setApplying(true);
     setError(null);
     try {
@@ -163,7 +149,7 @@ export function AutomationNLComposer({
         : effective.kind === "signal_flow"
           ? t("自动化规则", "automation rule")
           : t("文件夹监听", "folder watcher");
-      showSuccessToast(t("已启用{kind}「{title}」", 'Enabled {kind} "{title}"', { kind: kindText, title: effective.title }));
+      showNotice(t("已启用{kind}「{title}」", 'Enabled {kind} "{title}"', { kind: kindText, title: effective.title }));
       setDryRunResult(null);
       await Promise.resolve(onAutomationApplied({ kind: effective.kind, title: effective.title }));
     } catch (failure) {
@@ -175,22 +161,21 @@ export function AutomationNLComposer({
 
   const handleFineTune = () => {
     const effective = buildEffectiveDraft();
-    if (!effective || applying) return;
-    setDraft(null);
-    setError(null);
+    if (!effective || applying || dryRunning) return;
+    clearPreview();
     onFineTuneAutomationDraft(effective);
   };
 
   const handleCancelDraft = () => {
     if (applying) return;
-    setDraft(null);
-    setError(null);
+    clearPreview();
     requestAnimationFrame(() => inputRef.current?.focus());
   };
 
   const handleDryRunDraft = async () => {
     const effective = buildEffectiveDraft();
     if (!effective || effective.kind !== "signal_flow" || !effective.signalFlow || dryRunning) return;
+    const id = ++dryRunId.current;
     setDryRunning(true);
     setError(null);
     setDryRunResult(null);
@@ -199,16 +184,18 @@ export function AutomationNLComposer({
         flow: { ...effective.signalFlow, title: effective.title },
         limit: 4,
       });
+      if (id !== dryRunId.current) return;
       setDryRunResult(res);
       if (!res.ok && res.error) setError(res.error);
     } catch (failure) {
-      setError(errorMessageText(failure));
+      if (id === dryRunId.current) setError(errorMessageText(failure));
     } finally {
-      setDryRunning(false);
+      if (id === dryRunId.current) setDryRunning(false);
     }
   };
 
-  const showInspirationPills = !hideInspirationPills && !prompt.trim() && !draft && !drafting;
+  if (!visible) return null;
+  const showExamples = !prompt.trim() && !draft && !drafting && !applying;
   const actionPreview = draft
     ? (draft.playbookTitle
       ? `/${draft.playbookTitle}`
@@ -218,8 +205,11 @@ export function AutomationNLComposer({
           ? draft.summary
           : (draft.watcher?.promptTemplate || draft.title))
     : "";
+  // If the generated title is the entire action, show it once. Renaming
+  // still changes only the title, so reveal the original action as it diverges.
+  const showAction = Boolean(actionPreview && (draft?.playbookTitle || actionPreview.trim() !== editedTitle.trim() || actionPreview.length > 36));
 
-  return (
+  return (<>
     <section
       className="pp-nl-auto-card"
       data-has-draft={draft ? "true" : undefined}
@@ -240,8 +230,8 @@ export function AutomationNLComposer({
           aria-label={t("说说你想让伙伴自动做什么", "Describe what you want your Partner to automate")}
           placeholder={t("说说你想让伙伴自动做什么，例如：工作日早 9 点汇总昨日进展…", "Describe what you want a Partner to automate, e.g. Summarize yesterday's progress every weekday at 9 AM…")}
           onChange={(e) => {
+            if (prompt.trim() !== e.target.value.trim()) clearPreview();
             setPrompt(e.target.value);
-            if (error) setError(null);
           }}
           onCompositionStart={ime.onCompositionStart}
           onCompositionEnd={ime.onCompositionEnd}
@@ -264,15 +254,13 @@ export function AutomationNLComposer({
             aria-label={t("清空描述", "Clear prompt")}
             onClick={() => {
               setPrompt("");
-              setDraft(null);
-              setError(null);
-              requestAnimationFrame(() => inputRef.current?.focus());
+              handleCancelDraft();
             }}
           >
             ×
           </button>
         )}
-        <Tooltip content={drafting ? t("生成中…", "Generating…") : t("回车发送", "Press Enter to send")} placement="up" renderAnchor={(props) => (
+        {!draft && <Tooltip content={drafting ? t("生成中…", "Generating…") : t("按回车生成草稿", "Press Enter to generate a draft")} placement="up" renderAnchor={(props) => (
           <Button
             {...props}
             variant="filled"
@@ -280,7 +268,7 @@ export function AutomationNLComposer({
             type="button"
             className="pp-nl-auto-send-btn"
             disabled={!prompt.trim() || drafting || applying}
-            aria-label={drafting ? t("生成中", "Generating") : t("发送", "Send")}
+            aria-label={drafting ? t("生成中", "Generating") : t("生成草稿", "Generate draft")}
             aria-keyshortcuts="Enter"
             onClick={() => { void handleGenerate(); }}
           >
@@ -302,21 +290,23 @@ export function AutomationNLComposer({
               </svg>
             )}
           </Button>
-        )} />
+        )} />}
       </div>
 
-      {showInspirationPills && (
+      {showExamples && !renderStarters && (
         <div className="pp-nl-auto-pills" role="group" aria-label={t("快捷示例", "Quick examples")}>
+          <span>{t("试试", "Try")}</span>
           {INSPIRATION_PILLS.map((pill) => {
             const example = t(pill.zh, pill.en);
             return (
               <button
                 key={pill.zh}
                 type="button"
+                title={example}
                 className="pp-nl-auto-pill"
                 onClick={() => { void handleGenerate(example); }}
               >
-                {example}
+                {t(pill.label[0], pill.label[1])}
               </button>
             );
           })}
@@ -329,15 +319,6 @@ export function AutomationNLComposer({
         </div>
       )}
 
-      {successToast && (
-        <div className="pp-nl-auto-toast" role="status" aria-live="polite">
-          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M3.2 8.4 6.4 11.6 12.8 4.8" />
-          </svg>
-          <span>{successToast}</span>
-        </div>
-      )}
-
       {draft && (
         <div className="pp-nl-auto-preview">
           <div className="pp-nl-auto-preview-head">
@@ -346,6 +327,8 @@ export function AutomationNLComposer({
                 {draft.kind === "schedule" ? t("定时执行", "Scheduled") : draft.kind === "signal_flow" ? t("事件触发", "Event Trigger") : t("文件夹触发", "Folder Watch")}
               </span>
               <input
+                title={t("编辑自动化名称", "Edit automation name")}
+                placeholder={draft.title}
                 type="text"
                 className="pp-nl-auto-title-input"
                 aria-label={t("自动化名称", "Automation name")}
@@ -363,7 +346,6 @@ export function AutomationNLComposer({
                 <span className="pp-nl-auto-source-tag">{t("多伙伴协同", "Multi-Partner")}</span>
               )}
             </div>
-            <p className="pp-nl-auto-summary">{draft.summary}</p>
           </div>
 
           <div className="pp-nl-auto-grid">
@@ -387,7 +369,7 @@ export function AutomationNLComposer({
               </span>
             </div>
 
-            <div className="pp-nl-auto-cell">
+            {showAction && <div className="pp-nl-auto-cell">
               <span className="pp-nl-auto-cell-label">{t("执行动作", "Action")}</span>
               <span className="pp-nl-auto-cell-value pp-nl-auto-cell-clamp" title={actionPreview}>
                 {draft.playbookTitle ? (
@@ -396,7 +378,7 @@ export function AutomationNLComposer({
                   actionPreview
                 )}
               </span>
-            </div>
+            </div>}
 
             <div className="pp-nl-auto-cell">
               <span className="pp-nl-auto-cell-label">{t("结果去向", "Destination")}</span>
@@ -405,18 +387,14 @@ export function AutomationNLComposer({
                   {draft.notifyChannelLabel || t("任务列表", "Task List")}
                 </span>
                 {draft.kind === "schedule" && (
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={onlyOnChange}
-                    className="pp-nl-auto-toggle-pill"
-                    data-active={onlyOnChange ? "true" : undefined}
-                    disabled={applying}
-                    onClick={() => setOnlyOnChange((v) => !v)}
-                  >
-                    <span className="pp-nl-auto-toggle-dot" aria-hidden="true" />
+                  <label className="pp-nl-auto-notify">
+                    <Switch
+                      checked={onlyOnChange}
+                      disabled={applying}
+                      onChange={(event) => setOnlyOnChange(event.target.checked)}
+                    />
                     {t("仅变化时通知", "Notify only on changes")}
-                  </button>
+                  </label>
                 )}
               </div>
             </div>
@@ -471,18 +449,18 @@ export function AutomationNLComposer({
           )}
 
           <div className="pp-nl-auto-footer">
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <div className="pp-nl-auto-secondary">
               <Button
-                variant="glass"
+                variant="text"
                 size="small"
-                disabled={applying}
+                disabled={applying || dryRunning}
                 onClick={handleFineTune}
               >
                 {t("微调详情", "Fine-tune Details")}
               </Button>
               {draft.kind === "signal_flow" && draft.signalFlow && (
                 <Button
-                  variant="glass"
+                  variant="text"
                   size="small"
                   disabled={applying || dryRunning}
                   onClick={() => { void handleDryRunDraft(); }}
@@ -502,8 +480,9 @@ export function AutomationNLComposer({
               </Button>
               <Button
                 variant="filled"
+                className="pp-nl-auto-enable"
                 size="small"
-                disabled={applying || !(editedTitle.trim() || draft.title.trim())}
+                disabled={applying || dryRunning || !(editedTitle.trim() || draft.title.trim())}
                 onClick={() => { void handleApply(); }}
               >
                 {applying ? t("启用中…", "Enabling…") : t("确认启用", "Enable")}
@@ -513,5 +492,6 @@ export function AutomationNLComposer({
         </div>
       )}
     </section>
-  );
+    {showExamples && renderStarters?.(handleGenerate)}
+  </>);
 }

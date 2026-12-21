@@ -1719,39 +1719,6 @@
   border-color: color-mix(in srgb, var(--keyline-text-primary) 14%, transparent);
 }
 
-/* ---------- Floating Toast inside ToolPanelHost ---------- */
-
-.a2ui-toast {
-  position: absolute;
-  left: 50%;
-  bottom: 14px;
-  transform: translateX(-50%);
-  z-index: 20;
-  padding: 6px 14px;
-  border-radius: var(--keyline-radius-pill);
-  font-size: 12px;
-  font-weight: var(--keyline-font-weight-medium);
-  background: var(--keyline-surface-dialog);
-  color: var(--keyline-text-primary);
-  border: 1px solid var(--keyline-dialog-border);
-  box-shadow: var(--keyline-shadow-popover);
-  pointer-events: none;
-  animation: a2uiToastIn 150ms ease-out;
-}
-
-.a2ui-toast[data-tone="ok"] {
-  color: var(--keyline-status-success);
-}
-
-.a2ui-toast[data-tone="error"] {
-  color: var(--keyline-status-destructive);
-}
-
-@keyframes a2uiToastIn {
-  from { opacity: 0; transform: translate(-50%, 6px); }
-  to { opacity: 1; transform: translate(-50%, 0); }
-}
-
 /* ---------- Pinned Tool Standalone Window Chrome ---------- */
 
 :root[data-window="pinned-tool"] {
@@ -2503,21 +2470,6 @@
   color: var(--keyline-text-primary);
 }
 
-.a2ui-inline-feedback {
-  margin-top: 6px;
-  font-size: 11.5px;
-  line-height: 1.4;
-  color: var(--keyline-text-secondary);
-}
-
-.a2ui-inline-feedback[data-tone="ok"] {
-  color: var(--keyline-status-success, #16a34a);
-}
-
-.a2ui-inline-feedback[data-tone="warn"] {
-  color: var(--keyline-status-warning, #d97706);
-}
-
 /* Historical (superseded) receipt cards: keep read-only links calm & clickable, clearly dim locked actions */
 .a2ui-root.a2ui-inline-host[data-superseded="true"] .keyline-button[data-variant="filled"]:not(:disabled):not([data-destructive]):not(.a2ui-btn-danger) {
   background: var(--a2ui-surface-input);
@@ -2853,4 +2805,25 @@
 .a2ui-tool-win-fallback-summary {
   color: var(--keyline-text-secondary);
   font-size: 11.5px;
+}
+
+.a2ui-original-question {
+  flex: none;
+  padding: 8px 14px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--keyline-text-secondary);
+  border-bottom: 1px solid var(--a2ui-border-soft);
+}
+.a2ui-original-question summary {
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.a2ui-original-question div {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 20vh;
+  overflow-y: auto;
 }

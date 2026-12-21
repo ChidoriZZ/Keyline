@@ -1,3 +1,4 @@
+import { providerExports } from "./connectors/provider-test-fixture.mjs";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -24,7 +25,9 @@ import {
   resolveKeyValueListPresentation,
 } from "./a2ui.ts";
 import { renderInlineBlocksForExternalText } from "./text-sanitize.ts";
-import { renderFeishuPayloads, renderWeChatPayloads } from "./connectors/outbound-renderer.ts";
+
+const { renderFeishuPayloads } = providerExports("feishu");
+const { renderWeChatPayloads } = providerExports("wechat");
 
 test("isA2UIFenceLanguage accepts a2ui and keyline-a2ui case-insensitively", () => {
   assert.equal(isA2UIFenceLanguage("a2ui"), true);
@@ -521,7 +524,11 @@ test("inline A2UI prefill preserves multiline line breaks and composer allows co
   assert.match(skillMd, /"prefill":\s*"[^"]*\\n1\./);
   assert.match(agentCss, /\.agent-composer textarea\s*\{[\s\S]*?max-height:\s*min\(220px,\s*34vh\);/);
   assert.match(agentCss, /agent-composer-prefill-pulse/);
-  assert.match(workspaceSrc, /onPrefillPrompt=\{\(prompt\)\s*=>\s*\{[\s\S]*?mergePrefillIntoDraft\([\s\S]*?applyPrefillFocusToComposer\(/);
+  assert.match(workspaceSrc, /onPrefillPrompt=\{prefillChatPrompt\}/);
+  assert.match(workspaceSrc, /className="pp-starter-chip"\s+onClick=\{\(\) => prefillChatPrompt\(prompt\)\}/);
+  const sharedPrefill = workspaceSrc.match(/const prefillChatPrompt = [\s\S]*?\n  \};/)?.[0] ?? "";
+  assert.match(sharedPrefill, /mergePrefillIntoDraft\(\s*chatDraftStore\.getSnapshot\(\)\.text,\s*prompt,/);
+  assert.match(sharedPrefill, /applyPrefillFocusToComposer\(composerRef\.current,\s*merged\.cursorOffset\)/);
   assert.match(xraySrc, /handlePrefillComposerPrompt[\s\S]*?mergePrefillIntoDraft\([\s\S]*?applyPrefillFocusToComposer\(/);
 });
 

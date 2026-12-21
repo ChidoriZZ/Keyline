@@ -8,6 +8,7 @@
    ============================================================================ */
 
 .eb-shell {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   width: 100%;
@@ -247,6 +248,13 @@
 .eb-tab-globe {
   color: var(--pp-ink-faint);
   flex-shrink: 0;
+}
+
+.eb-tab[data-preview="true"] .eb-tab-title,
+.eb-group-row[data-preview="true"] .eb-group-row-title {
+  /* The app disables synthetic faces globally. CJK fonts often lack italics. */
+  font-synthesis: style;
+  font-style: italic;
 }
 
 .eb-tab-title {
@@ -1059,21 +1067,12 @@
   color: #ffffff;
 }
 
-.eb-site-icon[data-brand="feishu"] {
-  background: linear-gradient(180deg, #f5faff 0%, #ebf5ff 100%);
-}
-
 .eb-site-icon[data-brand="google"] {
   background: #ffffff;
 }
 
 .eb-site-icon[data-brand="bing"] {
   background: linear-gradient(180deg, #f3fbfa 0%, #e7f6f4 100%);
-}
-
-.eb-site-icon[data-brand="notion"] {
-  background: linear-gradient(180deg, #ffffff 0%, #f5f4f0 100%);
-  color: #1c1c1e;
 }
 
 .eb-site-icon[data-brand="custom"] {
@@ -1507,10 +1506,6 @@
     background: #2e323c;
   }
 
-  :root[data-window="agent-workspace"]:not([data-keyline-appearance="light"]) .eb-site-icon[data-brand="feishu"] {
-    background: color-mix(in srgb, #3370ff 16%, #26272c);
-  }
-
   :root[data-window="agent-workspace"]:not([data-keyline-appearance="light"]) .eb-site-icon[data-brand="google"] {
     background: #2b2c32;
   }
@@ -1519,10 +1514,6 @@
     background: color-mix(in srgb, #00a896 16%, #26272c);
   }
 
-  :root[data-window="agent-workspace"]:not([data-keyline-appearance="light"]) .eb-site-icon[data-brand="notion"] {
-    background: #2c2d33;
-    color: #f1f2f5;
-  }
 }
 
 :root[data-window="agent-workspace"][data-keyline-appearance="dark"] .eb-start-atmosphere {
@@ -1553,21 +1544,12 @@
   background: #2e323c;
 }
 
-:root[data-window="agent-workspace"][data-keyline-appearance="dark"] .eb-site-icon[data-brand="feishu"] {
-  background: color-mix(in srgb, #3370ff 16%, #26272c);
-}
-
 :root[data-window="agent-workspace"][data-keyline-appearance="dark"] .eb-site-icon[data-brand="google"] {
   background: #2b2c32;
 }
 
 :root[data-window="agent-workspace"][data-keyline-appearance="dark"] .eb-site-icon[data-brand="bing"] {
   background: color-mix(in srgb, #00a896 16%, #26272c);
-}
-
-:root[data-window="agent-workspace"][data-keyline-appearance="dark"] .eb-site-icon[data-brand="notion"] {
-  background: #2c2d33;
-  color: #f1f2f5;
 }
 
 /* ─── Animated Inline Side Drawer (matches conversation workspace drawer motion, zero WKWebView overlap!) ─── */
@@ -2777,3 +2759,99 @@
 :root[data-window="agent-workspace"][data-keyline-appearance="dark"] .eb-import-error {
   color: #f87171;
 }
+
+@container (max-width: 470px) {
+  .eb-agent-pill > span:not(.eb-agent-pill-dot) { display: none; }
+  .eb-agent-pill { gap: 4px; padding-left: 5px; }
+  .eb-omnibox { padding: 0 6px; gap: 3px; }
+  .eb-omnibox-icon { display: none; }
+  .eb-omnibox-star { margin-right: -2px; }
+  .eb-toolbar:has(.eb-omnibox-input:focus) .eb-agent-pill { display: none; }
+}
+@container (max-width: 350px) {
+  .eb-toolbar .eb-nav-group { gap: 0; }
+  .eb-toolbar .eb-icon-btn { width: 20px; }
+}
+.eb-capture {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--pp-window-bg);
+  z-index: 4;
+}
+.eb-capture-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 8px;
+  font-size: 12px;
+  color: var(--keyline-text-primary);
+}
+.eb-capture-actions > span:first-child { margin-right: auto; }
+.eb-capture[data-quick="true"] .eb-capture-actions {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: calc(100% - 12px);
+  pointer-events: none;
+  background: var(--pp-window-bg);
+  border: 1px solid var(--pp-hairline);
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 12%);
+  z-index: 1;
+}
+.eb-capture[data-quick="true"] .eb-capture-actions button { pointer-events: auto; }
+.eb-capture[data-quick="true"] .eb-capture-image,
+.eb-capture[data-quick="true"] .eb-capture-image img { width: 100%; height: 100%; }
+.eb-capture-stage {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+  container-type: size;
+  background: var(--pp-nav-hover-bg);
+}
+.eb-capture-image { position: relative; overflow: hidden; touch-action: none; user-select: none; cursor: crosshair; }
+.eb-capture-image img { display: block; max-width: 100cqw; max-height: 100cqh; pointer-events: none; }
+.eb-capture-selection {
+  position: absolute;
+  box-shadow: 0 0 0 100vmax rgb(0 0 0 / 48%), inset 0 0 0 2px white;
+  pointer-events: none;
+}
+
+.eb-link-menu {
+  position: fixed;
+  z-index: 10010;
+  max-width: calc(100vw - 12px);
+  max-height: calc(100vh - 12px);
+  overflow: auto;
+  display: grid;
+  gap: 2px;
+  padding: 4px;
+  background: var(--pp-window-bg);
+  border: 1px solid var(--pp-hairline);
+  border-radius: 10px;
+  box-shadow: 0 5px 22px rgb(0 0 0 / 14%);
+}
+.eb-link-menu button {
+  background: transparent;
+  color: var(--keyline-text-primary);
+  text-align: left;
+  padding: 6px 10px;
+  font-size: 13px;
+  border: 0;
+  border-radius: 6px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  min-width: 200px;
+}
+.eb-link-menu button[aria-checked="true"]::after { content: "✓"; font-weight: 600; }
+.eb-link-shortcut { font-size: 11px; color: var(--keyline-text-secondary); }
+.eb-link-menu [role="separator"] { height: 1px; background: var(--pp-hairline); margin: 3px 7px; }
+.eb-link-menu button:hover, .eb-link-menu button:focus-visible { background: var(--pp-nav-hover-bg); }

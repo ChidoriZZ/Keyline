@@ -29,14 +29,11 @@ import {
 } from "../mofli-appearance.ts";
 import { normalizeOrgNameMentionsToVariable } from "../org-prompt.ts";
 import { findBuiltinTool, runBuiltinToolHeadless } from "../builtin-tools.ts";
-import { transformJson } from "../json-tools.ts";
-import { convertUnitBatch, evaluateSafeMathExpression, parseColorString } from "../local-utilities.ts";
-import { computeTextDiff } from "../text-diff.ts";
+import { selectLegacyView, attachViewText, describeLegacyView } from "../plugins/legacy-micro-views.ts";
 import {
   buildProjectWikiTree,
   ensureProjectWikiScaffold,
   readProjectWikiFile,
-  resolveProjectWikiRoot,
   searchProjectWikiDirect,
   writeProjectWikiFile,
 } from "../project-wiki.ts";
@@ -52,6 +49,7 @@ import {
   removeToolPackageDir,
   resolveToolDataDir,
   runMicroToolSandbox,
+  readMicroToolManifest,
   testMicroToolDraft,
   testMicroToolPackageDir,
   validateToolSecretKeyName,
@@ -74,7 +72,7 @@ import {
   type McpServerTransport, type PartnerCapabilityKey, type QuickActionAcceptsInput, type QuickActionKind, type QuickActionRunMode,
   type QuickActionTransform, type RelayRuntimeContext, type ReviewVerdict, type ScheduleWorkflowMode,
   type SecretInputFieldSpec, type SecretInputTarget,
-  type TaskScheduleCadence, type ToolDefinition, type ToolRegistryRecord, type ToolScopeMode,
+  type TaskScheduleCadence, type ToolDefinition, type ToolRegistryRecord,
 } from "../protocol.ts";
 import type { ControlledBrowserManager } from "../browser/browser-manager.ts";
 import type { BrowserNavigateAction, BrowserScrollDirection } from "../browser/types.ts";
@@ -121,55 +119,6 @@ import {
   type McpToolContext,
 } from "./types.ts";
 
-const RENDER_TOOL_SLUG_ALIASES: Record<string, readonly string[]> = {
-  json: ["json-viewer", "keyline.json-viewer"],
-  "json-tool": ["json-viewer", "keyline.json-viewer"],
-  "json-viewer": ["json-viewer", "keyline.json-viewer"],
-  "json_viewer": ["json-viewer", "keyline.json-viewer"],
-  "keyline.json-viewer": ["json-viewer", "keyline.json-viewer"],
-  diff: ["text-diff", "diff", "keyline.diff"],
-  "text-diff": ["text-diff", "diff", "keyline.diff"],
-  "keyline.diff": ["text-diff", "diff", "keyline.diff"],
-  qr: ["qr-code", "keyline.qr-code"],
-  qrcode: ["qr-code", "keyline.qr-code"],
-  "qr-code": ["qr-code", "keyline.qr-code"],
-  "keyline.qr-code": ["qr-code", "keyline.qr-code"],
-  color: ["color-picker", "keyline.color-picker"],
-  "color-picker": ["color-picker", "keyline.color-picker"],
-  "keyline.color-picker": ["color-picker", "keyline.color-picker"],
-  calc: ["calc-converter", "keyline.calc-converter"],
-  calculator: ["calc-converter", "keyline.calc-converter"],
-  "calc-converter": ["calc-converter", "keyline.calc-converter"],
-  "keyline.calc-converter": ["calc-converter", "keyline.calc-converter"],
-  clipboard: ["keyline.clipboard-history", "clipboard-history"],
-  "clipboard-history": ["keyline.clipboard-history", "clipboard-history"],
-  image: ["image-compressor", "keyline.image-compressor"],
-  "image-compressor": ["image-compressor", "keyline.image-compressor"],
-  "keyline.image-compressor": ["image-compressor", "keyline.image-compressor"],
-  files: ["quick-files", "keyline.quick-files"],
-  "quick-files": ["quick-files", "keyline.quick-files"],
-  "keyline.quick-files": ["quick-files", "keyline.quick-files"],
-};
-
-function matchesOfficialToolRole(tool: { id: string; slug: string; triggers?: string[] }, role: "json" | "diff" | "qr" | "color" | "calc"): boolean {
-  const s = tool.slug.toLowerCase();
-  const id = tool.id.toLowerCase();
-  const tr = tool.triggers ?? [];
-  if (role === "json") return tr.includes("json") || s === "json-viewer" || id === "keyline.json-viewer";
-  if (role === "diff") return tr.includes("diff") || s === "text-diff" || s === "diff" || id === "keyline.diff";
-  if (role === "qr") return tr.includes("qr_generate") || tr.includes("qr_decode") || s === "qr-code" || id === "keyline.qr-code";
-  if (role === "color") return tr.includes("color") || s === "color-picker" || id === "keyline.color-picker";
-  if (role === "calc") return tr.includes("calc") || s === "calc-converter" || id === "keyline.calc-converter";
-  return false;
-}
-
-function formatCompactByteSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
 export async function handleToolsAndSkillsMcpTool(
   ctx: McpToolContext,
   grant: McpRunGrant,
@@ -187,11 +136,6 @@ export async function handleToolsAndSkillsMcpTool(
           || rawSource === "community_package" || rawSource === "community_mcp" || rawSource === "plugin"
           ? rawSource : undefined;
         const includeDisabled = args.includeDisabled === true;
-        const includeAllProjects = args.includeAllProjects === true;
-        const requestedProjectId = typeof args.projectId === "string" ? args.projectId.trim() : "";
-        const grantProjectId = (grant.rootTaskId ? ctx.store.background.findTask(grant.rootTaskId)?.projectId : undefined)
-          ?? (grant.taskId ? ctx.store.background.findTask(grant.taskId)?.projectId : undefined);
-        const projectsById = new Map(ws.listProjects(true).map((p) => [p.id, p]));
         const isOwner = (grant.externalTrustScope ?? "owner") === "owner";
         const sourcesRootDir = isOwner ? ensureToolSourcesRoot(ctx.store.dataDir) : undefined;
         const dataRootDir = isOwner ? join(ctx.store.dataDir, MICRO_TOOL_DATA_DIR_NAME) : undefined;
@@ -199,37 +143,16 @@ export async function handleToolsAndSkillsMcpTool(
           enabledOnly: !includeDisabled,
           ...(sourceKind ? { sourceKind } : {}),
           ...(typeof args.query === "string" && args.query.trim() ? { query: args.query.trim() } : {}),
-        }).filter((tool) => {
-          if (!allowAll && !allowedSet.has(tool.id) && !allowedSet.has(tool.slug)) return false;
-          const mode = tool.scopeMode ?? (tool.projectId ? "project" : "global");
-          if (requestedProjectId === "global") {
-            return mode === "global";
-          }
-          if (requestedProjectId) {
-            return mode === "project_bound" || tool.projectId === requestedProjectId;
-          }
-          if (includeAllProjects) return true;
-          if (mode === "global" || mode === "project_bound") return true;
-          if (!tool.projectId) return true;
-          const proj = projectsById.get(tool.projectId);
-          if (proj?.archived) return false;
-          return Boolean(grantProjectId && tool.projectId === grantProjectId);
-        });
+        }).filter((tool) => allowAll || allowedSet.has(tool.id) || allowedSet.has(tool.slug));
         return {
           ...(sourcesRootDir ? { sourcesRootDir } : {}),
           ...(dataRootDir ? { dataRootDir } : {}),
-          ...(grantProjectId ? { currentProjectId: grantProjectId } : {}),
           tools: tools.map((tool) => {
-            const mode = tool.scopeMode ?? (tool.projectId ? "project" : "global");
-            const boundProject = tool.projectId ? projectsById.get(tool.projectId) : undefined;
             const existingSourceDir = isOwner && tool.sourceKind !== "builtin" && tool.sourceRef && existsSync(tool.sourceRef)
               ? tool.sourceRef
               : undefined;
-            const dataScopeProjectId = mode === "project_bound"
-              ? (requestedProjectId && requestedProjectId !== "global" ? requestedProjectId : grantProjectId)
-              : undefined;
             const resolvedDataDir = isOwner && tool.sourceKind !== "builtin" && dataRootDir
-              ? (() => { try { return resolveToolDataDir(dataRootDir, tool.slug, dataScopeProjectId); } catch { return undefined; } })()
+              ? (() => { try { return resolveToolDataDir(dataRootDir, tool.slug); } catch { return undefined; } })()
               : undefined;
             return {
               id: tool.id,
@@ -238,12 +161,14 @@ export async function handleToolsAndSkillsMcpTool(
               description: tool.description,
               sourceKind: tool.sourceKind,
               version: tool.version,
-              scopeMode: mode,
-              ...(tool.projectId ? { projectId: tool.projectId } : {}),
-              ...(boundProject ? { projectName: boundProject.name } : {}),
               enabled: tool.enabled,
               showInLauncher: tool.showInLauncher,
               hasCustomView: tool.hasCustomView,
+              ...(tool.packageDir && (tool.sourceKind === "community_package" || tool.sourceKind === "agent_authored")
+                ? (() => {
+                  try { return readMicroToolManifest(tool.packageDir).headless === false
+                    ? {headless:false, entryTool:"keyline_render_tool"} : {}; } catch { return {}; }
+                })() : {}),
               inputSchema: tool.inputSchema,
               permissions: tool.permissions,
               humanRunCount: tool.humanRunCount,
@@ -260,25 +185,7 @@ export async function handleToolsAndSkillsMcpTool(
       case "keyline_render_tool": {
         const rawToolId = String(args.toolId ?? "").trim();
         if (!rawToolId) throw new Error("请提供要渲染的 A2UI 工具标识（toolId 或 slug，例如 json-viewer）。");
-        const candidates = [rawToolId, ...(RENDER_TOOL_SLUG_ALIASES[rawToolId.toLowerCase()] ?? [])];
-        let tool = candidates.map((c) => ws.findTool(c)).find(Boolean);
-        if (!tool) {
-          const aliasKey = rawToolId.toLowerCase();
-          const roleForAlias = aliasKey === "json" || aliasKey === "json-tool" || aliasKey === "json-viewer"
-            ? "json"
-            : aliasKey === "diff" || aliasKey === "text-diff"
-              ? "diff"
-              : aliasKey === "qr" || aliasKey === "qrcode" || aliasKey === "qr-code"
-                ? "qr"
-                : aliasKey === "color" || aliasKey === "color-picker"
-                  ? "color"
-                  : aliasKey === "calc" || aliasKey === "calculator" || aliasKey === "calc-converter"
-                    ? "calc"
-                    : null;
-          if (roleForAlias) {
-            tool = ws.listTools({ enabledOnly: true }).find((t) => matchesOfficialToolRole(t, roleForAlias));
-          }
-        }
+        const tool = selectLegacyView(rawToolId,ws);
         if (!tool) {
           throw new Error(
             `找不到工具「${rawToolId}」。可调用 keyline_list_tools 查看已安装小工具，或在模板广场安装对应官方小工具（如 json-viewer、text-diff、qr-code、color-picker、calc-converter）。`,
@@ -321,124 +228,13 @@ export async function handleToolsAndSkillsMcpTool(
             throw new Error("输入文件超过 512 KiB 上限，请改用 artifact_publish 或截取关键片段后再渲染工具小窗。");
           }
           const fileText = readFileSync(resolvedFile, "utf8");
-          if (matchesOfficialToolRole(tool, "diff")) {
-            if (typeof rawInput.before !== "string" && typeof rawInput.after !== "string") {
-              rawInput.before = fileText;
-            }
-          } else if (typeof rawInput.text !== "string") {
-            rawInput.text = fileText;
-          }
+          attachViewText(tool,rawInput,fileText);
           if (!title) {
             title = basename(resolvedFile);
           }
         }
 
-        let subtitle: string | undefined;
-        let fallbackMarkdown: string | undefined;
-
-        if (matchesOfficialToolRole(tool, "json")) {
-          if (typeof rawInput.text !== "string") {
-            if (rawInput.data !== undefined) {
-              rawInput.text = typeof rawInput.data === "string" ? rawInput.data : JSON.stringify(rawInput.data, null, 2);
-              delete rawInput.data;
-            } else if (rawInput.json !== undefined) {
-              rawInput.text = typeof rawInput.json === "string" ? rawInput.json : JSON.stringify(rawInput.json, null, 2);
-              delete rawInput.json;
-            } else if (rawInput.value !== undefined) {
-              rawInput.text = typeof rawInput.value === "string" ? rawInput.value : JSON.stringify(rawInput.value, null, 2);
-              delete rawInput.value;
-            }
-          }
-          const jsonSource = typeof rawInput.text === "string" ? rawInput.text : "";
-          if (!jsonSource.trim()) {
-            throw new Error("渲染 JSON 工具小窗需要提供 input.text / input.data 或 inputFilePath。");
-          }
-          const analyzed = transformJson(jsonSource, { operation: "format", indent: "2" });
-          if (analyzed.ok && analyzed.stats) {
-            const rootKind = analyzed.stats.rootType.toLowerCase();
-            const countLabel = rootKind === "array"
-              ? `${analyzed.stats.entryCount} 项`
-              : rootKind === "object"
-                ? `${analyzed.stats.entryCount} 字段`
-                : analyzed.stats.rootType;
-            subtitle = `JSON · ${countLabel} · ${formatCompactByteSize(analyzed.stats.bytes)}`;
-            const clipped = analyzed.formatted.length > 3_800
-              ? `${analyzed.formatted.slice(0, 3_800)}\n// …已截断，完整内容请在 Keyline 桌面端查看`
-              : analyzed.formatted;
-            fallbackMarkdown = `${title ? `**${title}**（${subtitle}）\n` : ""}\`\`\`json\n${clipped}\n\`\`\``;
-          } else {
-            subtitle = analyzed.error?.line
-              ? `JSON 待修复 · 第 ${analyzed.error.line} 行`
-              : "JSON 语法待修复";
-            const clipped = jsonSource.length > 3_800 ? `${jsonSource.slice(0, 3_800)}\n…` : jsonSource;
-            fallbackMarkdown = `${title ? `**${title}**（${subtitle}）\n` : ""}\`\`\`json\n${clipped}\n\`\`\``;
-          }
-        } else if (matchesOfficialToolRole(tool, "diff")) {
-          if (typeof rawInput.before !== "string") {
-            if (typeof rawInput.left === "string") { rawInput.before = rawInput.left; delete rawInput.left; }
-            else if (typeof rawInput.old === "string") { rawInput.before = rawInput.old; delete rawInput.old; }
-          }
-          if (typeof rawInput.after !== "string") {
-            if (typeof rawInput.right === "string") { rawInput.after = rawInput.right; delete rawInput.right; }
-            else if (typeof rawInput.new === "string") { rawInput.after = rawInput.new; delete rawInput.new; }
-          }
-          const before = typeof rawInput.before === "string" ? rawInput.before : "";
-          const after = typeof rawInput.after === "string" ? rawInput.after : "";
-          const diff = computeTextDiff(before, after, { ignoreWhitespace: Boolean(rawInput.ignoreWhitespace) });
-          subtitle = diff.stats.identical
-            ? `文本一致 · ${diff.stats.totalBeforeLines} 行`
-            : `+${diff.stats.added} / -${diff.stats.removed} 行`;
-          if (diff.unified) {
-            const clipped = diff.unified.length > 3_800 ? `${diff.unified.slice(0, 3_800)}\n…` : diff.unified;
-            fallbackMarkdown = `${title ? `**${title}**（${subtitle}）\n` : ""}\`\`\`diff\n${clipped}\n\`\`\``;
-          } else {
-            fallbackMarkdown = `**${title || tool.title}**（${subtitle}）`;
-          }
-        } else if (matchesOfficialToolRole(tool, "qr")) {
-          const qrText = typeof rawInput.text === "string" ? rawInput.text.trim() : "";
-          if (qrText) {
-            const byteLen = Buffer.byteLength(qrText, "utf8");
-            if (byteLen > 669) {
-              throw new Error(`二维码内容超出离线编码上限（${byteLen} / 669 字节）。`);
-            }
-            subtitle = `二维码 · ${formatCompactByteSize(byteLen)}`;
-            fallbackMarkdown = `${title ? `**${title}**\n` : ""}> 二维码内容：${qrText}`;
-          } else {
-            fallbackMarkdown = `**${title || tool.title}**（请在 Keyline 桌面端使用二维码小窗）`;
-          }
-        } else if (matchesOfficialToolRole(tool, "color")) {
-          const colorStr = typeof rawInput.color === "string" && rawInput.color.trim() ? rawInput.color.trim() : "#2563EB";
-          rawInput.color = colorStr;
-          const parsed = parseColorString(colorStr);
-          if (parsed) {
-            subtitle = `${parsed.hex} · ${parsed.rgb}`;
-            fallbackMarkdown = `**${title || "色值与对比度"}**：\`${parsed.hex}\` / \`${parsed.rgb}\` / \`${parsed.hsl}\`（白底 ${parsed.contrastWhite}:1 ${parsed.wcagOnWhite}，黑底 ${parsed.contrastBlack}:1 ${parsed.wcagOnBlack}）`;
-          }
-        } else if (matchesOfficialToolRole(tool, "calc")) {
-          const expr = typeof rawInput.expression === "string" ? rawInput.expression.trim() : "";
-          if (expr) {
-            const evaluated = evaluateSafeMathExpression(expr);
-            if (evaluated.ok) {
-              subtitle = `= ${evaluated.formatted}`;
-              fallbackMarkdown = `**${title || "计算结果"}**：\`${expr}\` = **${evaluated.formatted}**`;
-            }
-          } else if (rawInput.value !== undefined && typeof rawInput.unit === "string" && rawInput.unit.trim()) {
-            const converted = convertUnitBatch(Number(rawInput.value), rawInput.unit.trim());
-            if (converted) {
-              subtitle = `${rawInput.value} ${rawInput.unit.trim()} 单位换算`;
-              fallbackMarkdown = `**${title || "单位换算"}**：${rawInput.value} ${rawInput.unit.trim()}`;
-            }
-          }
-        } else {
-          fallbackMarkdown = `**${title || tool.title}**（Keyline 交互工具小窗，请在桌面端查看）`;
-        }
-
-        const grantProjectId = (grant.rootTaskId ? ctx.store.background.findTask(grant.rootTaskId)?.projectId : undefined)
-          ?? (grant.taskId ? ctx.store.background.findTask(grant.taskId)?.projectId : undefined);
-        const explicitProjectId = typeof args.projectId === "string" && args.projectId.trim() ? args.projectId.trim() : undefined;
-        const effectiveProjectId = tool.scopeMode === "project_bound"
-          ? (explicitProjectId ?? grantProjectId)
-          : tool.projectId;
+        const { subtitle, fallbackMarkdown } = describeLegacyView(tool,rawInput,title);
 
         let height: number | undefined;
         if (typeof args.height === "number" && Number.isFinite(args.height)) {
@@ -449,7 +245,6 @@ export async function handleToolsAndSkillsMcpTool(
           toolId: tool.id,
           ...(title ? { title } : {}),
           ...(subtitle ? { subtitle } : {}),
-          ...(effectiveProjectId ? { projectId: effectiveProjectId } : {}),
           input: rawInput,
           ...(fallbackMarkdown ? { fallbackMarkdown } : {}),
         });
@@ -460,7 +255,6 @@ export async function handleToolsAndSkillsMcpTool(
           embedId: saved.id,
           ...(saved.title ? { title: saved.title } : {}),
           ...(saved.subtitle ? { subtitle: saved.subtitle } : {}),
-          ...(saved.projectId ? { projectId: saved.projectId } : {}),
           ...(height !== undefined ? { height } : {}),
         });
 
@@ -490,29 +284,11 @@ export async function handleToolsAndSkillsMcpTool(
           ? args.input : {}) as Record<string, unknown>;
         if (tool.sourceKind === "community_package" || tool.sourceKind === "agent_authored") {
           try {
-            const grantProjectId = (grant.rootTaskId ? ctx.store.background.findTask(grant.rootTaskId)?.projectId : undefined)
-              ?? (grant.taskId ? ctx.store.background.findTask(grant.taskId)?.projectId : undefined);
-            const explicitProjectId = typeof args.projectId === "string" && args.projectId.trim() ? args.projectId.trim() : undefined;
-            const effectiveProjectId = tool.scopeMode === "project_bound"
-              ? (explicitProjectId ?? grantProjectId)
-              : tool.projectId;
-            const boundProject = effectiveProjectId ? ws.findProject(effectiveProjectId) : undefined;
-            const projectContext = boundProject
-              ? {
-                  id: boundProject.id,
-                  name: boundProject.name,
-                  ...(boundProject.slug ? { slug: boundProject.slug } : {}),
-                  ...(boundProject.defaultCwd ? { defaultCwd: boundProject.defaultCwd } : {}),
-                  wikiDir: resolveProjectWikiRoot(ctx.store.orgWorkspaceRoot(boundProject.orgId), boundProject).path,
-                  ...(boundProject.referencePaths?.length ? { referencePaths: [...boundProject.referencePaths] } : {}),
-                }
-              : undefined;
             const ran = await runMicroToolSandbox(tool, input, {
               actor: "agent",
               rootDataDir: join(ctx.store.dataDir, "micro-tools-data"),
               ...(ctx.callbacks.toolSecretStore ? { secretStore: ctx.callbacks.toolSecretStore } : {}),
               ...(ctx.callbacks.microToolHostBridge ? { hostApiBridge: ctx.callbacks.microToolHostBridge } : {}),
-              ...(projectContext ? { projectContext } : {}),
             });
             const artifacts = ran.artifacts.map((art) =>
               ctx.store.putArtifact(
@@ -610,21 +386,6 @@ export async function handleToolsAndSkillsMcpTool(
         const waitForUpdateMs = typeof args.waitForUpdateMs === "number" && Number.isFinite(args.waitForUpdateMs)
           ? Math.max(0, Math.min(Math.round(args.waitForUpdateMs), 10_000))
           : undefined;
-        const testProjectId = (typeof args.projectId === "string" && args.projectId.trim() ? args.projectId.trim() : undefined)
-          ?? (grant.rootTaskId ? ctx.store.background.findTask(grant.rootTaskId)?.projectId : undefined)
-          ?? (grant.taskId ? ctx.store.background.findTask(grant.taskId)?.projectId : undefined);
-        const testProject = testProjectId ? ws.findProject(testProjectId) : undefined;
-        const testProjectContext = testProject
-          ? {
-              id: testProject.id,
-              name: testProject.name,
-              ...(testProject.slug ? { slug: testProject.slug } : {}),
-              ...(testProject.defaultCwd ? { defaultCwd: testProject.defaultCwd } : {}),
-              wikiDir: resolveProjectWikiRoot(ctx.store.orgWorkspaceRoot(testProject.orgId), testProject).path,
-              ...(testProject.referencePaths?.length ? { referencePaths: [...testProject.referencePaths] } : {}),
-            }
-          : undefined;
-
         if (typeof args.sourceDir === "string" && args.sourceDir.trim()) {
           const resolvedDir = resolveGrantPath(grant, args.sourceDir);
           const mode = args.mode === "a2ui" || args.mode === "schema" || args.mode === "auto" ? args.mode : "auto";
@@ -635,7 +396,6 @@ export async function handleToolsAndSkillsMcpTool(
             testAction,
             timeoutMs,
             waitForUpdateMs,
-            ...(testProjectContext ? { projectContext: testProjectContext } : {}),
             ...(ctx.callbacks.microToolTestHostBridge ? { hostApiBridge: ctx.callbacks.microToolTestHostBridge } : {}),
           });
         }
@@ -664,7 +424,6 @@ export async function handleToolsAndSkillsMcpTool(
           testAction,
           timeoutMs,
           waitForUpdateMs,
-          ...(testProjectContext ? { projectContext: testProjectContext } : {}),
           ...(ctx.callbacks.microToolTestHostBridge ? { hostApiBridge: ctx.callbacks.microToolTestHostBridge } : {}),
         });
       }
@@ -731,12 +490,6 @@ export async function handleToolsAndSkillsMcpTool(
           authorAgentId: grant.agent.id,
           showInLauncher,
         });
-        if (args.projectId !== undefined) {
-          toolInput.projectId = typeof args.projectId === "string" && args.projectId.trim() ? args.projectId.trim() : null;
-        }
-        if (typeof args.scopeMode === "string" && ["global", "project", "project_bound"].includes(args.scopeMode)) {
-          toolInput.scopeMode = args.scopeMode as ToolScopeMode;
-        }
         if (toolInput.id) ctx.callbacks.onToolChanged?.(toolInput.id);
         const saved = ws.upsertTool(toolInput);
         const latestAuthorAgent = ws.findAgent(grant.agentId) ?? grant.agent;
@@ -759,8 +512,6 @@ export async function handleToolsAndSkillsMcpTool(
             slug: saved.slug,
             title: saved.title,
             description: saved.description,
-            scopeMode: saved.scopeMode ?? (saved.projectId ? "project" : "global"),
-            ...(saved.projectId ? { projectId: saved.projectId } : {}),
             hasCustomView: saved.hasCustomView,
             showInLauncher: saved.showInLauncher,
             permissions: saved.permissions,
@@ -839,12 +590,6 @@ export async function handleToolsAndSkillsMcpTool(
         if (typeof args.showInLauncher === "boolean") {
           toolInput.showInLauncher = args.showInLauncher;
         }
-        if (args.projectId !== undefined) {
-          toolInput.projectId = typeof args.projectId === "string" && args.projectId.trim() ? args.projectId.trim() : null;
-        }
-        if (typeof args.scopeMode === "string" && ["global", "project", "project_bound"].includes(args.scopeMode)) {
-          toolInput.scopeMode = args.scopeMode as ToolScopeMode;
-        }
         if (toolInput.id) ctx.callbacks.onToolChanged?.(toolInput.id);
         const saved = ws.upsertTool(toolInput);
 
@@ -872,8 +617,6 @@ export async function handleToolsAndSkillsMcpTool(
             description: saved.description,
             version: saved.version,
             sourceKind: saved.sourceKind,
-            scopeMode: saved.scopeMode ?? (saved.projectId ? "project" : "global"),
-            ...(saved.projectId ? { projectId: saved.projectId } : {}),
             hasCustomView: saved.hasCustomView,
             showInLauncher: saved.showInLauncher,
             permissions: saved.permissions,
@@ -951,46 +694,6 @@ export async function handleToolsAndSkillsMcpTool(
           return {
             updated: true,
             tool: { id: updated.id, slug: updated.slug, title: updated.title, enabled: updated.enabled, showInLauncher: updated.showInLauncher },
-          };
-        }
-        if (action === "set_project") {
-          const nextProjectId = typeof args.projectId === "string" && args.projectId.trim() ? args.projectId.trim() : null;
-          ctx.callbacks.onToolChanged?.(existing.id);
-          const updated = ws.setToolProject(existing.id, nextProjectId);
-          ctx.callbacks.onMatterChanged?.(grant.channelId);
-          return {
-            updated: true,
-            tool: {
-              id: updated.id,
-              slug: updated.slug,
-              title: updated.title,
-              scopeMode: updated.scopeMode ?? (updated.projectId ? "project" : "global"),
-              ...(updated.projectId ? { projectId: updated.projectId } : {}),
-              enabled: updated.enabled,
-              showInLauncher: updated.showInLauncher,
-            },
-          };
-        }
-        if (action === "set_scope") {
-          const rawScope = typeof args.scopeMode === "string" ? args.scopeMode.trim() : "";
-          if (!["global", "project", "project_bound"].includes(rawScope)) {
-            throw new Error("action='set_scope' 时必须提供有效的 scopeMode（global | project | project_bound）。");
-          }
-          const nextProjectId = typeof args.projectId === "string" && args.projectId.trim() ? args.projectId.trim() : null;
-          ctx.callbacks.onToolChanged?.(existing.id);
-          const updated = ws.setToolScope(existing.id, rawScope as ToolScopeMode, nextProjectId);
-          ctx.callbacks.onMatterChanged?.(grant.channelId);
-          return {
-            updated: true,
-            tool: {
-              id: updated.id,
-              slug: updated.slug,
-              title: updated.title,
-              scopeMode: updated.scopeMode ?? "global",
-              ...(updated.projectId ? { projectId: updated.projectId } : {}),
-              enabled: updated.enabled,
-              showInLauncher: updated.showInLauncher,
-            },
           };
         }
         if (action === "delete") {
@@ -1342,7 +1045,9 @@ export async function handleToolsAndSkillsMcpTool(
         const latestAgent = ws.getAgent(grant.agentId) ?? grant.agent;
         const selfSkills = new Set(latestAgent.skillIds);
         const isAdmin = Boolean(latestAgent.mcpPolicy.partnerAdmin);
-        const skills = ctx.store.skills.list().map((s) => ({
+        const hidden = (grant.externalTrustScope ?? "owner") === "owner"
+          ? ctx.callbacks.hiddenBuiltinSkills?.(grant) : undefined;
+        const skills = ctx.store.skills.list().filter(s => !hidden?.has(s.id)).map((s) => ({
           id: s.id,
           name: s.name,
           description: s.description,
@@ -1365,8 +1070,11 @@ export async function handleToolsAndSkillsMcpTool(
           } : {}),
         }));
         const includeLocal = args.includeLocal === true;
+        const pluginSkills = (grant.externalTrustScope ?? "owner") === "owner"
+          ? ctx.callbacks.listPluginSkills?.(grant) ?? [] : [];
         return {
-          skills,
+          skills:[...skills,...pluginSkills.map(({instructions,packageDir,files,...s})=>
+            ({...s,boundToSelf:true,files:files.map(f=>f.relativePath)}))],
           ...(includeLocal ? {
             localSkills: discoverLocalFilesystemSkills().map((item) => ({
               id: item.id,
@@ -1385,8 +1093,11 @@ export async function handleToolsAndSkillsMcpTool(
       case "skill_read": {
         const id = String(args.id ?? "").trim();
         if (!id) throw new Error("请提供要读取的技能标识（id）。");
-        const skill = ctx.store.skills.get(id);
-        if (!skill || !skill.enabled) {
+        const owner = (grant.externalTrustScope ?? "owner") === "owner";
+        const skill = id.startsWith("plugin:") && owner
+          ? ctx.callbacks.listPluginSkills?.(grant).find(s=>s.id===id)
+          : ctx.store.skills.get(id);
+        if (!skill || !skill.enabled || (owner && skill.source === "builtin" && ctx.callbacks.hiddenBuiltinSkills?.(grant).has(id))) {
           throw new Error(`技能「${id}」不存在或已停用。`);
         }
         const filePath = typeof args.filePath === "string" && args.filePath.trim()
@@ -1395,7 +1106,8 @@ export async function handleToolsAndSkillsMcpTool(
         const offset = typeof args.offset === "number" && Number.isSafeInteger(args.offset) && args.offset >= 0
           ? args.offset
           : 0;
-        const file = ctx.store.skills.readPackageFile(id, filePath, offset);
+        const file = skill.source === "plugin" ? ctx.store.skills.readSourceFile(skill,filePath,offset)
+          : ctx.store.skills.readPackageFile(id, filePath, offset);
         const isOwner = (grant.externalTrustScope ?? "owner") === "owner";
         const content = !file.isBinary && isOwner && skill.source === "builtin"
           ? renderSkillTemplateVars(file.content, ctx.skillTemplateVars())
@@ -1890,6 +1602,7 @@ function formatMcpPluginSummary(record: KeylinePluginRecord) {
 
 function formatMcpPluginPreview(preview: KeylinePluginImportPreview) {
   return {
+    ...(preview.upgradeImpact ? { upgradeImpact: preview.upgradeImpact } : {}),
     format: preview.format,
     slug: preview.slug,
     name: preview.name,

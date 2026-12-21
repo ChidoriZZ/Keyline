@@ -3,6 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { personalFilesPage, useMobileNavigation } from "./mobile/mobile-navigation.ts";
 import {
   shouldCloseMobileListRailOnClick,
   shouldCloseMobileNavOnClick,
@@ -23,6 +26,49 @@ import {
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../..");
+
+test("mobile Me keeps personal sharing and usage accessible and restores old team links to the member list", () => {
+  for (const capabilities of [undefined, [], ["team_relay.v1"]]) {
+    assert.equal(personalFilesPage(capabilities), undefined);
+  }
+  const shared = personalFilesPage(["personal_sharing.v1"]);
+  assert.deepEqual(shared, { kind: "services", target: "personal-files" });
+
+  const saved = globalThis.window;
+  const root = { accountId: "alice", tab: "me", pages: [], picker: null, rootScrollY: 0 };
+  const history = {
+    state: { keylineMobile: root },
+    replaceState(state) { this.state = state; },
+    pushState(state) { this.state = state; },
+  };
+  let navigation;
+  function Page() {
+    navigation = useMobileNavigation(root.accountId, "me");
+    return null;
+  }
+  try {
+    globalThis.window = { history, scrollY: 48 };
+    for (const page of [shared, { kind: "services" }, { kind: "teams", teamId: "lab" }]) {
+      history.state = { keylineMobile: root };
+      renderToStaticMarkup(createElement(Page));
+      navigation.pushPage(page);
+      renderToStaticMarkup(createElement(Page));
+      assert.equal(navigation.location.tab, "me");
+      assert.equal(navigation.location.rootScrollY, 48);
+      const [{ key, ...restored }] = navigation.location.pages;
+      assert.ok(key);
+      assert.deepEqual(restored, page);
+    }
+    for (const legacy of [{ kind: "services" }, { kind: "teams", initialTab: "plan" }]) {
+      history.state = { keylineMobile: { ...root, pages: [{ ...legacy, teamId: "lab", key: "saved" }] } };
+      renderToStaticMarkup(createElement(Page));
+      assert.deepEqual(navigation.location.pages, [{ kind: "teams", teamId: "lab", key: "saved" }]);
+    }
+  } finally {
+    if (saved === undefined) delete globalThis.window;
+    else globalThis.window = saved;
+  }
+});
 
 function makeElement({ classes = [], attrs = {}, tag = "button", parent = null } = {}) {
   const classSet = new Set(classes);
@@ -114,9 +160,25 @@ test("WebWorkbenchShell cleanly splits desktop 1:1 workbench and pure mobile PWA
   assert.match(mobileCss, /:where\(\.m-app,\s*\.m-sheet-portal\)\s*:where\(button/);
   assert.match(mobileCss, /env\(safe-area-inset-bottom/);
   assert.match(mobileCss, /env\(safe-area-inset-top/);
-  assert.match(mobileCss, /var\(--m-vvh/);
+  // Keep the offset and the height on the same fixed surface. Height alone
+  // would put the whole task above the keyboard-panned iOS visual viewport.
+  const shellCss = fs.readFileSync(path.join(repoRoot, "src/web/web-shell.css"), "utf8");
+  assert.match(shellSrc, /if \(isMobileWeb\) return bindMobileViewport\(\)/);
+  assert.match(mobileCss, /\.m-pushed-page,\s*\.m-sheet-portal\s*\{[^}]*inset:\s*var\(--m-vv-top[^}]*height:\s*var\(--m-vvh/);
+  assert.match(shellCss, /\.kl-web-auth-page\s*\{[^}]*inset:\s*var\(--m-vv-top[^}]*height:\s*var\(--m-vvh/);
   assert.match(mobileCss, /font-size:\s*16px/);
   assert.match(webHtml, /interactive-widget=resizes-content/);
+});
+
+test("mobile navigation reserves the same safe area as the root flow and keeps full-height touch targets", () => {
+  const css = fs.readFileSync(path.join(repoRoot, "src/web/mobile/mobile.css"), "utf8");
+  assert.match(css, /--m-navbar-h:\s*44px;/);
+  assert.match(css, /--m-navbar-total:\s*calc\(var\(--m-navbar-h\) \+ env\(safe-area-inset-top, 0px\)\);/);
+  assert.match(css, /\.m-navbar\s*\{[^}]*min-height:\s*var\(--m-navbar-total\)/);
+  assert.match(css, /\.m-root-body\s*\{[^}]*padding-top:\s*var\(--m-navbar-total\)/);
+  assert.match(css, /\.m-nav-icon-btn\s*\{[^}]*min-width:\s*var\(--m-navbar-h\);[^}]*height:\s*var\(--m-navbar-h\)/);
+  assert.match(css, /\.m-nav-back-btn\s*\{[^}]*min-height:\s*var\(--m-navbar-h\)/);
+  assert.doesNotMatch(css, /env\(safe-area-inset-top, 0px\)\s*\+\s*\d+px/, "standalone mode must not add a second top inset");
 });
 
 test("mobile task detail and partner chat auto-scroll to the bottom on open and hydration", () => {
@@ -150,9 +212,11 @@ test("mobile task detail and partner chat auto-scroll to the bottom on open and 
   const channelApprovalsIdx = partnerChatSrc.indexOf("channelApprovals.map((ap) =>");
   assert.ok(activeRunsIdx !== -1 && channelApprovalsIdx > activeRunsIdx, "pending chat approvals must render at the bottom of the stream");
 
-  // Pushed detail views are keyed by target ID so switching resets view & scroll cleanly
-  assert.match(mobileAppSrc, /<MobileMatterDetail[\s\S]*key=\{activeMatterId\}/);
-  assert.match(mobileAppSrc, /<MobilePartnerChat[\s\S]*key=\{activeChat\.channelId\}/);
+  // Each history entry owns its view so backing out reveals the same parent screen.
+  assert.match(mobileAppSrc, /pages\.map\(\(page, index\) =>/);
+  assert.match(mobileAppSrc, /<div key=\{page\.key\} hidden=\{!current\}>/);
+  assert.match(mobileAppSrc, /<MobileMatterDetail\s+taskId=\{page\.taskId\}/);
+  assert.match(mobileAppSrc, /<MobilePartnerChat\s+target=\{page\.target\}/);
 
   // Stream stage & inner wrapper ensure ResizeObserver tracks content growth and floats Latest pill above composer
   assert.match(mobileCss, /\.m-chat-stream-stage\s*\{[\s\S]*position:\s*relative;/);
@@ -210,6 +274,15 @@ test("filterMobileMatters partitions matters by interaction state, project, and 
   const searchRes = filterMobileMatters({ matters, filter: "all", projectId: "all", query: "bob", agentsById });
   assert.equal(searchRes.items.length, 1);
   assert.equal(searchRes.items[0].task.id, "m_run");
+
+  const delivery = { ...matters[0], pendingDecisionCount: 0, latestDeliverable: { kind: "artifact", id: "file", name: "清单.xlsx" } };
+  const byFile = filterMobileMatters({ matters: [delivery], filter: "all", projectId: "all", query: "清单", agentsById });
+  assert.equal(byFile.items[0]?.task.id, delivery.task.id);
+  const byDecision = filterMobileMatters({
+    matters, filter: "my_turn", projectId: "all", query: "发给客户", agentsById,
+    pendingApprovalsByMatter: new Map([["m_appr", { id: "ap", taskId: "m_appr", status: "pending", title: "是否发给客户" }]]),
+  });
+  assert.equal(byDecision.items[0]?.task.id, "m_appr");
 
   const statusAppr = describeMobileMatterStatus(matters[0], 1);
   assert.equal(statusAppr.state, "awaiting_approval");

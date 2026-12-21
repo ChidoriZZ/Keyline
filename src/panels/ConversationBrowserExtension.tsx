@@ -1,4 +1,8 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { BrowserTabRevealPayload } from "../../packages/agent/browser/types.ts";
+import { browserScopeId, canPresentBrowser } from "../shared/browser-collaboration";
 import { Tooltip } from "../../packages/ui/index.js";
 import type { BrowserWorkspaceSnapshot } from "../../packages/agent/protocol.ts";
 import {
@@ -12,7 +16,13 @@ import {
 } from "./ConversationSidebar";
 import { EmbeddedBrowserView } from "./EmbeddedBrowserView";
 
+// Keep manual dismissals per conversation across workspace navigation, for this window only.
+const dismissed = new Set<string>();
+
 export interface UseConversationBrowserExtensionOptions {
+  enabled: boolean;
+  visible: boolean;
+  onPresent: () => void;
   scope: BrowserConversationScope;
   snapshot?: BrowserWorkspaceSnapshot | null;
   onSnapshotChange?: (next: BrowserWorkspaceSnapshot) => void;
@@ -22,6 +32,9 @@ export interface UseConversationBrowserExtensionOptions {
 }
 
 export function useConversationBrowserExtension({
+  enabled,
+  visible,
+  onPresent,
   scope,
   snapshot,
   onSnapshotChange,
@@ -41,31 +54,57 @@ export function useConversationBrowserExtension({
     ...(scope.agentId ? { agentId: scope.agentId } : {}),
   }), [scope.kind, scope.taskId, scope.channelId, scope.agentId]);
 
+  const key = browserScopeId(normalizedScope);
+  const previous = useRef({ key, visible });
+  useEffect(() => {
+    if (enabled && visible) dismissed.delete(key);
+    else if (enabled && previous.current.key === key && previous.current.visible) dismissed.add(key);
+    previous.current = { key, visible };
+  }, [key, enabled, visible]);
+
+  const presentRef = useRef<(request: BrowserTabRevealPayload) => void>(() => {});
+  presentRef.current = (request) => {
+    const current = visible ? snapshot?.tabs.find((t) => t.tabId === snapshot.activeTabId) : undefined;
+    if (!enabled || occluded || document.hidden || !canPresentBrowser(normalizedScope, request, dismissed.has(key), current)) return;
+    onPresent();
+    void invoke<BrowserWorkspaceSnapshot>("agent_workspace_rpc", {
+      method: "browser_tab_activate", args: { tabId: request.tabId },
+    }).then((next) => onSnapshotChange?.(next)).catch(() => {});
+  };
+  useEffect(() => {
+    if (!enabled) return;
+    let live = true;
+    const subscription = listen<BrowserTabRevealPayload>("browser-present-tab", ({ payload }) => {
+      if (live && payload) presentRef.current(payload);
+    }).catch(() => undefined);
+    return () => { live = false; void subscription.then((stop) => stop?.()); };
+  }, [enabled]);
+
   const scopedTabs = useMemo(() => {
     const tabs = snapshot?.tabs ?? [];
     return tabs.filter((tab) => browserTabMatchesScope(tab, normalizedScope));
   }, [snapshot?.tabs, normalizedScope]);
 
   const hasAwaitingTakeover = useMemo(
-    () => scopedTabs.some((tab) => tab.controlState === "awaiting_human"),
+    () => scopedTabs.some((tab) => tab.controlState === "awaiting_human" || (tab.controlState === "human" && !!tab.owner.runId)),
     [scopedTabs],
   );
 
   const extension = useMemo<ConversationSidebarExtension>(() => ({
     id: "browser",
-    label: tr("浏览器", "Browser"),
+    label: tr("内置浏览器", "Built-in Browser"),
     badge: scopedTabs.length,
     statusDot: hasAwaitingTakeover
-      ? { tone: "warn", label: tr("有网页等待接管", "Page awaiting takeover") }
+      ? { tone: "warn", label: tr("有网页等待你处理", "Page needs your attention") }
       : undefined,
     renderHeaderActions: ({ usesExternalHeader }) => (
       onOpenSettings ? (
-        <Tooltip content={tr("浏览器设置", "Browser settings")} placement="down" renderAnchor={(props) => (
+        <Tooltip content={tr("内置浏览器设置", "Built-in browser settings")} placement="down" renderAnchor={(props) => (
           <button
             {...props}
             type="button"
             className={usesExternalHeader ? "pp-topbar-icon-btn" : "pp-ws-icon-btn"}
-            aria-label={tr("浏览器设置", "Browser settings")}
+            aria-label={tr("内置浏览器设置", "Built-in browser settings")}
             onClick={onOpenSettings}
           >
             <SidebarSettingsGlyph />

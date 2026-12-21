@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ConnectorManager } from "./connectors/connector-manager.ts";
@@ -28,6 +28,7 @@ const PARENT_WORKSPACE = resolve(REPO_ROOT, "..", "..", "..");
 function resolveAgentWeChatPluginDir() {
   const candidates = [
     join(resolve(REPO_ROOT, ".."), "Keyline-Agent-WeChat"),
+    join(PARENT_WORKSPACE, ".worktrees/dev/Keyline-Agent-WeChat"),
     join(PARENT_WORKSPACE, "Keyline-Agent-WeChat"),
   ];
   for (const dir of candidates) {
@@ -131,8 +132,10 @@ function startMockAgentWeChatApi(token) {
       } else {
         res.end(JSON.stringify({
           status: "confirmed",
-          userId: "wxid_owner_1",
-          nickname: "Boss",
+          // The device confirmed by QR must be the same one returned by /api/status.
+          // Its conversation peer is separately authorized in the binding below.
+          userId: "wxid_bot_self",
+          nickname: "WeChatBot",
           token,
         }));
       }
@@ -201,6 +204,22 @@ function startMockAgentWeChatApi(token) {
   });
 }
 
+test("a real personal connector cannot send from a different logged-in account", async t => {
+  if (!AGENT_WECHAT_PLUGIN_DIR) return t.skip("Standalone checkout without the personal connector");
+  const api = await startMockAgentWeChatApi("");
+  t.after(() => api.close());
+  const { store, manager, registry } = createHarness(t);
+  const packageData = packKeylinePluginDir(AGENT_WECHAT_PLUGIN_DIR);
+  await registry.importPlugin({archiveBuffer:packageData.archive});
+  const endpoint = store.connectors.upsertEndpoint({
+    platform:"ext:agent-wechat", label:"Other", enabled:true, identityKind:"user_oauth",
+    externalAppId:"wxid_other", config:{baseUrl:api.baseUrl,manageSidecar:false},
+  });
+  await assert.rejects(manager.sendViaEndpoint(endpoint.id,{externalChatId:"wxid_owner_1"},{text:"must not send"}),
+    /账号身份|个人账号|账号不匹配/);
+  assert.equal(api.sent.length,0);
+});
+
 test("full .kplugin connector lifecycle: pack, inspect, SHA-256 import, QR onboarding, live stream, outbound reply, toggle, uninstall", async (t) => {
   if (!AGENT_WECHAT_PLUGIN_DIR) {
     t.skip("Keyline-Agent-WeChat (.kplugin) sibling repo not available in standalone checkout");
@@ -230,7 +249,10 @@ test("full .kplugin connector lifecycle: pack, inspect, SHA-256 import, QR onboa
   assert.equal(preview.sidecarCommand, "wx");
   assert.equal(preview.sidecarInstallManager, "npm");
   assert.equal(preview.sidecarInstallPackage, "@agent-wechat/cli");
-  assert.ok(preview.iconDataUrl?.startsWith("data:image/svg+xml;base64,"));
+  const imageType = { ".png": "png", ".svg": "svg+xml", ".jpg": "jpeg", ".jpeg": "jpeg", ".webp": "webp" }[extname(packed.manifest.icon).toLowerCase()];
+  assert.ok(imageType);
+  const image = readFileSync(join(AGENT_WECHAT_PLUGIN_DIR, packed.manifest.icon));
+  assert.equal(preview.iconDataUrl, `data:image/${imageType};base64,${image.toString("base64")}`);
   assert.equal(preview.isUpgrade, false);
 
   // 3. Hot import into Keyline without restarting
@@ -280,6 +302,7 @@ test("full .kplugin connector lifecycle: pack, inspect, SHA-256 import, QR onboa
   assert.equal(qrPoll2.endpoint.platform, "ext:agent-wechat");
   assert.equal(qrPoll2.endpoint.identityKind, "user_oauth");
   assert.ok(qrPoll2.record);
+  assert.equal(qrPoll2.endpoint.externalAppId, "wxid_bot_self");
   // Personal-account IM defaults: open friend DMs + disabled groups + approval required before outbound replies
   assert.equal(qrPoll2.record.binding.scope.dmPolicy, "open");
   assert.equal(qrPoll2.record.binding.scope.groupPolicy, "disabled");
@@ -833,8 +856,12 @@ test("declarative sidecar one-click installer: strict manifest validation, manag
   // Place executable binary inside isolated <dataDir>/sidecar-tools/node_modules/.bin/
   const managedBin = sidecarManagedBinDir(imported.dataDir);
   mkdirSync(managedBin, { recursive: true });
-  const fakeBin = join(managedBin, "keyline_fake_sidecar_cli");
-  writeFileSync(fakeBin, "#!/bin/sh\necho ok\n", "utf8");
+  for (const name of ["powershell.exe", "cmd.exe", "pwsh.cmd", "bash.bat"]) {
+    assert.throws(() => resolveSidecarExecutable(imported.packageDir, imported.dataDir, name, process.execPath), /拒绝/);
+  }
+  const windows = process.platform === "win32";
+  const fakeBin = join(managedBin, "keyline_fake_sidecar_cli" + (windows ? ".cmd" : ""));
+  writeFileSync(fakeBin, windows ? "@echo ok\r\n" : "#!/bin/sh\necho ok\n", "utf8");
   chmodSync(fakeBin, 0o755);
 
   const probe = resolveSidecarExecutable(imported.packageDir, imported.dataDir, "keyline_fake_sidecar_cli", process.execPath);

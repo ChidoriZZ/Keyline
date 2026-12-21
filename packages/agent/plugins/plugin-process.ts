@@ -1,4 +1,5 @@
-import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawnRuntime } from "../runtime-command.ts";
+import type { ChildProcess, ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import * as net from "node:net";
@@ -320,7 +321,12 @@ export class PluginProcessHost {
       });
       if (await probeHttpHealth(url)) return true;
     }
-    return Boolean(this.sidecarProc && !this.sidecarProc.killed && this.sidecarProc.exitCode === null);
+    return this.getSidecarPid() !== undefined;
+  }
+
+  getSidecarPid(): number | undefined {
+    const proc = this.sidecarProc;
+    return proc && !proc.killed && proc.exitCode === null && proc.signalCode === null ? proc.pid : undefined;
   }
 
   async ensureSidecarStarted(): Promise<{ started: boolean; alreadyRunning: boolean; socketPath?: string; resolvedPath?: string }> {
@@ -359,6 +365,7 @@ export class PluginProcessHost {
       extraEnv.KEYLINE_SIDECAR_SOCKET = sockPath;
     }
     extraEnv.KEYLINE_LOCALE = this.locale;
+    extraEnv.KEYLINE_PLUGIN_HOST_PID = String(process.pid);
     const env = buildSanitizedPluginEnv({
       slug: this.manifest.slug,
       packageDir: this.packageDir,
@@ -366,8 +373,9 @@ export class PluginProcessHost {
       extraEnv,
     });
 
+    if (this.stopping) throw new Error("Plugin stopped while starting its sidecar.");
     const isDetached = Boolean(spec.detached);
-    const child = spawn(probe.resolvedPath, args, {
+    const child = spawnRuntime(probe.command, [...probe.argsPrefix, ...args], {
       cwd: this.dataDir,
       env,
       detached: isDetached,
@@ -375,6 +383,9 @@ export class PluginProcessHost {
       windowsHide: true,
     });
     this.sidecarProc = child;
+    let launchError: Error | undefined;
+    child.once("error", (error) => { launchError = error; });
+    child.stdout?.resume();
 
     if (isDetached) {
       child.unref();
@@ -388,7 +399,8 @@ export class PluginProcessHost {
     const timeoutMs = spec.startupTimeoutMs ?? 10_000;
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      if (child.exitCode !== null && !isDetached) {
+      if (launchError) throw launchError;
+      if ((child.exitCode !== null || child.signalCode !== null) && !isDetached) {
         throw new Error(`Sidecar 启动后立即退出（code=${child.exitCode}）。`);
       }
       if (sockPath) {
@@ -403,6 +415,10 @@ export class PluginProcessHost {
       } else {
         // No explicit probe configured: wait briefly and verify process did not immediately crash.
         await new Promise((r) => setTimeout(r, 150));
+        if (launchError) throw launchError;
+        if (child.exitCode !== null || child.signalCode !== null) {
+          throw new Error("Sidecar stopped before initialization.");
+        }
         return { started: true, alreadyRunning: false, resolvedPath: probe.resolvedPath };
       }
       await new Promise((r) => setTimeout(r, 120));
@@ -414,7 +430,10 @@ export class PluginProcessHost {
   async ensureStarted(): Promise<void> {
     if (this.isRunning()) return;
     if (this.startPromise) return this.startPromise;
-    this.startPromise = this.spawnAndInitialize().finally(() => {
+    this.startPromise = this.spawnAndInitialize().catch((error) => {
+      this.lastError = error instanceof Error ? error.message : String(error);
+      throw error;
+    }).finally(() => {
       this.startPromise = null;
     });
     return this.startPromise;
@@ -432,10 +451,12 @@ export class PluginProcessHost {
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         this.onLog?.(this.manifest.slug, "warn", `Sidecar 自动启动未就绪：${msg}`);
+        if (this.manifest.runtime.startOnEnable) throw err;
         // Let the plugin bridge itself report degraded/installable status rather than crashing boot.
       }
     }
 
+    if (this.stopping) throw new Error("Plugin stopped while starting.");
     const resolvedEntry = resolveExecutableEntry(this.packageDir, this.manifest.runtime.entry, this.nodePath);
     const sockPath = this.resolveSidecarSocketPath();
     const env = buildSanitizedPluginEnv({
@@ -461,7 +482,7 @@ export class PluginProcessHost {
       },
     );
 
-    const child = spawn(wrapped.command, wrapped.args, {
+    const child = spawnRuntime(wrapped.command, wrapped.args, {
       cwd: this.dataDir,
       env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -642,13 +663,13 @@ export class PluginProcessHost {
   async stop(options?: { preserveDetachedSidecar?: boolean }): Promise<void> {
     this.stopping = true;
     const child = this.proc;
-    this.proc = null;
     this.initialized = false;
 
     if (child && !child.killed && child.exitCode === null) {
       try {
         this.writeFrame({ jsonrpc: "2.0", id: this.nextId++, method: "plugin.shutdown", params: { preserveDetachedSidecar: Boolean(options?.preserveDetachedSidecar) } });
       } catch { /* ignore */ }
+      this.proc = null;
       await new Promise<void>((resolve) => {
         let done = false;
         const finish = () => {
@@ -675,8 +696,25 @@ export class PluginProcessHost {
     const isDetached = Boolean(this.manifest.runtime.sidecar?.detached);
     if (sidecar && !(options?.preserveDetachedSidecar && isDetached)) {
       this.sidecarProc = null;
-      if (!sidecar.killed && sidecar.exitCode === null) {
-        try { sidecar.kill("SIGTERM"); } catch { /* ignore */ }
+      if (!sidecar.killed && sidecar.exitCode === null && sidecar.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            try { sidecar.kill("SIGKILL"); } catch { /* already stopped */ }
+          }, 800);
+          const deadline = setTimeout(() => finish(), 1_600);
+          const finish = () => {
+            clearTimeout(timer);
+            clearTimeout(deadline);
+            sidecar.off("close", finish);
+            resolve();
+          };
+          sidecar.once("close", finish);
+          try {
+            if (!sidecar.kill("SIGTERM")) finish();
+          } catch {
+            finish();
+          }
+        });
       }
     }
   }

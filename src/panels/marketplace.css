@@ -33,6 +33,7 @@
 
 .kl-market-tabs {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   padding: 3px;
@@ -133,6 +134,14 @@
   font-family: var(--keyline-font-sans);
 }
 
+.kl-market-team {
+  max-width: min(100%, 280px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
 .kl-market-scroll {
   flex: 1 1 auto;
   min-height: 0;
@@ -168,11 +177,12 @@
 
 .kl-market-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(292px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(292px, 100%), 1fr));
   gap: 14px;
 }
 
 .kl-market-card {
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -239,6 +249,39 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 100%;
+}
+
+.kl-market-source-link {
+  border: 0;
+  padding: 0;
+  font-family: inherit;
+  background: none;
+  text-align: start;
+  cursor: pointer;
+}
+
+.kl-market-source-link:hover {
+  text-decoration: underline;
+}
+
+.kl-market-record-meta {
+  display: grid;
+  gap: 4px;
+  color: var(--keyline-text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.kl-market-acquired-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.kl-market-acquired-item button {
+  flex-shrink: 0;
 }
 
 .kl-market-badge {
@@ -308,6 +351,7 @@
 
 .kl-market-card-footer {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -326,6 +370,7 @@
 
 .kl-market-card-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
@@ -374,40 +419,107 @@
   gap: 8px;
 }
 
+/* The same list rhythm for selecting the contents of a pack and reviewing an import. */
 .kl-pack-checklist {
   display: grid;
-  gap: 6px;
+  min-width: 0;
+  gap: 2px;
 }
 
 .kl-pack-check-item {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 7px 9px;
-  border-radius: 8px;
-  background: var(--keyline-surface-dialog);
-  border: 1px solid var(--keyline-dialog-border, rgb(128 128 128 / 12%));
-  font-size: 12.5px;
+  padding: 8px;
+  border-radius: var(--keyline-radius-control);
+  font-size: var(--keyline-font-size-body);
   cursor: pointer;
 }
 
-.kl-pack-check-item input[type="checkbox"] {
-  margin-top: 2px;
+.kl-pack-check-item input[type="checkbox"], .kl-pd-asset-row-main input[type="checkbox"] {
+  margin: 3px 0 0;
+  accent-color: var(--keyline-accent);
+  flex: none;
 }
+
+.kl-pack-sample { margin-inline-start: 22px; line-height: 1.6; }
+.kl-pack-sample summary { width: fit-content; cursor: pointer; color: var(--keyline-accent); }
+.kl-pack-sample-row {
+  display: flex;
+  gap: 2px 12px;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding-block: 6px;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--keyline-surface-border);
+}
+.kl-pack-sample-row strong { color: var(--keyline-text-primary); font-weight: 500; }
+.kl-pack-sample-row:not(:has(+ .kl-pack-sample-row)) { margin-bottom: 6px; }
 
 .kl-pack-check-main {
   flex: 1 1 auto;
   min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.kl-pack-dependencies,
+.kl-pd-schedule-setup {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.kl-pack-dependencies {
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--keyline-accent) 7%, transparent);
+}
+
+.kl-pack-dependencies > button,
+.kl-pd-schedule-setup > button {
+  flex: none;
+}
+
+.kl-pack-dependency-names {
+  color: var(--keyline-text-secondary);
+  max-height: 7em;
+  overflow-y: auto;
+}
+
+.kl-pd-missing {
+  margin: 14px 24px 0;
+  max-height: 16vh;
+  overflow-y: auto;
+  flex: none;
+}
+
+.kl-pd-duplicates {
+  color: var(--keyline-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.kl-pd-schedule-setup {
+  flex-wrap: wrap;
+  border-top: 1px solid var(--keyline-surface-border);
+  padding-top: 12px;
 }
 
 .kl-pack-check-sub {
-  font-size: 11.5px;
+  font-size: var(--keyline-font-size-label);
+  line-height: 1.5;
   color: var(--keyline-text-secondary);
   margin-top: 2px;
 }
 
 .kl-pack-field-grid {
   display: grid;
+  align-items: end;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
@@ -526,6 +638,7 @@
 .kl-share-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+  grid-template-rows: minmax(0, 1fr);
   flex: 1 1 auto;
   min-height: 0;
   max-height: 66vh;
@@ -535,7 +648,8 @@
 
 .kl-share-col-left {
   padding: 16px 20px 20px 24px;
-  overflow-y: auto;
+  min-height: 0;
+  overflow: hidden;
   overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
@@ -543,8 +657,34 @@
   scrollbar-width: thin;
 }
 
+.kl-share-assets {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+
+.kl-share-assets > .kl-pack-checklist[data-priority],
+.kl-share-assets .kl-pack-check-item[data-priority] {
+  order: -1;
+}
+
+.kl-share-assets > .kl-pack-checklist[data-priority] > div:first-child {
+  order: -2;
+}
+
+.kl-share-assets .kl-pack-check-item:has(input:checked) {
+  background: var(--pp-surface-subtle, var(--keyline-state-hover));
+}
+.kl-share-assets .kl-pack-check-item:hover { background: var(--keyline-state-hover); }
+.kl-share-assets .kl-pack-check-item:focus-within { outline: 1px solid var(--keyline-focus-ring); outline-offset: -1px; }
+
 .kl-share-col-right {
   padding: 16px 24px 20px 20px;
+  min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
   border-left: 1px solid var(--keyline-surface-border, rgb(128 128 128 / 12%));
@@ -578,11 +718,15 @@
 @media (max-width: 720px) {
   .kl-share-grid {
     grid-template-columns: 1fr;
+    grid-template-rows: auto auto;
     overflow-y: auto;
   }
   .kl-share-col-left,
   .kl-share-col-right {
     overflow: visible;
+  }
+  .kl-share-assets {
+    max-height: 32vh;
   }
   .kl-share-col-right {
     border-left: 0;
@@ -1085,29 +1229,63 @@
 
 .kl-pd-installed-panel {
   padding: 24px;
+  min-height: 0;
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
 
 .kl-pd-installed-card {
-  padding: 16px 18px;
-  border-radius: 12px;
-  border: 1px solid rgb(16 185 129 / 28%);
-  background: rgb(16 185 129 / 6%);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
+.kl-pd-installed-card .kl-pack-sanitize-list {
+  padding-inline-start: 0;
+  gap: 0;
+}
+
+.kl-pd-installed-card .kl-market-acquired-item {
+  min-height: 34px;
+  color: var(--keyline-text-primary);
+  border-block-start: 1px solid var(--keyline-surface-border);
+}
 .kl-pd-installed-actions {
+  border-top: 1px solid var(--keyline-surface-border);
+  padding-top: 14px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
   margin-top: 4px;
 }
 
+.kl-pd-installed-actions .keyline-button[data-variant="filled"] {
+  --keyline-button-fill: var(--pp-primary-bg, var(--keyline-text-primary));
+  --keyline-button-hover-fill: var(--pp-primary-hover, var(--keyline-text-primary));
+  --keyline-button-focus-fill: var(--keyline-button-hover-fill);
+  --keyline-button-pressed-fill: var(--keyline-button-hover-fill);
+  color: var(--pp-accent-fg, var(--keyline-surface-dialog));
+}
+.kl-pd-installed-actions .keyline-button:first-child { margin-inline-end: auto; }
+.kl-pd-installed-actions .kl-pd-primary-btn,
+.kl-market-share-modal .kl-pd-primary-btn,
+.kl-pd-schedule-setup .kl-pd-primary-btn {
+  height: var(--keyline-control-height);
+  padding-inline: 12px;
+  max-width: 100%;
+  background: var(--pp-primary-bg, var(--keyline-text-primary));
+  color: var(--pp-accent-fg, var(--keyline-surface-dialog));
+  border-radius: var(--keyline-radius-control);
+  font-weight: var(--keyline-font-weight-medium);
+  box-shadow: none;
+}
 .kl-pd-loading {
   padding: 64px 24px;
   text-align: center;

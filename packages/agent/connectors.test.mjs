@@ -1,34 +1,36 @@
+import { providerExports } from "./connectors/provider-test-fixture.mjs";
+import { providerUI } from "./connectors/provider-runtime.ts";
+import { setProviderUis } from "../../src/plugins/provider-ui.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
-import {
+import { triageInboundEvent } from "./connectors/triage-engine.ts";
+import { QrOnboardingService } from "./connectors/qr-onboarding.ts";
+import { AgentEngine } from "./engine.ts";
+import { LocalMcpBridge } from "./mcp-bridge.ts";
+import { AgentStore } from "./store.ts";
+
+setProviderUis(providerUI());
+
+const {
   decodePbbp2Frame,
   encodePbbp2Frame,
   getPbbp2Header,
   PBBP2_METHOD_DATA,
   Pbbp2ChunkAssembler,
-} from "./connectors/pbbp2.ts";
-import {
   hasMarkdownTable,
   hasRichMarkdownSyntax,
   renderFeishuPayloads,
-} from "./connectors/outbound-renderer.ts";
-import { triageInboundEvent } from "./connectors/triage-engine.ts";
-import {
   feishuPlugin,
   parseFeishuChatMembershipEvent,
   parseFeishuReceiveEvent,
-} from "./connectors/plugins/feishu-plugin.ts";
-import { parseDingTalkBotCallback } from "./connectors/plugins/dingtalk-plugin.ts";
-import { parseWeChatIlinkMessage, wechatPlugin } from "./connectors/plugins/wechat-plugin.ts";
-import { parseWeComBotCallback, wecomPlugin } from "./connectors/plugins/wecom-plugin.ts";
-import { QrOnboardingService } from "./connectors/qr-onboarding.ts";
-import { AgentEngine } from "./engine.ts";
-import { LocalMcpBridge } from "./mcp-bridge.ts";
-import { AgentStore } from "./store.ts";
+} = providerExports("feishu");
+const { parseDingTalkBotCallback } = providerExports("dingtalk");
+const { parseWeChatIlinkMessage, wechatPlugin } = providerExports("wechat");
+const { parseWeComBotCallback, wecomPlugin } = providerExports("wecom");
 
 async function startMockServer(handler) {
   const server = createServer((req, res) => {
@@ -277,11 +279,16 @@ describe("Partner Multi-Platform Connectors", () => {
       const verifyDingTalk = await engine.handle("connector_test", { bindingId: dtA.binding.id });
       assert.equal(verifyDingTalk.ok, true);
 
+      await assert.rejects(engine.handle("connector_test", { bindingId: whA.binding.id }), /停用/);
+      store.connectors.setBindingEnabled(whA.binding.id, true);
       const verifyWebhook = await engine.handle("connector_test", { bindingId: whA.binding.id });
       assert.equal(verifyWebhook.ok, true);
 
       // Test DingTalk chunked send (>2000 chars splits cleanly into 2 chunks)
       const longText = "这是一段很长的钉钉回复内容。\n".repeat(180);
+      await assert.rejects(engine.connectors.sendViaEndpoint(dtA.endpoint.id,
+        { externalChatId: "disabled" }, {text:"must not send"}), /停用/);
+      store.connectors.setBindingEnabled(dtA.binding.id, true);
       const dtSend = await engine.connectors.sendViaEndpoint(
         dtA.endpoint.id,
         {
@@ -321,6 +328,9 @@ describe("Partner Multi-Platform Connectors", () => {
           text: "这是待审批的飞书回复草稿",
         },
       });
+      await assert.rejects(engine.handle("approval_resolve", {approvalId: approval.id, status:"approved"}), /停用/);
+      assert.equal(sentFeishuMessages.length, 0);
+      store.connectors.setBindingEnabled(fsA.binding.id,true);
       const resolved = await engine.handle("approval_resolve", {
         approvalId: approval.id,
         status: "approved",
@@ -3795,7 +3805,7 @@ describe("Partner Multi-Platform Connectors", () => {
     });
 
     try {
-      const { feishuPlugin } = await import("./connectors/plugins/feishu-plugin.ts");
+      const { feishuPlugin } = providerExports("feishu");
       const ctx = {
         endpoint: {
           id: "ep_retry_230027",

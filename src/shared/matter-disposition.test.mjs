@@ -20,6 +20,7 @@ import {
   resolveMatterInteractionState,
   resolveMatterSidebarStatus,
   resolveMatterStatusIconKind,
+  selectTaskRailMatters,
   selectExternalPendingInboxItems,
 } from "./matter-disposition.ts";
 
@@ -50,6 +51,26 @@ function makeMatter(id, overrides = {}) {
     ...rest,
   };
 }
+
+test("cached task lists preserve a newer routine report and keep approval or manual rows visible", () => {
+  const schedule = (id, scheduledAt, overrides = {}) => makeMatter(id, {
+    ...overrides,
+    task: { orgId: "org-1", scheduleId: "schedule", scheduledAt, scheduleListMode: "routine", ...overrides.task },
+  });
+  const matters = [
+    schedule("late", 10, { lastDeliveredAt: 90 }),
+    schedule("latest", 20),
+    schedule("quiet", 30, { task: { scheduleListMode: "quiet" } }),
+    schedule("manual", 40, { task: { scheduleListMode: undefined } }),
+    schedule("other-rule", 15, { task: { scheduleId: "another" } }),
+    schedule("other-org", 15, { task: { orgId: "org-2" } }),
+    schedule("approval", 5, { pendingDecisionCount: 1, task: { scheduleListMode: "quiet" } }),
+  ];
+  const visible = selectTaskRailMatters(matters);
+  assert.deepEqual(visible.map(matter => matter.task.id), ["latest", "manual", "other-rule", "other-org", "approval"]);
+  assert.equal(computeTasksNavBadgeSummary(visible, []).newReplyCount, 4);
+  assert.equal(computeTasksNavBadgeSummary(visible, []).awaitingApprovalCount, 1);
+});
 
 test("partitions unseen vs viewedPending cleanly and includes both in tasks nav badge", () => {
   const unseen = makeMatter("m1", { lastDeliveredAt: 5000 });
@@ -239,7 +260,7 @@ test("resolveMatterStatusIconKind maps each task rail state to one unambiguous i
   assert.equal(resolveMatterStatusIconKind(makeMatter("waiting", {
     disposition: "waiting",
     matterPhase: "completed",
-  })), "waiting");
+  })), "shelved");
 
   assert.equal(resolveMatterStatusIconKind(makeMatter("closed", {
     disposition: "closed",
@@ -302,7 +323,7 @@ test("resolveMatterSidebarStatus cleanly separates in_progress (fixed blue), uns
     "待确认",
   );
   assert.equal(decision.iconTone, "warn");
-  assert.deepEqual(decision.railTag, { label: "待拍板", tone: "warn" });
+  assert.deepEqual(decision.railTag, { label: "待确认", tone: "warn" });
 
   const interrupted = resolveMatterSidebarStatus(
     makeMatter("interrupted", { disposition: "needs_action", matterPhase: "interrupted" }),
@@ -312,9 +333,10 @@ test("resolveMatterSidebarStatus cleanly separates in_progress (fixed blue), uns
   assert.deepEqual(interrupted.railTag, { label: "已中断", tone: "warn" });
 
   const waiting = resolveMatterSidebarStatus(
-    makeMatter("waiting", { disposition: "waiting", matterPhase: "completed" }),
+    makeMatter("waiting", { disposition: "waiting", matterPhase: "completed", waitingMeta: { setAt: 2000, wakeAt: 5000 } }),
     "已完成",
   );
+  assert.equal(waiting.iconKind, "shelved", "an optional reminder must not replace the pause icon with a clock");
   assert.equal(waiting.iconTone, "muted");
   assert.deepEqual(waiting.railTag, { label: "已搁置", tone: "muted" });
   assert.equal(waiting.statusLabel, "已搁置");
@@ -370,6 +392,9 @@ test("resolveMatterSidebarStatus cleanly separates in_progress (fixed blue), uns
   assert.match(glyphSrc, /if \(kind === "closed"\)[\s\S]*?data-tone="done"/);
   assert.match(glyphSrc, /if \(kind === "unseen_reply"\)[\s\S]*?data-tone="ready"/);
   assert.match(glyphSrc, /if \(kind === "seen_pending"\)[\s\S]*?data-tone="purple"/);
+  assert.match(glyphSrc, /if \(kind === "shelved".*\)\s*\{\s*return <PauseCircleGlyph/);
+  assert.match(viewsSrc, /confirmAction\("shelve"\)[^<]*<PauseCircleGlyph/);
+  assert.match(xraySrc, /composerStateTone === "waiting" \? \(\s*<PauseCircleGlyph/);
   assert.match(partnerTasksSrc, /resolveMatterSidebarStatus/);
   assert.match(partnerTasksSrc, /<MatterStatusGlyph kind=\{sidebarStatus\.iconKind\} \/>/);
   assert.match(xraySrc, /<SubtaskStatusGlyph status=/);
@@ -585,7 +610,7 @@ test("resolveMatterInteractionState strictly separates awaiting_approval from ne
   assert.match(xraySrc, /const interactionState = resolveMatterInteractionState\(matter, interactionCtx\);/);
   assert.match(xraySrc, /\{interactionState === "awaiting_approval" && \(\s*<ComposerApprovalDock/);
   assert.match(xraySrc, /const showMarkCompleteAction = canMarkMatterComplete\(interactionState\)/);
-  assert.match(viewsSrc, /const canCloseCtx = canMarkMatterComplete\(ctxState\);/);
+  assert.match(viewsSrc, /const setupPending = isPartnerSetupPending\(matter\);\s*const canComplete = !setupPending && canMarkMatterComplete\(state\);/);
   assert.match(storeSrc, /const interactionState: MatterInteractionState =/);
   assert.match(storeSrc, /=== "needs_review";/);
 });
@@ -794,4 +819,13 @@ test("manually stopped conversation turn (matterPhase=stopped) stays open in nee
   assert.equal(badge.hasUrgent, false);
   assert.equal(badge.unseenCount, 0);
   assert.equal(badge.viewedPendingCount, 1);
+});
+
+test("a cloud queue receipt is not presented as an active local task", () => {
+  const pending = resolveMatterSidebarStatus(makeMatter("queued", {
+    disposition: "in_progress", task: { status: "queued", cloudQueued: true },
+  }), "推进中");
+  assert.equal(pending.iconKind, "waiting");
+  assert.equal(pending.statusLabel, "等待电脑上线");
+  assert.equal(pending.statusTone, "muted");
 });

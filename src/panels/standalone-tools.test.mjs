@@ -1,0 +1,183 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import test from "node:test";
+import { build } from "esbuild";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+
+async function loadViews() {
+  const { outputFiles } = await build({
+    stdin: {
+      contents: [
+        'export { TasksView } from "./PaperclipViews.tsx";',
+        'export { ToolsWorkspaceView } from "./ToolsWorkspaceView.tsx";',
+        'export { ToolSettingsModal } from "./ToolSettingsModal.tsx";',
+      ].join("\n"),
+      resolveDir: import.meta.dirname,
+    },
+    bundle: true,
+    write: false,
+    format: "cjs",
+    platform: "node",
+    jsx: "automatic",
+    external: ["react", "react-dom", "vega*"],
+    loader: { ".css": "empty", ".png": "empty", ".svg": "empty", ".woff2": "empty" },
+    logLevel: "silent",
+    define: { "import.meta.env.DEV": "false" },
+  });
+  const module = { exports: {} };
+  const require = createRequire(import.meta.url);
+  // The test has no charts. Skip Vega's native canvas loader in the Node renderer.
+  const load = (id) => id.startsWith("vega") ? {} : require(id);
+  new Function("require", "module", "exports", outputFiles[0].text)(load, module, module.exports);
+  return module.exports;
+}
+
+const projects = [
+  { id: "current", name: "三月活动", archived: false },
+  { id: "archived", name: "上期活动", archived: true },
+];
+const tools = [
+  { id: "totals", title: "独立统计", scopeMode: "project", projectId: "current" },
+  { id: "results", title: "活动成果", scopeMode: "project", projectId: "archived" },
+  { id: "budget", title: "独立预算表", scopeMode: "project_bound" },
+].map(tool => ({ ...tool, slug: tool.id, sourceKind: "agent_authored", inputSchema: {}, permissions: [], enabled: true }));
+const views = loadViews();
+const render = (component, props) => renderToStaticMarkup(React.createElement(component, props));
+
+test("project task rail only offers Quick Actions and Automations with legacy tools installed", async () => {
+  const { TasksView } = await views;
+  const props = {
+    projects, tools, projectFilter: "current", projectScopedBySidebar: true,
+    onProjectFilterChange() {}, onCreatePlaybook() {},
+    playbooks: [{ id: "qa", title: "活动摘要", projectId: "current", kind: "agent_prompt", promptTemplate: "摘要" }],
+    agents: [], matters: [], schedules: [], approvals: [],
+  };
+  const rail = render(TasksView, props);
+  assert.match(rail, /指令与自动化|Quick Actions &amp; Automations/);
+  assert.doesNotMatch(rail, /工具|独立统计|活动成果|独立预算表|Tools &amp; Automations/);
+  assert.match(render(TasksView, { ...props, showShortcuts: true }), /活动摘要/);
+});
+
+test("task rail descriptions stay plain text for files, documents, approvals and URLs", async () => {
+  const { TasksView } = await views;
+  const matter = (id, overrides) => ({
+    task: { id, title: id, text: "", status: "completed", updatedAt: 10 },
+    matterPhase: "completed", disposition: "needs_action", lastDeliveredAt: 10,
+    pendingDecisionCount: 0, ...overrides,
+  });
+  const rail = render(TasksView, {
+    agents: [], schedules: [],
+    approvals: [{ id: "request", rootTaskId: "decision", status: "pending", title: "确认发送报告" }],
+    matters: [
+      matter("file", { latestDeliverable: { kind: "artifact", id: "html", name: "图册.html" }, lastViewedAt: 11 }),
+      matter("doc", { latestDeliverable: { kind: "document", id: "report", title: "报告", revision: 3 } }),
+      matter("decision", { pendingDecisionCount: 1 }),
+      matter("summary", { bossSummary: "详见 https://example.org" }),
+    ],
+  });
+  const descriptions = [...rail.matchAll(/<span class="pp-task-rail-meta-text"[^>]*>([^<]*)<\/span>/g)];
+  assert.deepEqual(descriptions.map(match => match[1]).sort(),
+    ["图册.html", "报告 · v3", "确认发送报告", "详见 https://example.org"].sort());
+});
+
+test("all-project task rows lead with one noninteractive project label and keep their own summary", async () => {
+  const { TasksView } = await views;
+  const project = { ...projects[0], color: "#a34c87" };
+  const subtitle = (overrides, projectId = project.id, projectFilter = "all") => {
+    const html = render(TasksView, {
+      projects: [project], projectFilter, onProjectFilterChange() {}, agents: [], schedules: [],
+      approvals: overrides.pendingDecisionCount
+        ? [{ id: "approval", rootTaskId: "task", status: "pending", title: "确认发布" }] : [],
+      matters: [{
+        task: { id: "task", title: "制作图册", text: "", status: "completed", updatedAt: 10, projectId },
+        matterPhase: "completed", disposition: "needs_action", pendingDecisionCount: 0, ...overrides,
+      }],
+    });
+    assert.match(html, /class="pp-task-rail-item"[^>]*data-tooltip-reference/);
+    assert.match(html, /class="keyline-tooltip-anchor pp-task-rail-preview"[^>]*data-placement="right"/);
+    const row = html.match(/<span class="pp-task-rail-sub" aria-describedby="([^"]+)">(.*?)<\/span><span id="\1" class="keyline-tooltip" role="tooltip"[^>]*>(.*?)<\/span>/);
+    assert.ok(row, "the whole subtitle shares one tooltip");
+    assert.doesNotMatch(row[2], /title=|task-project-swatch|role="tooltip"/);
+    return { sub: row[2], preview: row[3] };
+  };
+  for (const [overrides, expected] of [
+    [{ bossSummary: "已校对" }, "已校对"],
+    [{ latestDeliverable: { kind: "artifact", id: "file", name: "图册.html" } }, "图册.html"],
+    [{ pendingDecisionCount: 1 }, "确认发布"],
+    [{}, "本轮交付已完成，待你确认"],
+  ]) {
+    const { sub, preview } = subtitle(overrides);
+    assert.match(sub, /^<span class="task-project-label"/);
+    assert.ok(sub.includes(`--task-project-color:${project.color}`));
+    assert.match(preview, /^<strong class="task-project-heading"[^>]*>.*三月活动<\/strong>/);
+    assert.equal(preview.replace(/<[^>]+>/g, ""), project.name + expected);
+    assert.equal(sub.replace(/<[^>]+>/g, "").match(/三月活动/g)?.length, 1);
+    assert.doesNotMatch(sub, /<(?:button|a)\b|role="(?:button|link)"/);
+    assert.equal(sub.match(/class="pp-task-rail-meta-text"[^>]*>([^<]*)</)?.[1], expected);
+  }
+  for (const { sub, preview } of [subtitle({}, project.id, project.id), subtitle({}, null)]) {
+    assert.doesNotMatch(sub + preview, /task-project-label|三月活动/);
+  }
+});
+
+test("each task rail row exposes only one More menu when actions are available", async () => {
+  const { TasksView } = await views;
+  // Render one group at a time so even the shelved and completed groups start expanded.
+  for (const disposition of ["needs_action", "waiting", "closed"]) {
+    const title = `图册任务-${disposition}`;
+    const matter = {
+      task: { id: disposition, title, text: "", status: "completed", updatedAt: 10 },
+      matterPhase: "completed", disposition, lastDeliveredAt: 10, pendingDecisionCount: 0,
+      latestDeliverable: { kind: "artifact", id: "html", name: "图册.html" },
+    };
+    const rowActions = (callbacks) => {
+      const html = render(TasksView, { projects, agents: [], schedules: [], approvals: [], matters: [matter], ...callbacks });
+      const row = html.match(/class="pp-task-rail-item"([\s\S]*?)<\/aside>/)?.[1];
+      assert.ok(row, title);
+      assert.match(row, /class="pp-task-rail-time"/);
+      if (Object.keys(callbacks).length) {
+        assert.match(row, /<button[^>]*class="pp-task-rail-more"[^>]*><span class="pp-task-rail-time">[^<]*<\/span><svg/);
+      }
+      return row.match(/<(?:button|a)\b[^>]*>/g) ?? [];
+    };
+    assert.deepEqual(rowActions({}), []);
+    const actions = rowActions({
+      onMoveMatterToProject() {}, onRenameMatter() {}, onDeleteMatter() {},
+      onSetMatterDisposition() {}, onRequestWaitMatter() {},
+    });
+    assert.equal(actions.length, 1, title);
+    assert.match(actions[0], /class="pp-task-rail-more"/);
+    assert.match(actions[0], /aria-haspopup="menu"/);
+    assert.match(actions[0], /aria-expanded="false"/);
+    assert.ok(actions[0].match(/aria-label="([^"]+)"/)?.[1].includes(title));
+  }
+});
+
+test("legacy tools are available together without a project, including after archival", async () => {
+  const { ToolsWorkspaceView, ToolSettingsModal } = await views;
+  for (const availableProjects of [[], projects]) {
+    const html = render(ToolsWorkspaceView, { tools, projects: availableProjects });
+    for (const tool of tools) assert.ok(html.includes(tool.title));
+    assert.doesNotMatch(html, /按项目使用|当前项目|选择项目|新建项目|Use with Projects|Choose a project/);
+  }
+  const settings = render(ToolSettingsModal, { tool: tools[0], open: true });
+  assert.doesNotMatch(settings, /项目|复用改造|Project|Make Reusable/);
+});
+
+test("managing a marketplace tool opens only its settings, even with a competing slug or stale list", async () => {
+  const { ToolsWorkspaceView } = await views;
+  const other = { ...tools[0], slug: "imported", hasCustomView: true };
+  const target = { ...tools[1], id: "imported", hasCustomView: true };
+  const launchRequest = { toolId: target.id, nonce: 1, intent: "manage" };
+  const managed = render(ToolsWorkspaceView, { tools: [other, target], launchRequest });
+  assert.match(managed, /tool-settings-modal/);
+  assert.match(managed, /<h2[^>]*>[^<]*活动成果[^<]*<\/h2>/);
+  assert.doesNotMatch(managed, /tools-ws-a2ui-frame|tools-ws-schema-scroll/);
+  const stale = render(ToolsWorkspaceView, { tools: [other], launchRequest });
+  assert.doesNotMatch(stale, /tool-settings-modal|tools-ws-a2ui-frame|tools-ws-schema-scroll/);
+  const regular = render(ToolsWorkspaceView, { tools: [other, target], launchRequest: { toolId: target.id, nonce: 2 } });
+  assert.match(regular, /tools-ws-a2ui-frame/);
+  assert.match(regular, /class="tools-ws-stage" aria-label="活动成果"/);
+  assert.doesNotMatch(regular, /tool-settings-modal/);
+});

@@ -22,6 +22,8 @@ use crate::{agent, file_dialogs, qr_decode, records, shortcut};
 
 mod deep_links;
 mod geometry;
+#[cfg(any(windows, test))]
+mod windows_workspace;
 pub(crate) mod pinned;
 
 use deep_links::{dispatch_deep_link, PendingDeepLink};
@@ -899,7 +901,7 @@ fn coexistence_menu_label(yielding: bool) -> &'static str {
     if yielding {
         crate::i18n::tr(
             "共存模式：正式版运行中（热键/随境/剪贴板已避让）",
-            "Coexistence: Release Running (Hotkeys/Context/Clipboard Yielded)",
+            "Coexistence: Release Running (Hotkeys/Context Yielded)",
         )
     } else {
         crate::i18n::tr("共存模式：独立运行中", "Coexistence: Running Standalone")
@@ -1056,6 +1058,11 @@ fn refresh_tray_visuals(app: &AppHandle) {
         pending_inbox_count,
     );
 
+    #[cfg(windows)]
+    if let Some(window) = app.get_webview_window(AGENT_WORKSPACE_WINDOW_LABEL) {
+        windows_workspace::taskbar_status(&window, active_count, urgent_count);
+    }
+
     if let Some(tray) = app.tray_by_id(shortcut::TRAY_ID) {
         #[cfg(target_os = "macos")]
         {
@@ -1172,10 +1179,19 @@ pub(crate) fn sync_coexistence_ui(app: &AppHandle, yielding: bool) {
 #[tauri::command]
 fn tray_update_status(
     app: AppHandle,
+    _window: WebviewWindow,
     active_count: usize,
     urgent_count: usize,
     pending_inbox_count: usize,
 ) {
+    // A background launch may only have a pet. Once the workspace exists
+    // it stays alive when hidden and owns both the tray and taskbar status.
+    #[cfg(windows)]
+    if _window.label() != AGENT_WORKSPACE_WINDOW_LABEL
+        && app.get_webview_window(AGENT_WORKSPACE_WINDOW_LABEL).is_some()
+    {
+        return;
+    }
     {
         let state = app.state::<TrayLiveMenu>();
         let mut guard = state.0.lock().unwrap();
@@ -1330,7 +1346,7 @@ const DYNAMIC_ISLAND_MIN_EXPANDED_WIDTH: u32 = 420;
 const DYNAMIC_ISLAND_MAX_EXPANDED_WIDTH: u32 = 680;
 
 fn default_dynamic_island_show_on_startup() -> bool {
-    true
+    !cfg!(windows)
 }
 
 fn default_dynamic_island_hover_to_expand() -> bool {
@@ -1503,6 +1519,7 @@ struct OpenContext {
     inherits_launcher_focus: bool,
     point: PhysicalPosition<i32>,
     handing_off: bool,
+    install_handoff: Option<String>,
 }
 
 #[derive(Default)]
@@ -1764,6 +1781,106 @@ pub(crate) fn active_context_for_id(
     snapshot
 }
 
+fn context_install_id(target: &Value) -> Option<&str> {
+    let continuation = target.get("installContinuation")?;
+    if continuation.get("origin")?.as_str()? != "context"
+        || continuation.get("returnOrgId")?.as_str()?.trim().is_empty()
+    {
+        return None;
+    }
+    let id = target.get("toolHandoffId")?.as_str()?;
+    uuid::Uuid::parse_str(id).ok()?;
+    Some(id)
+}
+
+// A newer capture replaces the old snapshot. An old receipt must neither
+// restore that newer draft nor clear it. Only the matching handoff can finish.
+fn resolve_context_installation(
+    panel: &WebviewWindow,
+    handoff_id: &str,
+    resume: bool,
+) -> tauri::Result<bool> {
+    let state = panel.state::<ContextPanel>();
+    {
+        let mut slot = state.0.lock().unwrap();
+        let Some(open) = slot.as_mut().filter(|ctx| ctx.install_handoff.as_deref() == Some(handoff_id)) else {
+            return Ok(false);
+        };
+        if resume {
+            open.install_handoff = None;
+            open.handing_off = false;
+        } else {
+            slot.take();
+        }
+    }
+    if resume {
+        // Keep the original WebView state. Emitting context-opened here would
+        // reset the question, project, exclusions and current text selection.
+        #[cfg(target_os = "macos")]
+        platform::focus_interactive_window(panel)?;
+        #[cfg(not(target_os = "macos"))]
+        panel.show().and_then(|_| panel.set_focus())?;
+    } else {
+        panel.emit_to("context", "context-closed", ())?;
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+async fn open_context_installation(
+    window: WebviewWindow,
+    context_id: String,
+    target: Value,
+) -> Result<(), String> {
+    let stale = crate::i18n::tr("随境内容已变更，请重新选择。", "The context changed. Select it again.");
+    if window.label() != "context" {
+        return Err(stale.into());
+    }
+    let handoff_id = context_install_id(&target).ok_or(stale)?.to_owned();
+    let (send, mut receive) = tauri::async_runtime::channel(1);
+    let panel = window.clone();
+    window.run_on_main_thread(move || {
+        let open = || -> Result<(), String> {
+            if !context_is_current(&panel, &context_id) || !panel.is_visible().unwrap_or(false) {
+                return Err(stale.into());
+            }
+            {
+                let state = panel.state::<ContextPanel>();
+                let mut slot = state.0.lock().unwrap();
+                let ctx = slot.as_mut().filter(|c| c.id == context_id && !c.handing_off).ok_or(stale)?;
+                ctx.handing_off = true;
+                ctx.install_handoff = Some(handoff_id.clone());
+            }
+            if let Err(error) = panel.hide().and_then(|_| show_agent_workspace_window(panel.app_handle(), Some(target))) {
+                let _ = resolve_context_installation(&panel, &handoff_id, true);
+                return Err(error.to_string());
+            }
+            Ok(())
+        };
+        let _ = send.try_send(open());
+    }).map_err(|error| error.to_string())?;
+    receive.recv().await.ok_or(stale)?
+}
+
+#[tauri::command]
+async fn finish_context_installation(
+    window: WebviewWindow,
+    handoff_id: String,
+    resume: bool,
+) -> Result<bool, String> {
+    if window.label() != AGENT_WORKSPACE_WINDOW_LABEL {
+        return Ok(false);
+    }
+    let Some(panel) = window.app_handle().get_webview_window("context") else {
+        return Ok(false);
+    };
+    let (send, mut receive) = tauri::async_runtime::channel(1);
+    window.run_on_main_thread(move || {
+        let _ = send.try_send(resolve_context_installation(&panel, &handoff_id, resume));
+    }).map_err(|error| error.to_string())?;
+    receive.recv().await.unwrap_or(Ok(false)).map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 async fn open_context_in_launcher(
     window: WebviewWindow,
@@ -1906,6 +2023,24 @@ fn handoff_context(
 }
 
 #[tauri::command]
+fn context_browser_action(
+    window: WebviewWindow,
+    context_id: String,
+    action: crate::browser::dispatch::Action,
+) -> Result<(), String> {
+    if window.label() != "context" || !context_is_current(&window, &context_id) {
+        return Err(crate::i18n::tr("闪派菜单已关闭。", "Quick Dispatch has closed.").into());
+    }
+    let message = active_context_for_id(&window, &context_id)
+        .and_then(|snapshot| snapshot.browser)
+        .and_then(|target| target.message(action))
+        .ok_or_else(|| crate::i18n::tr("网页操作已失效。", "Page action expired.").to_owned())?;
+    close_panel(&window, false).map_err(|e| e.to_string())?;
+    window.app_handle().emit_to(AGENT_WORKSPACE_WINDOW_LABEL, "browser-quick-dispatch", message)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn dismiss_context(window: WebviewWindow) -> Result<(), String> {
     if window.label() != "context" {
         return Err(crate::i18n::tr("随境面板当前未打开。", "Context Panel is not currently open.").into());
@@ -1932,9 +2067,14 @@ async fn context_replace_selection(
     if window.label() != "context" {
         return Err(crate::i18n::tr("随境面板当前未打开。", "Context Panel is not currently open.").into());
     }
+    #[cfg(windows)]
+    let paste_target = window.state::<ContextPanel>().0.lock().unwrap()
+        .as_ref().and_then(|session| session.previous_focus);
     app.clipboard()
         .write_text(text)
         .map_err(|_| crate::i18n::tr("无法写入剪贴板。", "Could not write to clipboard.").to_owned())?;
+    #[cfg(windows)]
+    let clipboard_seq = platform::clipboard_sequence();
     let (send, mut result) = tauri::async_runtime::channel(1);
     let target = window.clone();
     window
@@ -1946,7 +2086,24 @@ async fn context_replace_selection(
         .recv()
         .await
         .ok_or_else(|| crate::i18n::tr("无法关闭随境面板。", "Could not close Context Panel.").to_owned())??;
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(windows)]
+    {
+        let pasted = tauri::async_runtime::spawn_blocking(move || {
+            paste_target.is_some_and(|target| platform::paste_if_focused(target, clipboard_seq))
+        })
+        .await
+        .unwrap_or(false);
+        if !pasted && load_notification_settings(&app).enabled {
+            let body = if clipboard_seq != 0 && platform::clipboard_sequence() == clipboard_seq {
+                crate::i18n::tr("已复制结果，请回到原窗口手动粘贴。", "Result copied. Paste it manually in the original window.")
+            } else {
+                crate::i18n::tr("无法确认剪贴板内容，已停止自动粘贴。", "Could not verify the clipboard. Automatic paste was cancelled.")
+            };
+            platform::deliver_native_notification("context-paste", "Keyline", None, body, None);
+        }
+        Ok(pasted)
+    }
+    #[cfg(target_os = "macos")]
     {
         Ok(tauri::async_runtime::spawn_blocking(|| {
             std::thread::sleep(Duration::from_millis(90));
@@ -1969,7 +2126,7 @@ struct CapturedScreenshot {
     base64: String,
 }
 
-async fn capture_region_png_with_bytes() -> Result<Option<(CapturedScreenshot, Vec<u8>)>, String> {
+async fn capture_region_png_with_bytes(window_mode: bool) -> Result<Option<(CapturedScreenshot, Vec<u8>)>, String> {
     #[cfg(target_os = "macos")]
     {
         use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
@@ -1977,8 +2134,12 @@ async fn capture_region_png_with_bytes() -> Result<Option<(CapturedScreenshot, V
             move || -> Result<Option<(CapturedScreenshot, Vec<u8>)>, String> {
                 let id = uuid::Uuid::new_v4();
                 let tmp_path = std::env::temp_dir().join(format!("keyline-shot-{id}.png"));
-                let status = std::process::Command::new("/usr/sbin/screencapture")
-                    .args(["-i", "-x"])
+                let mut capture = std::process::Command::new("/usr/sbin/screencapture");
+                capture.args(["-i", "-x"]);
+                if window_mode {
+                    capture.args(["-w", "-o"]);
+                }
+                let status = capture
                     .arg(&tmp_path)
                     .status()
                     .map_err(|error| {
@@ -2032,6 +2193,7 @@ async fn capture_region_png_with_bytes() -> Result<Option<(CapturedScreenshot, V
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = window_mode;
         Err(crate::i18n::tr(
             "当前系统暂不支持交互式区域截屏。",
             "Interactive region screenshot is not supported on this operating system.",
@@ -2207,7 +2369,7 @@ pub(crate) fn request_global_screenshot(app: &AppHandle) {
             }
         }
 
-        match capture_region_png_with_bytes().await {
+        match capture_region_png_with_bytes(false).await {
             Ok(Some((shot, bytes))) => {
                 copy_png_bytes_to_clipboard(&handle, &bytes);
                 *handle.state::<PendingScreenshot>().0.lock().unwrap() = Some(shot.clone());
@@ -2737,6 +2899,7 @@ fn show_context_window(
         inherits_launcher_focus,
         point,
         handing_off: false,
+        install_handoff: None,
     });
     if let Err(error) = open_panel(&window, true) {
         app.state::<ContextPanel>().0.lock().unwrap().take();
@@ -2908,12 +3071,13 @@ where
 fn build_agent_workspace_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let builder = WebviewWindowBuilder::new(app, AGENT_WORKSPACE_WINDOW_LABEL, WebviewUrl::default())
         .title(workspace_window_title(app))
-        .inner_size(1220.0, 820.0)
-        .min_inner_size(960.0, 720.0)
-        .center()
         .visible(false)
         .focused(false)
         .disable_drag_drop_handler();
+    #[cfg(windows)]
+    let builder = builder.inner_size(1220.0, 820.0).min_inner_size(480.0, 420.0);
+    #[cfg(not(windows))]
+    let builder = builder.inner_size(1220.0, 820.0).min_inner_size(960.0, 720.0).center();
     #[cfg(target_os = "macos")]
     {
         let window = builder
@@ -2932,6 +3096,8 @@ fn build_agent_workspace_window(app: &AppHandle) -> tauri::Result<WebviewWindow>
     #[cfg(not(target_os = "macos"))]
     {
         let window = builder.build()?;
+        #[cfg(windows)]
+        windows_workspace::fit_window(&window, true)?;
         apply_native_theme_to_window(app, &window);
         Ok(window)
     }
@@ -2949,7 +3115,17 @@ pub(crate) fn show_agent_workspace_window(app: &AppHandle, target: Option<Value>
         *app.state::<AgentWorkspaceTarget>().0.lock().unwrap() = Some(payload.clone());
         let _ = app.emit_to(AGENT_WORKSPACE_WINDOW_LABEL, "agent-workspace-open", payload);
     }
-    reveal_management_window(app, &window)
+    #[cfg(windows)]
+    if !window.is_visible()? && !window.is_minimized()? {
+        windows_workspace::fit_window(&window, false)?;
+    }
+    reveal_management_window(app, &window)?;
+    #[cfg(windows)]
+    {
+        platform::webview_browser::refresh_viewport(app);
+        refresh_tray_visuals(app);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -3467,6 +3643,7 @@ fn dynamic_island_open_launcher(app: AppHandle) {
     request_show(&app);
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DesktopPetPttPayload {
@@ -3474,6 +3651,7 @@ struct DesktopPetPttPayload {
     auto_send: bool,
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn request_ptt_event(app: &AppHandle, phase: &'static str, auto_send: bool) {
     if phase == "start" {
         let _ = show_desktop_pet_window(app);
@@ -3848,11 +4026,24 @@ fn desktop_pet_resize(
 }
 
 #[tauri::command]
-fn agent_workspace_take_target(window: WebviewWindow) -> Option<Value> {
+fn agent_workspace_take_target(
+    window: WebviewWindow,
+    ack_tool_handoff_id: Option<String>,
+) -> Option<Value> {
     if window.label() != AGENT_WORKSPACE_WINDOW_LABEL {
         return None;
     }
-    window.state::<AgentWorkspaceTarget>().0.lock().unwrap().take()
+    let state = window.state::<AgentWorkspaceTarget>();
+    let mut pending = state.0.lock().unwrap();
+    if let Some(id) = ack_tool_handoff_id {
+        // An active workspace already received this event. Drop its cold-start
+        // copy without consuming a newer target or echoing attachment bytes.
+        if pending.as_ref().and_then(|v| v["toolHandoffId"].as_str()) == Some(id.as_str()) {
+            pending.take();
+        }
+        return None;
+    }
+    pending.take()
 }
 
 #[tauri::command]
@@ -3881,7 +4072,12 @@ fn dismiss_settings(window: WebviewWindow) -> Result<(), String> {
         )
         .into());
     }
-    window.hide().map_err(|error| error.to_string())
+    window.hide().map_err(|error| error.to_string())?;
+    #[cfg(windows)]
+    if window.label() == AGENT_WORKSPACE_WINDOW_LABEL {
+        platform::webview_browser::refresh_viewport(window.app_handle());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -4157,49 +4353,45 @@ fn resize_launcher(
         .map_err(|error| error.to_string())
 }
 
-pub(crate) fn request_global_clipboard(app: &AppHandle) {
-    let handle = app.clone();
-    *handle.state::<PreviousFocus>().0.lock().unwrap() = platform::capture_focus();
-    tauri::async_runtime::spawn(async move {
-        let launch = serde_json::json!({
-            "toolId": "keyline.clipboard-history",
-            "title": crate::i18n::tr("剪贴板历史", "Clipboard History"),
-            "width": 860,
-            "height": 560,
-            "initialInput": { "invokedFromGlobalShortcut": true }
-        });
-        if let Err(error) = pinned::open_or_toggle_tool_window(&handle, launch, true).await {
-            eprintln!("Could not open global clipboard window: {error}");
-        }
-    });
-}
-
-pub(crate) async fn paste_into_previous_focus(
-    app: &AppHandle,
-    close_window: Option<WebviewWindow>,
-) -> bool {
-    let focus = app.state::<PreviousFocus>().0.lock().unwrap().take();
-    if let Some(win) = close_window {
-        let _ = win.close();
-    }
-    let Some(target_focus) = focus else {
-        return false;
-    };
-    let handle = app.clone();
-    let _ = handle.run_on_main_thread(move || {
-        platform::restore_focus(target_focus);
-    });
-    tauri::async_runtime::spawn_blocking(|| {
-        std::thread::sleep(std::time::Duration::from_millis(90));
-        platform::synthesize_paste()
-    })
-    .await
-    .unwrap_or(false)
-}
-
 #[tauri::command]
 fn trigger_launcher_open(app: AppHandle) {
     request_show(&app);
+}
+
+#[tauri::command]
+async fn desktop_references(window: WebviewWindow) -> Option<context::DesktopReferences> {
+    let focus = match window.label() {
+        "launcher" => Some((*window.state::<PreviousFocus>().0.lock().ok()?)?),
+        AGENT_WORKSPACE_WINDOW_LABEL => None,
+        _ => return None,
+    };
+    tauri::async_runtime::spawn_blocking(move || context::capture_desktop_references(focus))
+        .await
+        .ok()
+        .flatten()
+}
+
+// An explicit system picker, never a background screenshot. Keep the draft
+// window alive during selection and do not replace the user's clipboard.
+#[tauri::command]
+async fn capture_reference_screenshot(
+    window: WebviewWindow,
+    window_mode: bool,
+) -> Result<Option<CapturedScreenshot>, String> {
+    if !matches!(window.label(), "launcher" | AGENT_WORKSPACE_WINDOW_LABEL) {
+        return Err(crate::i18n::tr("请从输入框截屏。", "Capture from a draft.").into());
+    }
+    let _guard = window.state::<file_dialogs::FileSaveState>().begin(window.label())?;
+    let result = capture_region_png_with_bytes(window_mode).await;
+    if window.is_visible().unwrap_or(false) {
+        let _ = window.set_focus();
+    }
+    let captured = result?;
+    #[cfg(target_os = "macos")]
+    if captured.is_none() && !crate::permissions::has_screen_recording_permission() {
+        return Err("screen_recording_required".into());
+    }
+    Ok(captured.map(|(shot, _)| shot))
 }
 
 #[tauri::command]
@@ -4265,14 +4457,44 @@ pub fn run() {
         eprintln!("{error}");
         std::process::exit(1);
     }
-    tauri::Builder::default()
+    // Keep the guard alive through RunEvent::Exit, including session and daemon
+    // cleanup. A duplicate must exit before any persistent initialization.
+    #[cfg(target_os = "macos")]
+    let _launcher_lock = match crate::coexistence::claim_launcher(&context.config().identifier) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            eprintln!("{} is already running", context.config().identifier);
+            return;
+        }
+        Err(error) => {
+            eprintln!("Could not lock {}: {error}", context.config().identifier);
+            std::process::exit(1);
+        }
+    };
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(
+        |app: &AppHandle, args, _cwd| {
+            // A login trigger must not bring a running workspace to the front.
+            if let Some(url) = args.iter().skip(1).find(|arg| arg.starts_with("keyline://")) {
+                dispatch_deep_link(app, url);
+            } else if should_show_workspace_on_launch(&args) {
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = agent_workspace_open(handle, None).await {
+                        eprintln!("Could not restore Keyline on second launch: {error}");
+                    }
+                });
+            }
+        },
+    ));
+    builder
         .manage(Catalog::default())
         .manage(PreviousFocus::default())
         .manage(LauncherSuspended::default())
         .manage(geometry::LauncherGeometry::default())
         .manage(shortcut::LauncherShortcut::default())
         .manage(shortcut::ScreenshotShortcut::default())
-        .manage(shortcut::ClipboardShortcut::default())
         .manage(shortcut::PttShortcut::default())
         .manage(PendingScreenshot::default())
         .manage(ScreenshotOverlayState::default())
@@ -4293,9 +4515,7 @@ pub fn run() {
         .manage(pinned::PinnedTools::default())
         .manage(agent::AgentState::default())
         .manage(crate::html_preview::HtmlPreviewStore::default())
-        .manage(records::RecordStore::default())
         .manage(file_dialogs::FileSaveState::default())
-        .manage(crate::system_clipboard::SystemClipboard::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(
@@ -4306,8 +4526,6 @@ pub fn run() {
                             request_show(app);
                         } else if shortcut::matches_screenshot(app, shortcut) {
                             request_global_screenshot(app);
-                        } else if shortcut::matches_clipboard(app, shortcut) {
-                            request_global_clipboard(app);
                         }
                     }
                 })
@@ -4348,8 +4566,6 @@ pub fn run() {
             shortcut::set_launcher_shortcut,
             shortcut::screenshot_shortcut_settings,
             shortcut::set_screenshot_shortcut,
-            shortcut::clipboard_shortcut_settings,
-            shortcut::set_clipboard_shortcut,
             shortcut::ptt_shortcut_settings,
             shortcut::set_ptt_shortcut,
             crate::autostart::autostart_status,
@@ -4365,6 +4581,8 @@ pub fn run() {
             resize_launcher,
             launch_app,
             launcher_frontmost_context,
+            desktop_references,
+            capture_reference_screenshot,
             launcher_search_files,
             launcher_open_path,
             quick_search_local_files,
@@ -4374,13 +4592,11 @@ pub fn run() {
             copy_text,
             crate::system_clipboard::launcher_clipboard_preview,
             crate::system_clipboard::read_clipboard_text,
-            crate::system_clipboard::clipboard_capture_status,
-            crate::system_clipboard::clipboard_set_capture,
-            crate::system_clipboard::clipboard_ignored_apps_get,
-            crate::system_clipboard::clipboard_ignored_apps_set,
             context_snapshot,
             context_image,
             open_context_in_launcher,
+            open_context_installation,
+            finish_context_installation,
             take_context_handoff,
             pinned::open_pinned_tool,
             pinned::open_pinned_screenshot,
@@ -4389,6 +4605,7 @@ pub fn run() {
             pinned::close_pinned_tool,
             pinned::set_pinned_always_on_top,
             dismiss_context,
+            context_browser_action,
             context_replace_selection,
             voice_dictation_start,
             voice_dictation_stop,
@@ -4454,6 +4671,7 @@ pub fn run() {
             agent::agent_upload_finish,
             agent::agent_upload_abort,
             agent::agent_pick_directory,
+            agent::tool_pick_data_source,
             agent::agent_runtime_pick_executable,
             agent::agent_runtime_open_url,
             agent::agent_runtime_open_terminal_login,
@@ -4512,14 +4730,7 @@ pub fn run() {
             file_dialogs::tool_save_file,
             file_dialogs::tool_pick_image,
             qr_decode::decode_qr_image,
-            records::quick_list_clipboard,
-            records::quick_read_clipboard_image,
-            records::clipboard_history_list,
-            records::clipboard_history_copy,
-            records::clipboard_history_paste,
-            records::clipboard_history_toggle_pin,
-            records::clipboard_history_delete,
-            records::clipboard_history_clear,
+            crate::table_ocr::tool_table_ocr,
             records::copy_image_base64,
             crate::browser::browser_viewport_sync,
             crate::browser::browser_popup_bookmark_menu,
@@ -4726,8 +4937,21 @@ pub fn run() {
             } else {
                 format!("{app_label} · 待命中")
             };
-            TrayIconBuilder::with_id(shortcut::TRAY_ID)
-                .icon(icon)
+            let tray = TrayIconBuilder::with_id(shortcut::TRAY_ID);
+            #[cfg(windows)]
+            let tray = tray.show_menu_on_left_click(false).on_tray_icon_event(|tray, event| {
+                use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+                if let TrayIconEvent::Click { button: MouseButton::Left,
+                    button_state: MouseButtonState::Up, .. } = event {
+                    let handle = tray.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(error) = agent_workspace_open(handle, None).await {
+                            eprintln!("Could not restore Keyline workspace: {error}");
+                        }
+                    });
+                }
+            });
+            tray.icon(icon)
                 .icon_as_template(cfg!(target_os = "macos"))
                 .tooltip(initial_tooltip)
                 .menu(&menu)
@@ -4837,6 +5061,15 @@ pub fn run() {
             ) => {
                 api.prevent_close();
                 let _ = window.hide();
+                #[cfg(windows)]
+                if window.label() == AGENT_WORKSPACE_WINDOW_LABEL {
+                    platform::webview_browser::refresh_viewport(window.app_handle());
+                }
+            }
+            #[cfg(windows)]
+            (AGENT_WORKSPACE_WINDOW_LABEL, WindowEvent::Moved(_) | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(true)) => {
+                platform::webview_browser::refresh_viewport(window.app_handle());
             }
             (DESKTOP_PET_WINDOW_LABEL, WindowEvent::CloseRequested { api, .. }) => {
                 api.prevent_close();
@@ -4936,7 +5169,6 @@ pub fn run() {
                     geometry::observe(&window);
                 }
                 geometry::flush(app);
-                crate::system_clipboard::shutdown(app);
                 app.state::<agent::AgentState>().shutdown();
             }
             RunEvent::Ready => {
@@ -4944,9 +5176,6 @@ pub fn run() {
                     let _ = crate::credentials::ephemeral_secret_cleanup_stale();
                 });
                 crate::coexistence::start_monitor(app);
-                if let Err(error) = crate::system_clipboard::start(app) {
-                    eprintln!("Could not start system clipboard monitoring: {error}");
-                }
                 if let Err(error) = app
                     .state::<agent::AgentState>()
                     .start_background_scheduler(app)
@@ -5005,6 +5234,24 @@ mod tests {
         DYNAMIC_ISLAND_MAX_HOVER_DELAY_MS, DYNAMIC_ISLAND_MIN_EXPANDED_WIDTH,
         DYNAMIC_ISLAND_MIN_HOVER_DELAY_MS,
     };
+
+    #[test]
+    fn context_install_handoff_requires_a_scoped_context_request() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut target = serde_json::json!({
+            "toolHandoffId": id,
+            "installContinuation": { "origin": "context", "returnOrgId": "org:1" }
+        });
+        assert_eq!(super::context_install_id(&target), Some(id.as_str()));
+        target["toolHandoffId"] = serde_json::json!("");
+        assert!(super::context_install_id(&target).is_none());
+        target["toolHandoffId"] = serde_json::json!(id);
+        target["installContinuation"]["origin"] = serde_json::json!("launcher");
+        assert!(super::context_install_id(&target).is_none());
+        target["installContinuation"]["origin"] = serde_json::json!("context");
+        target["installContinuation"]["returnOrgId"] = serde_json::json!("");
+        assert!(super::context_install_id(&target).is_none());
+    }
 
     #[test]
     fn parses_keyline_deep_link_urls() {
@@ -5155,7 +5402,7 @@ mod tests {
     #[test]
     fn dynamic_island_settings_defaults_and_clamps() {
         let fresh = DynamicIslandSettings::default();
-        assert!(fresh.show_on_startup);
+        assert_eq!(fresh.show_on_startup, !cfg!(windows));
         assert!(fresh.hover_to_expand);
         assert!(fresh.alerts_enabled);
         assert!(!fresh.follow_cursor_display);

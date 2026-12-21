@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   classifyInlineA2UIAction,
   formatA2UIActionPreview,
@@ -11,17 +11,19 @@ import {
   resolveActionContext,
   type A2UIActionSpec,
   type A2UISurfaceState,
+  type A2UIToolEmbedSpec,
   type A2UIUserAction,
 } from "../../packages/agent/a2ui.ts";
 import type { Artifact } from "../../packages/agent/protocol.ts";
 import { useMatterReplyInteraction } from "../panels/AgentSnippetCard";
+import { useNotice } from "../shared/FloatingNotice";
 import { useI18n } from "../shared/i18n";
 import { A2UIErrorBoundary } from "./A2UIErrorBoundary";
-import { InlineA2UIToolWindow } from "./InlineA2UIToolWindow";
 import { KeylineA2UIRenderer, type A2UIResolvedActionState } from "./KeylineA2UIRenderer";
 
 export interface InlineA2UICardProps {
   surface: A2UISurfaceState;
+  renderToolEmbed: (spec: A2UIToolEmbedSpec) => ReactNode;
   onOpenLink: (href: string) => void;
   /** True when subsequent conversation turns exist after this message, locking mutating actions while keeping links & copy usable. */
   superseded?: boolean;
@@ -94,6 +96,7 @@ function resolvePromptPayload(action: A2UIUserAction): string {
 
 export const InlineA2UICard = memo(function InlineA2UICard({
   surface,
+  renderToolEmbed,
   onOpenLink,
   superseded = false,
   turnAttachments,
@@ -105,8 +108,6 @@ export const InlineA2UICard = memo(function InlineA2UICard({
   const [sending, setSending] = useState(false);
   const [closedLocally, setClosedLocally] = useState(false);
   const [shelvedLocally, setShelvedLocally] = useState(false);
-  const [feedback, setFeedback] = useState<{ tone: "ok" | "info" | "warn"; text: string } | null>(null);
-  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const initialDmKey = useMemo(() => {
     try {
       return JSON.stringify(surface.dataModel);
@@ -131,18 +132,10 @@ export const InlineA2UICard = memo(function InlineA2UICard({
     }
   }, [interaction.matterWaiting]);
 
-  useEffect(() => () => {
-    if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
-  }, []);
-
+  const showNotice = useNotice();
   const flashFeedback = useCallback((text: string, tone: "ok" | "info" | "warn" = "ok") => {
-    if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
-    setFeedback({ tone, text });
-    feedbackTimerRef.current = setTimeout(() => {
-      feedbackTimerRef.current = null;
-      setFeedback(null);
-    }, 2400);
-  }, []);
+    showNotice(text, { tone: tone === "ok" ? "success" : tone });
+  }, [showNotice]);
 
   const liveSurface = useMemo<A2UISurfaceState>(
     () => ({ ...surface, dataModel }),
@@ -211,6 +204,7 @@ export const InlineA2UICard = memo(function InlineA2UICard({
       if (kind === "overview") {
         return {
           actionKind: "overview",
+          disabled: !interaction.onOpenLedger,
           tooltip: {
             heading: tr("打开任务概览面板", "Open task overview panel"),
             tone: "link",
@@ -431,7 +425,7 @@ export const InlineA2UICard = memo(function InlineA2UICard({
       const rawWaitCurrent = ctx.waitCurrent;
       const shouldWaitCurrent = Boolean(rawWaitCurrent) && !isMatterClosed && !isMatterWaiting && !superseded && Boolean(interaction.onWaitMatter);
 
-      const triggerModal = () => {
+      const triggerModal = (updateFailed = false) => {
         if (interaction.onOpenNewTask) {
           interaction.onOpenNewTask({
             ...(text ? { text } : {}),
@@ -448,6 +442,10 @@ export const InlineA2UICard = memo(function InlineA2UICard({
           if (agentId) params.set("agentId", agentId);
           const qs = params.toString();
           onOpenLink(qs ? `keyline://task/new?${qs}` : "keyline://task/new");
+        }
+        if (updateFailed) {
+          flashFeedback(tr("已打开「新建任务」，原任务状态更新失败", "New Task opened, but the original task status could not be updated"), "warn");
+          return;
         }
         flashFeedback(
           carriedAttachments.length > 0
@@ -471,7 +469,7 @@ export const InlineA2UICard = memo(function InlineA2UICard({
             triggerModal();
           })
           .catch(() => {
-            triggerModal();
+            triggerModal(true);
           })
           .finally(() => setSending(false));
         return;
@@ -486,7 +484,7 @@ export const InlineA2UICard = memo(function InlineA2UICard({
             triggerModal();
           })
           .catch(() => {
-            triggerModal();
+            triggerModal(true);
           })
           .finally(() => setSending(false));
         return;
@@ -510,6 +508,10 @@ export const InlineA2UICard = memo(function InlineA2UICard({
       const raw = ctx.text ?? ctx.value ?? ctx.code ?? "";
       const text = typeof raw === "string" ? raw : JSON.stringify(raw);
       if (text) {
+        if (!navigator.clipboard?.writeText) {
+          flashFeedback(tr("复制失败", "Copy failed"), "warn");
+          return;
+        }
         void navigator.clipboard.writeText(text).then(
           () => flashFeedback(tr("已复制到剪贴板", "Copied to clipboard"), "ok"),
           () => flashFeedback(tr("复制失败", "Copy failed"), "warn"),
@@ -525,7 +527,7 @@ export const InlineA2UICard = memo(function InlineA2UICard({
 
     if (name === "toast") {
       const text = typeof ctx.text === "string" ? ctx.text.trim() : "";
-      if (text) flashFeedback(text, "info");
+      if (text) flashFeedback(tr("卡片 · {text}", "Card · {text}", { text }), "info");
       return;
     }
 
@@ -636,16 +638,9 @@ export const InlineA2UICard = memo(function InlineA2UICard({
           onUserAction={handleUserAction}
           onOpenLink={onOpenLink}
           resolveActionState={resolveActionState}
-          renderToolEmbed={(embedSpec) => (
-            <InlineA2UIToolWindow spec={embedSpec} onOpenLink={onOpenLink} />
-          )}
+          renderToolEmbed={renderToolEmbed}
           inline
         />
-        {feedback && (
-          <div className="a2ui-inline-feedback" data-tone={feedback.tone} role="status">
-            {feedback.text}
-          </div>
-        )}
       </div>
     </A2UIErrorBoundary>
   );

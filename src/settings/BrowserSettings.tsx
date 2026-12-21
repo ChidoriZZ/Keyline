@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Button } from "../../packages/ui/index.js";
 import type { BrowserWorkspaceSnapshot } from "../../packages/agent/protocol.ts";
 import {
@@ -23,6 +23,7 @@ import {
   type BrowserSearchEngine,
   type BrowserSearchEngineOption,
 } from "../shared/browser-library";
+import { useNotice } from "../shared/FloatingNotice";
 import { useI18n } from "../shared/i18n";
 import { requestBrowserFavicons } from "../shared/browser-favicons";
 import { useImeCompositionGuard } from "../shared/useImeGuard";
@@ -37,10 +38,12 @@ import {
   SettingsSelect,
   SettingsSwitch,
 } from "./controls";
+import { BrowserLinkSettings } from "./BrowserLinkSettings";
 import "./browser-settings.css";
 
 export function BrowserSettings() {
   const { tr } = useI18n();
+  const canImportBrowser = navigator.platform.startsWith("Mac");
   const ime = useImeCompositionGuard();
   const [library, setLibrary] = useState<BrowserLibraryState>(() => getBrowserLibrarySnapshot());
   const [snapshot, setSnapshot] = useState<BrowserWorkspaceSnapshot | null>(null);
@@ -51,23 +54,8 @@ export function BrowserSettings() {
   const [quickUrl, setQuickUrl] = useState("");
   const [quickLabel, setQuickLabel] = useState("");
   const [quickError, setQuickError] = useState("");
-  const [notice, setNotice] = useState("");
+  const showNotice = useNotice();
   const [error, setError] = useState("");
-  const noticeTimerRef = useRef<number | null>(null);
-
-  const showNotice = useCallback((message: string, durationMs = 2000) => {
-    if (noticeTimerRef.current !== null) {
-      window.clearTimeout(noticeTimerRef.current);
-      noticeTimerRef.current = null;
-    }
-    setNotice(message);
-    if (message) {
-      noticeTimerRef.current = window.setTimeout(() => {
-        noticeTimerRef.current = null;
-        setNotice((curr) => (curr === message ? "" : curr));
-      }, durationMs);
-    }
-  }, []);
 
   useEffect(() => subscribeBrowserLibrary(setLibrary), []);
 
@@ -98,9 +86,6 @@ export function BrowserSettings() {
     return () => {
       mounted = false;
       unlisten?.();
-      if (noticeTimerRef.current !== null) {
-        window.clearTimeout(noticeTimerRef.current);
-      }
     };
   }, []);
 
@@ -165,10 +150,10 @@ export function BrowserSettings() {
     <section className="settings-page browser-settings-page" aria-labelledby="browser-settings-heading">
       <SettingsHeading
         id="browser-settings-heading"
-        title={tr("浏览器", "Browser")}
+        title={tr("内置浏览器", "Built-in Browser")}
         description={tr(
-          "统一管理任务对话与伙伴对话侧边栏中共享内置浏览器的偏好、书签、常用网站、Chrome 数据导入与会话记录。",
-          "Manage preferences, bookmarks, quick sites, Chrome data import, and session history for the shared built-in browser in Task and Partner sidebars.",
+          "管理链接打开方式、浏览偏好、书签、常用网站和会话记录。",
+          "Manage link preferences, browsing settings, bookmarks, quick sites, and session history.",
         )}
       />
 
@@ -178,10 +163,9 @@ export function BrowserSettings() {
         </p>
       )}
 
-      <SettingsGroup
-        title={tr("浏览与界面", "Browsing & Interface")}
-        actions={notice ? <span className="settings-saved" role="status">{notice}</span> : undefined}
-      >
+      <BrowserLinkSettings />
+
+      <SettingsGroup data-settings-target="browsing" title={tr("浏览与界面", "Browsing & Interface")}>
         <SettingsRow
           label={tr("默认搜索引擎", "Default Search Engine")}
           htmlFor="settings-browser-search-engine"
@@ -213,15 +197,15 @@ export function BrowserSettings() {
           htmlFor="settings-browser-bookmarks-bar"
           description={library.bookmarks.length > 0
             ? tr(
-              "在侧边栏浏览器地址栏下方展示层级书签栏（当前共 {count} 个书签）。",
+              "在内置浏览器的地址栏下方显示书签栏（当前共 {count} 个书签）。",
               library.bookmarks.length === 1
-                ? "Show the nested bookmarks bar below the sidebar browser address bar ({count} bookmark)."
-                : "Show the nested bookmarks bar below the sidebar browser address bar ({count} bookmarks).",
+                ? "Show the nested bookmarks bar below the address bar in the built-in browser ({count} bookmark)."
+                : "Show the nested bookmarks bar below the address bar in the built-in browser ({count} bookmarks).",
               { count: library.bookmarks.length },
             )
             : tr(
-              "收藏网页或从 Chrome 导入书签后，将在地址栏下方展示书签栏。",
-              "Bookmark a page or import bookmarks from Chrome to display the bookmarks bar below the address bar.",
+              "收藏网页后，将在地址栏下方展示书签栏。",
+              "Bookmark a page to display the bookmarks bar below the address bar.",
             )}
         >
           <SettingsSwitch
@@ -265,7 +249,7 @@ export function BrowserSettings() {
         </SettingsRow>
       </SettingsGroup>
 
-      <SettingsGroup title={tr("外部浏览器迁移", "Import from External Browsers")}>
+      {canImportBrowser && <SettingsGroup data-settings-target="browser-import" title={tr("外部浏览器迁移", "Import from External Browsers")}>
         <SettingsRow
           label={tr("从 Chrome / Arc / Edge / Brave 导入", "Import from Chrome / Arc / Edge / Brave")}
           description={tr(
@@ -286,9 +270,9 @@ export function BrowserSettings() {
             {tr("从 Chrome 导入…", "Import from Chrome…")}
           </Button>
         </SettingsRow>
-      </SettingsGroup>
+      </SettingsGroup>}
 
-      <SettingsGroup
+      <SettingsGroup data-settings-target="sites"
         title={tr("起始页常用网站", "Start Page Quick Sites")}
         actions={(
           <div className="settings-inline-controls">
@@ -405,7 +389,7 @@ export function BrowserSettings() {
         </div>
       </SettingsGroup>
 
-      <SettingsGroup title={tr("数据与页签管理", "Data & Tab Management")}>
+      <SettingsGroup data-settings-target="browser-data" title={tr("数据与页签管理", "Data & Tab Management")}>
         <SettingsRow
           label={tr("已打开的共享页签", "Open Shared Tabs")}
           description={openTabs.length > 0
@@ -525,7 +509,6 @@ export function BrowserSettings() {
               "Imported {bookmarks} bookmarks and {history} history items",
               { bookmarks: summary.bookmarksAdded, history: summary.historyAdded },
             ),
-            2600,
           );
         }}
       />

@@ -2,7 +2,7 @@
 
 Keyline 是一个本地优先（Local-First）、多引擎驱动的桌面 AI 伙伴工作台与原生启动器，基于 Tauri 2、Rust、React 19、TypeScript 与 Node 22 构建。
 
-它将**原生桌面唤起体验**（双击 Command 浮窗、右键长按随境面板、截图标注贴图、系统剪贴板、语音听写与 Mofli 桌宠）与**多伙伴自主协同工作台**（多引擎调度、人机接管内置浏览器、A2UI 0-Token 小工具、项目 Wiki 与统一记忆、全渠道外部连接器、无人值守自动化）融合为统一桌面环境。
+它将**原生桌面唤起体验**（双击 Command 浮窗、右键长按随境面板、截图标注贴图、语音听写与 Mofli 桌宠）与**多伙伴自主协同工作台**（多引擎调度、人机接管内置浏览器、A2UI 0-Token 小工具、项目 Wiki 与统一记忆、全渠道外部连接器、无人值守自动化）融合为统一桌面环境。
 
 ---
 
@@ -12,9 +12,11 @@ Keyline 是一个本地优先（Local-First）、多引擎驱动的桌面 AI 伙
 - **快速启动浮窗（Launcher）**：macOS 默认双击 `Command`、Windows 默认 `Ctrl + Shift + Space` 唤出（可在「设置 → 快捷键」自定义）；支持应用与本机文件检索、0-Token 本地速算/换算/编码转换、快捷指令（Playbook）与直达伙伴对话。macOS 26+ 使用原生 `NSGlassEffectView` Liquid Glass 材质。
 - **随境面板（Context Panel）**：右键长按（默认 200ms）读取前台应用、选中文本、链接或文件上下文，按场景匹配对应快捷指令、小工具与伙伴操作。
 - **截图标注与贴图**：内置轻量化截图标注、隐私马赛克与屏幕置顶贴图。
+- **剪贴板历史**：独立插件可按需安装，由它记录和回填本机复制的文字、图片。
 - **桌面伙伴（Mofli Desktop Pet）**：常驻桌面的轻量伙伴形象，支持通知气泡、任务进度提醒、拖放文件派活与快捷审批。
 
 ### 2. 多引擎 Agent 工作台与向上管理
+- **Keyline AI** 随应用内置 Pi Agent Core。在执行引擎设置中登录 Keyline 并检查服务状态，然后为伙伴选择 Keyline AI。已开通的 Keyline Cloud 通过 Bifrost 调用 DeepSeek Flash。对话、相关上下文、所选附件与工具结果会传给模型，授权工具在本机执行。已有 CLI 配置保持不变。详见[运行与验证说明](packages/agent/keyline-ai.md)。
 - **26+ 外部 CLI / ACP 引擎目录**：统一管理 Codex CLI、Claude Code、Gemini CLI、Antigravity、Cursor Agent、Copilot CLI、OpenCode、Hermes、OpenClaw、Kiro、Goose、Cline、DeepSeek Harness、Qwen Code、Kimi CLI、CodeBuddy / WorkBuddy、Doubao、Trae、iFlow 等引擎的安装、鉴权、实时额度检测与自动限流接力（Preflight / Mid-run Failover）。
 - **事项（Matter）与多伙伴编排**：支持牵头伙伴拆解子任务 DAG、Git Worktree 隔离、实时工作区 Diff 面板、审查流转（Review）与结构化交接简报（Handoff Brief）。
 - **向上管理协议与安全护栏**：
@@ -27,7 +29,7 @@ Keyline 是一个本地优先（Local-First）、多引擎驱动的桌面 AI 伙
 | 能力形态 | 定位 | 典型触发方式 |
 | --- | --- | --- |
 | **快捷指令（Shortcut / Playbook）** | 可复用的 AI 提问与参数化流程模板（全局或项目专属） | 对话 `/`、随境面板、浮窗闪派、`keyline://run` |
-| **小工具（A2UI Micro-Tool）** | 纯本地 0-Token 秒开交互面板与 `.ktool` v2 多文件插件包（支持 `global` / `project` / `project_bound` 作用域与独立 `ctx.secrets`） | 工具台、项目工具箱、对话伴随侧栏、独立置顶小窗 |
+| **小工具（A2UI Micro-Tool）** | 纯本地 0-Token 交互面板与 `.ktool` v2 多文件工具包，独立安装，按工具保存数据与密钥 | 工具台、浮窗闪派、对话内嵌与侧栏、独立置顶小窗 |
 | **自动化（Automation）** | 定时日程（Cron）、文件夹监听（Folder Watcher）、GitHub 仓库监听与两段式 0-Token 预筛门控 | 无人值守后台自动运行，命中条件才唤醒大模型 |
 | **技能（SKILL）** | 面向伙伴的长期方法论、规范文档与配套脚本（支持 SkillHub 与 Git 上游同步） | 按需自动加载或对话中 `$技能名` 显式点名 |
 
@@ -115,10 +117,14 @@ node scripts/keyline-cli.mjs run daily-brief --param topic=研发进展
 node scripts/keyline-cli.mjs open tasks
 ```
 
+### 桌面安装引导
+
+macOS 使用独立原生安装助手，Windows 在首次交互安装时启动 WebView2 引导。两端共用 `installer/ui/`，安装进度由各自的宿主报告。构建、测试及分发入口见[安装引导说明](installer/README.md)。
+
 ### 正式打包
 
 ```sh
-# macOS 当前架构 .app
+# macOS 本体 .app（本地临时签名，不作为正式安装助手的输入）
 APPLE_SIGNING_IDENTITY=- npm run tauri -- build --bundles app
 
 # macOS 通用二进制（Apple Silicon + Intel）

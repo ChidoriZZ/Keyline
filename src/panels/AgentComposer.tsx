@@ -1,3 +1,5 @@
+import { WorkHistoryIcon } from "./WorkHistoryIcon";
+import "./work-history-actions.css";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import {
   Fragment,
@@ -15,6 +17,11 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
+import { createBrowserReference } from "../shared/browser-reference";
+import { isBrowserReference } from "../../packages/agent/browser/references";
+import type { BrowserQuote } from "../shared/browser-collaboration";
+import { DesktopReferences } from "./DesktopReferences";
+import { ComposerMaterialTools } from "./ComposerMaterialTools";
 import { AgentTopicGlyph } from "./AgentGlyph";
 import { artifactStreamUrl, draftAttachmentStreamUrl } from "./agent-image";
 import { DraftAttachmentPreviewModal, FileTypeIcon } from "./AgentArtifactPreview";
@@ -29,11 +36,13 @@ import {
   type MentionableAgent,
 } from "../../packages/agent/agent-mention.ts";
 import {
+  BUILTIN_SLASH_COMMANDS,
+  composerSkillDisplay,
   extractPlaybookVariables,
   findActiveComposerTrigger,
   matchDocumentQuery,
   matchPlaybookQuery,
-  matchSkillQuery,
+  searchComposerSkills,
   matchSlashCommand,
   playbookSlashLabel,
   type ComposerDocumentItem,
@@ -42,14 +51,14 @@ import {
 } from "../../packages/agent/composer-commands.ts";
 import { PartnerAvatar } from "./PartnerAvatar";
 import type { PartnerIdentityLike } from "./mofli-partner";
-import { addAgentDraftInput, emptyAgentDraft, type AgentDraft, type AgentDraftAttachment } from "./agent-draft";
+import { addBrowserReference, addAgentDraftInput, emptyAgentDraft, type AgentDraft, type AgentDraftAttachment } from "./agent-draft";
 import { composerDraftCache, isAgentDraftEmpty } from "./draft-cache";
 import { useVoiceDictation } from "../shared/useVoiceDictation";
 import { useImeCompositionGuard } from "../shared/useImeGuard";
 import { PermissionPromptBanner } from "../shared/PermissionPromptBanner";
 import { isAlternateSubmitKeyEvent } from "../shared/running-send-mode";
 import { detectSystemPermissionFromMessage } from "../shared/system-permissions";
-import { tokenizeComposerSyntax } from "../shared/composer-syntax";
+import { browserReferenceName, tokenizeComposerSyntax } from "../shared/composer-syntax";
 import { tr, useI18n } from "../shared/i18n";
 
 export type DraftUpdate = Dispatch<SetStateAction<AgentDraft>>;
@@ -111,7 +120,7 @@ function ComposerAttachmentChip({
       <button
         type="button"
         className="agent-attachment-preview-trigger"
-        title={tr("点击预览 {name}", "Click to preview {name}", { name: attachment.name })}
+        title={attachment.browserSource ?? tr("点击预览 {name}", "Click to preview {name}", { name: attachment.name })}
         aria-label={tr("预览 {name}", "Preview {name}", { name: attachment.name })}
         onMouseDown={(event) => event.preventDefault()}
         onClick={onPreview}
@@ -158,7 +167,7 @@ interface QuickClipboardItem {
   text?: string;
   width?: number;
   height?: number;
-  createdAt: number;
+  imageBase64?: string;
 }
 
 type PaletteItem =
@@ -186,13 +195,6 @@ function SlashCommandIcon({ id }: { id: ComposerSlashCommand["id"] }) {
       return (
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
           <path d="M3 4.2h1.5M7 4.2h6M3 8h1.5M7 8h6M3 11.8h1.5M7 11.8h4.5" />
-        </svg>
-      );
-    case "review":
-      return (
-        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round">
-          <circle cx="7.2" cy="7.2" r="4.4" />
-          <path d="m10.5 10.5 2.8 2.8" />
         </svg>
       );
     case "summarize":
@@ -291,6 +293,27 @@ function SkillSparkleGlyph() {
   );
 }
 
+function SkillMenuItem({ skill, prefix }: { skill: ComposerSkillItem; prefix: "$" | "/" }) {
+  const { source, name, detail, chip } = composerSkillDisplay(skill);
+  return (
+    <>
+      <span className="agent-cmd-glyph" data-kind="skill" aria-hidden="true"><SkillSparkleGlyph /></span>
+      <span className="agent-cmd-copy" title={detail ? chip + " — " + detail : chip}>
+        <span className="agent-cmd-title-row">
+          {!source && <span className="agent-cmd-token">{prefix}{skill.id}</span>}
+          <span className="agent-cmd-name">{name}</span>
+        </span>
+        <span className="agent-cmd-sub">
+          {detail || tr("调用此技能指导当前任务", "Invoke this skill to guide the current task")}
+        </span>
+      </span>
+      <span className="agent-cmd-tag" data-tone={skill.bound ? "bound" : "skill"} title={source}>
+        {source || (skill.bound ? tr("已挂载", "Bound") : tr("技能", "Skill"))}
+      </span>
+    </>
+  );
+}
+
 function parentDirOf(relativePath: string): string {
   const idx = relativePath.lastIndexOf("/");
   return idx > 0 ? relativePath.slice(0, idx) : tr("工作区根目录", "Workspace root");
@@ -303,6 +326,9 @@ export interface AgentComposerSubmitOptions {
 export const AgentComposer = memo(function AgentComposer({
   draft,
   onDraftChange,
+  browserScopeId,
+  currentAgentId,
+  returnOrgId,
   composer,
   label,
   placeholder,
@@ -341,6 +367,9 @@ export const AgentComposer = memo(function AgentComposer({
 }: {
   draft: AgentDraft;
   onDraftChange: DraftUpdate;
+  browserScopeId?: string;
+  currentAgentId?: string;
+  returnOrgId?: string;
   composer: RefObject<HTMLTextAreaElement | null>;
   label: string;
   placeholder: string;
@@ -383,6 +412,8 @@ export const AgentComposer = memo(function AgentComposer({
   const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null);
   const onPreviewOpenChangeRef = useRef(onPreviewOpenChange);
   onPreviewOpenChangeRef.current = onPreviewOpenChange;
+  const activeBrowserScope = useRef(browserScopeId);
+  activeBrowserScope.current = browserScopeId;
   const draftTextRef = useRef(draft.text);
   draftTextRef.current = draft.text;
 
@@ -417,6 +448,8 @@ export const AgentComposer = memo(function AgentComposer({
   const [activeIdx, setActiveIdx] = useState(0);
   const [dismissedKey, setDismissedKey] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ResourceCategoryTab>("all");
+  const [historyMode, setHistoryMode] = useState<"search" | "versions">();
+  useLayoutEffect(() => { setHistoryMode(undefined); }, [returnOrgId,browserScopeId,pending]);
   const [plusPickerOpen, setPlusPickerOpen] = useState(false);
   const [plusQuery, setPlusQuery] = useState("");
   const [workspaceFiles, setWorkspaceFiles] = useState<WorkspaceFileEntry[]>([]);
@@ -436,11 +469,12 @@ export const AgentComposer = memo(function AgentComposer({
 
   const hasCommandsEnabled = slashCommands.length > 0 || availableSkills.length > 0;
   const hasMentionsEnabled =
-    mentionAgents.length > 0
+    Boolean(browserScopeId)
+    || mentionAgents.length > 0
     || Boolean(onSearchWorkspaceFiles)
     || mentionDocuments.length > 0
     || availableSkills.length > 0;
-  const hasPlusResourcePicker = showCommandButtons && (hasCommandsEnabled || hasMentionsEnabled);
+  const hasPlusResourcePicker = showCommandButtons && (hasCommandsEnabled || hasMentionsEnabled || Boolean(returnOrgId));
 
   const canSend =
     available
@@ -562,24 +596,35 @@ export const AgentComposer = memo(function AgentComposer({
   // Listen for one-click "引用到对话" events emitted from the EmbeddedBrowserView toolbar
   useEffect(() => {
     const onQuoteBrowserContext = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ snippet?: string }>).detail;
-      const snippet = detail?.snippet?.trim();
-      if (!snippet) return;
-      // Only insert into a mounted, visible composer
+      const detail = (ev as CustomEvent<BrowserQuote>).detail;
       const el = composer.current;
-      if (!el || el.offsetParent === null) return;
-      onDraftChange((current) => {
-        const prefix = current.text.trimEnd();
-        const nextText = prefix ? `${prefix}\n\n${snippet}\n` : `${snippet}\n`;
-        return { ...current, text: nextText, requestId: crypto.randomUUID() };
-      });
+      if (ev.defaultPrevented || !browserScopeId || detail?.scopeId !== browserScopeId
+        || !el || el.offsetParent === null || pending || picking) return;
+      if (detail.reference) {
+        const ref = detail.reference;
+        if (!isBrowserReference(ref)) return;
+        onDraftChange((current) => addBrowserReference(current, ref));
+      } else {
+        const file = detail.image;
+        if (!file || !detail.snippet) return;
+        if (draft.attachments.length >= MAX_ATTACHMENTS) {
+          setError(tr("每次最多添加 6 个附件。", "You can attach up to 6 files at a time."));
+          return;
+        }
+        const attachment = {
+          id: crypto.randomUUID(), name: file.name, type: file.type, size: file.size, file, browserSource: detail.snippet,
+        };
+        onDraftChange((current) => addAgentDraftInput(current, "", [attachment]));
+      }
+      ev.preventDefault();
+      setError("");
       requestAnimationFrame(() => el.focus({ preventScroll: true }));
     };
     window.addEventListener("keyline:quote-browser-context", onQuoteBrowserContext);
     return () => window.removeEventListener("keyline:quote-browser-context", onQuoteBrowserContext);
-  }, [composer, onDraftChange]);
+  }, [composer, onDraftChange, browserScopeId, draft.attachments.length, pending, picking, tr]);
 
-  // Load recent Clipboard & Open Browser Tabs whenever `+` or `@` resource palette is open
+  // Load the live system clipboard and open browser tabs whenever `+` or `@` resource palette is open
   const shouldLoadExtResources = paletteMode === "plus" || paletteMode === "@";
   useEffect(() => {
     if (!shouldLoadExtResources) return;
@@ -587,11 +632,17 @@ export const AgentComposer = memo(function AgentComposer({
     const delay = activeQuery.length === 0 ? 0 : 120;
     const timer = window.setTimeout(() => {
       void Promise.all([
-        invoke<QuickClipboardItem[]>("quick_list_clipboard", { query: activeQuery || null, limit: 12 }).catch(() => []),
+        invoke<{ sequence: number; kind: "text" | "image" | "empty"; text?: string; imageWidth?: number; imageHeight?: number; imageBase64?: string }>("launcher_clipboard_preview").catch(() => null),
         invoke<BrowserWorkspaceSnapshot>("agent_workspace_rpc", { method: "browser_status", args: {} }).catch(() => null),
-      ]).then(([clips, browserSnap]) => {
+      ]).then(([clip, browserSnap]) => {
         if (!active) return;
-        setQuickClipboard(Array.isArray(clips) ? clips : []);
+        const matchingText = clip?.kind === "text" && clip.text
+          && clip.text.toLocaleLowerCase().includes(activeQuery.trim().toLocaleLowerCase());
+        setQuickClipboard(clip && (matchingText || (clip.kind === "image" && clip.imageBase64 && !activeQuery.trim()))
+          && clip.kind !== "empty" ? [{
+            id: String(clip.sequence), kind: clip.kind, text: clip.text, width: clip.imageWidth,
+            height: clip.imageHeight, imageBase64: clip.imageBase64,
+          }] : []);
         const liveTabs = (browserSnap?.tabs ?? []).filter((t) => /^https?:\/\//i.test(t.url));
         setBrowserTabs(liveTabs);
       });
@@ -606,6 +657,14 @@ export const AgentComposer = memo(function AgentComposer({
   const paletteItems = useMemo<PaletteItem[]>(() => {
     if (!paletteMode) return [];
     const q = activeQuery;
+    const skillItems = (limit: number) => searchComposerSkills(availableSkills, q)
+      .slice(0, limit)
+      .map<PaletteItem>(skill => ({
+        kind: "skill",
+        key: `skill:${skill.id}`,
+        group: tr("技能 · Skills", "Skills"),
+        skill,
+      }));
 
     if (paletteMode === "/") {
       const cmdMatches = slashCommands
@@ -654,33 +713,11 @@ export const AgentComposer = memo(function AgentComposer({
           };
         });
 
-      const skillMatches = availableSkills
-        .map((skill) => ({ skill, rank: matchSkillQuery(skill, q) }))
-        .filter((item) => item.rank < Infinity)
-        .sort((a, b) => a.rank - b.rank || (b.skill.bound ? 1 : 0) - (a.skill.bound ? 1 : 0))
-        .slice(0, 8)
-        .map<PaletteItem>((item) => ({
-          kind: "skill",
-          key: `skill:${item.skill.id}`,
-          group: tr("技能 · Skills", "Skills"),
-          skill: item.skill,
-        }));
-
-      return [...cmdMatches, ...playbookMatches, ...skillMatches];
+      return [...cmdMatches, ...playbookMatches, ...skillItems(8)];
     }
 
     if (paletteMode === "$") {
-      return availableSkills
-        .map((skill) => ({ skill, rank: matchSkillQuery(skill, q) }))
-        .filter((item) => item.rank < Infinity)
-        .sort((a, b) => a.rank - b.rank || (b.skill.bound ? 1 : 0) - (a.skill.bound ? 1 : 0))
-        .slice(0, 10)
-        .map<PaletteItem>((item) => ({
-          kind: "skill",
-          key: `skill:${item.skill.id}`,
-          group: tr("技能 · Skills", "Skills"),
-          skill: item.skill,
-        }));
+      return skillItems(10);
     }
 
     // Both `@` and `+` list concrete resources directly (with `+` also exposing local upload & commands)
@@ -790,19 +827,7 @@ export const AgentComposer = memo(function AgentComposer({
     }
 
     if ((isAll || activeTab === "skill") && availableSkills.length > 0) {
-      const skills = availableSkills
-        .map((skill) => ({ skill, rank: matchSkillQuery(skill, q) }))
-        .filter((item) => item.rank < Infinity)
-        .sort((a, b) => a.rank - b.rank || (b.skill.bound ? 1 : 0) - (a.skill.bound ? 1 : 0))
-        .slice(0, isAll ? (isPlus ? 4 : 3) : 10);
-      for (const item of skills) {
-        out.push({
-          kind: "skill",
-          key: `skill:${item.skill.id}`,
-          group: tr("技能 · Skills", "Skills"),
-          skill: item.skill,
-        });
-      }
+      out.push(...skillItems(isAll ? (isPlus ? 4 : 3) : 10));
     }
 
     if (isPlus && (isAll || activeTab === "command") && (slashCommands.length > 0 || playbooks.length > 0)) {
@@ -1094,7 +1119,7 @@ export const AgentComposer = memo(function AgentComposer({
         const { nextText, nextCaret } = applyTextInsertion("");
         setCaret(nextCaret);
         onDraftChange((current) => ({ ...current, text: nextText, requestId: crypto.randomUUID() }));
-        void invoke<string>("quick_read_clipboard_image", { recordId: item.clip.id })
+        void Promise.resolve(item.clip.imageBase64 ?? "")
           .then((base64) => {
             const bin = atob(base64);
             const bytes = new Uint8Array(bin.length);
@@ -1109,41 +1134,26 @@ export const AgentComposer = memo(function AgentComposer({
     }
 
     if (item.kind === "browser_tab") {
-      const fallbackText = `[${tr("网页引用：{title}", "Web reference: {title}", { title: item.tab.title || item.tab.url })}](${item.tab.url})`;
       const { nextText, nextCaret } = applyTextInsertion("");
       setCaret(nextCaret);
       onDraftChange((current) => ({ ...current, text: nextText, requestId: crypto.randomUUID() }));
-      void invoke<{ markdownSnippet?: string }>("agent_workspace_rpc", {
-        method: "browser_extract_context",
-        args: { tabId: item.tab.tabId },
-      })
-        .then((ctx) => {
-          const snippet = ctx?.markdownSnippet?.trim() || fallbackText;
-          onDraftChange((current) => {
-            const prefix = current.text.trimEnd();
-            return {
-              ...current,
-              text: prefix ? `${prefix}\n\n${snippet}\n` : `${snippet}\n`,
-              requestId: crypto.randomUUID(),
-            };
-          });
+      setPicking(true);
+      setError("");
+      const input = composer.current;
+      void createBrowserReference(item.tab, browserScopeId ?? "new")
+        .then((ref) => {
+          if (input && composer.current === input && browserScopeId === activeBrowserScope.current) {
+            onDraftChange((current) => addBrowserReference(current, ref));
+          }
         })
-        .catch(() => {
-          onDraftChange((current) => {
-            const prefix = current.text.trimEnd();
-            return {
-              ...current,
-              text: prefix ? `${prefix}\n\n${fallbackText}\n` : `${fallbackText}\n`,
-              requestId: crypto.randomUUID(),
-            };
-          });
-        });
+        .catch((err) => setError(displayError(err)))
+        .finally(() => setPicking(false));
       focusCaret(nextCaret);
     }
   };
 
   const contextPaths = useMemo(
-    () => (draft.contextRefs ?? []).flatMap((ref) => (ref.path ? [ref.path] : [])),
+    () => (draft.contextRefs ?? []).flatMap((ref) => (ref.kind !== "browser" && ref.path ? [ref.path] : [])),
     [draft.contextRefs],
   );
 
@@ -1301,7 +1311,8 @@ export const AgentComposer = memo(function AgentComposer({
           ]
         : [];
 
-  const effectivePlaceholder = draft.command?.placeholderHint || placeholder;
+  const savedCommand = draft.command && BUILTIN_SLASH_COMMANDS.find((cmd) => cmd.id === draft.command?.id);
+  const effectivePlaceholder = savedCommand?.placeholderHint || draft.command?.placeholderHint || placeholder;
   const clampedActiveIdx = paletteItems.length > 0 ? activeIdx % paletteItems.length : 0;
 
   const activeNoticeText = error || notice || "";
@@ -1476,12 +1487,43 @@ export const AgentComposer = memo(function AgentComposer({
                       : paletteMode === "/"
                         ? tr("输入关键词筛选", "Type to filter")
                         : paletteMode === "$"
-                          ? "Skills"
+                          ? tr("搜索技能或插件名称", "Search skills or plugins")
                           : tr("输入名称或路径", "Type name or path")}
               </span>
             </div>
 
             <div className="agent-cmd-list" ref={listRef}>
+              {paletteMode === "plus" && !activeQuery && (activeTab === "all" || activeTab === "file") && (
+                <DesktopReferences
+                  key={JSON.stringify([returnOrgId, browserScopeId])}
+                  disabled={pending || picking}
+                  remaining={MAX_ATTACHMENTS - draft.attachments.length}
+                  existing={draft.attachments}
+                  onAttach={(files, native) => {
+                    const attachments: AgentDraftAttachment[] = [
+                      ...files.map(file => ({
+                        id: crypto.randomUUID(), name: file.name, type: file.type,
+                        size: file.size, file, selectedText: file.selectedText,
+                      })),
+                      ...native.map(({ id, contextId, name, mime, size }) => ({
+                        id, contextId, name, type: mime, size,
+                      })),
+                    ];
+                    setError("");
+                    onDraftChange(current => addAgentDraftInput(current, "", attachments));
+                    setPlusPickerOpen(false);
+                    composer.current?.focus({ preventScroll: true });
+                  }}
+                />
+              )}
+              {returnOrgId && isTauri() && paletteMode === "plus" && !activeQuery && (activeTab === "all" || activeTab === "file") &&
+                <div className="work-history-actions">
+                  <button type="button" onClick={()=>{setPlusPickerOpen(false);setHistoryMode("search");}}>
+                    <WorkHistoryIcon kind="history" />{tr("引用历史工作", "Use previous work")}</button>
+                  {browserScopeId?.startsWith("task:") &&
+                    <button type="button" onClick={()=>{setPlusPickerOpen(false);setHistoryMode("versions");}}>
+                      <WorkHistoryIcon kind="versions" />{tr("本任务的材料与版本", "Files and versions")}</button>}
+                </div>}
               {paletteItems.length === 0 ? (
                 <div className="agent-cmd-empty">
                   {searchingFiles
@@ -1585,25 +1627,7 @@ export const AgentComposer = memo(function AgentComposer({
                         })()}
 
                         {item.kind === "skill" && (
-                          <>
-                            <span className="agent-cmd-glyph" data-kind="skill" aria-hidden="true">
-                              <SkillSparkleGlyph />
-                            </span>
-                            <span className="agent-cmd-copy">
-                              <span className="agent-cmd-title-row">
-                                <span className="agent-cmd-token">
-                                  {paletteMode === "$" ? `$${item.skill.id}` : `/${item.skill.id}`}
-                                </span>
-                                <span className="agent-cmd-name">{item.skill.name}</span>
-                              </span>
-                              <span className="agent-cmd-sub">
-                                {item.skill.description || tr("调用此技能指导当前任务", "Invoke this skill to guide the current task")}
-                              </span>
-                            </span>
-                            <span className="agent-cmd-tag" data-tone={item.skill.bound ? "bound" : "skill"}>
-                              {item.skill.bound ? tr("已挂载", "Bound") : tr("技能", "Skill")}
-                            </span>
-                          </>
+                          <SkillMenuItem skill={item.skill} prefix={paletteMode === "$" ? "$" : "/"} />
                         )}
 
                         {item.kind === "agent" && (
@@ -1857,52 +1881,55 @@ export const AgentComposer = memo(function AgentComposer({
                 )} />
               </span>
             )}
-            {(draft.skills ?? []).map((skill) => (
-              <span
-                key={`chip-skill-${skill.id}`}
-                className="agent-composer-chip"
-                data-kind="skill"
-                title={skill.description ? `${skill.name} — ${skill.description}` : skill.name}
-              >
-                <span className="agent-composer-chip-icon" aria-hidden="true">
-                  <SkillSparkleGlyph />
+            {(draft.skills ?? []).map((skill) => {
+              const { chip, detail } = composerSkillDisplay(availableSkills.find(s => s.id === skill.id) ?? skill);
+              return (
+                <span
+                  key={`chip-skill-${skill.id}`}
+                  className="agent-composer-chip"
+                  data-kind="skill"
+                  title={detail ? chip + " — " + detail : chip}
+                >
+                  <span className="agent-composer-chip-icon" aria-hidden="true">
+                    <SkillSparkleGlyph />
+                  </span>
+                  <span className="agent-composer-chip-label">{chip}</span>
+                  <Tooltip content={tr("移除技能", "Remove skill")} placement="up" renderAnchor={(props) => (
+                    <button
+                      {...props}
+                      type="button"
+                      className="agent-composer-chip-remove"
+                      disabled={pending}
+                      aria-label={tr("移除技能 {name}", "Remove skill {name}", { name: chip })}
+                      onClick={() =>
+                        onDraftChange((current) => ({
+                          ...current,
+                          skills: (current.skills ?? []).filter((s) => s.id !== skill.id),
+                          requestId: crypto.randomUUID(),
+                        }))
+                      }
+                    >
+                      ×
+                    </button>
+                  )} />
                 </span>
-                <span className="agent-composer-chip-label">{skill.name}</span>
-                <Tooltip content={tr("移除技能", "Remove skill")} placement="up" renderAnchor={(props) => (
-                  <button
-                    {...props}
-                    type="button"
-                    className="agent-composer-chip-remove"
-                    disabled={pending}
-                    aria-label={tr("移除技能 {name}", "Remove skill {name}", { name: skill.name })}
-                    onClick={() =>
-                      onDraftChange((current) => ({
-                        ...current,
-                        skills: (current.skills ?? []).filter((s) => s.id !== skill.id),
-                        requestId: crypto.randomUUID(),
-                      }))
-                    }
-                  >
-                    ×
-                  </button>
-                )} />
-              </span>
-            ))}
+              );
+            })}
             {(draft.contextRefs ?? []).map((ref) => (
               <span
                 key={`chip-ref-${ref.id}`}
                 className="agent-composer-chip"
                 data-kind={ref.kind}
-                title={ref.path || ref.label}
+                title={ref.kind === "browser" ? ref.host + " · " + browserReferenceName(ref) : ref.path || ref.label}
               >
                 <span className="agent-composer-chip-icon" aria-hidden="true">
-                  {ref.kind === "doc" ? (
+                  {ref.kind === "browser" ? "@" : ref.kind === "doc" ? (
                     <DocGlyph isPlan={ref.docKind === "plan"} />
                   ) : (
                     <FileGlyph isDir={ref.kind === "dir"} />
                   )}
                 </span>
-                <span className="agent-composer-chip-label">{ref.label}</span>
+                <span className="agent-composer-chip-label">{ref.kind === "browser" ? browserReferenceName(ref) : ref.label}</span>
                 <Tooltip content={tr("移除引用", "Remove reference")} placement="up" renderAnchor={(props) => (
                   <button
                     {...props}
@@ -1945,6 +1972,44 @@ export const AgentComposer = memo(function AgentComposer({
               />
             ))}
           </div>
+        )}
+
+        {(historyMode || draft.attachments.length > 0 || (returnOrgId && draft.text.trim().length > 1)) && !pending && !picking && (
+          <ComposerMaterialTools
+            key={JSON.stringify([returnOrgId, browserScopeId, ...draft.attachments.map(a => a.id)])}
+            items={draft.attachments}
+            projectId={activeProjectId ?? undefined}
+            historyMode={historyMode}
+            disableHistory={Boolean(draft.task || draft.replyTo)}
+            onHistoryClose={()=>{setHistoryMode(undefined);composer.current?.focus({preventScroll:true});}}
+            onReference={(items,text)=>{
+              const attachments: AgentDraftAttachment[]=items.map(item=>{
+                const existing=draft.attachments.find(a=>a.id===item.id);
+                if (existing && historyMode!=="search" && browserScopeId?.startsWith("task:")) {
+                  return {...existing,workRelation:item.previousId || item.batch ?
+                    {taskId:browserScopeId.slice(5),previousId:item.previousId,batch:item.batch} : undefined};
+                }
+                return existing ?? {id:item.id,name:item.name,type:item.type||item.mime,
+                  artifactId:item.artifactId,size:item.size};
+              });
+              // The new attachments remount ComposerMaterialTools, aborting its
+              // in-flight handler before it can dismiss the manual history.
+              setHistoryMode(undefined);
+              onDraftChange(current=>({...addAgentDraftInput(current,text,[]),attachments,requestId:crypto.randomUUID()}));
+            }}
+            question={draft.text}
+            suggest={Boolean(returnOrgId && !paletteOpen && !isComposing && !draft.command && !draft.contextRefs?.length && !draft.skills?.length)}
+            mentionIds={mentionAgents.map(a => a.id)}
+            currentAgentId={currentAgentId}
+            projectAgentId={projects.find(p => p.id === activeProjectId)?.defaultAgentId}
+            onMention={name => {
+              const text = "@" + name + " " + draft.text;
+              onDraftChange(current => ({ ...current, text, requestId: crypto.randomUUID() }));
+              focusCaret(text.length);
+            }}
+            returnScope={browserScopeId}
+            returnOrgId={returnOrgId}
+          />
         )}
 
         <div
@@ -2163,7 +2228,7 @@ export const AgentComposer = memo(function AgentComposer({
             {runActions}
             {!showStop && (
               <>
-                <Tooltip content={voice.listening ? tr("点击停止语音输入", "Click to stop voice input") : tr("语音输入", "Voice input")} placement="up" renderAnchor={(props) => (
+                {voice.supported && <Tooltip content={voice.listening ? tr("点击停止语音输入", "Click to stop voice input") : tr("语音输入", "Voice input")} placement="up" renderAnchor={(props) => (
                   <Button
                     {...props}
                     variant="text"
@@ -2181,7 +2246,7 @@ export const AgentComposer = memo(function AgentComposer({
                       <path d="M3.5 7.8a4.5 4.5 0 0 0 9 0M8 12.3v1.8M5.8 14.1h4.4" />
                     </svg>
                   </Button>
-                )} />
+                )} />}
                 {submitLabel ? (
                   <Tooltip content={submitTooltip ?? tr("回车提交 · Shift+回车换行", "Enter to submit · Shift+Enter for new line")} placement="up" delay="slow" renderAnchor={(props) => (
                     <Button

@@ -20,7 +20,10 @@ export interface SidebarAccountDockProps {
   isAccountSettingsActive: boolean;
   onCloudStatusChange: (next: CloudStatusSnapshotView) => void;
   onOpenAccountSettings: () => void;
-  onOpenCloudSyncSettings: () => void;
+  onOpenServices: () => void;
+  onOpenResources: () => void;
+  onOpenTeams: () => void;
+  onOpenBackupSettings: () => void;
 }
 
 export function SidebarAccountDock({
@@ -28,7 +31,10 @@ export function SidebarAccountDock({
   isAccountSettingsActive,
   onCloudStatusChange,
   onOpenAccountSettings,
-  onOpenCloudSyncSettings,
+  onOpenServices,
+  onOpenResources,
+  onOpenTeams,
+  onOpenBackupSettings,
 }: SidebarAccountDockProps) {
   const { tr, isEn } = useI18n();
   const view = describeSidebarAccountDock(cloudStatus);
@@ -156,13 +162,7 @@ export function SidebarAccountDock({
     }
     setLoggingOut(true);
     try {
-      const [next, syncCfg] = await Promise.all([
-        workspaceRpc<CloudStatusSnapshotView>("cloud_auth_logout"),
-        workspaceRpc<{ provider?: string }>("workspace_sync_config_get").catch(() => null),
-      ]);
-      if (syncCfg?.provider === "keyline_cloud") {
-        await workspaceRpc("workspace_sync_config_update", { config: { provider: "none" } }).catch(() => {});
-      }
+      const next = await workspaceRpc<CloudStatusSnapshotView>("cloud_auth_logout");
       onCloudStatusChange(next);
       setOpen(false);
     } catch {
@@ -218,7 +218,7 @@ export function SidebarAccountDock({
           <div className="pp-account-pop-peers">
             {view.onlinePeerCount > 2
               ? tr(
-                  "同事工位在线：{names} 等 {count} 台",
+                  "我的电脑在线 · {names} 等 {count} 台",
                   "Peer workstations online: {names} ({count} total)",
                   {
                     names: view.onlinePeerNames.slice(0, 2).join(isEn ? ", " : "、"),
@@ -226,7 +226,7 @@ export function SidebarAccountDock({
                   },
                 )
               : tr(
-                  "同事工位在线：{names}",
+                  "我的电脑在线 · {names}",
                   "Peer workstations online: {names}",
                   {
                     names: view.onlinePeerNames.slice(0, 2).join(isEn ? ", " : "、"),
@@ -262,6 +262,63 @@ export function SidebarAccountDock({
           data-mobile-nav-close="true"
           onClick={() => {
             setOpen(false);
+            onOpenServices();
+          }}
+        >
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M6.8 18.2h10.8a4.2 4.2 0 0 0 .5-8.36A5.6 5.6 0 0 0 7.2 8.2a3.9 3.9 0 0 0-.4 10Z" />
+          </svg>
+          <span className="pp-account-pop-item-label">{tr("套餐与用量", "Plans & Usage")}</span>
+          <span className="pp-account-pop-item-end">›</span>
+        </button>
+
+        {cloudStatus?.supportsPersonalSharing === true && (
+          <button
+            type="button"
+            role="menuitem"
+            className="pp-account-pop-item"
+            data-mobile-nav-close="true"
+            onClick={() => {
+              setOpen(false);
+              onOpenResources();
+            }}
+          >
+            <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M2.5 7V6a2 2 0 0 1 2-2H9l3 3h7.5a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2V7ZM3 10.5h18" />
+            </svg>
+            <span className="pp-account-pop-item-label">{tr("我的共享资源", "My Shared Resources")}</span>
+            <span className="pp-account-pop-item-end">›</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          role="menuitem"
+          aria-haspopup="dialog"
+          className="pp-account-pop-item"
+          data-mobile-nav-close="true"
+          onClick={() => {
+            setOpen(false);
+            onOpenTeams();
+          }}
+        >
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
+            <circle cx="9" cy="8" r="3.5" />
+            <path d="M2.5 20v-1a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v1M16 4.8a3.5 3.5 0 0 1 0 6.4M18 14.4a5 5 0 0 1 3.5 4.8v.8" />
+          </svg>
+          <span className="pp-account-pop-item-label">{tr("团队管理", "Manage teams")}</span>
+          <span className="pp-account-pop-item-end">›</span>
+        </button>
+
+        <div className="pp-account-pop-divider" role="separator" />
+
+        <button
+          type="button"
+          role="menuitem"
+          className="pp-account-pop-item"
+          data-mobile-nav-close="true"
+          onClick={() => {
+            setOpen(false);
             onOpenAccountSettings();
           }}
         >
@@ -269,7 +326,7 @@ export function SidebarAccountDock({
             <circle cx="8" cy="5.2" r="2.6" />
             <path d="M3.2 13.4a4.8 4.8 0 0 1 9.6 0" />
           </svg>
-          <span className="pp-account-pop-item-label">{tr("账号与在线设备", "Account & Online Devices")}</span>
+          <span className="pp-account-pop-item-label">{tr("账号与我的设备", "Account & My Devices")}</span>
           <span className="pp-account-pop-item-end">›</span>
         </button>
 
@@ -280,13 +337,14 @@ export function SidebarAccountDock({
           data-mobile-nav-close="true"
           onClick={() => {
             setOpen(false);
-            onOpenCloudSyncSettings();
+            onOpenBackupSettings();
           }}
         >
           <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-            <path d="M6.8 18.2h10.8a4.2 4.2 0 0 0 .5-8.36A5.6 5.6 0 0 0 7.2 8.2a3.9 3.9 0 0 0-.4 10Z" />
+            <rect x="2.5" y="3.5" width="19" height="5" rx="1" />
+            <path d="M4.5 8.5v10a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-10M10 13h4" />
           </svg>
-          <span className="pp-account-pop-item-label">{tr("云同步设置", "Cloud Sync Settings")}</span>
+          <span className="pp-account-pop-item-label">{tr("备份与恢复", "Backup & Restore")}</span>
           <span className="pp-account-pop-item-end">›</span>
         </button>
 

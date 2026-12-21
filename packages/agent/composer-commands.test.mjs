@@ -5,11 +5,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   BUILTIN_SLASH_COMMANDS,
+  SUGGESTED_SLASH_COMMANDS,
   composeComposerPrompt,
+  composerSkillDisplay,
   findActiveComposerTrigger,
   matchSkillQuery,
   matchSlashCommand,
   parseLeadingSlashInput,
+  parseMatterReviewInstruction,
+  searchComposerSkills,
 } from "./composer-commands.ts";
 import { searchWorkspaceFiles } from "./workspace-files.ts";
 import { AgentEngine } from "./engine.ts";
@@ -71,6 +75,33 @@ test("matchSlashCommand and matchSkillQuery support aliases, keywords, and Chine
   assert.equal(matchSkillQuery(chartSkill, "nonexistent-xyz"), Infinity);
 });
 
+test("plugin skills display short labels but select and submit their exact qualified IDs", () => {
+  const guide = {id:"plugin:studio-media:cut",name:"分镜剪辑",pluginName:"Studio",description:"Edit clips.",summary:"剪辑视频和音轨"};
+  const second = {...guide,id:"plugin:studio-media:render",name:"Studio 渲染",summary:"导出成片"};
+  const unrelated = {id:"plugin:builtin-project:drive",pluginName:"项目",name:"资料库",description:"Read project files."};
+  const skills = [guide, second, unrelated, {...unrelated,id:"plugin:docs:cut",description:"Studio example"}];
+  // A subsequence crossing the "plugin" prefix, slug and key is not a match.
+  assert.equal(matchSkillQuery(unrelated,"libjv"), Infinity);
+  assert.deepEqual(searchComposerSkills(skills, "$STUDIO"), [second, guide]);
+  assert.deepEqual(searchComposerSkills(skills, "studio 音轨"), [guide]);
+  assert.deepEqual(searchComposerSkills(skills, "/fjjj"), [guide]);
+  assert.deepEqual(searchComposerSkills(skills, "$cut"), [guide, skills[3]]);
+  const personal = { id: "cut", name: "剪切", description: "自定义" };
+  assert.equal(searchComposerSkills([...skills, personal], "$cut")[0], personal);
+  assert.deepEqual(searchComposerSkills(skills, "$" + guide.id), [guide]);
+  assert.equal(findActiveComposerTrigger("$" + guide.id)?.query, guide.id);
+  assert.equal(parseLeadingSlashInput("/cut", skills), null);
+  assert.equal(parseLeadingSlashInput("/" + guide.id, skills)?.skill.id,guide.id);
+  assert.deepEqual(composerSkillDisplay(guide), {source:"Studio",name:"分镜剪辑",detail:"剪辑视频和音轨",chip:"Studio · 分镜剪辑"});
+  assert.equal(composerSkillDisplay(second).chip,"Studio 渲染");
+  const prompt = composeComposerPrompt({text:"执行",skills:[guide]});
+  assert.ok(prompt.includes("skillId: " + guide.id));
+  assert.ok(!prompt.includes(guide.summary));
+  const legacy = composerSkillDisplay({id:guide.id, name:guide.id, description:"studio-media · Edit clips."});
+  assert.equal(legacy.name,"cut");
+  assert.equal(legacy.detail,"Edit clips.");
+});
+
 test("parseLeadingSlashInput and composeComposerPrompt handle builtin commands, skills, and context refs", () => {
   const skills = [{ id: "data-charts", name: "数据图表", description: "可视化图表" }];
 
@@ -113,6 +144,37 @@ test("parseLeadingSlashInput and composeComposerPrompt handle builtin commands, 
     command: BUILTIN_SLASH_COMMANDS.find((c) => c.id === "summarize"),
   });
   assert.match(bareSummarize, /总结本轮对话/);
+});
+
+test("review stays available by explicit command and in history without a menu recommendation", () => {
+  const modes = SUGGESTED_SLASH_COMMANDS.filter((cmd) => cmd.kind === "mode");
+  assert.ok(modes.some((cmd) => cmd.id === "plan"));
+  assert.ok(modes.some((cmd) => cmd.id === "summarize"));
+  assert.ok(SUGGESTED_SLASH_COMMANDS.some((cmd) => cmd.id === "task"));
+  assert.ok(!SUGGESTED_SLASH_COMMANDS.some((cmd) => cmd.id === "review"));
+
+  const focusText = "@财务伙伴 核对预算金额";
+  const expected = { isReview: true, focusText };
+  for (const alias of ["review", "audit", "复核", "审查", "检查", "复盘"]) {
+    const raw = `/${alias} ${focusText}`;
+    assert.equal(findActiveComposerTrigger(`/${alias}`), null);
+    assert.equal(parseLeadingSlashInput(raw)?.command?.id, "review");
+    assert.deepEqual(parseMatterReviewInstruction(raw), expected);
+  }
+  assert.equal(findActiveComposerTrigger("/review @财务")?.trigger, "@");
+  assert.equal(findActiveComposerTrigger("/review-notes")?.trigger, "/");
+  assert.equal(findActiveComposerTrigger("$review")?.trigger, "$");
+  const command = parseLeadingSlashInput("/review")?.command;
+  for (const text of ["", focusText]) {
+    const composed = composeComposerPrompt({ command, text });
+    assert.match(composed, /independent_verify/);
+    assert.doesNotMatch(composed, /污染/);
+    assert.deepEqual(parseMatterReviewInstruction(composed), { isReview: true, focusText: text });
+  }
+  assert.deepEqual(parseMatterReviewInstruction(`[指令 /review：旧版指令]\n\n${focusText}`), expected);
+  assert.equal(parseMatterReviewInstruction("@财务伙伴 帮我检查").isReview, false);
+  const skill = { id: "review", name: "审校报告" };
+  assert.equal(parseLeadingSlashInput("/review 预算", [skill], modes)?.skill, skill);
 });
 
 test("searchWorkspaceFiles performs bounded fuzzy & pinyin search and blocks escaping symlinks", () => {

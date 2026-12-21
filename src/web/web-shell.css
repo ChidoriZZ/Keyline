@@ -71,32 +71,6 @@ html[data-web-shell="true"][data-keyline-appearance="dark"] #root {
   padding-left: 12px;
 }
 
-/* Initial Suspense Loading State */
-.kl-web-loading-stage {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 12px;
-  font-size: 14px;
-  color: var(--keyline-text-secondary, #6b7280);
-  padding: 24px;
-}
-
-.kl-web-spinner {
-  width: 24px;
-  height: 24px;
-  border-radius: 999px;
-  border: 2.5px solid var(--pp-hairline-strong, rgb(0 0 0 / 12%));
-  border-top-color: var(--keyline-accent, #007aff);
-  animation: kl-web-spin 700ms linear infinite;
-}
-
-@keyframes kl-web-spin {
-  to { transform: rotate(360deg); }
-}
-
 /* ============================================================================
    Auth Gate (Responsive Desktop Card & Native Mobile PWA Sign-In)
    ============================================================================ */
@@ -110,6 +84,15 @@ html[data-web-shell="true"][data-keyline-appearance="dark"] #root {
   flex-direction: column;
   background: var(--pp-onboarding-bg, var(--keyline-surface-sidebar, #f2f2f7));
   color: var(--keyline-text-primary, #18191c);
+}
+
+@media (max-width: 840px) {
+  .kl-web-auth-page {
+    position: fixed;
+    inset: var(--m-vv-top, 0px) 0 auto;
+    min-height: 0;
+    height: var(--m-vvh, 100dvh);
+  }
 }
 
 .kl-web-auth-topbar {
@@ -552,4 +535,39 @@ html[data-web-shell="true"][data-keyline-appearance="dark"] #root {
   .kl-web-btn-primary {
     height: 48px;
   }
+}
+
+.kl-workstation {
+  display: flex;
+  align-items: center;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+  padding: 4px 16px;
+  background: var(--keyline-surface-sidebar, var(--pp-window-bg));
+  border-bottom: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.kl-workstation > span {
+  overflow-wrap: anywhere;
+  flex: 1 1 240px;
+}
+
+.kl-workstation button {
+  color: inherit;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  font: inherit;
+  font-weight: 500;
+  min-height: 30px;
+}
+
+/* Reuse the workspace menu. The first-use view has only the window header. */
+.pp-shell-header > .pp-org-switcher:has([data-computer-switcher]) {
+  min-width: 0;
+  max-width: min(260px, 30vw);
+  padding-bottom: 0;
 }

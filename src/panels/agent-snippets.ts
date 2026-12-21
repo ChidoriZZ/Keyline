@@ -1,3 +1,6 @@
+import { onboardingPlatform } from "../plugins/connector-model.ts";
+import { connectorModel, connectorModels, parsePluginQr,
+  type PluginQrCard, type PluginQrFlow, type PluginQrPlatform } from "../plugins/connector-model.ts";
 import type {
   AgentProfile,
   MatterLedgerDeliverableStatus,
@@ -94,6 +97,12 @@ export interface PartnerSnippetCard {
   showConfig?: boolean;
 }
 
+export interface PartnerCreationSnippetCard {
+  type: "partner_creation";
+  taskId: string;
+  runId?: string;
+}
+
 export interface TaskSnippetCard {
   type: "task";
   taskId: string;
@@ -153,26 +162,28 @@ export interface MicroToolSnippetCard {
   actionLabel?: string;
 }
 
-export interface ConnectorQrSnippetCard {
+export interface ConnectorQrSnippetCard extends PluginQrCard {
   type: "connector_qr";
-  flow?: "onboarding" | "feishu_user_oauth";
-  platform: "feishu" | "dingtalk" | "wechat";
+  flow?: "onboarding" | PluginQrFlow;
+  platform: NonNullable<ReturnType<typeof onboardingPlatform>>;
   sessionId: string;
   endpointId?: string;
   verificationUri: string;
+  sessionImage?: boolean;
   agentId?: string;
   agentName?: string;
   title?: string;
   description?: string;
   userCode?: string;
-  feishuRegion?: "feishu" | "lark";
   scopes?: string[];
   label?: string;
   expiresAt?: number;
 }
 
 export type AgentSnippetCardData =
+  | { type: "proactive" }
   | PartnerSnippetCard
+  | PartnerCreationSnippetCard
   | TaskSnippetCard
   | ScheduleSnippetCard
   | PlaybookSnippetCard
@@ -236,18 +247,19 @@ function parseCellValue(raw: unknown): TableCellValue {
   return { text: "" };
 }
 
-const SNIPPET_LANGUAGES = new Set(["keyline-card", "keyline-snippet", "keyline"]);
+export { isSnippetFenceLanguage } from "./agent-markdown-fence.ts";
 const MAX_CARDS_PER_BLOCK = 8;
-
-export function isSnippetFenceLanguage(language: string): boolean {
-  return SNIPPET_LANGUAGES.has(language.trim().toLowerCase());
-}
 
 function cleanString(value: unknown, maxLen: number): string | undefined {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   if (!trimmed) return undefined;
   return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+}
+
+function referenceId(value: unknown): string | undefined {
+  const id = typeof value === "string" ? value.trim() : "";
+  return /^[a-zA-Z0-9_:-]{1,120}$/.test(id) ? id : undefined;
 }
 
 function cleanTags(value: unknown): string[] | undefined {
@@ -263,6 +275,16 @@ function parseSingleCard(raw: unknown): AgentSnippetCardData | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
   const rawType = typeof rec.type === "string" ? rec.type.trim().toLowerCase() : "";
+
+  if (rawType === "proactive") return { type: "proactive" };
+  if (rawType === "partner_creation") {
+    // Markdown may reference a host task but cannot supply a draft, revision or action.
+    if (Object.keys(rec).some((key) => key !== "type" && key !== "taskId" && key !== "runId")) return null;
+    const taskId = referenceId(rec.taskId);
+    const runId = referenceId(rec.runId);
+    if (!taskId || ("runId" in rec && !runId)) return null;
+    return { type: "partner_creation", taskId, ...(runId ? { runId } : {}) };
+  }
 
   if (rawType === "partner" || rawType === "agent") {
     const agentId = cleanString(rec.agentId ?? rec.id, 160);
@@ -383,29 +405,24 @@ function parseSingleCard(raw: unknown): AgentSnippetCardData | null {
     };
   }
 
-  if (rawType === "connector_qr" || rawType === "feishu_oauth" || rawType === "qr" || rawType === "qrcode") {
+  if (rawType === "connector_qr" || connectorModels.some(p => p.legacyQrAlias === rawType) || rawType === "qr" || rawType === "qrcode") {
     const rawFlow = cleanString(rec.flow, 32)?.toLowerCase();
-    const flow: "onboarding" | "feishu_user_oauth" | undefined =
-      rawType === "feishu_oauth" || rawFlow === "feishu_user_oauth"
-        ? "feishu_user_oauth"
-        : rawFlow === "onboarding"
-          ? "onboarding"
-          : undefined;
-    const rawPlatform = cleanString(rec.platform, 24)?.toLowerCase() ?? (flow === "feishu_user_oauth" ? "feishu" : undefined);
-    const platform = rawPlatform === "feishu" || rawPlatform === "dingtalk" || rawPlatform === "wechat"
-      ? rawPlatform
-      : null;
+    const rawPlatform = cleanString(rec.platform, 120);
+    const selected = parsePluginQr(rawType, rawFlow, rawPlatform);
+    if (selected === null) return null;
+    const flow = selected?.flow ?? (rawFlow === "onboarding" ? "onboarding" : undefined);
+    const platform = selected?.platform ?? connectorModel(rawPlatform)?.platform ??
+      onboardingPlatform(rawPlatform);
     const verificationUri = cleanString(rec.verificationUri ?? rec.verification_uri ?? rec.qrUrl ?? rec.url, 2000);
-    if (!platform || !verificationUri || !agentExternalUrl(verificationUri)) return null;
     const sessionId = cleanString(rec.sessionId ?? rec.session_id, 160) ?? "";
+    const sessionImage = rec.sessionImage === true && !!sessionId && !!platform?.startsWith("ext:");
+    if (!platform || (!sessionImage && (!verificationUri || !agentExternalUrl(verificationUri)))) return null;
     const endpointId = cleanString(rec.endpointId ?? rec.endpoint_id, 160);
     const agentId = cleanString(rec.agentId ?? rec.targetAgentId, 160);
     const agentName = cleanString(rec.agentName, 120);
     const title = cleanString(rec.title, 160);
     const description = cleanString(rec.description ?? rec.summary, 360);
     const userCode = cleanString(rec.userCode ?? rec.user_code, 64);
-    const rawRegion = cleanString(rec.feishuRegion ?? rec.region, 16)?.toLowerCase();
-    const feishuRegion = rawRegion === "lark" ? "lark" : rawRegion === "feishu" ? "feishu" : undefined;
     const scopes = Array.isArray(rec.scopes)
       ? rec.scopes.map((s) => cleanString(s, 80)).filter((s): s is string => Boolean(s)).slice(0, 16)
       : undefined;
@@ -418,13 +435,14 @@ function parseSingleCard(raw: unknown): AgentSnippetCardData | null {
       platform,
       sessionId,
       ...(endpointId ? { endpointId } : {}),
-      verificationUri,
+      verificationUri: sessionImage ? "" : verificationUri!,
+      ...(sessionImage ? {sessionImage:true} : {}),
       ...(agentId ? { agentId } : {}),
       ...(agentName ? { agentName } : {}),
       ...(title ? { title } : {}),
       ...(description ? { description } : {}),
       ...(userCode ? { userCode } : {}),
-      ...(feishuRegion ? { feishuRegion } : {}),
+      ...connectorModel(platform)?.qrOptions(rec),
       ...(scopes?.length ? { scopes } : {}),
       ...(label ? { label } : {}),
       ...(expiresAt ? { expiresAt } : {}),
@@ -690,7 +708,7 @@ function parseSingleCard(raw: unknown): AgentSnippetCardData | null {
 }
 
 export function isWideSnippetCard(card: AgentSnippetCardData): boolean {
-  return card.type === "summary" || card.type === "triage" || card.type === "table";
+  return card.type === "summary" || card.type === "triage" || card.type === "table" || card.type === "partner_creation";
 }
 
 /**
@@ -844,8 +862,10 @@ export function parseAgentSnippetBlock(source: string): AgentSnippetCardData[] |
   let candidates: unknown[];
   if (Array.isArray(parsed)) {
     candidates = parsed;
-  } else if (typeof parsed === "object" && parsed !== null && Array.isArray((parsed as Record<string, unknown>).items)) {
-    candidates = (parsed as Record<string, unknown>).items as unknown[];
+  } else if (typeof parsed === "object" && "items" in parsed && Array.isArray(parsed.items)) {
+    // Never reinterpret an invalid partner reference as a wrapper for nested cards.
+    if ("type" in parsed && typeof parsed.type === "string" && parsed.type.trim().toLowerCase() === "partner_creation") return null;
+    candidates = parsed.items;
   } else {
     candidates = [parsed];
   }

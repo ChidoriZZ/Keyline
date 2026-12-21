@@ -9,14 +9,37 @@ export interface BrowserPageElement {
   disabled?: boolean;
 }
 
+export const SNAPSHOT_MODES = ["overview", "text", "controls", "links", "table"] as const;
+
+export interface BrowserSnapshotOptions {
+  mode?: typeof SNAPSHOT_MODES[number];
+  selector?: string;
+  offset?: number;
+  maxTextChars?: number;
+  maxElements?: number;
+}
+
 export interface BrowserPageSnapshot {
   url: string;
   title: string;
   textExcerpt: string;
   elements: BrowserPageElement[];
+  rows?: string[][];
+  truncatedCells?: boolean;
+  nextOffset?: number;
+  nextElementOffset?: number;
+  error?: string;
+  target?: {
+    tagName: string;
+    cssSelector: string;
+    label: string;
+    rect: BrowserPickedElement["rect"];
+    resourceUrl?: string;
+  };
 }
 
 export interface BrowserClickTarget {
+  verifyText?: string;
   ref?: string;
   selector?: string;
 }
@@ -26,18 +49,19 @@ export interface BrowserClickResult {
   url: string;
   title: string;
   clickedLabel?: string;
+  verification?: { textFound: boolean | null };
   error?: string;
 }
 
-export interface BrowserTypeTarget {
-  ref?: string;
-  selector?: string;
+export interface BrowserTypeTarget extends BrowserClickTarget {
   text: string;
   clear?: boolean;
   submit?: boolean;
 }
 
 export interface BrowserTypeResult {
+  valueMatched?: boolean;
+  verification?: { textFound: boolean | null };
   ok: boolean;
   url: string;
   title: string;
@@ -92,7 +116,7 @@ export type BrowserNativeEvent =
       url: string;
     }
   | {
-      type: "user_interact";
+      type: "user_interact" | "user_edit";
       tabId: string;
     };
 
@@ -142,19 +166,34 @@ export interface BrowserElementPickerPollResult {
   picked?: BrowserPickedElement;
 }
 
+export interface BrowserHostTab extends BrowserPageLocation {
+  tabId: string;
+  profileId?: string;
+  isLoading?: boolean;
+  progress?: number;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+}
+
 export interface EmbeddedBrowserDriver {
-  createTab(tabId: string, url: string, opts?: { waitForSettle?: boolean; profileId?: string }): Promise<BrowserPageLocation>;
+  createTab(tabId: string, url: string, opts?: { waitForSettle?: boolean; profileId?: string; preview?: boolean }): Promise<BrowserPageLocation>;
   navigate(
     tabId: string,
     action: BrowserNavigateAction,
     url?: string,
     opts?: { waitForSettle?: boolean },
   ): Promise<BrowserPageLocation>;
-  snapshot(tabId: string, opts?: { maxElements?: number; maxTextChars?: number }): Promise<BrowserPageSnapshot>;
+  snapshot(tabId: string, opts?: BrowserSnapshotOptions): Promise<BrowserPageSnapshot>;
   click(tabId: string, target: BrowserClickTarget): Promise<BrowserClickResult>;
   type(tabId: string, target: BrowserTypeTarget): Promise<BrowserTypeResult>;
   scroll(tabId: string, direction: BrowserScrollDirection, amountPx?: number): Promise<BrowserScrollResult>;
   screenshot(tabId: string): Promise<BrowserScreenshotResult>;
+  verifyText?(tabId: string, text: string): Promise<boolean | null>;
+  readLocation?(tabId: string): Promise<BrowserPageLocation>;
+  /** Only an explicit empty selection permits a page reference. Null means blocked. */
+  readSelection?(tabId: string): Promise<{ url: string; selection: string | null }>;
+  readReference?(tabId: string, selector?: string, maxElements?: number, opts?: BrowserSnapshotOptions): Promise<BrowserPageSnapshot>;
+  hasPreviewInteraction?(tabId: string): Promise<boolean>;
   installDiagnosticsHook?(tabId: string): Promise<void>;
   readDiagnostics?(tabId: string, opts?: { includeWarnings?: boolean; limit?: number }): Promise<BrowserDiagnosticsResult>;
   extractPageContext?(tabId: string, opts?: { maxTextChars?: number }): Promise<BrowserPageContextResult>;
@@ -163,6 +202,7 @@ export interface EmbeddedBrowserDriver {
   stopElementPicker?(tabId: string): Promise<{ ok: boolean }>;
   closeTab(tabId: string): Promise<void>;
   closeAllTabs(): Promise<void>;
+  listHostTabs?(): Promise<BrowserHostTab[]>;
   revealTab(payload: BrowserTabRevealPayload): Promise<void>;
 }
 

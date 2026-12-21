@@ -10,6 +10,7 @@ import type {
   TaskSchedule,
   ToolRegistryRecord,
 } from "./protocol.ts";
+import { DEFAULT_AGENT_ID } from "./protocol.ts";
 import { publishVibeMicroTool } from "./vibe-tool-builder.ts";
 import { ensureToolSourcesRoot } from "./micro-tool-runner.ts";
 
@@ -55,6 +56,7 @@ export interface KeylineWorkspaceBackupV1 {
   schedules: Pick<
     TaskSchedule,
     "id" | "orgId" | "projectId" | "title" | "text" | "startsAt" | "timeZone" | "cadence" | "targetAgentId" | "playbookId" | "toolId" | "toolInputJson" | "toolGateMode" | "onlyNotifyOnChange" | "enabled"
+    | "setupRequired" | "useSavedPrompt" | "variableValues"
   >[];
   watchers: Pick<
     FolderWatcher,
@@ -185,7 +187,6 @@ export function exportWorkspaceBackup(store: AgentStore): {
       ...(a.roleTitle ? { roleTitle: a.roleTitle } : {}),
       systemPrompt: a.systemPrompt,
       ...(a.runtimeProviderId ? { runtimeProviderId: a.runtimeProviderId } : {}),
-      ...(a.fallbackRuntimeProviderIds?.length ? { fallbackRuntimeProviderIds: [...a.fallbackRuntimeProviderIds] } : {}),
       ...(typeof cleanOverride?.model === "string" && cleanOverride.model.trim() ? { runtimeModel: cleanOverride.model.trim() } : {}),
       ...(a.defaultCwd ? { defaultCwd: a.defaultCwd } : {}),
       ...(a.workspacePolicy ? { workspacePolicy: a.workspacePolicy } : {}),
@@ -228,6 +229,9 @@ export function exportWorkspaceBackup(store: AgentStore): {
     ...(s.toolInputJson ? { toolInputJson: s.toolInputJson } : {}),
     ...(s.toolGateMode ? { toolGateMode: s.toolGateMode } : {}),
     ...(s.onlyNotifyOnChange ? { onlyNotifyOnChange: true } : {}),
+    ...(s.setupRequired?.length ? { setupRequired: s.setupRequired } : {}),
+    ...(s.useSavedPrompt ? { useSavedPrompt: true } : {}),
+    ...(s.variableValues ? { variableValues: s.variableValues } : {}),
     enabled: s.enabled,
   }));
 
@@ -332,6 +336,7 @@ export function inspectWorkspaceBackup(rawJson: string): WorkspaceBackupSummary 
 export function restoreWorkspaceBackup(
   store: AgentStore,
   rawJson: string,
+  syncOptions?: { disableIncomingAutomations?: boolean },
 ): WorkspaceBackupRestoreResult {
   const backup = parseBackupPayload(rawJson);
   const restored = {
@@ -379,6 +384,11 @@ export function restoreWorkspaceBackup(
   const existingProviders = store.workspace.listProviders();
   const agentIdMap = new Map<string, string>();
   for (const agent of backup.agents ?? []) {
+    if (syncOptions && !agent.orgId && agent.id === DEFAULT_AGENT_ID) {
+      agentIdMap.set(agent.id, DEFAULT_AGENT_ID);
+      skipped += 1;
+      continue;
+    }
     const targetOrg = mapOrgId(agent.orgId);
     const match = existingAgents.find((a) => a.id === agent.id || (a.name === agent.name && (!targetOrg || a.orgId === targetOrg)));
     if (match) {
@@ -390,15 +400,12 @@ export function restoreWorkspaceBackup(
       const validProviderId = agent.runtimeProviderId && existingProviders.some((p) => p.id === agent.runtimeProviderId)
         ? agent.runtimeProviderId
         : undefined;
-      const validFallbacks = (agent.fallbackRuntimeProviderIds ?? [])
-        .filter((pid) => existingProviders.some((p) => p.id === pid));
       const created = store.workspace.upsertAgent({
         ...(targetOrg ? { orgId: targetOrg } : {}),
         name: agent.name,
         ...(agent.roleTitle ? { roleTitle: agent.roleTitle } : {}),
         systemPrompt: agent.systemPrompt,
         ...(validProviderId ? { runtimeProviderId: validProviderId } : {}),
-        ...(validFallbacks.length ? { fallbackRuntimeProviderIds: validFallbacks } : {}),
         ...(agent.runtimeModel ? { runtimeOverride: { model: agent.runtimeModel } } : {}),
         ...(agent.defaultCwd ? { defaultCwd: agent.defaultCwd } : {}),
         ...(agent.workspacePolicy ? { workspacePolicy: agent.workspacePolicy } : {}),
@@ -527,8 +534,11 @@ export function restoreWorkspaceBackup(
         ...(sched.toolInputJson ? { toolInputJson: sched.toolInputJson } : {}),
         ...(sched.toolGateMode ? { toolGateMode: sched.toolGateMode } : {}),
         ...(sched.onlyNotifyOnChange ? { onlyNotifyOnChange: true } : {}),
+        ...(sched.setupRequired?.length ? { setupRequired: sched.setupRequired } : {}),
+        ...(sched.useSavedPrompt ? { useSavedPrompt: true } : {}),
+        ...(sched.variableValues ? { variableValues: sched.variableValues } : {}),
       });
-      if (!sched.enabled) {
+      if (syncOptions?.disableIncomingAutomations || !sched.enabled) {
         store.background.setScheduleEnabled(created.id, false, Date.now());
       }
       restored.schedules += 1;
@@ -558,7 +568,7 @@ export function restoreWorkspaceBackup(
         ...(watcher.toolGateMode ? { toolGateMode: watcher.toolGateMode } : {}),
         ...(mapAgentId(watcher.targetAgentId) ? { targetAgentId: mapAgentId(watcher.targetAgentId) } : {}),
       }, Date.now());
-      if (!watcher.enabled) {
+      if (syncOptions?.disableIncomingAutomations || !watcher.enabled) {
         store.background.setWatcherEnabled(created.id, false, Date.now());
       }
       restored.watchers += 1;

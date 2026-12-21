@@ -1,5 +1,6 @@
 import { extname } from "node:path";
 import { normalizeToolGateMode } from "./automation-pipeline.ts";
+import { scheduleConfig } from "./schedule-config.ts";
 import {
   MAX_TEXT_BYTES,
   MAX_UPLOAD_BYTES,
@@ -87,6 +88,10 @@ export function scheduleInput(args: Record<string, unknown>): TaskScheduleInput 
     : (() => { throw new Error("定时任务变化提醒选项无效。"); })();
   const toolGateMode = args.toolGateMode !== undefined ? normalizeToolGateMode(args.toolGateMode) : undefined;
   return {
+    ...scheduleConfig(args),
+    // In partial edits, omitted fields retain their value. Explicit empties unlink them.
+    ...Object.fromEntries(["playbookId", "toolId", "toolInputJson", "notifyConnectorBindingId", "notifyExternalChatId"]
+      .filter(key => args[key] === "" || args[key] === null).map(key => [key, ""])),
     ...(typeof args.orgId === "string" && args.orgId.trim() ? { orgId: args.orgId.trim() } : {}),
     ...(args.projectId === null || args.projectId === ""
       ? { projectId: null }
@@ -126,12 +131,15 @@ export function watcherInput(args: Record<string, unknown>): FolderWatcherInput 
       ? args.extensions.split(/[,，\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean).slice(0, 24)
       : [];
   const recursive = args.recursive === true;
-  const globPattern = typeof args.globPattern === "string" && args.globPattern.trim()
-    ? boundText(args.globPattern.trim(), 240)
-    : undefined;
+  const globPattern = typeof args.globPattern === "string" ? args.globPattern.trim() : undefined;
+  if (globPattern && globPattern.length > 240) throw new Error("文件名匹配规则不能超过 240 个字符。");
   const toolId = typeof args.toolId === "string" && args.toolId.trim() ? args.toolId.trim() : undefined;
   const toolGateMode = args.toolGateMode !== undefined ? normalizeToolGateMode(args.toolGateMode) : undefined;
   return {
+    // Omitted fields in partial edits keep the existing configuration. Explicit
+    // empty selections must actually unlink a previous filter or destination.
+    ...Object.fromEntries(["globPattern", "playbookId", "toolId", "targetAgentId", "notifyConnectorBindingId", "notifyExternalChatId"]
+      .filter(key => args[key] === null || typeof args[key] === "string" && !args[key].trim()).map(key => [key, ""])),
     ...(typeof args.orgId === "string" && args.orgId.trim() ? { orgId: args.orgId.trim() } : {}),
     ...(args.projectId === null || args.projectId === ""
       ? { projectId: null }
@@ -140,8 +148,8 @@ export function watcherInput(args: Record<string, unknown>): FolderWatcherInput 
         : {}),
     title,
     folderPath,
-    extensions,
-    ...(recursive ? { recursive: true } : { recursive: false }),
+    ...(args.extensions !== undefined ? { extensions } : {}),
+    ...(args.recursive !== undefined ? { recursive } : {}),
     ...(globPattern ? { globPattern } : {}),
     promptTemplate,
     ...(typeof args.playbookId === "string" && args.playbookId.trim() ? { playbookId: args.playbookId.trim() } : {}),
@@ -156,12 +164,7 @@ export function watcherInput(args: Record<string, unknown>): FolderWatcherInput 
   };
 }
 
-export function formatDateTokens(now = new Date()): { date: string; time: string; datetime: string } {
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const date = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-  const time = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
-  return { date, time, datetime: `${date} ${time}` };
-}
+export { formatDateTokens } from "./schedule-config.ts";
 
 export function matchTaskProjectLocally(
   projects: readonly TaskProject[],

@@ -1,3 +1,6 @@
+import {
+  allowedSecretKeysFor, declaredConfig, connectorConfig, connectorLinkPlatform, defaultConnectorScope, externalAppId, parseQrInput, qrCardFields, usesProviderApi,
+} from "../connectors/plugins/bundled-onboarding.ts";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -120,6 +123,8 @@ import {
   type McpToolContext,
 } from "./types.ts";
 
+import { bundledLegacyProviders, legacyActionDisabled } from "../connectors/plugins/bundled-legacy.ts";
+
 export async function handleConnectorsMcpTool(
   ctx: McpToolContext,
   grant: McpRunGrant,
@@ -127,6 +132,16 @@ export async function handleConnectorsMcpTool(
   args: Record<string, unknown>,
 ): Promise<unknown> {
   const ws = ctx.store.workspace;
+  if (name.startsWith("connector_") && grant.externalTrustScope && grant.externalTrustScope !== "owner") {
+    throw new Error("只有主人会话才能管理连接。");
+  }
+  const legacy = bundledLegacyProviders.find(provider => provider.acceptsTool(name));
+  if (legacy) {
+    if (legacyActionDisabled(ctx, grant, legacy)) {
+      throw new Error("该伙伴已切换到插件操作授权，请使用本轮已授权的工具。");
+    }
+    return legacy.handle(ctx, grant, name, args);
+  }
   switch (name) {
       case "connector_list": {
         if (!grant.agent.mcpPolicy.partnerAdmin) {
@@ -156,7 +171,11 @@ export async function handleConnectorsMcpTool(
             undigestedCount: item.undigestedCount,
             configLink: `keyline://agent/${item.binding.agentId}/config`,
           }));
-        return { connectors: list };
+        const platforms = ctx.callbacks.connectorCatalog?.().filter(p => !platformFilter || p.platform === platformFilter)
+          .map(({platform,name,role,identities,supportsQrOnboarding,supportsGroups,configFields,secretFields,defaultPolicies,verifySendsMessage}) =>
+            ({ platform,name,role,identities,supportsQrOnboarding,supportsGroups,configFields,
+              secretFields:secretFields?.map(f => ({key:f.key, required:f.required})),defaultPolicies,verifySendsMessage }));
+        return { connectors:list, ...(args.includePlatforms === true ? { platforms } : {}) };
       }
 
       case "connector_qr_begin": {
@@ -166,19 +185,17 @@ export async function handleConnectorsMcpTool(
         if (!ctx.callbacks.onConnectorQrBegin) {
           throw new Error("当前运行时未启用扫码接入回调。");
         }
-        const platform = args.platform === "feishu" || args.platform === "dingtalk" || args.platform === "wechat"
-          ? args.platform
-          : null;
-        if (!platform) throw new Error("platform 仅支持 wechat、feishu 或 dingtalk。");
-        const feishuRegion = args.feishuRegion === "lark" ? "lark" : "feishu";
+        const qrInput = parseQrInput(args, ctx.callbacks.connectorCatalog?.());
+        const { platform } = qrInput;
         const targetAgentId = typeof args.agentId === "string" && args.agentId.trim()
           ? args.agentId.trim()
           : grant.agentId;
         const targetAgent = ctx.store.workspace.getAgent(targetAgentId);
         const label = typeof args.label === "string" && args.label.trim() ? args.label.trim().slice(0, 80) : undefined;
-        const raw = await ctx.callbacks.onConnectorQrBegin({ platform, feishuRegion }) as {
+        const {qrImageDataUrl, ...raw} = await ctx.callbacks.onConnectorQrBegin({...qrInput, agentId:targetAgent.id}) as {
+          qrImageDataUrl?: string;
           sessionId: string;
-          platform: "feishu" | "dingtalk" | "wechat";
+          platform: typeof platform;
           verificationUri: string;
           userCode?: string;
           intervalSeconds?: number;
@@ -188,23 +205,16 @@ export async function handleConnectorsMcpTool(
           ? raw.expiresInSeconds
           : 300;
         const expiresAt = Date.now() + expiresInSeconds * 1000;
-        const platformName = platform === "feishu"
-          ? (feishuRegion === "lark" ? "Lark" : "飞书")
-          : platformDisplayName(platform);
         const keylineCard: Record<string, unknown> = {
           type: "connector_qr",
           platform,
           sessionId: raw.sessionId,
-          verificationUri: raw.verificationUri,
+          ...(qrImageDataUrl ? {sessionImage:true} : {verificationUri:raw.verificationUri}),
           agentId: targetAgent.id,
           agentName: targetAgent.name,
-          title: `扫码接入${platformName}`,
-          description: platform === "wechat"
-            ? `请使用手机微信扫描下方二维码并点击确认，授权后将自动绑定到「${targetAgent.name}」并启动连接。`
-            : `请使用手机${platformName}扫描下方二维码完成授权，Keyline 将自动创建机器人并绑定到「${targetAgent.name}」。`,
+          ...qrCardFields(qrInput, targetAgent.name),
           expiresAt,
           ...(raw.userCode ? { userCode: raw.userCode } : {}),
-          ...(platform === "feishu" ? { feishuRegion } : {}),
           ...(label ? { label } : {}),
         };
         const cardSnippet = `\`\`\`keyline-card\n${JSON.stringify(keylineCard)}\n\`\`\``;
@@ -240,25 +250,24 @@ export async function handleConnectorsMcpTool(
         if (!ctx.callbacks.onConnectorUpsert) {
           throw new Error("当前运行时未启用连接器创建/更新回调。");
         }
-        const agentId = String(args.agentId ?? "").trim();
-        if (!agentId) throw new Error("请提供目标伙伴的 agentId。");
+        const bindingId = typeof args.bindingId === "string" ? args.bindingId.trim() : "";
+        const existingBinding = bindingId ? ctx.store.connectors.getBinding(bindingId) : undefined;
+        if (bindingId && !existingBinding) throw new Error("连接绑定已移除。");
+        const agentId = String(args.agentId ?? existingBinding?.agentId ?? "").trim();
+        if (!agentId || (existingBinding && existingBinding.agentId !== agentId)) throw new Error("请确认要配置的伙伴。");
         const targetAgent = ctx.store.workspace.getAgent(agentId);
-        const rawPlatform = typeof args.platform === "string" ? args.platform.trim() : "";
-        const platform = rawPlatform && isValidConnectorPlatformId(rawPlatform)
-          ? (rawPlatform as ConnectorPlatform)
-          : null;
-        if (!platform) throw new Error("platform 参数无效（需为内置平台标识或 ext:<扩展名>）。");
-
-        const existingBinding = typeof args.bindingId === "string" && args.bindingId.trim()
-          ? ctx.store.connectors.getBinding(args.bindingId.trim())
-          : undefined;
-        const existingEndpointId = (typeof args.endpointId === "string" && args.endpointId.trim())
-          || existingBinding?.endpointId
-          || undefined;
-        const existingEndpoint = existingEndpointId
-          ? ctx.store.connectors.getEndpoint(existingEndpointId)
-          : undefined;
-
+        const existingEndpointId = String(args.endpointId ?? existingBinding?.endpointId ?? "").trim();
+        const existingEndpoint = existingEndpointId ? ctx.store.connectors.getEndpoint(existingEndpointId) : undefined;
+        if ((existingEndpointId && !existingEndpoint) || (existingBinding && existingBinding.endpointId !== existingEndpointId))
+          throw new Error("账号不存在或与绑定不匹配。");
+        const platform = String(args.platform ?? existingEndpoint?.platform ?? "").trim();
+        if (!isValidConnectorPlatformId(platform) || (existingEndpoint && platform !== existingEndpoint.platform))
+          throw new Error("请提供与账号匹配的平台注册标识。");
+        const catalog = ctx.callbacks.connectorCatalog?.();
+        const provider = catalog?.find(p => p.platform === platform);
+        if (catalog && !provider) throw new Error("连接器未安装或已停用。");
+        if (provider && usesProviderApi(provider) && provider.role === "account_bridge") throw new Error("请在连接设置中管理该账号。");
+        const { modes, outboundPolicy, ...scopeDefaults } = provider?.defaultPolicies ?? {};
         const rawSecrets = args.secrets && typeof args.secrets === "object"
           ? (args.secrets as Record<string, unknown>)
           : undefined;
@@ -266,20 +275,13 @@ export async function handleConnectorsMcpTool(
         if (rawSecrets) {
           if (isExternalConnectorPlatform(platform)) {
             for (const [key, val] of Object.entries(rawSecrets)) {
+              if (provider && !provider.secretFields?.some(f => f.key === key)) throw new Error("插件未声明此凭据字段。");
               if (/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(key) && typeof val === "string" && val.trim()) {
                 cleanSecrets[key] = val.trim();
               }
             }
           } else {
-            const allowedSecretKeys: Array<keyof ConnectorSecretPayload> = [
-              "appId", "appSecret", "clientId", "clientSecret", "robotCode",
-              "botToken", "botId", "botSecret",
-              "webhookUrl", "webhookSecret",
-              "redditClientId", "redditClientSecret", "redditRefreshToken",
-              "slackBotToken", "slackAppToken", "telegramBotToken",
-              "emailPassword", "caldavPassword", "notionToken", "linearApiKey", "apiToken",
-            ];
-            for (const key of allowedSecretKeys) {
+            for (const key of allowedSecretKeysFor(platform, provider)) {
               const val = rawSecrets[key];
               if (typeof val === "string" && val.trim()) {
                 cleanSecrets[key] = val.trim();
@@ -287,12 +289,21 @@ export async function handleConnectorsMcpTool(
             }
           }
         }
+        const declared = declaredConfig(provider, args.config);
+        const identity = provider?.identityField;
+        const identityId = identity ? String(declared[identity] ?? cleanSecrets[identity] ?? "").trim() : "";
+        if (identity && identityId) {
+          if ((cleanSecrets[identity] && cleanSecrets[identity] !== identityId) ||
+              (typeof args.externalAppId === "string" && args.externalAppId.trim() && args.externalAppId.trim() !== identityId)) {
+            throw new Error("连接身份不一致，请核实账号。");
+          }
+          cleanSecrets[identity] = identityId;
+          delete declared[identity];
+        }
         const hasNewSecrets = Object.keys(cleanSecrets).length > 0;
 
         const derivedExternalAppId = (typeof args.externalAppId === "string" && args.externalAppId.trim())
-          || (platform === "wecom" ? cleanSecrets.botId : undefined)
-          || (platform === "feishu" ? cleanSecrets.appId : undefined)
-          || (platform === "dingtalk" ? cleanSecrets.clientId : undefined)
+          || identityId || externalAppId(platform, cleanSecrets)
           || existingEndpoint?.externalAppId
           || undefined;
 
@@ -301,31 +312,15 @@ export async function handleConnectorsMcpTool(
           : {};
         const nextConfig: NonNullable<PartnerConnectorUpsertInput["config"]> = {
           ...(existingEndpoint?.config ?? {}),
-          ...(isExternalConnectorPlatform(platform) ? extraConfig : {}),
-          ...(typeof args.domain === "string" && args.domain.trim() ? { domain: args.domain.trim() } : {}),
-          ...(typeof args.robotCode === "string" && args.robotCode.trim() ? { robotCode: args.robotCode.trim() } : {}),
-          ...(cleanSecrets.robotCode ? { robotCode: cleanSecrets.robotCode } : {}),
-          ...(cleanSecrets.webhookUrl ? { webhookUrl: cleanSecrets.webhookUrl } : {}),
-          ...(typeof args.webhookFormat === "string" && ["generic", "slack", "discord", "wecom"].includes(args.webhookFormat)
-            ? { webhookFormat: args.webhookFormat as "generic" | "slack" | "discord" | "wecom" }
-            : {}),
-          ...(typeof args.pollUrl === "string" && args.pollUrl.trim() ? { pollUrl: args.pollUrl.trim() } : {}),
-          ...(Array.isArray(args.subreddits) ? { subreddits: args.subreddits.map((s) => String(s).trim()).filter(Boolean) } : {}),
-          ...(Array.isArray(args.keywords) ? { keywords: args.keywords.map((s) => String(s).trim()).filter(Boolean) } : {}),
-          ...(typeof args.pollIntervalSec === "number" ? { pollIntervalSec: Math.max(30, Math.floor(args.pollIntervalSec)) } : {}),
+          ...(isExternalConnectorPlatform(platform) ? (provider ? declared : extraConfig)
+            : { ...connectorConfig(args, cleanSecrets, platform), ...declared }),
         };
 
         const rawScope = args.scope && typeof args.scope === "object"
           ? (args.scope as Record<string, unknown>)
           : undefined;
-        const defaultScope: PartnerConnectorUpsertInput["scope"] = platform === "wechat"
-          ? { allowDm: true, dmPolicy: "owner_only", groupPolicy: "disabled", typingReaction: true }
-          : platform === "wecom" || platform === "feishu" || platform === "dingtalk"
-            ? { allowDm: true, dmPolicy: "owner_only", groupPolicy: "mention_only", typingReaction: true }
-            : { allowDm: true, dmPolicy: "owner_only", groupPolicy: "disabled" };
-
         const mergedScope = {
-          ...(existingBinding?.scope ?? defaultScope),
+          ...defaultConnectorScope(platform), ...scopeDefaults, ...existingBinding?.scope,
           ...(rawScope ?? {}),
         };
 
@@ -335,9 +330,10 @@ export async function handleConnectorsMcpTool(
 
         const saved = await ctx.callbacks.onConnectorUpsert({
           ...(existingEndpoint ? { endpointId: existingEndpoint.id } : {}),
+          ...(existingBinding ? {bindingId:existingBinding.id} : {}),
           agentId: targetAgent.id,
           platform,
-          identityKind: nextConfig.useRssFallback ? "feed_public" : "bot",
+          identityKind: existingEndpoint?.identityKind ?? provider?.identities?.[0] ?? "bot",
           label,
           enabled: typeof args.enabled === "boolean" ? args.enabled : (existingBinding?.enabled ?? true),
           ...(derivedExternalAppId ? { externalAppId: derivedExternalAppId } : {}),
@@ -345,11 +341,11 @@ export async function handleConnectorsMcpTool(
           ...(hasNewSecrets ? { secrets: cleanSecrets } : {}),
           modes: Array.isArray(args.modes)
             ? (args.modes.map(String) as PartnerConnectorUpsertInput["modes"])
-            : (existingBinding?.modes ?? ["interactive"]),
+            : (existingBinding?.modes ?? modes ?? ["interactive"]),
           scope: mergedScope,
           outboundPolicy: typeof args.outboundPolicy === "string"
             ? (args.outboundPolicy as PartnerConnectorUpsertInput["outboundPolicy"])
-            : (existingBinding?.outboundPolicy ?? "require_approval"),
+            : (existingBinding?.outboundPolicy ?? outboundPolicy ?? "require_approval"),
           ...(args.relayPolicy && typeof args.relayPolicy === "object"
             ? { relayPolicy: { ...(existingBinding?.relayPolicy ?? {}), ...(args.relayPolicy as Record<string, unknown>) } }
             : existingBinding?.relayPolicy ? { relayPolicy: existingBinding.relayPolicy } : {}),
@@ -407,21 +403,46 @@ export async function handleConnectorsMcpTool(
         const rawConfig = args.config && typeof args.config === "object" && !Array.isArray(args.config)
           ? (args.config as Record<string, unknown>)
           : undefined;
-        return ctx.callbacks.onConnectorTest({
+        if (grant.agent.executionSafetyMode === "readonly") throw new Error("只读模式下不能发起连接测试。");
+        const catalog = ctx.callbacks.connectorCatalog?.();
+        const binding = bindingId && catalog ? ctx.store.connectors.getBinding(bindingId) : undefined;
+        const id = binding?.endpointId ?? endpointId;
+        const endpoint = id && catalog ? ctx.store.connectors.getEndpoint(id) : undefined;
+        const provider = catalog?.find(p => p.platform === (endpoint?.platform ?? platform));
+        if (catalog && (!provider || (bindingId && !binding) || (id && !endpoint) ||
+          (endpointId && endpointId !== id) || (platform && provider.platform !== platform))) throw new Error("连接目标已失效，请重新选择。");
+        if (provider && !usesProviderApi(provider)) {
+          declaredConfig(provider,rawConfig);
+          if (Object.keys(secrets ?? {}).some(k => !provider.secretFields?.some(f => f.key === k))) throw new Error("插件未声明此凭据字段。");
+        }
+        const flatConfig = connectorConfig(args, {}, provider?.platform ?? platform);
+        const testInput = {
           ...(bindingId ? { bindingId } : {}),
           ...(endpointId ? { endpointId } : {}),
           ...(platform ? { platform } : {}),
-          ...(rawConfig || (typeof args.domain === "string" && args.domain.trim())
-            ? {
-              config: {
-                ...(rawConfig ?? {}),
-                ...(typeof args.domain === "string" && args.domain.trim() ? { domain: args.domain.trim() } : {}),
-              },
-            }
-            : {}),
+          ...(rawConfig || Object.keys(flatConfig).length ? { config: { ...rawConfig, ...flatConfig } } : {}),
           ...(typeof args.externalAppId === "string" && args.externalAppId.trim() ? { externalAppId: args.externalAppId.trim() } : {}),
           ...(secrets ? { secrets } : {}),
+        };
+        if (!provider?.verifySendsMessage) return ctx.callbacks.onConnectorTest(testInput);
+        if (endpoint && (!endpoint.enabled || (binding && !binding.enabled))) throw new Error("连接或绑定已停用，不能试发。");
+        // Never label a temporary destination with the saved account's name.
+        if (endpoint && (testInput.config || secrets || testInput.externalAppId)) {
+          throw new Error("试发已保存的账号时不能临时替换目标，请先保存配置或单独测试新连接。");
+        }
+        const preview = await ctx.callbacks.previewConnectorTest?.(testInput);
+        const recipient = preview?.target ?? endpoint?.label ?? provider.name;
+        const decision = await ctx.callbacks.requestApproval({
+          channelId:grant.channelId,taskId:grant.taskId,runId:grant.runId,agentId:grant.agentId,
+          actionKind:"external_send", title:`确认向 ${recipient} 发送连接测试消息`,
+          ...(preview ? {summary:preview.summary} : {}),
+          detail:{toolName:name, platform:provider.platform, endpointId:id, target:recipient},
         });
+        if (decision !== "approved") throw new Error("已取消试发。");
+        if ((endpoint && ctx.store.connectors.getEndpoint(endpoint.id)?.updatedAt !== endpoint.updatedAt) ||
+            (binding && ctx.store.connectors.getBinding(binding.id)?.updatedAt !== binding.updatedAt))
+          throw new Error("连接已变更，请重新确认试发。");
+        return ctx.callbacks.onConnectorTest({...testInput, verificationKey:preview?.verificationKey});
       }
 
       case "connector_delete": {
@@ -466,11 +487,11 @@ export async function handleConnectorsMcpTool(
         if (args.refresh !== false && ctx.callbacks.onConnectorSyncChats) {
           await ctx.callbacks.onConnectorSyncChats({ agentId }).catch(() => undefined);
         }
-        const platform = args.platform === "feishu" || args.platform === "dingtalk" || args.platform === "wechat" || args.platform === "wecom" || args.platform === "webhook" || (typeof args.platform === "string" && args.platform.startsWith("ext:"))
-          ? args.platform as ConnectorPlatform
-          : undefined;
+        const platform = connectorLinkPlatform(args.platform);
+        if (args.platform && !platform) throw new Error("无效的连接平台。");
         const links = ctx.store.connectors.listChannelLinksForAgent(agentId, platform);
-        const bindings = ctx.store.connectors.listBindingsForAgent(agentId);
+        const bindings = ctx.store.connectors.listBindingsForAgent(agentId)
+          .filter(b => !platform || ctx.store.connectors.getEndpoint(b.endpointId)?.platform === platform);
         const limit = typeof args.limit === "number" ? Math.max(1, Math.min(30, Math.floor(args.limit))) : 15;
         const recentEvents = args.includeRecentEvents === false
           ? []
@@ -492,6 +513,7 @@ export async function handleConnectorsMcpTool(
             endpointId: l.endpointId,
             platform: l.platform,
             externalChatId: l.externalChatId,
+            externalThreadId: l.externalThreadId,
             sourceKind: l.sourceKind,
             trustScope: l.trustScope,
             externalTitle: l.externalTitle,
@@ -501,299 +523,13 @@ export async function handleConnectorsMcpTool(
         };
       }
 
-      case "feishu_workspace_status": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可查询飞书工作区与授权状态。");
-        }
-        if (!ctx.callbacks.onFeishuWorkspaceStatus) {
-          throw new Error("当前运行时未启用飞书工作区状态查询回调。");
-        }
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        return ctx.callbacks.onFeishuWorkspaceStatus({
-          agentId: grant.agentId,
-          ...(endpointId ? { endpointId } : {}),
-        });
-      }
-
-      case "feishu_doc_read": {
-        if (!ctx.callbacks.onFeishuDocRead) {
-          throw new Error("当前运行时未启用飞书文档读取能力。");
-        }
-        const urlOrToken = String(args.urlOrToken ?? "").trim();
-        if (!urlOrToken) throw new Error("请提供飞书文档或知识库链接 / token（urlOrToken）。");
-        const isOwner = (grant.externalTrustScope ?? "owner") === "owner";
-        const kind = typeof args.kind === "string" && ["auto", "docx", "doc", "wiki", "sheet", "bitable", "file", "folder"].includes(args.kind)
-          ? (args.kind as "auto" | "docx" | "doc" | "wiki" | "sheet" | "bitable" | "file" | "folder")
-          : "auto";
-        const endpointId = isOwner && typeof args.endpointId === "string" && args.endpointId.trim()
-          ? args.endpointId.trim()
-          : grant.externalLink?.platform === "feishu" ? grant.externalLink.endpointId : undefined;
-        const authMode = isOwner && (args.authMode === "auto" || args.authMode === "user" || args.authMode === "bot")
-          ? args.authMode
-          : (isOwner ? "auto" : "bot");
-        const maxChars = typeof args.maxChars === "number" && Number.isFinite(args.maxChars) ? Math.floor(args.maxChars) : undefined;
-        const tableId = typeof args.tableId === "string" && args.tableId.trim() ? args.tableId.trim() : undefined;
-        const viewId = typeof args.viewId === "string" && args.viewId.trim() ? args.viewId.trim() : undefined;
-        const sheetId = typeof args.sheetId === "string" && args.sheetId.trim() ? args.sheetId.trim() : undefined;
-        const range = typeof args.range === "string" && args.range.trim() ? args.range.trim() : undefined;
-        const pageSize = typeof args.pageSize === "number" && Number.isFinite(args.pageSize) ? Math.floor(args.pageSize) : undefined;
-        const maxRecords = typeof args.maxRecords === "number" && Number.isFinite(args.maxRecords) ? Math.floor(args.maxRecords) : undefined;
-        const pageToken = typeof args.pageToken === "string" && args.pageToken.trim() ? args.pageToken.trim() : undefined;
-        const fieldNames = Array.isArray(args.fieldNames)
-          ? args.fieldNames.map((f) => String(f).trim()).filter(Boolean)
-          : undefined;
-        const filter = isOwner && args.filter && typeof args.filter === "object" && !Array.isArray(args.filter)
-          ? (args.filter as Record<string, unknown>)
-          : undefined;
-        const sort = isOwner && Array.isArray(args.sort)
-          ? args.sort
-              .filter((s): s is Record<string, unknown> => Boolean(s) && typeof s === "object" && !Array.isArray(s))
-              .map((s) => ({
-                field_name: String(s.field_name ?? "").trim(),
-                ...(typeof s.desc === "boolean" ? { desc: s.desc } : {}),
-              }))
-              .filter((s) => Boolean(s.field_name))
-          : undefined;
-        return ctx.callbacks.onFeishuDocRead({
-          agentId: grant.agentId,
-          ...(endpointId ? { endpointId } : {}),
-          urlOrToken,
-          kind,
-          authMode,
-          ...(maxChars ? { maxChars } : {}),
-          ...(tableId ? { tableId } : {}),
-          ...(viewId ? { viewId } : {}),
-          ...(sheetId ? { sheetId } : {}),
-          ...(range ? { range } : {}),
-          ...(pageSize ? { pageSize } : {}),
-          ...(maxRecords ? { maxRecords } : {}),
-          ...(pageToken ? { pageToken } : {}),
-          ...(fieldNames?.length ? { fieldNames } : {}),
-          ...(filter ? { filter } : {}),
-          ...(sort?.length ? { sort } : {}),
-          allowUserIdentity: isOwner,
-        });
-      }
-
-      case "feishu_doc_search": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可搜索个人飞书云文档。");
-        }
-        if (!ctx.callbacks.onFeishuDocSearch) {
-          throw new Error("当前运行时未启用飞书文档搜索能力。");
-        }
-        const query = String(args.query ?? "").trim();
-        if (!query) throw new Error("请提供搜索关键词（query）。");
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        const docsTypes = Array.isArray(args.docsTypes) ? args.docsTypes.map(String).filter(Boolean) : undefined;
-        const count = typeof args.count === "number" && Number.isFinite(args.count) ? Math.floor(args.count) : undefined;
-        const offset = typeof args.offset === "number" && Number.isFinite(args.offset) ? Math.floor(args.offset) : undefined;
-        return ctx.callbacks.onFeishuDocSearch({
-          agentId: grant.agentId,
-          ...(endpointId ? { endpointId } : {}),
-          query,
-          ...(docsTypes?.length ? { docsTypes } : {}),
-          ...(count !== undefined ? { count } : {}),
-          ...(offset !== undefined ? { offset } : {}),
-        });
-      }
-
-      case "feishu_wiki_list": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可浏览飞书知识库空间。");
-        }
-        if (!ctx.callbacks.onFeishuWikiList) {
-          throw new Error("当前运行时未启用飞书知识库浏览能力。");
-        }
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        const spaceId = typeof args.spaceId === "string" && args.spaceId.trim() ? args.spaceId.trim() : undefined;
-        const parentNodeToken = typeof args.parentNodeToken === "string" && args.parentNodeToken.trim() ? args.parentNodeToken.trim() : undefined;
-        const pageSize = typeof args.pageSize === "number" && Number.isFinite(args.pageSize) ? Math.floor(args.pageSize) : undefined;
-        const authMode = args.authMode === "auto" || args.authMode === "user" || args.authMode === "bot" ? args.authMode : "auto";
-        return ctx.callbacks.onFeishuWikiList({
-          agentId: grant.agentId,
-          ...(endpointId ? { endpointId } : {}),
-          ...(spaceId ? { spaceId } : {}),
-          ...(parentNodeToken ? { parentNodeToken } : {}),
-          ...(pageSize !== undefined ? { pageSize } : {}),
-          authMode,
-        });
-      }
-
-      case "feishu_drive_list": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可浏览飞书云盘目录。");
-        }
-        if (!ctx.callbacks.onFeishuDriveList) {
-          throw new Error("当前运行时未启用飞书云盘浏览能力。");
-        }
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        const folderToken = typeof args.folderToken === "string" && args.folderToken.trim() ? args.folderToken.trim() : undefined;
-        const pageSize = typeof args.pageSize === "number" && Number.isFinite(args.pageSize) ? Math.floor(args.pageSize) : undefined;
-        const authMode = args.authMode === "auto" || args.authMode === "user" || args.authMode === "bot" ? args.authMode : "auto";
-        return ctx.callbacks.onFeishuDriveList({
-          agentId: grant.agentId,
-          ...(endpointId ? { endpointId } : {}),
-          ...(folderToken ? { folderToken } : {}),
-          ...(pageSize !== undefined ? { pageSize } : {}),
-          authMode,
-        });
-      }
-
-      case "feishu_bitable_inspect": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可探测飞书多维表格结构。");
-        }
-        if (!ctx.callbacks.onFeishuBitableInspect) {
-          throw new Error("当前运行时未启用飞书多维表格结构探测能力。");
-        }
-        const urlOrToken = String(args.urlOrToken ?? "").trim();
-        if (!urlOrToken) throw new Error("请提供飞书多维表格链接或 token（urlOrToken）。");
-        return ctx.callbacks.onFeishuBitableInspect({
-          agentId: grant.agentId,
-          ...(typeof args.endpointId === "string" && args.endpointId.trim() ? { endpointId: args.endpointId.trim() } : {}),
-          urlOrToken,
-          ...(typeof args.tableId === "string" && args.tableId.trim() ? { tableId: args.tableId.trim() } : {}),
-          ...(typeof args.viewId === "string" && args.viewId.trim() ? { viewId: args.viewId.trim() } : {}),
-          ...(typeof args.sampleCount === "number" ? { sampleCount: Math.floor(args.sampleCount) } : {}),
-          authMode: args.authMode === "user" || args.authMode === "bot" ? args.authMode : "auto",
-        });
-      }
-
-      case "feishu_bitable_update_record": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可更新飞书多维表格记录。");
-        }
-        const urlOrToken = String(args.urlOrToken ?? "").trim();
-        const recordId = String(args.recordId ?? "").trim();
-        const fields = args.fields && typeof args.fields === "object" && !Array.isArray(args.fields)
-          ? (args.fields as Record<string, unknown>)
-          : {};
-        if (!urlOrToken || !recordId || Object.keys(fields).length === 0) {
-          throw new Error("更新飞书表格记录需要 urlOrToken、recordId 和至少一个 fields 字段。");
-        }
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        const tableId = typeof args.tableId === "string" && args.tableId.trim() ? args.tableId.trim() : undefined;
-        if (args.stageForReview === true) {
-          const linked = grant.rootTaskId ? ctx.store.signalFlows.findEntityByLinkedTarget("matter", grant.rootTaskId) : undefined;
-          const staged = ctx.store.stagedActions.create({
-            ...(grant.agent.orgId ? { orgId: grant.agent.orgId } : {}),
-            ...(grant.rootTaskId ? { matterId: grant.rootTaskId } : {}),
-            ...(linked?.flowId ? { flowId: linked.flowId } : {}),
-            ...(linked ? { signalSourceId: linked.sourceId, signalEntityKey: linked.entityKey } : {}),
-            agentId: grant.agentId,
-            actionType: "feishu_bitable_update",
-            title: typeof args.stageTitle === "string" && args.stageTitle.trim()
-              ? args.stageTitle.trim()
-              : `更新飞书表格记录 ${recordId.slice(0, 12)}`,
-            summary: `拟更新字段：${Object.entries(fields).map(([k, v]) => `${k}=${String(v)}`).join("，").slice(0, 180)}`,
-            params: {
-              urlOrToken,
-              ...(tableId ? { tableId } : {}),
-              recordId,
-              fields,
-              ...(endpointId ? { endpointId } : {}),
-            },
-            ...(linked?.sourceUrl ? { originUrl: linked.sourceUrl } : {}),
-          });
-          ctx.callbacks.onStagedActionsChanged?.();
-          return {
-            staged: true,
-            actionId: staged.id,
-            message: "飞书表格更新已暂存到待确认动作清单，无需停下等待，请继续完成交付。",
-          };
-        }
-        if (!ctx.callbacks.onFeishuBitableUpdateRecord) {
-          throw new Error("当前运行时未启用飞书多维表格写入能力。");
-        }
-        return ctx.callbacks.onFeishuBitableUpdateRecord({
-          agentId: grant.agentId,
-          ...(endpointId ? { endpointId } : {}),
-          urlOrToken,
-          ...(tableId ? { tableId } : {}),
-          recordId,
-          fields,
-          authMode: args.authMode === "user" || args.authMode === "bot" ? args.authMode : "auto",
-        });
-      }
-
-      case "feishu_bitable_create_record": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可新增飞书多维表格记录。");
-        }
-        const urlOrToken = String(args.urlOrToken ?? "").trim();
-        const fields = args.fields && typeof args.fields === "object" && !Array.isArray(args.fields)
-          ? (args.fields as Record<string, unknown>)
-          : {};
-        if (!urlOrToken || Object.keys(fields).length === 0) {
-          throw new Error("新增飞书表格记录需要 urlOrToken 和 fields 字段。");
-        }
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        const tableId = typeof args.tableId === "string" && args.tableId.trim() ? args.tableId.trim() : undefined;
-        if (args.stageForReview === true) {
-          const staged = ctx.store.stagedActions.create({
-            ...(grant.agent.orgId ? { orgId: grant.agent.orgId } : {}),
-            ...(grant.rootTaskId ? { matterId: grant.rootTaskId } : {}),
-            agentId: grant.agentId,
-            actionType: "feishu_bitable_create",
-            title: typeof args.stageTitle === "string" && args.stageTitle.trim() ? args.stageTitle.trim() : "新增飞书表格记录",
-            summary: `拟写入字段：${Object.entries(fields).map(([k, v]) => `${k}=${String(v)}`).join("，").slice(0, 180)}`,
-            params: { urlOrToken, ...(tableId ? { tableId } : {}), fields, ...(endpointId ? { endpointId } : {}) },
-          });
-          ctx.callbacks.onStagedActionsChanged?.();
-          return { staged: true, actionId: staged.id, message: "飞书表格新增已暂存到待确认动作清单。" };
-        }
-        if (!ctx.callbacks.onFeishuBitableCreateRecord) {
-          throw new Error("当前运行时未启用飞书多维表格写入能力。");
-        }
-        return ctx.callbacks.onFeishuBitableCreateRecord({
-          agentId: grant.agentId,
-          ...(endpointId ? { endpointId } : {}),
-          urlOrToken,
-          ...(tableId ? { tableId } : {}),
-          fields,
-          authMode: args.authMode === "user" || args.authMode === "bot" ? args.authMode : "auto",
-        });
-      }
-
-      case "feishu_doc_comment": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可发表飞书文档评论。");
-        }
-        const urlOrToken = String(args.urlOrToken ?? "").trim();
-        const content = String(args.content ?? "").trim();
-        if (!urlOrToken || !content) throw new Error("需要提供 urlOrToken 和 content。");
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        const fileType = typeof args.fileType === "string" ? (args.fileType as "doc" | "docx" | "sheet" | "file" | "slides") : undefined;
-        if (args.stageForReview === true) {
-          const staged = ctx.store.stagedActions.create({
-            ...(grant.agent.orgId ? { orgId: grant.agent.orgId } : {}),
-            ...(grant.rootTaskId ? { matterId: grant.rootTaskId } : {}),
-            agentId: grant.agentId,
-            actionType: "feishu_doc_comment",
-            title: "发表飞书文档评论",
-            summary: content.slice(0, 180),
-            params: { urlOrToken, content, ...(fileType ? { fileType } : {}), ...(endpointId ? { endpointId } : {}) },
-          });
-          ctx.callbacks.onStagedActionsChanged?.();
-          return { staged: true, actionId: staged.id, message: "飞书文档评论已暂存到待确认动作清单。" };
-        }
-        if (!ctx.callbacks.onFeishuDocComment) {
-          throw new Error("当前运行时未启用飞书文档评论能力。");
-        }
-        return ctx.callbacks.onFeishuDocComment({
-          agentId: grant.agentId,
-          ...(endpointId ? { endpointId } : {}),
-          urlOrToken,
-          ...(fileType ? { fileType } : {}),
-          content,
-          authMode: args.authMode === "user" || args.authMode === "bot" ? args.authMode : "auto",
-        });
-      }
-
       case "action_stage": {
         if ((grant.externalTrustScope ?? "owner") !== "owner") {
           throw new Error("仅主人会话可暂存待确认动作。");
+        }
+        if (bundledLegacyProviders.some(p =>
+          p.stagedActions.includes(String(args.actionType)) && legacyActionDisabled(ctx, grant, p))) {
+          throw new Error("此操作已由插件管理，请使用已授权的插件工具。");
         }
         if (!isStagedActionType(args.actionType)) {
           throw new Error(`不支持的动作类型：${String(args.actionType)}`);
@@ -858,6 +594,7 @@ export async function handleConnectorsMcpTool(
           throw new Error("仅主人会话可查看连线流规则。");
         }
         return ctx.store.signalFlows.listFlows({
+          pluginOrgId: grant.agent.orgId ?? null,
           ...(grant.agent.orgId ? { orgId: grant.agent.orgId } : {}),
           ...(args.enabledOnly === true ? { enabledOnly: true } : {}),
         });
@@ -871,7 +608,7 @@ export async function handleConnectorsMcpTool(
         if (!title || !args.source || typeof args.source !== "object" || !args.target || typeof args.target !== "object") {
           throw new Error("创建连线流需要 title、source 和 target。");
         }
-        const saved = ctx.store.signalFlows.upsertFlow({
+        const save = () => ctx.store.signalFlows.upsertFlow({
           ...(typeof args.id === "string" && args.id.trim() ? { id: args.id.trim() } : {}),
           ...(grant.agent.orgId ? { orgId: grant.agent.orgId } : {}),
           ...(typeof args.projectId === "string" && args.projectId.trim() ? { projectId: args.projectId.trim() } : {}),
@@ -884,6 +621,7 @@ export async function handleConnectorsMcpTool(
           target: args.target as SignalFlowRuleInput["target"],
           ...(args.effectPolicy && typeof args.effectPolicy === "object" ? { effectPolicy: args.effectPolicy as SignalFlowRuleInput["effectPolicy"] } : {}),
         });
+        const saved=ctx.callbacks.editTrigger?.("signal_flow",typeof args.id==="string"?args.id.trim():undefined,save) ?? save();
         ctx.callbacks.onSignalFlowsChanged?.();
         return saved;
       }
@@ -895,6 +633,7 @@ export async function handleConnectorsMcpTool(
         const id = String(args.id ?? "").trim();
         const action = String(args.action ?? "").trim();
         if (!id) throw new Error("缺少连线流 ID。");
+        ctx.store.signalFlows.assertPluginFlowScope(id, grant.agent.orgId ?? null);
         if (action === "delete") {
           const out = ctx.store.signalFlows.deleteFlow(id);
           ctx.callbacks.onSignalFlowsChanged?.();
@@ -924,6 +663,9 @@ export async function handleConnectorsMcpTool(
         if (!ctx.callbacks.onSignalFlowDryRun) {
           throw new Error("当前运行时不支持连线流试跑预览。");
         }
+        if (typeof args.flowId === "string") {
+          ctx.store.signalFlows.assertPluginFlowScope(args.flowId.trim(), grant.agent.orgId ?? null);
+        }
         return ctx.callbacks.onSignalFlowDryRun({
           ...(typeof args.flowId === "string" && args.flowId.trim() ? { flowId: args.flowId.trim() } : {}),
           ...(args.flow && typeof args.flow === "object" ? { flow: args.flow as Record<string, unknown> } : {}),
@@ -940,390 +682,22 @@ export async function handleConnectorsMcpTool(
           const sourceId = String(args.sourceId ?? "").trim();
           const entityKey = String(args.entityKey ?? "").trim();
           if (!sourceId || !entityKey) throw new Error("需要提供 sourceId 和 entityKey。");
+          ctx.store.signalFlows.assertPluginEntityScope(sourceId, entityKey, grant.agent.orgId ?? null);
           return { ok: true, entity: ctx.store.signalFlows.setEntityStatus(sourceId, entityKey, "ignored") ?? null };
         }
         if (action === "reset") {
           const sourceId = String(args.sourceId ?? "").trim();
           const entityKey = String(args.entityKey ?? "").trim();
           if (!sourceId || !entityKey) throw new Error("需要提供 sourceId 和 entityKey。");
+          ctx.store.signalFlows.assertPluginEntityScope(sourceId, entityKey, grant.agent.orgId ?? null);
           return { reset: ctx.store.signalFlows.resetEntityState(sourceId, entityKey) };
         }
         return ctx.store.signalFlows.listEntityStates({
+          pluginOrgId: grant.agent.orgId ?? null,
           ...(typeof args.flowId === "string" && args.flowId.trim() ? { flowId: args.flowId.trim() } : {}),
           ...(typeof args.sourceId === "string" && args.sourceId.trim() ? { sourceId: args.sourceId.trim() } : {}),
           ...(typeof args.limit === "number" ? { limit: Math.floor(args.limit) } : {}),
         });
-      }
-
-      case "feishu_oauth_begin": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可发起飞书个人身份授权。");
-        }
-        if (!ctx.callbacks.onFeishuOAuthBegin) {
-          throw new Error("当前运行时未启用飞书个人身份扫码授权回调。");
-        }
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        const scopes = Array.isArray(args.scopes) ? args.scopes.map(String).map((s) => s.trim()).filter(Boolean) : undefined;
-        const includeDefaultDocScopes = args.includeDefaultDocScopes !== false;
-        const raw = await ctx.callbacks.onFeishuOAuthBegin({
-          agentId: grant.agentId,
-          ...(endpointId ? { endpointId } : {}),
-          ...(scopes?.length ? { scopes } : {}),
-          includeDefaultDocScopes,
-        }) as
-          | {
-              ok: true;
-              sessionId: string;
-              endpointId: string;
-              appId: string;
-              isLark: boolean;
-              verificationUri: string;
-              userCode?: string;
-              scopes: string[];
-              expiresInSeconds: number;
-              intervalSeconds: number;
-              agentId?: string;
-              agentName?: string;
-              endpointLabel?: string;
-            }
-          | { ok: false; guidance: Record<string, unknown> };
-
-        if (!raw || raw.ok !== true) {
-          return raw;
-        }
-
-        const expiresInSeconds = typeof raw.expiresInSeconds === "number" && raw.expiresInSeconds > 0
-          ? raw.expiresInSeconds
-          : 240;
-        const expiresAt = Date.now() + expiresInSeconds * 1000;
-        const platformName = raw.isLark ? "Lark" : "飞书";
-        const targetAgentId = raw.agentId || grant.agentId;
-        const targetAgentName = raw.agentName || grant.agent.name;
-        const keylineCard: Record<string, unknown> = {
-          type: "connector_qr",
-          flow: "feishu_user_oauth",
-          platform: "feishu",
-          sessionId: raw.sessionId,
-          endpointId: raw.endpointId,
-          verificationUri: raw.verificationUri,
-          agentId: targetAgentId,
-          agentName: targetAgentName,
-          title: `扫码授权${platformName}个人文档权限`,
-          description: `复用现有机器人（${raw.appId}），手机${platformName}扫码确认后即可读取与搜索你有权查看的文档、知识库与云盘，无需新建机器人。`,
-          expiresAt,
-          feishuRegion: raw.isLark ? "lark" : "feishu",
-          scopes: raw.scopes,
-          ...(raw.userCode ? { userCode: raw.userCode } : {}),
-          ...(raw.endpointLabel ? { label: raw.endpointLabel } : {}),
-        };
-        const cardSnippet = `\`\`\`keyline-card\n${JSON.stringify(keylineCard)}\n\`\`\``;
-        return {
-          ...raw,
-          expiresAt,
-          keylineCard,
-          cardSnippet,
-          instruction: "请直接将 cardSnippet 原样包含在给用户的回复中，Keyline 会在对话流中直接渲染高清二维码并自动轮询授权状态、完成后自动保存个人授权令牌；切勿新建机器人。",
-        };
-      }
-
-      case "feishu_oauth_poll": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可查询飞书个人身份授权状态。");
-        }
-        if (!ctx.callbacks.onFeishuOAuthPoll) {
-          throw new Error("当前运行时未启用飞书个人身份授权轮询回调。");
-        }
-        const sessionId = String(args.sessionId ?? "").trim();
-        if (!sessionId) throw new Error("请提供 sessionId。");
-        return ctx.callbacks.onFeishuOAuthPoll({ sessionId });
-      }
-
-      case "feishu_bridge_sync": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可将飞书机器人同步到 CLI 或外部 MCP。");
-        }
-        if (!ctx.callbacks.onFeishuBridgeSync) {
-          throw new Error("当前运行时未启用飞书 CLI / MCP 联动同步回调。");
-        }
-        const target = args.target === "lark_cli" || args.target === "lark_mcp" || args.target === "both"
-          ? args.target
-          : null;
-        if (!target) throw new Error("target 仅支持 lark_cli、lark_mcp 或 both。");
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        const profileName = typeof args.profileName === "string" && args.profileName.trim() ? args.profileName.trim().slice(0, 64) : undefined;
-        const bindToAgentId = typeof args.bindToAgentId === "string" && args.bindToAgentId.trim()
-          ? args.bindToAgentId.trim()
-          : grant.agentId;
-
-        if (target === "lark_cli" || target === "both") {
-          const inspected = ctx.callbacks.onFeishuBridgeInspect
-            ? await ctx.callbacks.onFeishuBridgeInspect({
-                agentId: grant.agentId,
-                ...(endpointId ? { endpointId } : {}),
-                ...(profileName ? { profileName } : {}),
-              })
-            : undefined;
-          if (inspected === undefined || (inspected !== null && !inspected.alreadySynced)) {
-            const decision = await ctx.callbacks.requestApproval({
-              channelId: grant.channelId,
-              taskId: grant.taskId,
-              runId: grant.runId,
-              agentId: grant.agentId,
-              actionKind: "extension_write",
-              title: target === "both"
-                ? "复用现有飞书机器人同步 lark-cli 并挂载官方 MCP"
-                : "复用现有飞书机器人写入 ~/.lark-cli/config.json",
-              detail: {
-                toolName: "feishu_bridge_sync",
-                target,
-                ...(endpointId ? { endpointId } : {}),
-                ...(profileName ? { profileName } : {}),
-                bindToAgentId,
-                configPath: inspected?.configPath || join(homedir(), ".lark-cli", "config.json"),
-                note: "将直接复用 Keyline 钥匙串中已有飞书机器人的 App ID / App Secret 写入仅本人可读的本地配置（0600），不新建机器人。",
-              },
-            });
-            if (decision !== "approved") {
-              throw new Error("用户已取消同步飞书配置到 lark-cli。");
-            }
-          }
-        }
-
-        return ctx.callbacks.onFeishuBridgeSync({
-          agentId: grant.agentId,
-          target,
-          ...(endpointId ? { endpointId } : {}),
-          ...(profileName ? { profileName } : {}),
-          bindToAgentId,
-        });
-      }
-
-      case "github_connections_status": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可查看软件级 GitHub 连接状态。");
-        }
-        if (!ctx.callbacks.onGitHubStatus) {
-          throw new Error("当前运行时未启用 GitHub 桥接能力。");
-        }
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        return ctx.callbacks.onGitHubStatus({ ...(endpointId ? { endpointId } : {}) });
-      }
-
-      case "github_repo_list": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可列出 GitHub 仓库。");
-        }
-        if (!ctx.callbacks.onGitHubRepoList) {
-          throw new Error("当前运行时未启用 GitHub 桥接能力。");
-        }
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        const query = typeof args.query === "string" && args.query.trim() ? args.query.trim() : undefined;
-        const perPage = typeof args.perPage === "number" && Number.isFinite(args.perPage) ? Math.floor(args.perPage) : undefined;
-        const page = typeof args.page === "number" && Number.isFinite(args.page) ? Math.floor(args.page) : undefined;
-        return ctx.callbacks.onGitHubRepoList({
-          ...(endpointId ? { endpointId } : {}),
-          ...(query ? { query } : {}),
-          ...(perPage !== undefined ? { perPage } : {}),
-          ...(page !== undefined ? { page } : {}),
-        });
-      }
-
-      case "github_issue_list": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可读取 GitHub Issue 列表。");
-        }
-        if (!ctx.callbacks.onGitHubIssueList) {
-          throw new Error("当前运行时未启用 GitHub 桥接能力。");
-        }
-        const repo = String(args.repo ?? "").trim();
-        if (!repo) throw new Error("请提供仓库名称（owner/repo）。");
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        const state = args.state === "closed" || args.state === "all" ? args.state : "open";
-        const labels = Array.isArray(args.labels) ? args.labels.map(String).map((s) => s.trim()).filter(Boolean) : undefined;
-        const perPage = typeof args.perPage === "number" && Number.isFinite(args.perPage) ? Math.floor(args.perPage) : undefined;
-        return ctx.callbacks.onGitHubIssueList({
-          ...(endpointId ? { endpointId } : {}),
-          repo,
-          state,
-          ...(labels?.length ? { labels } : {}),
-          ...(perPage !== undefined ? { perPage } : {}),
-          includePullRequests: args.includePullRequests !== false,
-        });
-      }
-
-      case "github_issue_read": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可读取 GitHub Issue 详情。");
-        }
-        if (!ctx.callbacks.onGitHubIssueRead) {
-          throw new Error("当前运行时未启用 GitHub 桥接能力。");
-        }
-        const repo = String(args.repo ?? "").trim();
-        const issueNumber = Number(args.issueNumber);
-        if (!repo || !Number.isFinite(issueNumber) || issueNumber <= 0) {
-          throw new Error("请提供有效的 repo（owner/repo）和 issueNumber。");
-        }
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        const maxComments = typeof args.maxComments === "number" && Number.isFinite(args.maxComments) ? Math.floor(args.maxComments) : undefined;
-        return ctx.callbacks.onGitHubIssueRead({
-          ...(endpointId ? { endpointId } : {}),
-          repo,
-          issueNumber: Math.floor(issueNumber),
-          includeComments: args.includeComments !== false,
-          ...(maxComments !== undefined ? { maxComments } : {}),
-        });
-      }
-
-      case "github_pr_read": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可读取 GitHub Pull Request 详情。");
-        }
-        if (!ctx.callbacks.onGitHubPrRead) {
-          throw new Error("当前运行时未启用 GitHub 桥接能力。");
-        }
-        const repo = String(args.repo ?? "").trim();
-        const pullNumber = Number(args.pullNumber);
-        if (!repo || !Number.isFinite(pullNumber) || pullNumber <= 0) {
-          throw new Error("请提供有效的 repo（owner/repo）和 pullNumber。");
-        }
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        const maxFiles = typeof args.maxFiles === "number" && Number.isFinite(args.maxFiles) ? Math.floor(args.maxFiles) : undefined;
-        return ctx.callbacks.onGitHubPrRead({
-          ...(endpointId ? { endpointId } : {}),
-          repo,
-          pullNumber: Math.floor(pullNumber),
-          includeFiles: args.includeFiles !== false,
-          ...(maxFiles !== undefined ? { maxFiles } : {}),
-        });
-      }
-
-      case "github_issue_search": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可搜索 GitHub Issue。");
-        }
-        if (!ctx.callbacks.onGitHubIssueSearch) {
-          throw new Error("当前运行时未启用 GitHub 桥接能力。");
-        }
-        const query = String(args.query ?? "").trim();
-        if (!query) throw new Error("请提供搜索关键词 query。");
-        const repo = typeof args.repo === "string" && args.repo.trim() ? args.repo.trim() : undefined;
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-        const perPage = typeof args.perPage === "number" && Number.isFinite(args.perPage) ? Math.floor(args.perPage) : undefined;
-        return ctx.callbacks.onGitHubIssueSearch({
-          ...(endpointId ? { endpointId } : {}),
-          query,
-          ...(repo ? { repo } : {}),
-          ...(perPage !== undefined ? { perPage } : {}),
-        });
-      }
-
-      case "github_issue_comment": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可向 GitHub 发表评论。");
-        }
-        if (!ctx.callbacks.onGitHubIssueComment) {
-          throw new Error("当前运行时未启用 GitHub 评论能力。");
-        }
-        const repo = String(args.repo ?? "").trim();
-        const issueNumber = Number(args.issueNumber);
-        const body = String(args.body ?? "").trim();
-        if (!repo || !Number.isFinite(issueNumber) || issueNumber <= 0 || !body) {
-          throw new Error("请提供有效的 repo、issueNumber 和评论内容 body。");
-        }
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-
-        // Auto-reply GitHub watchers skip interactive approval only for their configured repo
-        let skipApproval = false;
-        if (grant.taskId) {
-          const reqId = ctx.store.background.taskRequestId(grant.taskId);
-          const m = reqId?.match(/^ghwatch:(ghwatch:[^:]+):/);
-          if (m) {
-            try {
-              const w = ctx.store.background.githubWatcher(m[1]!);
-              if (w.replyMode === "auto_reply" && w.repo.toLowerCase() === repo.toLowerCase()) {
-                skipApproval = true;
-              }
-            } catch { /* ignore */ }
-          }
-        }
-
-        if (!skipApproval) {
-          const decision = await ctx.callbacks.requestApproval({
-            channelId: grant.channelId,
-            taskId: grant.taskId,
-            runId: grant.runId,
-            agentId: grant.agentId,
-            actionKind: "external_send",
-            title: `确认回复 GitHub ${repo} #${Math.floor(issueNumber)}`,
-            detail: {
-              toolName: "github_issue_comment",
-              repo,
-              issueNumber: Math.floor(issueNumber),
-              ...(endpointId ? { endpointId } : {}),
-              text: body,
-            },
-          });
-          if (decision !== "approved") {
-            throw new Error("用户已取消向 GitHub 发表评论。");
-          }
-        }
-
-        return ctx.callbacks.onGitHubIssueComment({
-          ...(endpointId ? { endpointId } : {}),
-          repo,
-          issueNumber: Math.floor(issueNumber),
-          body,
-        });
-      }
-
-      case "github_issue_create": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可创建 GitHub Issue。");
-        }
-        if (!ctx.callbacks.onGitHubIssueCreate) {
-          throw new Error("当前运行时未启用 GitHub 创建 Issue 能力。");
-        }
-        const repo = String(args.repo ?? "").trim();
-        const title = String(args.title ?? "").trim();
-        if (!repo || !title) throw new Error("请提供 repo（owner/repo）和 Issue 标题 title。");
-        const body = typeof args.body === "string" ? args.body.trim() : undefined;
-        const labels = Array.isArray(args.labels) ? args.labels.map(String).map((s) => s.trim()).filter(Boolean) : undefined;
-        const endpointId = typeof args.endpointId === "string" && args.endpointId.trim() ? args.endpointId.trim() : undefined;
-
-        const decision = await ctx.callbacks.requestApproval({
-          channelId: grant.channelId,
-          taskId: grant.taskId,
-          runId: grant.runId,
-          agentId: grant.agentId,
-          actionKind: "external_send",
-          title: `确认在 GitHub ${repo} 创建 Issue：${title.slice(0, 60)}`,
-          detail: {
-            toolName: "github_issue_create",
-            repo,
-            title,
-            ...(body ? { text: body } : {}),
-            ...(labels?.length ? { labels } : {}),
-            ...(endpointId ? { endpointId } : {}),
-          },
-        });
-        if (decision !== "approved") {
-          throw new Error("用户已取消创建 GitHub Issue。");
-        }
-
-        return ctx.callbacks.onGitHubIssueCreate({
-          ...(endpointId ? { endpointId } : {}),
-          repo,
-          title,
-          ...(body ? { body } : {}),
-          ...(labels?.length ? { labels } : {}),
-        });
-      }
-
-      case "github_watcher_list": {
-        if ((grant.externalTrustScope ?? "owner") !== "owner") {
-          throw new Error("仅主人会话可查看 GitHub 仓库监听规则。");
-        }
-        return ctx.store.background.listGitHubWatchers(grant.agent.orgId);
       }
 
       case "web_watcher_list": {

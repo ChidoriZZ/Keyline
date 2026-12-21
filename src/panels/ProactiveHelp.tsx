@@ -1,0 +1,202 @@
+import { invoke } from "@tauri-apps/api/core";
+import { composerDraftCache, matterDraftKey } from "./draft-cache";
+import { useQuietSuggestion, useSuggestionImpression } from "./useQuietSuggestion";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
+import type { ProactiveKind, ProactiveSuggestion } from "../../packages/agent/proactive-types.ts";
+import type { ReuseSource } from "../shared/proactive-revision";
+import { useI18n } from "../shared/i18n";
+import { ScheduleRevision, scheduleRequest, type ScheduleProposal } from "./ScheduleRevision";
+import { ProactiveRevision } from "./ProactiveRevision";
+import { ProactiveTool } from "./ProactiveTool";
+import { ProactiveDraft } from "./ProactiveDraft";
+import { SuggestionRow } from "./SuggestionRow";
+
+type Source = { draftKey?: string | null; orgId?: string; runId?: string; taskId?: string; stream?: HTMLElement | null };
+type Offer = {
+  ticket: string;
+  collapsed?: boolean;
+  mode: "smart" | "prepare";
+  projectId?: string;
+  agentId?: string;
+  channelId?: string;
+  schedule?: ScheduleProposal;
+  suggestion: ProactiveSuggestion;
+};
+type Reaction = "shown" | "later" | "never" | "tried" | "collapsed" | "saved";
+export const ProactiveActions = createContext<{
+  open: (kind: ProactiveKind, id: string, reuse?: ReuseSource) => void;
+  saved: () => void;
+  openTask?: (id:string)=>void;
+  editTrigger?: (kind:"watcher"|"signal_flow"|"github_watcher", id:string)=>void;
+  editSchedule?: (id:string)=>void;
+} | null>(null);
+
+function request<T>(args: Record<string, unknown>) {
+  return invoke<T>("agent_workspace_rpc", { method: "proactive_help", args });
+}
+
+export function ProactiveHelp({ orgId, runId, taskId, stream, draftKey }: Source) {
+  const { locale } = useI18n();
+  const key = draftKey ?? (taskId ? matterDraftKey(taskId) : undefined);
+  const scope = orgId && (runId || taskId) ? JSON.stringify([orgId, runId, taskId, locale]) : undefined;
+  const [offer] = useQuietSuggestion(scope, 350, () => request<Offer | null>({ orgId, runId, taskId, locale }), key);
+  return orgId && offer ? <Suggestion key={offer.ticket} orgId={orgId} offer={offer} stream={stream} draftKey={key} /> : null;
+}
+
+// Load once per visible set of rules. A workspace refresh must not erase an in-progress review.
+export function ScheduleInsight({orgId,ids,onTask}:{orgId?:string | null;ids:string[];onTask:(id:string)=>void}) {
+  const {locale}=useI18n();
+  const scope = orgId && ids.length ? JSON.stringify([orgId, ids, locale]) : undefined;
+  const [offer] = useQuietSuggestion(scope, 500, () =>
+    scheduleRequest<Offer | null>({orgId, action:"insights", ids, locale}));
+  return orgId && offer && ids.includes(offer.suggestion.existingId ?? "")
+    ? <Suggestion key={offer.ticket} orgId={orgId} offer={offer} onTask={onTask}/> : null;
+}
+
+function Suggestion({ orgId, offer, stream, onTask, draftKey }: { draftKey?: string; orgId: string; offer: Offer; stream?: HTMLElement | null; onTask?:(id:string)=>void }) {
+  const { tr } = useI18n();
+  const actions = useContext(ProactiveActions);
+  const { suggestion, ticket } = offer;
+  const { kind, title, reason, existingId, intent } = suggestion;
+  const [working, setWorking] = useState(false);
+  const [updated, setUpdated] = useState(false);
+  // Keep the answer in sight in shallow panes, even for a live calculation.
+  const [expanded, setExpanded] = useState(() => intent !== "reuse" && !offer.collapsed
+    && (offer.schedule?.explicit || offer.mode === "prepare" || (kind === "calculator" && (stream?.clientHeight ?? window.innerHeight) >= 480)));
+  const [visited, setVisited] = useState(expanded);
+  const [hidden, setHidden] = useState(false);
+  const [saved, setSaved] = useState<{ kind: ProactiveKind; id?: string }>();
+  const [error, setError] = useState(false);
+  const badge = useRef<HTMLDivElement>(null);
+  const touched = useRef(false);
+  const revealUntil = useRef(0);
+
+  // A trial or editor can grow after its RPC completes. Only reveal content
+  // the user just requested. A wheel or touch scroll immediately takes priority.
+  useEffect(() => {
+    const panel = badge.current?.parentElement;
+    if (!stream || !panel || !expanded || hidden || saved) return;
+    const cancel = () => { revealUntil.current = 0; };
+    const resize = new ResizeObserver(() => {
+      if (performance.now() >= revealUntil.current || document.hidden) return;
+      const viewport = stream.getBoundingClientRect();
+      const box = panel.getBoundingClientRect();
+      if (box.top >= viewport.bottom || box.bottom <= viewport.top) return;
+      const overflow = box.bottom - viewport.bottom + 18;
+      if (overflow <= 0) return;
+      // For a tall editor keep the first fields visible on opening. A trial
+      // requested from within the editor reveals its result and actions.
+      const opening = badge.current?.contains(document.activeElement);
+      const room = Math.max(0, box.top - viewport.top - 12);
+      stream.scrollTop += opening ? Math.min(overflow, room) : overflow;
+    });
+    resize.observe(panel);
+    stream.addEventListener("wheel", cancel, { passive: true });
+    stream.addEventListener("touchmove", cancel, { passive: true });
+    return () => {
+      resize.disconnect();
+      stream.removeEventListener("wheel", cancel);
+      stream.removeEventListener("touchmove", cancel);
+    };
+  }, [stream, expanded, hidden, saved]);
+
+  useSuggestionImpression(badge, ticket, touched, () => {
+    void request({ orgId, ticket, action: offer.collapsed ? "collapsed" : "shown" }).then(ok => {
+      if (!ok) setHidden(true);
+    }).catch(() => {});
+  });
+
+  // Let the next message take priority, without discarding an opened editor.
+  useEffect(() => {
+    if (!draftKey || visited || saved || hidden) return;
+    return composerDraftCache.subscribe(draftKey, () => {
+      if (composerDraftCache.hasNonEmpty(draftKey)) setHidden(true);
+    });
+  }, [draftKey, visited, saved, hidden]);
+
+  function react(action: Reaction) {
+    touched.current = true;
+    const dismiss = action === "never" || action === "later";
+    setError(false);
+    void request({ orgId, ticket, action }).then(() => {
+      if (dismiss) setHidden(true);
+    }).catch(() => { if (dismiss) setError(true); });
+  }
+
+  function collapse() {
+    setExpanded(false);
+    if (!updated) react("collapsed");
+  }
+  if (hidden) return null;
+  const automation = saved?.kind === "schedule" || saved?.kind === "watcher";
+  if (saved) return <div className="ph-help ph-feedback" role="status">
+    <span>{automation ? tr("已保存，规则仍暂停", "Saved and paused")
+      : saved.kind === "partner" ? tr("伙伴已创建", "Partner created")
+      : tr("已保存", "Saved")}</span>
+    {saved.id && actions && <button onClick={() => actions.open(saved.kind, saved.id!)}>
+      {automation ? tr("查看规则", "View rule") : tr("打开", "Open")}
+    </button>}
+  </div>;
+
+  const label = intent === "revise" ? tr("查看调整", "Review changes") : {
+    calculator: tr("调整参数", "Adjust values"), tool: suggestion.slug ? tr("试用工具", "Try tool") : tr("查看工具草稿", "Review tool draft"),
+    partner: tr("查看名片", "Review partner"), skill: tr("查看规范", "Review guidelines"),
+    shortcut: tr("试用快捷指令", "Try shortcut"), schedule: tr("查看定时", "Review schedule"),
+    watcher: tr("查看监听", "Review trigger"),
+  }[kind];
+  const editorTitle = intent === "revise" ? title : {
+    partner: tr("新建伙伴", "Create partner"), skill: tr("保存工作规范", "Save guidelines"),
+    shortcut: tr("新建快捷指令", "Create shortcut"), schedule: tr("定时任务草稿", "Schedule draft"),
+    watcher: tr("文件夹监听草稿", "Folder trigger draft"), calculator: title, tool: title,
+  }[kind];
+  const reuseLabel = kind === "partner" ? tr("打开伙伴", "Open partner")
+    : kind === "shortcut" ? tr("使用原指令", "Use shortcut")
+    : kind === "schedule" || kind === "watcher" ? tr("查看规则", "View rule")
+    : kind === "skill" ? tr("查看技能", "View skill") : tr("打开工具", "Open tool");
+  const shared = {
+    orgId, suggestion,
+    onSaved: (id?: string, savedKind?: ProactiveKind) => {
+      react("saved");
+      setSaved({ id, kind: savedKind ?? kind });
+      actions?.saved();
+    },
+    onClose: () => { setVisited(false); collapse(); },
+    onOpen: actions ? (id: string) => actions.open("tool", id) : undefined,
+  };
+  return <section className="ph-help" data-expanded={expanded || undefined} aria-label={title}
+    onClickCapture={event => {
+      if ((event.target as Element).closest("button,summary")) revealUntil.current = performance.now() + 2200;
+    }}>
+    <SuggestionRow badge={badge} kind={kind} title={expanded ? editorTitle : title} reason={reason} disabled={working}
+      expanded={intent === "reuse" ? undefined : expanded} updated={updated}
+      action={intent === "reuse" ? reuseLabel : expanded ? tr("收起", "Collapse")
+        : updated ? tr("版本记录", "History") : label}
+      onDismiss={() => updated ? setHidden(true) : react("later")}
+      onNever={updated ? undefined : () => react("never")}
+      onAction={() => {
+        if (intent === "reuse" && existingId) {
+          react("tried");
+          setHidden(true);
+          actions?.open(kind, existingId, { orgId, agentId: offer.agentId, projectId: offer.projectId });
+          return;
+        }
+        if (expanded) return collapse();
+        setVisited(true);
+        setExpanded(true);
+        react("tried");
+      }} />
+    {visited && <div hidden={!expanded} className="ph-body">
+      {intent === "revise" && existingId && kind === "schedule" && offer.schedule ?
+        <ScheduleRevision id={existingId} orgId={orgId} proposal={offer.schedule} ticket={ticket}
+          onBusy={setWorking} onTask={onTask ?? actions?.openTask} onClose={collapse}
+          onChanged={()=>{setUpdated(true);actions?.saved();}}/>
+        : intent === "revise" && existingId && (kind === "partner" || kind === "shortcut") ?
+        <ProactiveRevision id={existingId} kind={kind} orgId={orgId} projectId={offer.projectId}
+          ticket={ticket} additions={suggestion.brief} onBusy={setWorking}
+          onClose={collapse} onChanged={() => { setUpdated(true); actions?.saved(); }}/>
+        : kind === "calculator" || kind === "tool" ? <ProactiveTool {...shared} />
+        : <ProactiveDraft {...shared} agentId={offer.agentId} projectId={offer.projectId} channelId={offer.channelId} />}
+    </div>}
+    {error && <span role="alert">{tr("未能保存偏好，请重试", "Could not save preference. Please retry.")}</span>}
+  </section>;
+}

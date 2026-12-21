@@ -1,16 +1,21 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { useCallback, useEffect, useState } from "react";
-import { Button } from "../../packages/ui/index.js";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { Button, Modal, TextField } from "../../packages/ui/index.js";
+import { useNotice } from "../shared/FloatingNotice";
 import { openKeylineAccountAuthModal } from "../shared/AccountAuthModal";
 import {
   pickRemoteApproveOptionId,
   pickRemoteRejectOptionId,
 } from "../shared/approval-presentation";
 import {
+  deviceDisplayName,
+  deviceNameForId,
   formatCloudRegionLabel,
   formatCloudWsStatusLabel,
+  otherComputers,
   summarizeAvailableDeviceEngines,
+  type CloudDeviceView,
   type CloudRemoteApprovalView,
   type CloudStatusSnapshotView,
 } from "../shared/cloud-presentation";
@@ -46,27 +51,93 @@ function deriveAccountInitial(displayName?: string, email?: string): string {
   return raw ? raw.slice(0, 1).toUpperCase() : "K";
 }
 
+function DeviceRemarkEditor({ device, onClose, onSaved }: {
+  device: CloudDeviceView;
+  onClose: () => void;
+  onSaved: (status: CloudStatusSnapshotView) => void;
+}) {
+  const { tr } = useI18n();
+  const formId = useId();
+  const input = useRef<HTMLInputElement>(null);
+  const [draft, setDraft] = useState(device.remark ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const remark = draft.trim();
+  const changed = remark !== (device.remark ?? "");
+  useEffect(() => { input.current?.select(); }, []);
+
+  const save = async () => {
+    if (saving || !changed) return;
+    setSaving(true);
+    setError("");
+    try {
+      const { status } = await workspaceRpc<{ status: CloudStatusSnapshotView }>("cloud_device_remark", {
+        deviceId: device.deviceId, remark,
+      });
+      onSaved(status);
+      onClose();
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : typeof failure === "string" ? failure
+        : tr("保存备注失败，请重试。", "Could not save this label. Try again."));
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal
+      open
+      size="compact"
+      title={tr("设备备注", "Device label")}
+      description={tr("设备原名 · {name}", "Device name · {name}", { name: device.name })}
+      onCancel={() => { if (!saving) onClose(); }}
+      actions={<>
+        <Button variant="text" disabled={saving} onClick={onClose}>{tr("取消", "Cancel")}</Button>
+        <Button type="submit" form={formId} variant="filled" disabled={saving || !changed}>
+          {saving ? tr("保存中…", "Saving…") : remark || !device.remark ? tr("保存", "Save") : tr("恢复原名", "Restore name")}
+        </Button>
+      </>}
+    >
+      <form id={formId} onSubmit={event => { event.preventDefault(); void save(); }}>
+        <TextField
+          ref={input}
+          className="settings-control"
+          aria-label={tr("设备备注", "Device label")}
+          placeholder={device.name}
+          autoComplete="off"
+          maxLength={32}
+          value={draft}
+          onChange={event => { setDraft(event.target.value); setError(""); }}
+          disabled={saving}
+        />
+        <div className="settings-note sync-device-hint">
+          <span>{tr("留空恢复原名，仅对本账号生效。", "Leave blank to use the original name. Only visible to you.")}</span>
+          <span>{draft.length}/32</span>
+        </div>
+        {error && <p className="settings-error" role="alert">{error}</p>}
+      </form>
+    </Modal>
+  );
+}
+
 export function AccountSettings({
-  onOpenCloudSync,
+  onOpenBackup,
+  onOpenServices,
 }: {
-  onOpenCloudSync?: () => void;
+  onOpenBackup?: () => void;
+  onOpenServices?: () => void;
 }) {
   const { tr } = useI18n();
   const [cloudStatus, setCloudStatus] = useState<CloudStatusSnapshotView | null>(null);
-  const [syncProvider, setSyncProvider] = useState<string>("none");
   const [busy, setBusy] = useState(false);
   const [kickingDeviceId, setKickingDeviceId] = useState<string | null>(null);
-  const [notice, setNotice] = useState("");
-  const [error, setError] = useState("");
+  const [remarkTarget, setRemarkTarget] = useState<{ deviceId: string; account: string }>();
+  const showNotice = useNotice();
+  const setError = useNotice("error");
 
   const load = useCallback(async () => {
     try {
-      const [status, syncCfg] = await Promise.all([
-        workspaceRpc<CloudStatusSnapshotView>("cloud_status_get", { refreshMeta: true, refreshDevices: true }),
-        workspaceRpc<{ provider?: string }>("workspace_sync_config_get").catch(() => null),
-      ]);
+      const status = await workspaceRpc<CloudStatusSnapshotView>("cloud_status_get", { refreshMeta: true, refreshDevices: true });
       setCloudStatus(status);
-      if (syncCfg?.provider) setSyncProvider(syncCfg.provider);
     } catch (failure) {
       setError(typeof failure === "string" ? failure : trCurrent("读取账号状态失败。", "Failed to load account status."));
     }
@@ -95,11 +166,11 @@ export function AccountSettings({
   const handleRefreshDevices = async () => {
     setBusy(true);
     setError("");
-    setNotice("");
+    showNotice("");
     try {
       const res = await workspaceRpc<{ status: CloudStatusSnapshotView }>("cloud_devices_refresh");
       if (res?.status) setCloudStatus(res.status);
-      setNotice(tr("已刷新在线设备状态。", "Refreshed online device status."));
+      showNotice(tr("已刷新在线设备状态。", "Refreshed online device status."));
     } catch (failure) {
       setError(typeof failure === "string" ? failure : tr("刷新设备列表失败。", "Failed to refresh device list."));
     } finally {
@@ -110,11 +181,11 @@ export function AccountSettings({
   const handleKickDevice = async (deviceId: string, deviceName: string) => {
     setKickingDeviceId(deviceId);
     setError("");
-    setNotice("");
+    showNotice("");
     try {
       const res = await workspaceRpc<{ status: CloudStatusSnapshotView }>("cloud_device_kick", { deviceId });
       if (res?.status) setCloudStatus(res.status);
-      setNotice(tr("已下线设备「{deviceName}」。", "Signed out device \"{deviceName}\".", { deviceName }));
+      showNotice(tr("已下线设备「{deviceName}」。", "Signed out device \"{deviceName}\".", { deviceName }));
     } catch (failure) {
       setError(typeof failure === "string" ? failure : tr("踢出设备失败。", "Failed to sign out device."));
     } finally {
@@ -131,7 +202,7 @@ export function AccountSettings({
     if (!resolvedApprovalId) return;
     setBusy(true);
     setError("");
-    setNotice("");
+    showNotice("");
     try {
       const res = await workspaceRpc<{ status?: CloudStatusSnapshotView }>("cloud_approval_resolve", {
         approvalId: resolvedApprovalId,
@@ -142,7 +213,7 @@ export function AccountSettings({
       if (res?.status && typeof res.status === "object" && "signedIn" in res.status) {
         setCloudStatus(res.status);
       }
-      setNotice(
+      showNotice(
         status === "approved"
           ? tr("已远程批准「{title}」。", "Remotely approved \"{title}\".", { title: ap.title })
           : tr("已远程拒绝「{title}」。", "Remotely rejected \"{title}\".", { title: ap.title }),
@@ -163,15 +234,11 @@ export function AccountSettings({
   const handleLogout = async () => {
     setBusy(true);
     setError("");
-    setNotice("");
+    showNotice("");
     try {
       const next = await workspaceRpc<CloudStatusSnapshotView>("cloud_auth_logout");
       setCloudStatus(next);
-      if (syncProvider === "keyline_cloud") {
-        await workspaceRpc("workspace_sync_config_update", { config: { provider: "none" } }).catch(() => {});
-        setSyncProvider("none");
-      }
-      setNotice(tr("已退出 Keyline 账号，本机数据均完整保留。", "Signed out of your Keyline account. All local data remains intact."));
+      showNotice(tr("已退出 Keyline 账号，本机数据均完整保留。", "Signed out of your Keyline account. All local data remains intact."));
     } catch (failure) {
       setError(typeof failure === "string" ? failure : tr("退出登录失败。", "Failed to sign out."));
     } finally {
@@ -180,7 +247,13 @@ export function AccountSettings({
   };
 
   const signedIn = Boolean(cloudStatus?.signedIn && cloudStatus.user);
-  const onlinePeersCount = (cloudStatus?.devices ?? []).filter((d) => !d.isCurrentDevice && d.online).length;
+  const cloudInactive = cloudStatus?.personalCloudEnabled === false;
+  const account = cloudStatus?.serverUrl + "/" + cloudStatus?.user?.id;
+  const editingDevice = cloudStatus?.supportsDeviceRemarks && remarkTarget?.account === account
+    ? cloudStatus.devices.find(d => d.deviceId === remarkTarget.deviceId)
+    : undefined;
+  const computers = cloudStatus ? otherComputers(cloudStatus) : [];
+  const onlinePeersCount = computers.filter(d => d.online).length;
 
   return (
     <div className="settings-page sync-page">
@@ -195,11 +268,11 @@ export function AccountSettings({
                 </svg>
               </div>
               <div className="account-welcome-copy">
-                <div className="account-welcome-title">{tr("登录统一的 Keyline 账号", "Sign in with a Unified Keyline Account")}</div>
+                <div className="account-welcome-title">{tr("登录 Keyline", "Sign in to Keyline")}</div>
                 <div className="account-welcome-sub">
                   {tr(
-                    "一个账号作为所有官方云能力的底层身份，登录后即可按需开启云同步、同事工位远程协作、异机审批，以及后续的移动端与组织团队协作。",
-                    "One account powers all official cloud capabilities. Sign in to enable Cloud Sync, remote workstation collaboration, remote approvals, and upcoming mobile and team features as needed.",
+                    "登录后可免费使用基础 AI 额度、加入团队和接收分享。远程访问和跨设备审批需开通个人云服务。",
+                    "Sign in for a free AI allowance, team membership and shared resources. Remote access and approvals require personal cloud.",
                   )}
                 </div>
               </div>
@@ -207,29 +280,29 @@ export function AccountSettings({
 
             <div className="account-benefit-grid">
               <div className="account-benefit-item">
-                <span className="account-benefit-title">{tr("多设备云同步", "Multi-Device Cloud Sync")}</span>
+                <span className="account-benefit-title">{tr("我的设备", "My Devices")}</span>
                 <span className="account-benefit-desc">
                   {tr(
-                    "伙伴、项目、Wiki、记忆与对话增量同步，三方合并防覆盖",
-                    "Incremental sync for Partners, projects, Wiki, memory, and conversations with 3-way merge protection",
+                    "从手机或另一台电脑访问在线电脑，在原电脑上继续工作。",
+                    "Connect from a phone or another computer to keep working on the original computer while it is online.",
                   )}
                 </span>
               </div>
               <div className="account-benefit-item">
-                <span className="account-benefit-title">{tr("同事工位 & 异机审批", "Remote Workstations & Approvals")}</span>
+                <span className="account-benefit-title">{tr("异机审批", "Remote Approvals")}</span>
                 <span className="account-benefit-desc">
                   {tr(
-                    "远程派活给其他在线电脑、附件无感飞传与跨机审批拍板",
-                    "Dispatch tasks to other online computers, seamlessly transfer attachments, and handle cross-device approvals",
+                    "在其他已登录设备上批准或拒绝任务请求。",
+                    "Approve or reject requests from another signed-in device.",
                   )}
                 </span>
               </div>
               <div className="account-benefit-item">
-                <span className="account-benefit-title">{tr("移动端 & 组织协作", "Mobile & Team Collaboration")}</span>
+                <span className="account-benefit-title">{tr("团队分享", "Team sharing")}</span>
                 <span className="account-benefit-desc">
                   {tr(
-                    "统一账号体系平滑衔接后续手机端遥控与多人团队协作",
-                    "A unified account foundation ready for upcoming mobile remote control and team collaboration",
+                    "加入团队后可查看成员分享的资源。个人任务和对话保持私密。",
+                    "See resources shared by members. Your tasks and chats stay private.",
                   )}
                 </span>
               </div>
@@ -242,7 +315,7 @@ export function AccountSettings({
                 onClick={() => openKeylineAccountAuthModal({
                   onSuccess: (next) => {
                     setCloudStatus(next);
-                    setNotice(
+                    showNotice(
                       tr("欢迎使用 Keyline，{name}。", "Welcome to Keyline, {name}.", {
                         name: next.user?.displayName || next.user?.email || trCurrent("Keyline 用户", "Keyline User"),
                       }),
@@ -278,7 +351,9 @@ export function AccountSettings({
                     </span>
                   </div>
                   <div className="sync-hero-sub">
-                    {cloudStatus?.user?.email} · {tr("当前设备「{deviceName}」", "This device \"{deviceName}\"", { deviceName: cloudStatus?.deviceName ?? "" })}
+                    {cloudStatus?.user?.email} · {tr("当前设备「{deviceName}」", "This device \"{deviceName}\"", {
+                      deviceName: deviceNameForId(cloudStatus, cloudStatus?.deviceId, cloudStatus?.deviceName ?? ""),
+                    })}
                   </div>
                 </div>
               </div>
@@ -293,100 +368,131 @@ export function AccountSettings({
             </div>
           </SettingsGroup>
 
-          <SettingsGroup title={tr("已连通的云能力", "Connected Cloud Capabilities")}>
-            <SettingsRow
-              label={tr("多设备云同步", "Multi-Device Cloud Sync")}
-              description={
-                syncProvider === "keyline_cloud"
-                  ? tr(
-                    "当前已开启 Keyline 官方云同步，数据实时在多台设备间增量对齐。",
-                    "Keyline Cloud Sync is active. Data syncs incrementally across your devices in real time.",
-                  )
-                  : tr(
-                    "账号已就绪，前往云同步页面可一键开启或切换为官方云同步。",
-                    "Your account is ready. Open Cloud Sync settings to enable or switch to Keyline Cloud Sync.",
-                  )
-              }
-            >
-              <div className="sync-inline-controls">
-                <span className={`sync-pill ${syncProvider === "keyline_cloud" ? "is-green" : "is-idle"}`}>
-                  {syncProvider === "keyline_cloud"
-                    ? tr("官方云已开启", "Keyline Cloud Active")
-                    : tr("未设为官方云", "Not Set to Keyline Cloud")}
-                </span>
-                {onOpenCloudSync && (
-                  <Button variant="capsule" size="small" onClick={onOpenCloudSync}>
-                    {tr("云同步设置", "Cloud Sync Settings")}
-                  </Button>
+          <SettingsGroup title={tr("我的设备", "My Devices")}>
+            {cloudInactive ? (
+              <SettingsRow label={tr("个人云服务未开通", "Personal cloud inactive")}
+                description={tr("开通后可远程访问电脑、查看近期记录和同步资料。本机工作和备份不受影响。", "Activate to access computers remotely, view recent activity and sync data. Local work and backups remain available.")}>
+                {onOpenServices && (
+                  <Button variant="filled" size="small" onClick={onOpenServices}>{tr("查看套餐", "View plans")}</Button>
                 )}
-              </div>
-            </SettingsRow>
-            <SettingsRow
-              label={tr("同事工位与异机协同", "Remote Workstations & Collaboration")}
-              description={tr(
-                "通过实时加密通道查看其他在线电脑的可用引擎、远程派活、飞传附件与异机审批。",
-                "View available runtimes on your other online computers, dispatch remote tasks, transfer attachments, and handle remote approvals over an encrypted real-time channel.",
-              )}
-            >
-              <span className={`sync-pill ${onlinePeersCount > 0 ? "is-green" : "is-idle"}`}>
-                {onlinePeersCount > 0
-                  ? tr(
-                    "{count} 台在线同事工位",
-                    onlinePeersCount === 1 ? "{count} online workstation" : "{count} online workstations",
-                    { count: onlinePeersCount },
-                  )
-                  : tr("暂无其他在线设备", "No other online devices")}
-              </span>
-            </SettingsRow>
-            <SettingsRow
-              label={tr("移动端与多人组织协作", "Mobile & Team Collaboration")}
-              description={tr(
-                "后续移动端遥控与多人共享工作区将直接沿用当前 Keyline 账号体系。",
-                "Upcoming mobile remote control and shared team workspaces will use this same Keyline account.",
-              )}
-            >
-              <span className="sync-pill is-idle">{tr("敬请期待", "Coming Soon")}</span>
-            </SettingsRow>
+              </SettingsRow>
+            ) : (
+              <SettingsRow
+                label={tr("远程访问", "Remote Access")}
+                description={tr(
+                  "任务在所选电脑上运行。离线时可查看已上传的记录，新任务会等它上线后执行。",
+                  "Tasks run on the selected computer. While it is offline, view saved records and queue tasks until it reconnects.",
+                )}
+              >
+                <span className={`sync-pill ${onlinePeersCount > 0 ? "is-green" : "is-idle"}`}>
+                  {onlinePeersCount > 0
+                    ? tr(
+                      "{count} 台电脑在线",
+                      onlinePeersCount === 1 ? "{count} online workstation" : "{count} online workstations",
+                      { count: onlinePeersCount },
+                    )
+                    : tr("暂无其他在线电脑", "No other online computers")}
+                </span>
+              </SettingsRow>
+            )}
+            {!cloudInactive && isTauri() && typeof cloudStatus?.projectionEnabled === "boolean" && (
+              <SettingsRow label={tr("自动上传近期记录", "Upload recent activity automatically")}
+                description={tr(
+                  "将本机伙伴、任务、近期消息和执行记录上传到自己的账号，方便离线查看。关闭后保留已上传的记录。",
+                  "Upload partners, tasks, recent messages and run history to your account so you can view them while this computer is offline. Turning this off keeps previous uploads.",
+                )}>
+                <Button variant="glass" size="small" disabled={busy} onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const next = await workspaceRpc<CloudStatusSnapshotView>("cloud_projection_set", {
+                      userId: cloudStatus.user?.id, serverUrl: cloudStatus.serverUrl, enabled: !cloudStatus.projectionEnabled,
+                    });
+                    setCloudStatus(next);
+                  } catch (e) { setError(String(e)); }
+                  finally { setBusy(false); }
+                }}>
+                  {cloudStatus.projectionEnabled ? tr("关闭自动上传", "Stop uploads") : tr("开启自动上传", "Enable uploads")}
+                </Button>
+              </SettingsRow>
+            )}
+            {onOpenBackup && (
+              <SettingsRow label={tr("换用新电脑", "Move to a new computer")}
+                description={tr(
+                  "在原电脑上导出备份，再到新电脑上导入。请单独迁移项目文件和配置执行引擎。",
+                  "Export a backup on the original computer and import it on the new one. Transfer project files and set up runtimes separately.",
+                )}>
+                <Button variant="capsule" size="small" onClick={onOpenBackup}>
+                  {tr("备份与恢复", "Backup & Restore")}
+                </Button>
+              </SettingsRow>
+            )}
           </SettingsGroup>
 
           {(cloudStatus?.devices?.length ?? 0) > 0 && (
             <SettingsGroup
-              title={tr("已登录设备与同事工位（{count}）", "Signed-In Devices & Workstations ({count})", {
+              title={tr("已登录设备（{count}）", "Signed-In Devices & Workstations ({count})", {
                 count: cloudStatus!.devices.length,
               })}
             >
               {cloudStatus!.devices.map((dev) => {
                 const engines = summarizeAvailableDeviceEngines(dev);
+                const name = deviceDisplayName(dev);
+                const isCurrent = dev.isCurrentDevice || dev.deviceId === cloudStatus?.deviceId;
+                const canVisit = !cloudInactive && isTauri() && computers.some(computer => computer.deviceId === dev.deviceId);
                 return (
                   <SettingsRow
                     key={dev.deviceId}
+                    className="sync-device-row"
                     label={
                       <span className="sync-device-label">
                         <span className={`sync-dot-pill ${dev.online ? "is-ok" : "is-idle"}`}>
                           <span className="sync-dot" aria-hidden="true" />
                           {dev.online ? tr("在线", "Online") : tr("离线", "Offline")}
                         </span>
-                        <span>{dev.name}</span>
-                        {dev.isCurrentDevice && <span className="sync-pill is-accent">{tr("本机", "This Device")}</span>}
+                        <span className="sync-device-name" title={name}>{name}</span>
+                        {isCurrent && <span className="sync-pill is-accent">{tr("本机", "This Device")}</span>}
                       </span>
                     }
                     description={[
+                      name !== dev.name ? dev.name : null,
                       `${formatPlatformLabel(dev.platform)}${dev.arch ? ` (${dev.arch})` : ""}`,
                       engines.length > 0
                         ? tr("引擎：{engines}", "Runtimes: {engines}", { engines: engines.join(" / ") })
-                        : tr("未检测到外部 CLI", "No external CLI detected"),
+                        : null,
                       tr("最近活跃：{time}", "Last active: {time}", { time: formatRelativeTime(dev.lastSeenAt) }),
-                    ].join(" · ")}
+                    ].filter(Boolean).join(" · ")}
                   >
-                    {!dev.isCurrentDevice && (
-                      <Button
-                        variant="text"
-                        size="small"
-                        disabled={kickingDeviceId === dev.deviceId}
-                        onClick={() => void handleKickDevice(dev.deviceId, dev.name)}
-                      >
-                        {kickingDeviceId === dev.deviceId ? tr("下线中…", "Signing out…") : tr("下线设备", "Sign Out Device")}
-                      </Button>
+                    {(!isCurrent || cloudStatus?.supportsDeviceRemarks) && (
+                      <div className="sync-inline-controls">
+                        {canVisit && (
+                          <Button variant="capsule" size="small"
+                            disabled={kickingDeviceId === dev.deviceId}
+                            onClick={() => window.dispatchEvent(new CustomEvent("keyline:open-remote-workspace", {
+                              detail: { deviceId: dev.deviceId },
+                            }))}
+                          >
+                            {dev.online ? tr("远程访问", "Remote Access") : tr("查看记录与排队", "Records & Queue")}
+                          </Button>
+                        )}
+                        {cloudStatus?.supportsDeviceRemarks && (
+                          <Button
+                            variant="text"
+                            size="small"
+                            disabled={kickingDeviceId === dev.deviceId}
+                            onClick={() => setRemarkTarget({ deviceId: dev.deviceId, account })}
+                          >
+                            {dev.remark ? tr("修改备注", "Edit label") : tr("设置备注", "Add label")}
+                          </Button>
+                        )}
+                        {!isCurrent && <Button
+                          variant="text"
+                          size="small"
+                          disabled={kickingDeviceId === dev.deviceId}
+                          onClick={() => void handleKickDevice(dev.deviceId, name)}
+                        >
+                          {kickingDeviceId === dev.deviceId ? tr("下线中…", "Signing out…") : tr("下线设备", "Sign Out Device")}
+                        </Button>}
+                      </div>
                     )}
                   </SettingsRow>
                 );
@@ -394,7 +500,16 @@ export function AccountSettings({
             </SettingsGroup>
           )}
 
-          {(cloudStatus?.remotePendingApprovals?.length ?? 0) > 0 && (
+          {editingDevice && (
+            <DeviceRemarkEditor
+              device={editingDevice}
+              onClose={() => setRemarkTarget(undefined)}
+              onSaved={status => setCloudStatus(current => current?.serverUrl === status.serverUrl
+                && current.user?.id === status.user?.id ? status : current)}
+            />
+          )}
+
+          {!cloudInactive && (cloudStatus?.remotePendingApprovals?.length ?? 0) > 0 && (
             <SettingsGroup
               title={tr("异机待办审批（{count}）", "Pending Remote Approvals ({count})", {
                 count: cloudStatus!.remotePendingApprovals.length,
@@ -406,7 +521,9 @@ export function AccountSettings({
                   label={
                     <span className="sync-device-label">
                       <span className="sync-pill is-warm">
-                        {tr("来自「{deviceName}」", "From \"{deviceName}\"", { deviceName: ap.requestDeviceName })}
+                        {tr("来自「{deviceName}」", "From \"{deviceName}\"", {
+                          deviceName: deviceNameForId(cloudStatus, ap.requestDeviceId, ap.requestDeviceName),
+                        })}
                       </span>
                       <span>{ap.title}</span>
                     </span>
@@ -442,8 +559,6 @@ export function AccountSettings({
         </>
       )}
 
-      {notice && <p className="settings-note" role="status">{notice}</p>}
-      {error && <p className="settings-error keyline-error-text" role="alert">{error}</p>}
     </div>
   );
 }

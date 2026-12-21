@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { PartnerAvatar } from "../../panels/PartnerAvatar.tsx";
 import {
   APPROVAL_ACTION_KIND_LABELS,
@@ -14,14 +14,16 @@ import {
   MobileNavBar,
   RefreshIcon,
 } from "./MobilePrimitives.tsx";
-import { formatMobileTime } from "./mobile-helpers.ts";
+import { formatMobileTime, mobileCardSummary } from "./mobile-helpers.ts";
 import type { MobileWorkspaceStore } from "./mobile-workspace-store.ts";
 
 export function MobileApprovalsTab({
   store,
+  leading,
   onOpenMatter,
 }: {
   store: MobileWorkspaceStore;
+  leading: ReactNode;
   onOpenMatter: (taskId: string) => void;
 }) {
   const { tr } = useI18n();
@@ -36,17 +38,17 @@ export function MobileApprovalsTab({
   return (
     <>
       <MobileNavBar
+        left={leading}
         title={tr("审批", "Approvals")}
-        subtitle={
-          approvals.length > 0
-            ? tr("{count} 项等待你确认", "{count} waiting for you", { count: approvals.length })
-            : tr("全部已处理", "All caught up")
-        }
+        subtitle={store.workstationOnline && approvals.length > 0
+          ? tr("{count} 项等待你确认", "{count} waiting for you", { count: approvals.length })
+          : null}
         right={
           <button
             type="button"
             className="m-nav-icon-btn"
             aria-label={tr("刷新审批", "Refresh approvals")}
+            disabled={store.refreshing}
             onClick={() => { void store.refreshWorkspace({ silent: false }); }}
           >
             <RefreshIcon spinning={store.refreshing} />
@@ -59,21 +61,7 @@ export function MobileApprovalsTab({
           <div className="m-empty-icon">
             <ApprovalsTabIcon active />
           </div>
-          <h3>{tr("暂无待审批事项", "No Pending Approvals")}</h3>
-          <p>
-            {tr(
-              "当电脑上的 AI 伙伴遇到高风险命令、关键方案拍板或外部发送确认时，会实时推送到这里供你一键审批。",
-              "When AI Partners on your computer pause for command confirmation, plan decisions, or external sends, they appear here in real time.",
-            )}
-          </p>
-          <button
-            type="button"
-            className="m-btn m-btn-secondary m-btn-sm"
-            style={{ marginTop: 6 }}
-            onClick={() => { void store.refreshWorkspace({ silent: false }); }}
-          >
-            {tr("检查最新状态", "Check for Updates")}
-          </button>
+          <h3>{store.workstationOnline ? tr("暂无待审批事项", "No Pending Approvals") : tr("电脑上线后可查看审批", "Review requests when the computer returns")}</h3>
         </div>
       ) : (
         <div className="m-flat-list">
@@ -87,7 +75,7 @@ export function MobileApprovalsTab({
               ?? (typeof (ap as unknown as Record<string, unknown>).agentName === "string"
                 ? String((ap as unknown as Record<string, unknown>).agentName)
                 : undefined);
-            const preview = ap.summary || detail.instantSummary || detail.reason || detail.command || "";
+            const preview = mobileCardSummary(ap.summary || detail.instantSummary || detail.reason || "") || detail.command || "";
 
             return (
               <button

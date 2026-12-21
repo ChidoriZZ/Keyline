@@ -13,7 +13,7 @@
  *   node scripts/keyline-cli.mjs plugin uninstall <slug> [--purge-data] [--json]
  *   node scripts/keyline-cli.mjs tool list [--json]
  *   node scripts/keyline-cli.mjs tool inspect <file.ktool|dir> [--json]
- *   node scripts/keyline-cli.mjs tool install <file.ktool|dir> [--project <id>] [--scope global|project|project_bound] [--json]
+ *   node scripts/keyline-cli.mjs tool install <file.ktool|dir> [--json]
  *   node scripts/keyline-cli.mjs tool run <slug> [--param key=value] [--json]
  *   node scripts/keyline-cli.mjs pack inspect <file.kpack> [--slug <slug>] [--json]
  *   node scripts/keyline-cli.mjs pack install <file.kpack> [--slug <slug>] [--conflict overwrite|skip|rename_copy] [--json]
@@ -31,6 +31,7 @@
  *   --json            Emit machine-readable JSON to stdout.
  */
 
+import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -187,6 +188,12 @@ function formatContributionCounts(summary) {
   if (!summary || typeof summary !== "object") return "无";
   const labels = [
     ["connectors", "连接器"],
+    ["accounts", "账号"],
+    ["skills", "配套技能"],
+    ["actions", "动作"],
+    ["resources", "资源"],
+    ["eventSources", "事件源"],
+    ["webApps", "网页应用"],
     ["workspaceHooks", "工作区钩子"],
     ["workspaceDiff", "Diff提供者"],
     ["workspacePanels", "面板"],
@@ -344,7 +351,7 @@ export async function runKeylineCli(argv) {
     if (sub === "inspect" || sub === "install") {
       const rawTarget = positional[2]?.trim() || flags.get("path") || "";
       if (!rawTarget) {
-        throw new Error(`用法：keyline tool ${sub} <file.ktool|dir>${sub === "install" ? " [--project <id>] [--scope global|project|project_bound]" : ""} [--json]`);
+        throw new Error(`用法：keyline tool ${sub} <file.ktool|dir> [--json]`);
       }
       const targetPath = resolveLocalCliPath(rawTarget);
       if (!fs.existsSync(targetPath)) {
@@ -363,13 +370,9 @@ export async function runKeylineCli(argv) {
         ].join("\n");
         return { output: asJson ? JSON.stringify(p, null, 2) : summary, data: p };
       }
-      const extraArgs = {
-        ...(flags.get("project") ? { projectId: flags.get("project") } : {}),
-        ...(flags.get("scope") ? { scopeMode: flags.get("scope") } : {}),
-      };
       const res = await callCliBridge(requireBridge(), "/rpc", {
         method: isDir ? "tool_import_package" : "tool_import_ktool",
-        args: isDir ? { sourceDir: targetPath, ...extraArgs } : { archivePath: targetPath, ...extraArgs },
+        args: isDir ? { sourceDir: targetPath } : { archivePath: targetPath },
       });
       const saved = res.result;
       return {
@@ -523,16 +526,16 @@ export async function runKeylineCli(argv) {
   if (printOnly) {
     return { output: url, data: { url } };
   }
-  const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
-  const openArgs = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+  const opener = process.platform === "darwin" ? "open" : process.platform === "win32" ? "rundll32.exe" : "xdg-open";
+  const openArgs = process.platform === "win32" ? ["url.dll,FileProtocolHandler", url] : [url];
   const res = spawnSync(opener, openArgs, { stdio: "inherit" });
-  if ((res.status ?? 0) !== 0) {
+  if (res.error || res.status !== 0) {
     throw new Error(`无法拉起 Keyline 深度链接：${url}`);
   }
   return { output: url, data: { url } };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (import.meta.main ?? (process.argv[1] && import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href)) {
   runKeylineCli(process.argv.slice(2))
     .then(({ output }) => {
       if (output) process.stdout.write(`${output}\n`);
