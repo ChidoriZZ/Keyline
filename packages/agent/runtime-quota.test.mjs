@@ -12,6 +12,8 @@ import {
   parseClaudeAuthStatusPayload,
   parseCodexQuotaPayload,
   parseStreamRateLimitObject,
+  resolveAgyFallbackModel,
+  resolveAgyQuotaGroup,
   RuntimeQuotaService,
 } from "./runtime-quota.ts";
 import { AgentStore } from "./store.ts";
@@ -705,4 +707,96 @@ test("RuntimeQuotaService classifies Hermes and OpenClaw billing modes cleanly",
   assert.equal(hermes?.billingMode, "mixed");
   assert.equal(openclaw?.planLabel, "多模型 / Gateway");
   assert.equal(openclaw?.billingMode, "mixed");
+});
+
+test("RuntimeQuotaService isolates Antigravity Claude/GPT vs Gemini quota pools and resolves verified fallbacks", async () => {
+  const now = Date.parse("2026-12-21T06:00:00Z");
+  const agyProvider = {
+    id: "rt:agy",
+    name: "Antigravity CLI",
+    kind: "cli_process",
+    preset: "agy",
+    command: "agy",
+    available: true,
+    config: { model: "gemini-2.5-pro" },
+    createdAt: now,
+    updatedAt: now,
+  };
+  const agyUnconfigured = {
+    ...agyProvider,
+    config: {},
+  };
+  const liveCatalog = {
+    configuredDefault: "gemini-2.5-pro",
+    models: [
+      { id: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash" },
+      { id: "gemini-2.5-pro", displayName: "Gemini 2.5 Pro", isDefault: true },
+      { id: "claude-sonnet-4-5", displayName: "Claude Sonnet 4.5" },
+    ],
+  };
+
+  assert.equal(resolveAgyQuotaGroup("claude-sonnet-4-5"), "Claude/GPT");
+  assert.equal(resolveAgyQuotaGroup("gemini-2.5-pro"), "Gemini");
+  assert.equal(resolveAgyFallbackModel(agyProvider, "claude-sonnet-4-5"), "gemini-2.5-pro");
+  assert.equal(resolveAgyFallbackModel(agyUnconfigured, "claude-sonnet-4-5"), undefined);
+  assert.equal(resolveAgyFallbackModel(agyUnconfigured, "claude-sonnet-4-5", liveCatalog), "gemini-2.5-pro");
+  assert.equal(resolveAgyFallbackModel(agyUnconfigured, "gemini-2.5-pro", liveCatalog), "claude-sonnet-4-5");
+  assert.equal(resolveAgyFallbackModel(agyProvider, "gemini-2.5-pro"), undefined);
+
+  let persistedState = null;
+  const makeService = () => new RuntimeQuotaService({
+    getLocalUsageByProvider: () => ({}),
+    loadPersistedState: () => persistedState,
+    savePersistedState: (s) => { persistedState = s; },
+    agyProbeOverride: async () => ({
+      code: 0,
+      stdout: JSON.stringify({
+        status: "SUCCESS",
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Gemini Models",
+                buckets: [
+                  { id: "gemini-5h", window: "5h", remaining_fraction: 0.9, reset_time: "2026-12-21T10:00:00Z" },
+                  { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.8, reset_time: "2026-12-27T10:00:00Z" },
+                ],
+              },
+              {
+                name: "Claude and GPT models",
+                buckets: [
+                  { id: "3p-5h", window: "5h", remaining_fraction: 0, reset_time: "2026-12-21T09:00:00Z" },
+                  { id: "3p-weekly", window: "weekly", remaining_fraction: 0.5, reset_time: "2026-12-27T10:00:00Z" },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+      stderr: "",
+    }),
+    nowFn: () => now,
+  });
+
+  const service = makeService();
+  await service.getQuotaStatus(agyProvider, { force: true });
+  assert.equal(service.getQuickHealth(agyProvider, now, "claude-sonnet-4-5").status, "rate_limited");
+  assert.equal(service.getQuickHealth(agyProvider, now, "gemini-2.5-pro").status, "ok");
+
+  // Persisted group windows remain isolated across service restarts before next live probe
+  const restarted = makeService();
+  assert.equal(restarted.getQuickHealth(agyProvider, now, "claude-sonnet-4-5").status, "rate_limited");
+  assert.equal(restarted.getQuickHealth(agyProvider, now, "gemini-2.5-pro").status, "ok");
+
+  const service2 = new RuntimeQuotaService({
+    getLocalUsageByProvider: () => ({}),
+    nowFn: () => now,
+  });
+  service2.recordRateLimitAlert("rt:agy", { message: "Claude 429", detectedAt: now }, 600_000, "Claude/GPT");
+  assert.equal(service2.getQuickHealth(agyProvider, now, "claude-sonnet-4-5").status, "rate_limited");
+  assert.equal(service2.getQuickHealth(agyProvider, now, "gemini-2.5-pro").status, "ok");
+
+  service2.clearRateLimitAlert("rt:agy", "Gemini");
+  assert.equal(service2.getQuickHealth(agyProvider, now, "claude-sonnet-4-5").status, "rate_limited");
 });

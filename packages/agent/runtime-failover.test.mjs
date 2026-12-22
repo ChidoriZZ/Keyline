@@ -512,4 +512,105 @@ describe("runtime failover & retry-with-runtime", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("auto-fails over Antigravity Claude to Antigravity Gemini mid-run and pre-flight before falling back to Codex", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "keyline-agy-dualpool-"));
+    const store = new AgentStore(dir);
+    const engine = new AgentEngine(store, async () => ({ output: null }), () => {});
+    const callLogPath = join(dir, "agy-calls.log");
+    try {
+      const mockAgy = makeMockCli(dir, "mock-agy.mjs", `
+        import fs from "node:fs";
+        const args = process.argv.slice(2);
+        const modelIdx = args.indexOf("--model");
+        const model = modelIdx >= 0 ? args[modelIdx + 1] : "default";
+        fs.appendFileSync(${JSON.stringify(callLogPath)}, model + "\\n", "utf8");
+        if (model.includes("claude")) {
+          console.error("RESOURCE_EXHAUSTED: Claude/GPT quota exceeded");
+          process.exit(1);
+        }
+        console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "REVIEW_DONE_BY:" + model }] } }));
+        console.log(JSON.stringify({ type: "result", subtype: "success", result: "REVIEW_DONE_BY:" + model }));
+      `);
+      const mockCodex = makeMockCli(dir, "mock-codex.mjs", `
+        import fs from "node:fs";
+        fs.appendFileSync(${JSON.stringify(callLogPath)}, "codex-fallback\\n", "utf8");
+        console.log("CODEX_FALLBACK_USED");
+      `);
+
+      const agy = store.workspace.upsertProvider({
+        id: "rt:agy",
+        name: "Antigravity CLI",
+        kind: "cli_process",
+        preset: "agy",
+        command: mockAgy,
+        config: {
+          argsTemplate: ["--output-format", "stream-json", "-p={{prompt}}"],
+          promptMode: "arg",
+          outputMode: "jsonl",
+          mcpInjectMode: "env_only",
+          model: "gemini-2.5-pro",
+        },
+        available: true,
+      });
+      const codex = store.workspace.upsertProvider({
+        id: "rt:codex",
+        name: "Codex CLI",
+        kind: "cli_process",
+        preset: "codex",
+        command: mockCodex,
+        config: { argsTemplate: ["{prompt}"] },
+        available: true,
+      });
+
+      const reviewer = store.workspace.upsertAgent({
+        id: "agent:cr-dualpool",
+        name: "代码审查",
+        runtimeProviderId: agy.id,
+        runtimeOverride: { model: "claude-sonnet-4-5" },
+        fallbackRuntimeProviderIds: [codex.id],
+        workspacePolicy: "isolated_dir",
+      });
+
+      // Run 1: Mid-run Claude quota exhaustion -> switches to Antigravity Gemini (not Codex)
+      const m1 = await engine.handle("matter_create", {
+        title: "CR 首次降级测试",
+        text: "审查改动 1",
+        ownerAgentId: reviewer.id,
+      });
+      const deadline1 = Date.now() + 12_000;
+      let d1 = store.getMatterXray(m1.task.id);
+      while (Date.now() < deadline1 && d1.matter.task.status !== "completed" && d1.matter.task.status !== "failed") {
+        await new Promise((r) => setTimeout(r, 80));
+        d1 = store.getMatterXray(m1.task.id);
+      }
+      assert.equal(d1.matter.task.status, "completed", `Run 1 failed: ${d1.matter.task.error}`);
+      assert.match(d1.matter.task.result?.text ?? "", /REVIEW_DONE_BY:gemini-2\.5-pro/);
+      const callsAfterRun1 = readFileSync(callLogPath, "utf8").trim().split("\n");
+      assert.deepEqual(callsAfterRun1, ["claude-sonnet-4-5", "gemini-2.5-pro"]);
+      const mails1 = store.workspace.listMail({ rootTaskId: m1.task.id, limit: 20 });
+      assert.ok(mails1.some((m) => m.subject.includes("gemini-2.5-pro")), "Expected Gemini failover mail");
+
+      // Run 2: Claude/GPT group is now in cooldown -> pre-flight skips Claude and runs Gemini directly
+      const m2 = await engine.handle("matter_create", {
+        title: "CR 冷却期预检直切测试",
+        text: "审查改动 2",
+        ownerAgentId: reviewer.id,
+      });
+      const deadline2 = Date.now() + 12_000;
+      let d2 = store.getMatterXray(m2.task.id);
+      while (Date.now() < deadline2 && d2.matter.task.status !== "completed" && d2.matter.task.status !== "failed") {
+        await new Promise((r) => setTimeout(r, 80));
+        d2 = store.getMatterXray(m2.task.id);
+      }
+      assert.equal(d2.matter.task.status, "completed", `Run 2 failed: ${d2.matter.task.error}`);
+      assert.match(d2.matter.task.result?.text ?? "", /REVIEW_DONE_BY:gemini-2\.5-pro/);
+      const callsAfterRun2 = readFileSync(callLogPath, "utf8").trim().split("\n");
+      assert.deepEqual(callsAfterRun2, ["claude-sonnet-4-5", "gemini-2.5-pro", "gemini-2.5-pro"]);
+    } finally {
+      await engine.close();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
