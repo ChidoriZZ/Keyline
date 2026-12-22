@@ -915,3 +915,70 @@ test("same-millisecond parallel fan-out under running root stays stably ordered 
   store.finish(runB.id, "completed");
   assert.deepEqual(getTurnOrder(), ["root", revA, revB]);
 });
+
+test("long Matters with over 200 mailbox entries preserve the latest user follow-up bubbles in desktop matter_xray", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "keyline-thread-mail-cap-"));
+  const store = new AgentStore(dir);
+  const engine = new AgentEngine(store, async () => ({}), () => {});
+  t.after(() => {
+    engine.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const secretary = store.workspace.getSecretaryAgent();
+  const matter = engine.handle("matter_create", {
+    title: "超长多轮任务",
+    text: "初始任务说明",
+    ownerAgentId: secretary.id,
+  });
+
+  // Seed 205 historical mailbox messages so total rows exceed the old 200-row ASC cap.
+  for (let i = 1; i <= 205; i++) {
+    store.workspace.sendMail({
+      channelId: matter.task.channelId,
+      taskId: matter.task.id,
+      rootTaskId: matter.task.id,
+      toAgentId: secretary.id,
+      kind: "boss_instruction",
+      subject: `历史轮次 #${i}`,
+      body: `历史消息 #${i}`,
+    });
+  }
+
+  // Send a brand-new user follow-up after row 205.
+  await engine.handle("matter_instruct", {
+    taskId: matter.task.id,
+    instruction: "前面几个问题都改完了吗？可以上生产了不？",
+  });
+
+  // Desktop matter_xray omits threadPage; the newest follow-up instruction MUST appear in timeline and thread model.
+  const xray = store.getMatterXray(matter.task.id);
+  const latestMail = xray.timeline.find(
+    (ev) => ev.kind === "mail" && ev.body.includes("前面几个问题都改完了吗？"),
+  );
+  assert.ok(latestMail, "Expected latest boss_instruction after 200+ mailbox rows to be present in getMatterXray");
+
+  const model = buildMatterThreadModel({
+    matter: xray.matter,
+    timeline: xray.timeline,
+    rootRunSummary: xray.runsByTask[matter.task.id],
+    runsByTask: xray.runsByTask,
+  });
+  const hasUserBubble = model.entries.some(
+    (entry) => entry.kind === "timeline" && entry.item.body.includes("前面几个问题都改完了吗？"),
+  );
+  assert.equal(hasUserBubble, true, "Expected latest user follow-up bubble to render in MatterThreadModel");
+
+  // Also verify listMail({ order: "latest" }) returns newest N in chronological ascending order,
+  // while default order ("asc") preserves oldest-first behavior.
+  const latestFive = store.workspace.listMail({ rootTaskId: matter.task.id, limit: 5, order: "latest" });
+  assert.equal(latestFive.length, 5);
+  assert.match(latestFive[latestFive.length - 1].body, /前面几个问题都改完了吗/);
+  for (let i = 1; i < latestFive.length; i++) {
+    assert.ok(latestFive[i].createdAt >= latestFive[i - 1].createdAt);
+  }
+  const oldestOne = store.workspace.listMail({ rootTaskId: matter.task.id, limit: 1 });
+  assert.equal(oldestOne.length, 1);
+  assert.notEqual(oldestOne[0].id, latestFive[latestFive.length - 1].id);
+});

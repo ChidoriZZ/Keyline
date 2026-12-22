@@ -13796,7 +13796,7 @@ export class AgentEngine {
 
   private partnerReplyInstruction(task: BackgroundTask, root: BackgroundTask): string | undefined {
     if (task.taskKind !== "followup") return undefined;
-    return this.store.workspace.listMail({ rootTaskId: root.id, limit: 200 })
+    return this.store.workspace.listMail({ rootTaskId: root.id, limit: 200, order: "latest" })
       .find(m => m.kind === "boss_instruction" && m.metadata?.followupTaskId === task.id)?.body;
   }
 
@@ -15747,7 +15747,7 @@ export class AgentEngine {
         }
         const rootOwnerId = rootTaskEarly?.ownerAgentId ?? rootTaskEarly?.assigneeAgentId;
         const isInterveningPartner = Boolean(rootOwnerId && rootOwnerId !== currentAgent.id);
-        const recentMails = this.store.workspace.listMail({ rootTaskId, limit: 40 });
+        const recentMails = this.store.workspace.listMail({ rootTaskId, limit: 40, order: "latest" });
         const triggerMail = recentMails.find((m) => (
           m.kind === "boss_instruction"
           && m.metadata?.followupTaskId === task.id

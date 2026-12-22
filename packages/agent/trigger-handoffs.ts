@@ -58,7 +58,7 @@ export function handoffTrigger(store:AgentStore, orchestrator:TeamOrchestrator,
       !target || target.orgId!==orgId || target.archived || target.id===owner.id)
     throw new Error("请选择当前工作区内其他可用的伙伴。");
 
-  const previous=ws.listMail({rootTaskId:task.id,limit:200}).filter(m=>m.kind==="boss_instruction").at(-1);
+  const previous=ws.listMail({rootTaskId:task.id,limit:200,order:"latest"}).filter(m=>m.kind==="boss_instruction").at(-1);
   if (previous?.metadata?.triggerKind==="trigger_handoff" && previous.toAgentId===target.id)
     throw new Error("这位伙伴已接手过本次处理。需要补充时，请在任务中 @ 这位伙伴。");
   const learn=args.temporary!==true && store.proactive.canHint(account,orgId,undefined);

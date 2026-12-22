@@ -2669,9 +2669,10 @@ export class WorkspaceStore {
     rootTaskId?: string;
     unreadOnly?: boolean;
     limit?: number;
+    order?: "asc" | "latest";
     threadWindow?: { since?: number; before?: number; followupIds: readonly string[] };
   }): MailboxMessage[] {
-    const limit = Math.max(1, Math.min(200, filter.limit ?? 50));
+    const limit = Math.max(1, Math.min(2_000, filter.limit ?? 50));
     const conditions: string[] = [];
     const params: (string | number)[] = [];
     if (filter.channelId) {
@@ -2694,6 +2695,7 @@ export class WorkspaceStore {
     if (filter.unreadOnly) conditions.push("read_at IS NULL");
     if (!conditions.length) throw new Error("请提供频道或任务筛选条件。");
     const window = filter.threadWindow;
+    const latest = !window && filter.order === "latest";
     const linkedFollowup = "json_extract(metadata_json, '$.followupTaskId')";
     const ids = window ? JSON.stringify(window.followupIds) : "[]";
     if (window) {
@@ -2706,12 +2708,15 @@ export class WorkspaceStore {
     }
     const order = window
       ? `(${linkedFollowup} IN (SELECT value FROM json_each(?))) DESC, created_at DESC, rowid DESC`
-      : "created_at ASC";
+      : latest
+        ? "created_at DESC, rowid DESC"
+        : "created_at ASC, rowid ASC";
     if (window) params.push(ids);
     params.push(limit);
     const rows = this.db.prepare(`SELECT * FROM agent_mailbox WHERE ${conditions.join(" AND ")}
       ORDER BY ${order} LIMIT ?`).all(...params) as unknown as MailboxRow[];
     const messages = rows.map(mailFromRow);
+    if (latest) return messages.reverse();
     return window ? messages.sort((a, b) => a.createdAt - b.createdAt) : messages;
   }
 

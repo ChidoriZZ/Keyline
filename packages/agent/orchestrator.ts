@@ -1176,7 +1176,7 @@ export class TeamOrchestrator {
     const matter = this.store.background.task(rootTaskId);
     const channelId = matter.channelId ?? DEFAULT_CHANNEL_ID;
     const channel = this.store.workspace.getChannel(channelId);
-    const mails = this.store.workspace.listMail({ rootTaskId: matter.id, limit: 200 });
+    const mails = this.store.workspace.listMail({ rootTaskId: matter.id, limit: 200, order: "latest" });
     return computeMatterRelayWaveState({
       matter,
       mails,
@@ -1280,7 +1280,7 @@ export class TeamOrchestrator {
     let wakeTask: BackgroundTaskInput | undefined;
     if (autoWake) {
       const docs = this.store.workspace.listDocuments({ rootTaskId: rootId, limit: 5 });
-      const waveMails = this.store.workspace.listMail({ rootTaskId: rootId, limit: 200 });
+      const waveMails = this.store.workspace.listMail({ rootTaskId: rootId, limit: 200, order: "latest" });
       const relayChain = buildMatterRelayChain({
         mails: waveMails,
         waveId: waveState.waveId,
@@ -1768,7 +1768,7 @@ export class TeamOrchestrator {
     // Collect past recovery attempts from mailbox if not explicitly provided.
     const attempted = params.attempted?.length
       ? params.attempted
-      : this.store.workspace.listMail({ rootTaskId: matter.id, limit: 40 })
+      : this.store.workspace.listMail({ rootTaskId: matter.id, limit: 40, order: "latest" })
           .filter((m) => m.kind === "failure_report" || m.kind === "recovery_action")
           .slice(-5)
           .map((m) => `${m.subject}：${boundText(m.body.replace(/\s+/g, " "), 140)}`);
@@ -1918,7 +1918,7 @@ export class TeamOrchestrator {
 
   private resolveWaveSynthesisPlan(rootTaskId: string, updated: BackgroundTask, subtasks: BackgroundTask[]) {
     const waveState = this.getMatterRelayWaveState(rootTaskId);
-    const waveMails = this.store.workspace.listMail({ rootTaskId, limit: 200 });
+    const waveMails = this.store.workspace.listMail({ rootTaskId, limit: 200, order: "latest" });
     const waveBossMail = waveState.waveId !== rootTaskId
       ? waveMails.find((m) => m.id === waveState.waveId)
       : undefined;
@@ -3146,7 +3146,7 @@ export class TeamOrchestrator {
   ): boolean {
     const isReview = Boolean(opts?.treatAsReview || task.taskKind === "review");
     const reqId = this.store.background.getTaskRequestId(task.id);
-    const mails = this.store.workspace.listMail({ rootTaskId: rootId, limit: 200 });
+    const mails = this.store.workspace.listMail({ rootTaskId: rootId, limit: 200, order: "latest" });
     const relayInfo = findRelayInfoForTask(mails, task.id);
     const isRelayTurn = isReview || Boolean(relayInfo) || isRelayTaskRequestId(reqId);
     if (!isRelayTurn) return false;

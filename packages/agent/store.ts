@@ -2837,7 +2837,9 @@ export class AgentStore {
           return at >= (page.since ?? 0) && at < (page.beforeAt ?? Infinity);
         })].map((decision) => [decision.id, decision])).values()]
       : approvals;
-    const mails = this.workspace.listMail({ rootTaskId: rootId, limit: 200, threadWindow: window });
+    const mails = window
+      ? this.workspace.listMail({ rootTaskId: rootId, limit: 200, threadWindow: window })
+      : this.workspace.listMail({ rootTaskId: rootId, limit: 2_000, order: "latest" });
     const reviews = this.workspace.listReviewsForTasks(allIds)
       .filter((review) => !page || review.createdAt >= (page.since ?? 0) && review.createdAt < (page.beforeAt ?? Infinity));
 
