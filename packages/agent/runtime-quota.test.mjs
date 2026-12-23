@@ -709,8 +709,8 @@ test("RuntimeQuotaService classifies Hermes and OpenClaw billing modes cleanly",
   assert.equal(openclaw?.billingMode, "mixed");
 });
 
-test("RuntimeQuotaService isolates Antigravity Claude/GPT vs Gemini quota pools and resolves verified fallbacks", async () => {
-  const now = Date.parse("2026-12-21T06:00:00Z");
+test("RuntimeQuotaService isolates Antigravity Claude/GPT vs Gemini quota pools, handles expired windows without cross-group bleed, and refreshes missing target group", async () => {
+  let now = Date.parse("2026-12-21T06:00:00Z");
   const agyProvider = {
     id: "rt:agy",
     name: "Antigravity CLI",
@@ -722,60 +722,63 @@ test("RuntimeQuotaService isolates Antigravity Claude/GPT vs Gemini quota pools 
     createdAt: now,
     updatedAt: now,
   };
-  const agyUnconfigured = {
-    ...agyProvider,
-    config: {},
+  const explicitSettings = {
+    failoverByEngine: {
+      "preset:agy": { backupEngineKeys: [], sameEngineFallbackModel: "gemini-2.5-pro", reservePercent: 0 },
+    },
   };
-  const liveCatalog = {
-    configuredDefault: "gemini-2.5-pro",
-    models: [
-      { id: "gemini-2.5-flash", displayName: "Gemini 2.5 Flash" },
-      { id: "gemini-2.5-pro", displayName: "Gemini 2.5 Pro", isDefault: true },
-      { id: "claude-sonnet-4-5", displayName: "Claude Sonnet 4.5" },
-    ],
+  const sameGroupSettings = {
+    failoverByEngine: {
+      "preset:agy": { backupEngineKeys: [], sameEngineFallbackModel: "claude-opus-4-6", reservePercent: 0 },
+    },
   };
 
   assert.equal(resolveAgyQuotaGroup("claude-sonnet-4-5"), "Claude/GPT");
   assert.equal(resolveAgyQuotaGroup("gemini-2.5-pro"), "Gemini");
-  assert.equal(resolveAgyFallbackModel(agyProvider, "claude-sonnet-4-5"), "gemini-2.5-pro");
-  assert.equal(resolveAgyFallbackModel(agyUnconfigured, "claude-sonnet-4-5"), undefined);
-  assert.equal(resolveAgyFallbackModel(agyUnconfigured, "claude-sonnet-4-5", liveCatalog), "gemini-2.5-pro");
-  assert.equal(resolveAgyFallbackModel(agyUnconfigured, "gemini-2.5-pro", liveCatalog), "claude-sonnet-4-5");
-  assert.equal(resolveAgyFallbackModel(agyProvider, "gemini-2.5-pro"), undefined);
+  // Unconfigured policy must never auto-pick a same-engine fallback model
+  assert.equal(resolveAgyFallbackModel(agyProvider, "claude-sonnet-4-5"), undefined);
+  assert.equal(resolveAgyFallbackModel(agyProvider, "claude-sonnet-4-5", { failoverByEngine: {} }), undefined);
+  // Explicit cross-group configuration resolves cleanly; same-group config is ignored
+  assert.equal(resolveAgyFallbackModel(agyProvider, "claude-sonnet-4-5", explicitSettings), "gemini-2.5-pro");
+  assert.equal(resolveAgyFallbackModel(agyProvider, "gemini-2.5-pro", explicitSettings), undefined);
+  assert.equal(resolveAgyFallbackModel(agyProvider, "claude-sonnet-4-5", sameGroupSettings), undefined);
 
   let persistedState = null;
+  let probeCalls = 0;
+  let nextGeminiRemaining = 0.9;
   const makeService = () => new RuntimeQuotaService({
     getLocalUsageByProvider: () => ({}),
     loadPersistedState: () => persistedState,
     savePersistedState: (s) => { persistedState = s; },
-    agyProbeOverride: async () => ({
-      code: 0,
-      stdout: JSON.stringify({
-        status: "SUCCESS",
-        command: {
-          name: "usage",
-          data: {
-            groups: [
-              {
-                name: "Gemini Models",
-                buckets: [
-                  { id: "gemini-5h", window: "5h", remaining_fraction: 0.9, reset_time: "2026-12-21T10:00:00Z" },
-                  { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.8, reset_time: "2026-12-27T10:00:00Z" },
-                ],
-              },
-              {
-                name: "Claude and GPT models",
-                buckets: [
-                  { id: "3p-5h", window: "5h", remaining_fraction: 0, reset_time: "2026-12-21T09:00:00Z" },
-                  { id: "3p-weekly", window: "weekly", remaining_fraction: 0.5, reset_time: "2026-12-27T10:00:00Z" },
-                ],
-              },
-            ],
+    agyProbeOverride: async () => {
+      probeCalls += 1;
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          status: "SUCCESS",
+          command: {
+            name: "usage",
+            data: {
+              groups: [
+                {
+                  name: "Gemini Models",
+                  buckets: [
+                    { id: "gemini-5h", window: "5h", remaining_fraction: nextGeminiRemaining, reset_time: new Date(now + 2 * 3600_000).toISOString() },
+                  ],
+                },
+                {
+                  name: "Claude and GPT models",
+                  buckets: [
+                    { id: "3p-5h", window: "5h", remaining_fraction: 0, reset_time: new Date(now + 5 * 3600_000).toISOString() },
+                  ],
+                },
+              ],
+            },
           },
-        },
-      }),
-      stderr: "",
-    }),
+        }),
+        stderr: "",
+      };
+    },
     nowFn: () => now,
   });
 
@@ -788,6 +791,20 @@ test("RuntimeQuotaService isolates Antigravity Claude/GPT vs Gemini quota pools 
   const restarted = makeService();
   assert.equal(restarted.getQuickHealth(agyProvider, now, "claude-sonnet-4-5").status, "rate_limited");
   assert.equal(restarted.getQuickHealth(agyProvider, now, "gemini-2.5-pro").status, "ok");
+
+  // Advance time past Gemini's 2h reset while Claude/GPT's 5h window is still rate_limited:
+  // Gemini must NOT inherit Claude/GPT's exhausted window, and getFreshQuickHealth must refresh Gemini's real status.
+  now += 3 * 3600_000;
+  assert.equal(restarted.hasActiveAgyGroupRecord(agyProvider, "claude-sonnet-4-5", now), true);
+  assert.equal(restarted.hasActiveAgyGroupRecord(agyProvider, "gemini-2.5-pro", now), false);
+  assert.equal(restarted.getQuickHealth(agyProvider, now, "claude-sonnet-4-5").status, "rate_limited");
+  assert.equal(restarted.getQuickHealth(agyProvider, now, "gemini-2.5-pro").status, "ok");
+
+  const callsBeforeRefresh = probeCalls;
+  nextGeminiRemaining = 0;
+  const refreshedGemini = await restarted.getFreshQuickHealth(agyProvider, "gemini-2.5-pro");
+  assert.equal(probeCalls, callsBeforeRefresh + 1);
+  assert.equal(refreshedGemini.status, "rate_limited");
 
   const service2 = new RuntimeQuotaService({
     getLocalUsageByProvider: () => ({}),

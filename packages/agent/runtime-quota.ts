@@ -15,7 +15,7 @@ import type {
   RuntimeAuthStateInfo,
   RuntimeBillingMode,
   RuntimeLocalUsageSummary,
-  RuntimeModelCatalog,
+  RuntimePoolSettings,
   RuntimeProviderRecord,
   RuntimeQuotaCoverage,
   RuntimeQuotaSnapshot,
@@ -28,7 +28,7 @@ import {
   resolveExecutable,
   type CliProcessConfig,
 } from "./runtime-adapter.ts";
-import { findRuntimeCatalogEntry, KEYLINE_RUNTIME_ID } from "./runtime-catalog.ts";
+import { findRuntimeCatalogEntry, KEYLINE_RUNTIME_ID, runtimeEngineKey } from "./runtime-catalog.ts";
 
 export const RUNTIME_QUOTA_CACHE_SETTING_KEY = "runtime_quota_stream_cache_v1";
 
@@ -1165,33 +1165,21 @@ export function resolveAgyQuotaGroup(model?: string | null): AgyQuotaGroup | und
 }
 
 export function resolveAgyFallbackModel(
-  provider?: Pick<RuntimeProviderRecord, "preset" | "config"> | null,
+  provider?: Pick<RuntimeProviderRecord, "id" | "name" | "preset" | "command" | "config"> | null,
   currentModel?: string | null,
-  catalog?: Pick<RuntimeModelCatalog, "configuredDefault" | "models"> | null,
+  poolSettings?: Pick<RuntimePoolSettings, "failoverByEngine"> | null,
 ): string | undefined {
   if (!provider || provider.preset !== "agy") return undefined;
+  const engineKey = runtimeEngineKey(provider);
+  const configured = poolSettings?.failoverByEngine?.[engineKey]?.sameEngineFallbackModel?.trim() || "";
+  if (!configured) return undefined;
   const providerDefaultModel = typeof provider.config?.model === "string" ? provider.config.model.trim() : "";
-  const catalogDefault = catalog?.configuredDefault?.trim()
-    || catalog?.models.find((m) => m.isDefault)?.id.trim()
-    || "";
-  const effectiveModel = currentModel?.trim() || providerDefaultModel || catalogDefault;
+  const effectiveModel = currentModel?.trim() || providerDefaultModel;
+  if (effectiveModel && configured.toLowerCase() === effectiveModel.toLowerCase()) return undefined;
   const currentGroup = resolveAgyQuotaGroup(effectiveModel);
-  if (!currentGroup) return undefined;
-  const targetGroup: AgyQuotaGroup = currentGroup === "Claude/GPT" ? "Gemini" : "Claude/GPT";
-  if (providerDefaultModel && resolveAgyQuotaGroup(providerDefaultModel) === targetGroup) {
-    return providerDefaultModel;
-  }
-  if (catalogDefault && resolveAgyQuotaGroup(catalogDefault) === targetGroup) {
-    return catalogDefault;
-  }
-  const targetModels = (catalog?.models ?? []).filter(
-    (m) => m.id?.trim() && resolveAgyQuotaGroup(m.id) === targetGroup,
-  );
-  if (targetModels.length === 0) return undefined;
-  const preferred = targetModels.find((m) => m.isDefault)
-    ?? targetModels.find((m) => !/(?:^|[-_])(low|lite|mini|haiku)(?:$|[-_])/i.test(m.id))
-    ?? targetModels[0];
-  return preferred?.id.trim() || undefined;
+  const targetGroup = resolveAgyQuotaGroup(configured);
+  if (currentGroup && targetGroup && currentGroup === targetGroup) return undefined;
+  return configured;
 }
 
 function windowMatchesAgyGroup(win: RuntimeQuotaWindow, group: AgyQuotaGroup): boolean {
@@ -1451,11 +1439,15 @@ export class RuntimeQuotaService {
     const groupScopedWindows = agyGroup
       ? allMergedWindows.filter((win) => windowMatchesAgyGroup(win, agyGroup))
       : [];
-    const isGroupScoped = Boolean(agyGroup && (groupScopedWindows.length > 0 || streamState?.groupRateLimitAlerts?.[agyGroup]));
-    const mergedWindows = agyGroup && groupScopedWindows.length > 0 ? groupScopedWindows : allMergedWindows;
+    const hasAnyAgyGroupWindows = Boolean(
+      agyGroup && allMergedWindows.some((win) => windowMatchesAgyGroup(win, "Gemini") || windowMatchesAgyGroup(win, "Claude/GPT")),
+    );
+    const mergedWindows = agyGroup && (groupScopedWindows.length > 0 || hasAnyAgyGroupWindows)
+      ? groupScopedWindows
+      : allMergedWindows;
     const groupAlert = agyGroup ? activeGroupRateLimitAlert(streamState, agyGroup, now) : undefined;
     const alert = groupAlert ?? providerAlert;
-    const cachedLimitWithoutWindow = !isGroupScoped && cached?.limitReached && !cached.windows.length && now - cached.checkedAt < QUOTA_CACHE_TTL_MS;
+    const cachedLimitWithoutWindow = !agyGroup && cached?.limitReached && !cached.windows.length && now - cached.checkedAt < QUOTA_CACHE_TTL_MS;
 
     let maxUsedPercent: number | undefined;
     let earliestReset = alert?.resetsAt ?? codexObservation?.resetsAt;
@@ -1509,6 +1501,39 @@ export class RuntimeQuotaService {
       status: "ok",
       ...(maxUsedPercent !== undefined ? { maxUsedPercent } : {}),
     };
+  }
+
+  hasActiveAgyGroupRecord(
+    provider?: RuntimeProviderRecord | null,
+    targetModel?: string,
+    now = this.nowFn(),
+  ): boolean {
+    if (!provider || provider.preset !== "agy") return true;
+    const effectiveModel = targetModel?.trim()
+      || (typeof provider.config?.model === "string" ? provider.config.model.trim() : "");
+    const agyGroup = resolveAgyQuotaGroup(effectiveModel);
+    if (!agyGroup) return true;
+    const streamState = this.streamStateByProvider.get(provider.id);
+    if (activeGroupRateLimitAlert(streamState, agyGroup, now)) return true;
+    const cached = this.snapshotCache.get(provider.id);
+    const streamWindows = activeStreamWindows(streamState, now);
+    const cachedWindows = cached?.windows.filter((window) =>
+      window.resetsAt !== undefined ? window.resetsAt > now : now - cached.checkedAt < QUOTA_CACHE_TTL_MS,
+    ) ?? [];
+    const useProbeWindows = cached?.preset === "agy" && cachedWindows.length > 0
+      && cached.checkedAt >= (streamState?.updatedAt ?? 0);
+    const allMergedWindows = useProbeWindows || streamWindows.length === 0 ? cachedWindows : streamWindows;
+    return allMergedWindows.some((win) => windowMatchesAgyGroup(win, agyGroup));
+  }
+
+  async getFreshQuickHealth(
+    provider?: RuntimeProviderRecord | null,
+    targetModel?: string,
+  ): Promise<RuntimeQuickHealth> {
+    if (provider?.available && provider.preset === "agy" && !this.hasActiveAgyGroupRecord(provider, targetModel)) {
+      await this.getQuotaStatus(provider, { force: true }).catch(() => undefined);
+    }
+    return this.getQuickHealth(provider, this.nowFn(), targetModel);
   }
 
   private hydrateSnapshot(
