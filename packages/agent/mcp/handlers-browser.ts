@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir } from "node:os";
@@ -130,7 +130,7 @@ const MAX_BROWSER_UPLOAD_TOTAL_BYTES = 32 * 1024 * 1024;
 async function approveBrowserInput(
   ctx: McpToolContext,
   grant: McpRunGrant,
-  name: "browser_click" | "browser_type" | "browser_upload_file",
+  name: "browser_click" | "browser_type",
   args: Record<string, unknown>,
   tabId?: string,
 ) {
@@ -154,34 +154,208 @@ async function approveBrowserInput(
     ? page.labels.get(ref) : undefined;
   const labelText = label && !(typeof args.text === "string" && args.text && label.includes(args.text))
     ? `「${label}」` : "";
-  const uploadNames = Array.isArray(args.fileNames)
-    ? args.fileNames.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
-    : [];
-  const uploadPreview = uploadNames.length > 0
-    ? `（${uploadNames.slice(0, 3).join("、")}${uploadNames.length > 3 ? ` 等 ${uploadNames.length} 个文件` : ""}）`
-    : "";
   const action = name === "browser_click"
     ? `点击${labelText || "网页元素"}`
-    : name === "browser_upload_file"
-      ? `向${labelText || "文件上传控件"}上传本地文件${uploadPreview}`
-      : `向${labelText || "网页输入框"}输入内容${args.submit === true ? "并提交" : ""}`;
+    : `向${labelText || "网页输入框"}输入内容${args.submit === true ? "并提交" : ""}`;
   const decision = await ctx.callbacks.requestApproval({
     channelId: grant.channelId, taskId: grant.taskId, runId: grant.runId, agentId: grant.agentId,
     actionKind: "external_send",
     title: `允许伙伴在 ${host || "当前网页"} ${action}？`,
-    summary: name === "browser_upload_file"
-      ? `此次操作将把本地文件${uploadPreview}提交给 ${host || "当前网页"}，请确认文件与目标网站无误。`
-      : `此次操作${ref ? `将作用于元素 ${ref}，` : ""}可能向网站发送数据或更改网页内容。`,
+    summary: `此次操作${ref ? `将作用于元素 ${ref}，` : ""}可能向网站发送数据或更改网页内容。`,
     detail: {
       toolName: name,
       tabId: target.tabId,
       networkHost: host,
       ref,
-      ...(name === "browser_upload_file" ? { fileNames: uploadNames } : { submit: args.submit === true }),
+      submit: args.submit === true,
     },
   });
   if (decision !== "approved") throw new Error("用户拒绝了此次浏览器操作。");
   return { tabId: target.tabId, expectedUrl: target.url, expectedRevision };
+}
+
+interface InspectedUploadFile {
+  rawPath: string;
+  canonicalPath: string;
+  name: string;
+  size: number;
+  mtimeMs: number;
+  sha256: string;
+  buffer: Buffer;
+}
+
+function inspectBrowserUploadFiles(grant: McpRunGrant, rawPaths: readonly string[]): InspectedUploadFile[] {
+  const inspected: InspectedUploadFile[] = [];
+  let totalBytes = 0;
+  for (const rawPath of rawPaths) {
+    const resolvedPath = resolveGrantPath(grant, rawPath);
+    if (!resolvedPath || !existsSync(resolvedPath)) {
+      throw new Error(`找不到待上传的本地文件：${rawPath}`);
+    }
+    const canonicalPath = realpathSync(resolvedPath);
+    const st = statSync(canonicalPath);
+    if (!st.isFile()) {
+      throw new Error(`目标路径不是普通文件，无法上传：${rawPath}`);
+    }
+    if (st.size > MAX_BROWSER_UPLOAD_FILE_BYTES) {
+      throw new Error(`单个上传文件不能超过 20 MB：${basename(canonicalPath)}`);
+    }
+    totalBytes += st.size;
+    if (totalBytes > MAX_BROWSER_UPLOAD_TOTAL_BYTES) {
+      throw new Error("单次上传文件总大小不能超过 32 MB。");
+    }
+    const buffer = readFileSync(canonicalPath);
+    if (buffer.length > MAX_BROWSER_UPLOAD_FILE_BYTES) {
+      throw new Error(`单个上传文件不能超过 20 MB：${basename(canonicalPath)}`);
+    }
+    const sha256 = createHash("sha256").update(buffer).digest("hex");
+    inspected.push({
+      rawPath,
+      canonicalPath,
+      name: basename(canonicalPath),
+      size: buffer.length,
+      mtimeMs: Math.round(st.mtimeMs || Date.now()),
+      sha256,
+      buffer,
+    });
+  }
+  return inspected;
+}
+
+function inspectBrowserUploadDestination(
+  browser: ControlledBrowserManager,
+  grant: McpRunGrant,
+  tabId?: string,
+) {
+  const context = {
+    runId: grant.runId, agentId: grant.agentId, taskId: grant.taskId,
+    rootTaskId: grant.rootTaskId, channelId: grant.channelId, actor: "agent" as const,
+  };
+  const tabs = browser.listTabs(context);
+  const target = tabs.find(tab => tabId ? tab.tabId === tabId : tab.isActive);
+  if (!target) {
+    throw new Error("页签不存在或无权操作，请通过 browser_tabs 确认当前任务可操作的页签。");
+  }
+  const revision = browser.actionRevision(target.tabId);
+  const parsed = URL.canParse(target.url) ? new URL(target.url) : undefined;
+  const host = parsed?.host ?? "";
+  const destinationOrigin = parsed ? parsed.origin : target.url;
+  return {
+    tabId: target.tabId,
+    destinationUrl: target.url,
+    destinationOrigin,
+    host,
+    revision,
+  };
+}
+
+// AI-driven file uploads always require explicit user approval (including in full_auto).
+// Both exact files (canonical paths + content digests) and destination website are rechecked
+// after approval; if either changes before handing bytes to the page, fresh approval is requested.
+async function approveAndReadBrowserUpload(
+  ctx: McpToolContext,
+  grant: McpRunGrant,
+  args: Record<string, unknown>,
+  rawPaths: readonly string[],
+  tabId?: string,
+) {
+  const browser = ctx.callbacks.browser;
+  if (!browser) throw new Error("当前运行时未启用内置浏览器能力。");
+  if (!ctx.callbacks.requestApproval) throw new Error("当前运行时不支持浏览器操作审批。");
+
+  const ref = typeof args.ref === "string" && /^e\d+$/.test(args.ref) ? args.ref : undefined;
+  const MAX_REAPPROVALS = 2;
+  let changeReason: string | undefined;
+  let targetTabId = tabId;
+
+  for (let attempt = 0; attempt <= MAX_REAPPROVALS; attempt++) {
+    checkBrowserGrant(ctx, grant, "browser_upload_file", args);
+    const destBefore = inspectBrowserUploadDestination(browser, grant, targetTabId);
+    targetTabId = destBefore.tabId;
+    const filesBefore = inspectBrowserUploadFiles(grant, rawPaths);
+    const page = lastPage.get(grant);
+    const label = ref && page?.tabId === destBefore.tabId && page.revision === destBefore.revision
+      ? page.labels.get(ref) : undefined;
+    const labelText = label ? `「${label}」` : "文件上传控件";
+    const destLabel = destBefore.destinationOrigin || destBefore.host || destBefore.destinationUrl || "当前网页";
+    const fileLines = filesBefore.map((f) => `- ${f.canonicalPath}（${f.size} 字节）`);
+    const titlePrefix = attempt > 0 ? "上传目标已变化，请重新确认：" : "";
+    const summaryLines = [
+      ...(changeReason ? [`注意：审批期间${changeReason}，需要重新确认后才会上传。`] : []),
+      `目标网站：${destLabel}`,
+      `当前页面：${destBefore.destinationUrl}`,
+      `上传控件：${labelText}${ref ? ` (${ref})` : ""}`,
+      `待上传本地文件（${filesBefore.length} 个）：`,
+      ...fileLines,
+    ];
+
+    const decision = await ctx.callbacks.requestApproval({
+      channelId: grant.channelId,
+      taskId: grant.taskId,
+      runId: grant.runId,
+      agentId: grant.agentId,
+      actionKind: "external_send",
+      title: boundText(`${titlePrefix}允许伙伴向 ${destLabel} 上传 ${filesBefore.length} 个本地文件？`, 320),
+      summary: boundText(summaryLines.join("\n"), 4_096),
+      detail: {
+        requestType: "browser_file_upload",
+        toolName: "browser_upload_file",
+        tabId: destBefore.tabId,
+        networkHost: destBefore.host,
+        destinationOrigin: destBefore.destinationOrigin,
+        destinationUrl: destBefore.destinationUrl,
+        fileNames: filesBefore.map((f) => f.name),
+        filePaths: filesBefore.map((f) => f.canonicalPath),
+        fileDigests: filesBefore.map((f) => f.sha256),
+        ...(ref ? { ref } : {}),
+        ...(changeReason ? { reapprovalReason: changeReason } : {}),
+      },
+      options: [
+        { id: "accept", label: "批准并上传", tone: "primary" },
+        { id: "reject", label: "取消上传", tone: "destructive" },
+      ],
+    });
+    if (decision !== "approved") {
+      throw new Error("用户拒绝了此次文件上传操作。");
+    }
+
+    // Re-check grant, destination website/page revision, and exact files before granting page access
+    checkBrowserGrant(ctx, grant, "browser_upload_file", args);
+    const destAfter = inspectBrowserUploadDestination(browser, grant, destBefore.tabId);
+    const destChanged = destAfter.tabId !== destBefore.tabId
+      || destAfter.destinationUrl !== destBefore.destinationUrl
+      || destAfter.destinationOrigin !== destBefore.destinationOrigin
+      || destAfter.revision !== destBefore.revision;
+
+    let filesAfter: InspectedUploadFile[] | undefined;
+    let filesChanged = false;
+    try {
+      filesAfter = inspectBrowserUploadFiles(grant, rawPaths);
+      filesChanged = filesAfter.length !== filesBefore.length || filesAfter.some((f, idx) => {
+        const prev = filesBefore[idx]!;
+        return f.canonicalPath !== prev.canonicalPath || f.size !== prev.size || f.sha256 !== prev.sha256;
+      });
+    } catch {
+      filesChanged = true;
+    }
+
+    if (!destChanged && !filesChanged && filesAfter) {
+      return {
+        tabId: destAfter.tabId,
+        expectedUrl: destAfter.destinationUrl,
+        expectedRevision: destAfter.revision,
+        files: filesAfter,
+      };
+    }
+
+    changeReason = destChanged && filesChanged
+      ? "目标网页与待上传文件均已变化"
+      : destChanged
+        ? "目标网页或页面状态已变化"
+        : "待上传文件路径或内容已变化";
+  }
+
+  throw new Error("审批期间目标网页或待上传文件持续变化，已取消上传。");
 }
 
 function approveBrowserForm(
@@ -457,47 +631,20 @@ export async function handleBrowserMcpTool(
           throw new Error(`单次最多上传 ${MAX_BROWSER_UPLOAD_FILES} 个文件。`);
         }
 
-        const resolvedFiles: Array<{ resolvedPath: string; name: string; size: number; mtimeMs: number }> = [];
-        let totalBytes = 0;
-        for (const rawPath of rawPaths) {
-          const resolvedPath = resolveGrantPath(grant, rawPath);
-          if (!resolvedPath || !existsSync(resolvedPath)) {
-            throw new Error(`找不到待上传的本地文件：${rawPath}`);
-          }
-          const st = statSync(resolvedPath);
-          if (!st.isFile()) {
-            throw new Error(`目标路径不是普通文件，无法上传：${rawPath}`);
-          }
-          if (st.size > MAX_BROWSER_UPLOAD_FILE_BYTES) {
-            throw new Error(`单个上传文件不能超过 20 MB：${basename(resolvedPath)}`);
-          }
-          totalBytes += st.size;
-          if (totalBytes > MAX_BROWSER_UPLOAD_TOTAL_BYTES) {
-            throw new Error("单次上传文件总大小不能超过 32 MB。");
-          }
-          resolvedFiles.push({
-            resolvedPath,
-            name: basename(resolvedPath),
-            size: st.size,
-            mtimeMs: Math.round(st.mtimeMs || Date.now()),
-          });
-        }
-
-        const fileNames = resolvedFiles.map((f) => f.name);
-        const approved = await approveBrowserInput(ctx, grant, name, { ...args, fileNames }, tabId);
-        checkBrowserGrant(ctx, grant, name, args);
-
-        const files = resolvedFiles.map((f) => ({
+        const approved = await approveAndReadBrowserUpload(ctx, grant, args, rawPaths, tabId);
+        const files = approved.files.map((f) => ({
           name: f.name,
           mimeType: inferMimeType(f.name),
-          base64: readFileSync(f.resolvedPath).toString("base64"),
+          base64: f.buffer.toString("base64"),
           lastModified: f.mtimeMs,
         }));
         return browser.uploadFiles({
           ref,
           selector,
           ...verificationArgs(args),
-          ...approved,
+          tabId: approved.tabId,
+          expectedUrl: approved.expectedUrl,
+          expectedRevision: approved.expectedRevision,
           files,
           context: {
             runId: grant.runId,
