@@ -518,6 +518,21 @@ int main(int argc, char **argv) {
         checkPasskeyNotices(host);
         assert(!host.delegates[@"a"].idleTimer && attachedCount(host) == 3);
         assert(NSEqualSizes(b.webView.frame.size, NSMakeSize(1280, 800)));
+        // Verify a backstage tab calling el.focus()/click() never steals firstResponder from the host window.
+        WKWebViewConfiguration *hostCfg = [[WKWebViewConfiguration alloc] init];
+        hostCfg.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+        WKWebView *fakeHostWv = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 400, 300) configuration:hostCfg];
+        [window.contentView addSubview:fakeHostWv];
+        [window makeFirstResponder:fakeHostWv];
+        assert(window.firstResponder == fakeHostWv ||
+            ([window.firstResponder isKindOfClass:[NSView class]] && [(NSView *)window.firstResponder isDescendantOf:fakeHostWv]));
+        evaluate("(() => { const i = document.querySelector('input'); i.focus(); i.click(); return 'focused'; })()");
+        assert([result isEqual:@"\"focused\""]);
+        assert(window.firstResponder == fakeHostWv ||
+            ([window.firstResponder isKindOfClass:[NSView class]] && [(NSView *)window.firstResponder isDescendantOf:fakeHostWv]));
+        assert(window.firstResponder != b.webView);
+        [fakeHostWv removeFromSuperview];
+        printf("backstage focus isolation passed\n");
         keyline_browser_snapshot_tab("b", NULL, onImage);
         waitUntil(^BOOL{ return captured; }, 10);
         captured = NO;
@@ -547,7 +562,8 @@ int main(int argc, char **argv) {
         [host syncViewportWithHost:root visible:NO x:0 y:0 width:0 height:0 activeTabId:nil];
         expire(b);
         [host navigateTab:@"b" action:@"url" urlString:@"about:blank"];
-        assert(b.webView.window == window && b.idleTimer.valid);
+        assert(b.webView.window == host.backstageWindow && b.webView.window != window && b.idleTimer.valid);
+        assert(!host.backstageWindow.canBecomeKeyWindow && !host.backstageWindow.canBecomeMainWindow);
         waitUntil(^BOOL{ return !b.webView.loading; }, 5);
         // Simulate WebKit's callback without killing any system processes.
         [b webViewWebContentProcessDidTerminate:b.webView];
