@@ -94,6 +94,18 @@ static void keyline_enable_clips_to_bounds(NSView * _Nullable view) {
     }
 }
 
+@interface KeylineBackstageWindow : NSWindow
+@end
+
+@implementation KeylineBackstageWindow
+- (BOOL)canBecomeKeyWindow {
+    return NO;
+}
+- (BOOL)canBecomeMainWindow {
+    return NO;
+}
+@end
+
 @interface KeylineBackstageView : NSView
 @end
 
@@ -112,6 +124,10 @@ static void keyline_enable_clips_to_bounds(NSView * _Nullable view) {
 @end
 
 @class KeylineBrowserHost;
+
+@interface KeylineBrowserWebView : WKWebView
+@property (nonatomic, weak) KeylineBrowserHost *browserHost;
+@end
 
 @interface KeylineHostTrackingProxy : NSObject
 @property (nonatomic, weak) KeylineBrowserHost *host;
@@ -159,6 +175,7 @@ static const NSTimeInterval kBackgroundTabIdleSeconds = 60;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, KeylineTabDelegate *> *delegates;
 @property (nonatomic, weak) NSView *hostWebView;
 @property (nonatomic, weak) NSWindow *hostWindow;
+@property (nonatomic, strong) NSWindow *backstageWindow;
 @property (nonatomic, strong) NSView *backstageView;
 @property (nonatomic, copy, nullable) NSString *activeTabId;
 @property (nonatomic, assign) BOOL viewportVisible;
@@ -168,6 +185,7 @@ static const NSTimeInterval kBackgroundTabIdleSeconds = 60;
 @property (nonatomic, strong) NSMapTable<NSTrackingArea *, NSTrackingArea *> *hostTrackingWrappers;
 @property (nonatomic, strong) NSMapTable<NSTrackingArea *, KeylineHostTrackingProxy *> *hostTrackingProxies;
 + (instancetype)shared;
+- (NSView *)ensureBackstageView;
 - (void)attachHostWebView:(NSView *)hostWv;
 - (BOOL)isTabVisibleInViewport:(NSString *)tabId;
 - (BOOL)isWindowPointOccludedByActiveTab:(NSPoint)windowPoint;
@@ -1120,21 +1138,42 @@ static void keyline_install_host_tracking_swizzle(void) {
         [self wrapExistingHostTrackingAreas:hostWv];
     }
 
-    NSView *superview = hostWv.superview;
-    if (superview != nil) {
-        if (_backstageView == nil) {
-            _backstageView = [[KeylineBackstageView alloc] initWithFrame:NSMakeRect(-20000, -20000, 1280, 800)];
-            _backstageView.wantsLayer = YES;
-            _backstageView.alphaValue = 1.0;
-            _backstageView.hidden = NO;
-            keyline_enable_clips_to_bounds(_backstageView);
-        }
-        if (_backstageView.superview != superview) {
+    [self ensureBackstageView];
+    [self ensureLocalEventMonitor];
+}
+
+- (NSView *)ensureBackstageView {
+    if (_backstageWindow == nil) {
+        KeylineBackstageWindow *win = [[KeylineBackstageWindow alloc]
+            initWithContentRect:NSMakeRect(-20000, -20000, 1280, 800)
+                      styleMask:NSWindowStyleMaskBorderless
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        win.releasedWhenClosed = NO;
+        win.ignoresMouseEvents = YES;
+        win.excludedFromWindowsMenu = YES;
+        win.hasShadow = NO;
+        win.collectionBehavior =
+            NSWindowCollectionBehaviorIgnoresCycle | NSWindowCollectionBehaviorTransient;
+        _backstageWindow = win;
+    }
+    if (_backstageView == nil) {
+        _backstageView = [[KeylineBackstageView alloc] initWithFrame:NSMakeRect(-20000, -20000, 1280, 800)];
+        _backstageView.wantsLayer = YES;
+        _backstageView.alphaValue = 1.0;
+        _backstageView.hidden = NO;
+        keyline_enable_clips_to_bounds(_backstageView);
+    }
+    NSView *content = _backstageWindow.contentView;
+    if (content != nil) {
+        keyline_enable_clips_to_bounds(content);
+        if (_backstageView.superview != content) {
             [_backstageView removeFromSuperview];
-            [superview addSubview:_backstageView positioned:NSWindowBelow relativeTo:hostWv];
+            _backstageView.frame = NSMakeRect(-20000, -20000, 1280, 800);
+            [content addSubview:_backstageView];
         }
     }
-    [self ensureLocalEventMonitor];
+    return _backstageView;
 }
 
 - (BOOL)isTabVisibleInViewport:(NSString *)tabId {
@@ -1190,12 +1229,14 @@ static WKWebsiteDataStore *keyline_data_store_for_profile(NSString * _Nullable p
     config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
     config.applicationNameForUserAgent = @"Version/18.0 Safari/605.1.15";
 
-    NSRect initialFrame = _backstageView != nil ? _backstageView.bounds : NSMakeRect(0, 0, 1280, 800);
+    NSView *backstage = [self ensureBackstageView];
+    NSRect initialFrame = backstage != nil ? backstage.bounds : NSMakeRect(0, 0, 1280, 800);
     if (initialFrame.size.width < 100 || initialFrame.size.height < 100) {
         initialFrame = NSMakeRect(0, 0, 1280, 800);
     }
 
-    WKWebView *wv = [[WKWebView alloc] initWithFrame:initialFrame configuration:config];
+    KeylineBrowserWebView *wv = [[KeylineBrowserWebView alloc] initWithFrame:initialFrame configuration:config];
+    wv.browserHost = self;
     keyline_enable_clips_to_bounds(wv);
     wv.allowsBackForwardNavigationGestures = YES;
     wv.allowsMagnification = YES;
@@ -1352,19 +1393,10 @@ static WKWebsiteDataStore *keyline_data_store_for_profile(NSString * _Nullable p
     }
     NSView *superview = hostWv.superview;
     NSRect hostFrame = hostWv.frame;
-    if (_backstageView == nil) {
-        _backstageView = [[KeylineBackstageView alloc] initWithFrame:NSMakeRect(-20000, -20000, 1280, 800)];
-        _backstageView.wantsLayer = YES;
-        _backstageView.alphaValue = 1.0;
-        _backstageView.hidden = NO;
-        keyline_enable_clips_to_bounds(_backstageView);
-    }
-    if (_backstageView.superview != superview) {
-        [_backstageView removeFromSuperview];
-        [superview addSubview:_backstageView positioned:NSWindowBelow relativeTo:hostWv];
-    }
-    // Keep the offscreen viewport at 1280 × 800. Resizing the workspace must
-    // neither resize every background document nor wake an idle tab.
+    [self ensureBackstageView];
+    // Keep the offscreen viewport at 1280 × 800 in its own non-key window so
+    // background tabs never steal firstResponder/IME focus from the workspace
+    // and resizing the workspace never wakes or resizes background documents.
 
     BOOL showActive = _viewportVisible
         && _activeTabId != nil
@@ -1458,6 +1490,23 @@ static WKWebsiteDataStore *keyline_data_store_for_profile(NSString * _Nullable p
 
 @end
 
+@implementation KeylineBrowserWebView
+- (BOOL)acceptsFirstResponder {
+    KeylineBrowserHost *host = _browserHost;
+    if (host != nil && (self.superview == host.backstageView || self.window == host.backstageWindow)) {
+        return NO;
+    }
+    return [super acceptsFirstResponder];
+}
+- (BOOL)becomeFirstResponder {
+    KeylineBrowserHost *host = _browserHost;
+    if (host != nil && (self.superview == host.backstageView || self.window == host.backstageWindow)) {
+        return NO;
+    }
+    return [super becomeFirstResponder];
+}
+@end
+
 // ===== C ABI entry points =====
 
 // Quartz gives global points with a top-left origin, AppKit uses a bottom-left
@@ -1485,7 +1534,7 @@ bool keyline_browser_hit(double x, double y, char *tab, size_t len, double *u, d
 }
 
 NSView * _Nullable keyline_browser_backstage_view(void) {
-    return [KeylineBrowserHost shared].backstageView;
+    return [[KeylineBrowserHost shared] ensureBackstageView];
 }
 
 void keyline_browser_set_event_callback(KeylineBrowserEventCallback cb) {
