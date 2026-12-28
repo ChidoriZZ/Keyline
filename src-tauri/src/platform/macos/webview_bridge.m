@@ -145,6 +145,7 @@ static const NSTimeInterval kBackgroundTabIdleSeconds = 60;
 - (void)keepAfterGesture;
 - (void)noteUserInteraction;
 @property (nonatomic, copy) NSString *tabId;
+@property (nonatomic, copy, nullable) NSString *parentTabId;
 @property (nonatomic, weak) WKWebView *webView;
 @property (nonatomic, weak) KeylineBrowserHost *host;
 @property (nonatomic, assign) BOOL observing;
@@ -192,6 +193,9 @@ static const NSTimeInterval kBackgroundTabIdleSeconds = 60;
 - (NSTrackingArea *)wrapHostTrackingAreaIfNeeded:(NSTrackingArea *)area;
 - (NSTrackingArea *)unwrapHostTrackingAreaIfNeeded:(NSTrackingArea *)area;
 - (WKWebView * _Nullable)createTab:(NSString *)tabId urlString:(NSString *)urlString profileId:(NSString * _Nullable)profileId preview:(BOOL)preview;
+- (WKWebView * _Nullable)createPopupTabWithConfiguration:(WKWebViewConfiguration *)configuration
+                                             parentTabId:(NSString *)parentTabId
+                                              initialUrl:(NSString *)urlString;
 - (BOOL)navigateTab:(NSString *)tabId action:(NSString *)action urlString:(NSString * _Nullable)urlString;
 - (void)closeTab:(NSString *)tabId;
 - (void)closeAllTabs;
@@ -624,17 +628,35 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
             forNavigationAction:(WKNavigationAction *)navigationAction
                  windowFeatures:(WKWindowFeatures *)windowFeatures {
     NSURL *targetURL = navigationAction.request.URL;
-    if (targetURL != nil && keyline_is_safe_navigation_url(targetURL, YES)) {
-        NSString *urlStr = targetURL.absoluteString ?: @"";
-        if (urlStr.length > 0 && ![urlStr isEqualToString:@"about:blank"]) {
-            keyline_emit_browser_event(@{
-                @"type": @"new_tab",
-                @"parentTabId": _tabId ?: @"",
-                @"url": urlStr,
-            });
-        }
+    NSString *urlStr = targetURL.absoluteString ?: @"";
+    BOOL isBlank = (targetURL == nil || urlStr.length == 0 || [urlStr isEqualToString:@"about:blank"]);
+    if (!isBlank && !keyline_is_safe_navigation_url(targetURL, YES)) {
+        return nil;
     }
-    return nil;
+    if (_host == nil || configuration == nil) {
+        return nil;
+    }
+    return [_host createPopupTabWithConfiguration:configuration
+                                      parentTabId:_tabId ?: @""
+                                       initialUrl:isBlank ? @"about:blank" : urlStr];
+}
+
+- (void)webViewDidClose:(WKWebView *)webView {
+    NSString *tabId = _tabId;
+    NSString *parentTabId = _parentTabId;
+    KeylineBrowserHost *host = _host;
+    if (tabId.length == 0 || host == nil) {
+        return;
+    }
+    if (host.tabs[tabId] != webView) {
+        return;
+    }
+    [host closeTab:tabId];
+    keyline_emit_browser_event(@{
+        @"type": @"tab_closed",
+        @"tabId": tabId,
+        @"parentTabId": parentTabId ?: @"",
+    });
 }
 
 - (void)webView:(WKWebView *)webView
@@ -1291,6 +1313,88 @@ static WKWebsiteDataStore *keyline_data_store_for_profile(NSString * _Nullable p
 
     [self layoutTabs];
     [delegate emitMeta];
+    return wv;
+}
+
+- (WKWebView * _Nullable)createPopupTabWithConfiguration:(WKWebViewConfiguration *)configuration
+                                             parentTabId:(NSString *)parentTabId
+                                              initialUrl:(NSString *)urlString {
+    if (configuration == nil) {
+        return nil;
+    }
+    NSString *tabId = nil;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        NSString *candidate = [NSString stringWithFormat:@"tab_%@",
+            [[NSUUID UUID].UUIDString.lowercaseString substringToIndex:8]];
+        if (_tabs[candidate] == nil) {
+            tabId = candidate;
+            break;
+        }
+    }
+    if (tabId == nil) {
+        return nil;
+    }
+
+    // Preserve WebKit's passed-in configuration (relatedWebView / websiteDataStore / processPool)
+    // so window.opener and OAuth popup session state stay intact, while giving the popup its own
+    // WKUserContentController to avoid duplicate scriptMessageHandler registration crashes.
+    configuration.userContentController = [[WKUserContentController alloc] init];
+    if (@available(macOS 14.0, *)) {
+        configuration.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicySuspend;
+    }
+    configuration.defaultWebpagePreferences.allowsContentJavaScript = YES;
+    configuration.preferences.javaScriptCanOpenWindowsAutomatically = YES;
+    configuration.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+    configuration.applicationNameForUserAgent = @"Version/18.0 Safari/605.1.15";
+
+    NSRect initialFrame = _backstageView != nil ? _backstageView.bounds : NSMakeRect(0, 0, 1280, 800);
+    if (initialFrame.size.width < 100 || initialFrame.size.height < 100) {
+        initialFrame = NSMakeRect(0, 0, 1280, 800);
+    }
+
+    WKWebView *wv = [[WKWebView alloc] initWithFrame:initialFrame configuration:configuration];
+    keyline_enable_clips_to_bounds(wv);
+    wv.allowsBackForwardNavigationGestures = YES;
+    wv.allowsMagnification = YES;
+    if ([wv respondsToSelector:@selector(setInspectable:)]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [(id)wv setValue:@YES forKey:@"inspectable"];
+#pragma clang diagnostic pop
+    }
+
+    KeylineTabDelegate *parentDelegate = parentTabId.length > 0 ? _delegates[parentTabId] : nil;
+    KeylineTabDelegate *delegate = [[KeylineTabDelegate alloc] initWithTabId:tabId webView:wv host:self];
+    delegate.profileId = parentDelegate.profileId;
+    delegate.parentTabId = parentTabId.length > 0 ? parentTabId : nil;
+
+    WKUserContentController *controller = wv.configuration.userContentController;
+    NSString *passkeyToken = [NSUUID UUID].UUIDString;
+    delegate.passkeyToken = passkeyToken;
+    [controller addScriptMessageHandler:delegate contentWorld:WKContentWorld.pageWorld name:@"keylinePasskey"];
+    NSString *passkeySource = [kPasskeyObserverJsTemplate stringByReplacingOccurrencesOfString:@"__TOKEN__" withString:passkeyToken];
+    [controller addUserScript:[[WKUserScript alloc] initWithSource:passkeySource
+        injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO inContentWorld:WKContentWorld.pageWorld]];
+
+    wv.navigationDelegate = delegate;
+    wv.UIDelegate = delegate;
+    [delegate startObserving];
+
+    _tabs[tabId] = wv;
+    _delegates[tabId] = delegate;
+
+    if (_backstageView != nil) {
+        [_backstageView addSubview:wv];
+    }
+
+    [self layoutTabs];
+    keyline_emit_browser_event(@{
+        @"type": @"new_tab",
+        @"tabId": tabId,
+        @"nativeCreated": @YES,
+        @"parentTabId": parentTabId ?: @"",
+        @"url": urlString.length > 0 ? urlString : @"about:blank",
+    });
     return wv;
 }
 
