@@ -134,6 +134,15 @@ export function ShortcutPreferences() {
   const shotEditingRef = useRef(false);
   shotEditingRef.current = shotEditing;
 
+  const [clipSettings, setClipSettings] = useState<ScreenshotShortcutSettings | null>(null);
+  const [clipDraftAccel, setClipDraftAccel] = useState("");
+  const [clipEditing, setClipEditing] = useState(false);
+  const [clipRecording, setClipRecording] = useState(false);
+  const [clipSaving, setClipSaving] = useState(false);
+  const [clipError, setClipError] = useState("");
+  const clipEditingRef = useRef(false);
+  clipEditingRef.current = clipEditing;
+
   const [pttSettings, setPttSettings] = useState<PttShortcutSettings | null>(null);
   const [pttSaving, setPttSaving] = useState(false);
   const [pttError, setPttError] = useState("");
@@ -164,6 +173,27 @@ export function ShortcutPreferences() {
 
   useEffect(() => {
     let mounted = true;
+    const sub = listen<ScreenshotShortcutSettings>("clipboard-shortcut-changed", ({ payload }) => {
+      if (!mounted) return;
+      setClipSettings(payload);
+      if (!clipEditingRef.current) setClipDraftAccel(payload.accelerator);
+    });
+    void sub.catch(() => {});
+    void invoke<ScreenshotShortcutSettings>("clipboard_shortcut_settings")
+      .then((loaded) => {
+        if (!mounted) return;
+        setClipSettings(loaded);
+        setClipDraftAccel(loaded.accelerator);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+      void sub.then((cleanup) => cleanup()).catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
     const sub = listen<PttShortcutSettings>("ptt-shortcut-changed", ({ payload }) => {
       if (mounted) setPttSettings(payload);
     });
@@ -171,6 +201,27 @@ export function ShortcutPreferences() {
     void invoke<PttShortcutSettings>("ptt_shortcut_settings")
       .then((loaded) => {
         if (mounted) setPttSettings(loaded);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+      void sub.then((cleanup) => cleanup()).catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    let mounted = true;
+    const sub = listen<ScreenshotShortcutSettings>("clipboard-shortcut-changed", ({ payload }) => {
+      if (!mounted) return;
+      setClipSettings(payload);
+      if (!clipEditingRef.current) setClipDraftAccel(payload.accelerator);
+    });
+    void sub.catch(() => {});
+    void invoke<ScreenshotShortcutSettings>("clipboard_shortcut_settings")
+      .then((loaded) => {
+        if (!mounted) return;
+        setClipSettings(loaded);
+        setClipDraftAccel(loaded.accelerator);
       })
       .catch(() => {});
     return () => {
@@ -310,6 +361,88 @@ export function ShortcutPreferences() {
   const shotPreset = shotSettings
     ? shotSettings.presets.findIndex(({ accelerator }) => accelerator === shotDraftAccel)
     : -1;
+  const clipPreset = clipSettings
+    ? clipSettings.presets.findIndex(({ accelerator }) => accelerator === clipDraftAccel)
+    : -1;
+
+  function recordClip(event: KeyboardEvent<HTMLButtonElement>) {
+    if (!clipRecording) return;
+    if (event.nativeEvent.isComposing || event.keyCode === 229) {
+      event.stopPropagation();
+      return;
+    }
+    if (event.code === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    const modifiers = [];
+    if (event.ctrlKey) modifiers.push("Ctrl");
+    if (event.shiftKey) modifiers.push("Shift");
+    if (event.altKey) modifiers.push("Alt");
+    if (event.metaKey) modifiers.push("Super");
+    if (event.code === "Escape" && !modifiers.length) {
+      setClipRecording(false);
+      setClipError("");
+      return;
+    }
+    if (event.repeat || /^(Alt|Control|Meta|Shift)(Left|Right)$/.test(event.code)) return;
+    if (!event.code || event.code === "Unidentified") {
+      setClipError(tr("未识别到按键，请重新录入。", "Key not recognized. Please record again."));
+      return;
+    }
+    if (!modifiers.length && !/^F(?:[1-9]|1[0-9]|2[0-4])$/.test(event.code)) {
+      setClipError(tr("请按住修饰键再按其他按键，或直接按功能键。", "Hold a modifier key with another key, or press a function key."));
+      return;
+    }
+    setClipDraftAccel([...modifiers, event.code].join("+"));
+    setClipRecording(false);
+    setClipError("");
+  }
+
+  async function toggleClipboardShortcut(nextEnabled: boolean) {
+    if (!clipSettings || clipSaving) return;
+    setClipSaving(true);
+    setClipError("");
+    try {
+      const saved = await invoke<ScreenshotShortcutSettings>("set_clipboard_shortcut", {
+        enabled: nextEnabled,
+        accelerator: clipSettings.accelerator,
+      });
+      setClipSettings(saved);
+      setClipDraftAccel(saved.accelerator);
+    } catch (failure) {
+      setClipError(reason(failure, tr("无法切换剪贴板历史快捷键。", "Unable to toggle clipboard history hotkey.")));
+    } finally {
+      setClipSaving(false);
+    }
+  }
+
+  async function saveClip(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!clipSettings || !clipEditing || !clipDraftAccel || clipRecording || clipSaving) return;
+    setClipSaving(true);
+    setClipError("");
+    try {
+      const saved = await invoke<ScreenshotShortcutSettings>("set_clipboard_shortcut", {
+        enabled: true,
+        accelerator: clipDraftAccel,
+      });
+      setClipSettings(saved);
+      setClipDraftAccel(saved.accelerator);
+      setClipEditing(false);
+    } catch (failure) {
+      setClipError(reason(failure, tr("无法保存剪贴板历史快捷键，请重试。", "Unable to save clipboard history hotkey. Please try again.")));
+    } finally {
+      setClipSaving(false);
+    }
+  }
+
+  function cancelClipEditing() {
+    if (clipSettings) setClipDraftAccel(clipSettings.accelerator);
+    setClipRecording(false);
+    setClipError("");
+    setClipEditing(false);
+  }
   function recordShot(event: KeyboardEvent<HTMLButtonElement>) {
     if (!shotRecording) return;
     if (event.nativeEvent.isComposing || event.keyCode === 229) {
@@ -587,6 +720,105 @@ export function ShortcutPreferences() {
               )}
             </SettingsRow>
           )}
+          {clipSettings && (
+            <SettingsRow
+              label={tr("剪贴板历史", "Clipboard History")}
+              description={
+                clipSettings.enabled
+                  ? clipSettings.ready
+                    ? tr("任意界面一键唤出最近复制的文字、图片与文件，支持模糊搜索、置顶收藏与 ⌘1~9 速贴。", "Summon recent text, images, and files anywhere with fuzzy search, pinning, and ⌘1–9 quick paste.")
+                    : tr("当前组合键可能被系统或其他应用占用，请更换组合键。", "This combination may be in use by the system or another app. Choose another one.")
+                  : tr("已关闭。开启后可随时用全局快捷键唤出剪贴板历史。", "Off. Enable to open clipboard history anywhere with a global hotkey.")
+              }
+            >
+              {clipEditing ? (
+                <form className="shortcut-settings-editor" onSubmit={(e) => { void saveClip(e); }}>
+                  <SettingsSelect
+                    aria-label={tr("选择剪贴板历史快捷键", "Choose clipboard history hotkey")}
+                    value={clipPreset >= 0 ? String(clipPreset) : "custom"}
+                    selectedLabel={compactBindingLabel({ kind: "chord", accelerator: clipDraftAccel }, isMac, tr)}
+                    disabled={clipSaving}
+                    onChange={(event) => {
+                      const picked = clipSettings.presets[Number(event.target.value)];
+                      if (picked) {
+                        setClipDraftAccel(picked.accelerator);
+                        setClipRecording(false);
+                        setClipError("");
+                      }
+                    }}
+                  >
+                    {clipPreset < 0 && (
+                      <option value="custom" disabled>
+                        {compactBindingLabel({ kind: "chord", accelerator: clipDraftAccel }, isMac, tr)}
+                      </option>
+                    )}
+                    {clipSettings.presets.map((option, index) => (
+                      <option
+                        value={index}
+                        key={option.accelerator}
+                        aria-label={tr(option.label, acceleratorKeys(option.accelerator, isMac, tr).join(" + "))}
+                      >
+                        {compactBindingLabel({ kind: "chord", accelerator: option.accelerator }, isMac, tr)}
+                      </option>
+                    ))}
+                  </SettingsSelect>
+                  <Button
+                    variant="capsule"
+                    aria-pressed={clipRecording}
+                    title={clipRecording ? tr("按下组合键，Esc 取消录入", "Press a key combination, or Esc to cancel") : tr("录入自定义组合键", "Record custom key combination")}
+                    disabled={clipSaving}
+                    onKeyDown={recordClip}
+                    onBlur={() => { if (clipRecording) setClipRecording(false); }}
+                    onClick={(event) => {
+                      if (clipRecording) setClipRecording(false);
+                      else {
+                        event.currentTarget.focus();
+                        setClipError("");
+                        setClipRecording(true);
+                      }
+                    }}
+                  >
+                    {clipRecording ? tr("录入中…", "Recording…") : tr("录入", "Record")}
+                  </Button>
+                  <Button
+                    variant="capsule"
+                    type="submit"
+                    disabled={clipRecording || clipSaving || (clipDraftAccel === clipSettings.accelerator && clipSettings.enabled && clipSettings.ready)}
+                  >
+                    {clipSaving ? tr("保存中…", "Saving…") : tr("保存", "Save")}
+                  </Button>
+                  <Button variant="text" disabled={clipSaving} onClick={cancelClipEditing}>
+                    {tr("取消", "Cancel")}
+                  </Button>
+                </form>
+              ) : (
+                <div className="shortcut-settings-current">
+                  {clipSettings.enabled && (
+                    <output aria-label={tr("当前剪贴板历史快捷键", "Current clipboard history hotkey")}>
+                      <ShortcutKeys keys={acceleratorKeys(clipSettings.accelerator, isMac, tr)} />
+                    </output>
+                  )}
+                  <Button
+                    variant="capsule"
+                    disabled={clipSaving}
+                    onClick={() => {
+                      setClipDraftAccel(clipSettings.accelerator);
+                      setClipError("");
+                      setClipEditing(true);
+                    }}
+                  >
+                    {tr("编辑", "Edit")}
+                  </Button>
+                  <Switch
+                    checked={clipSettings.enabled}
+                    disabled={clipSaving}
+                    aria-label={tr("启用剪贴板历史快捷键", "Enable clipboard history hotkey")}
+                    onChange={(event) => { void toggleClipboardShortcut(event.target.checked); }}
+                  />
+                </div>
+              )}
+            </SettingsRow>
+          )}
           {pttSettings && pttSettings.supported && (
             <SettingsRow
               label={tr("按住说话直达桌宠", "Push-to-Talk to Desktop Pet")}
@@ -659,9 +891,9 @@ export function ShortcutPreferences() {
         <Button variant="text" onClick={() => setLoadAttempt((attempt) => attempt + 1)}>{tr("重新读取", "Retry")}</Button>
       ) : <p className="settings-note" role="status">{tr("正在读取快捷键…", "Loading hotkeys…")}</p>}
 
-      {(loadError || error || shotError || pttError) && (
+      {(loadError || error || shotError || clipError || pttError) && (
         <p className="settings-error keyline-error-text" role="alert">
-          {loadError || error || shotError || pttError}
+          {loadError || error || shotError || clipError || pttError}
         </p>
       )}
     </section>

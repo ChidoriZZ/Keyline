@@ -1,0 +1,321 @@
+.clip-history-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100vh;
+  box-sizing: border-box;
+  background: var(--kl-surface-elevated, rgba(28, 29, 34, 0.94));
+  color: var(--kl-text-primary, #f3f4f6);
+  border: 1px solid var(--kl-border-subtle, rgba(255, 255, 255, 0.1));
+  border-radius: 14px;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+  user-select: none;
+}
+
+.clip-history-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--kl-border-subtle, rgba(255, 255, 255, 0.08));
+  background: var(--kl-surface-subtle, rgba(255, 255, 255, 0.03));
+}
+
+.clip-history-search-wrap {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--kl-input-bg, rgba(0, 0, 0, 0.24));
+  border: 1px solid var(--kl-border-subtle, rgba(255, 255, 255, 0.09));
+  border-radius: 9px;
+  padding: 0 10px;
+  height: 34px;
+}
+
+.clip-history-search-wrap:focus-within {
+  border-color: var(--desktop-accent, #3b82f6);
+}
+
+.clip-history-search-icon {
+  font-size: 15px;
+  opacity: 0.55;
+}
+
+.clip-history-search {
+  flex: 1;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: inherit;
+  font-size: 13.5px;
+  min-width: 0;
+}
+
+.clip-history-clear-query {
+  border: none;
+  background: transparent;
+  color: inherit;
+  opacity: 0.6;
+  cursor: pointer;
+  font-size: 15px;
+  padding: 0 2px;
+}
+
+.clip-history-filters {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.clip-history-filter-btn,
+.clip-history-trash-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--kl-text-secondary, rgba(243, 244, 246, 0.68));
+  font-size: 12px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.clip-history-filter-btn:hover,
+.clip-history-trash-btn:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--kl-text-primary, #fff);
+}
+
+.clip-history-filter-btn.is-active {
+  background: var(--desktop-accent, #3b82f6);
+  color: #fff;
+}
+
+.clip-history-body {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 45% 55%;
+  min-height: 0;
+}
+
+.clip-history-list {
+  overflow-y: auto;
+  border-right: 1px solid var(--kl-border-subtle, rgba(255, 255, 255, 0.08));
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.clip-history-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 7px 9px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.clip-history-row.is-selected {
+  background: rgba(59, 130, 246, 0.22);
+}
+
+.clip-history-badge {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.clip-history-badge.kind-image {
+  background: rgba(16, 185, 129, 0.18);
+  color: #34d399;
+}
+
+.clip-history-badge.kind-files {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+}
+
+.clip-history-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.clip-history-row-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clip-history-row-sub {
+  font-size: 11px;
+  opacity: 0.56;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clip-history-hotkey {
+  flex: none;
+  font-size: 11px;
+  opacity: 0.48;
+  font-variant-numeric: tabular-nums;
+  padding-left: 4px;
+}
+
+.clip-history-preview {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 12px 14px;
+  gap: 10px;
+}
+
+.clip-history-preview-text-wrap,
+.clip-history-preview-image-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.clip-history-preview-text {
+  flex: 1;
+  margin: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  user-select: text;
+}
+
+.clip-history-preview-image {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  object-fit: contain;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.clip-history-preview-files {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.clip-history-file-item {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.2);
+}
+
+.clip-history-file-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.clip-history-file-path {
+  font-size: 11px;
+  opacity: 0.6;
+  word-break: break-all;
+  margin-top: 2px;
+}
+
+.clip-history-preview-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  opacity: 0.6;
+}
+
+.clip-history-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.clip-action-primary,
+.clip-action-secondary,
+.clip-action-danger {
+  border-radius: 7px;
+  font-size: 12px;
+  padding: 5px 10px;
+  cursor: pointer;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.clip-action-primary {
+  background: var(--desktop-accent, #3b82f6);
+  color: #fff;
+  border-color: transparent;
+  font-weight: 500;
+}
+
+.clip-action-secondary {
+  background: rgba(255, 255, 255, 0.07);
+  color: inherit;
+}
+
+.clip-action-danger {
+  background: rgba(239, 68, 68, 0.14);
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.24);
+  margin-left: auto;
+}
+
+.clip-status-hint {
+  font-size: 11.5px;
+  color: #34d399;
+}
+
+.clip-history-empty,
+.clip-history-preview-empty {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  font-size: 12.5px;
+  opacity: 0.52;
+  padding: 24px;
+}
+
+.clip-history-footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 14px;
+  font-size: 11px;
+  opacity: 0.56;
+  border-top: 1px solid var(--kl-border-subtle, rgba(255, 255, 255, 0.08));
+}

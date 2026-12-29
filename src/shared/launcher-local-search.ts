@@ -21,6 +21,7 @@ export interface LauncherFileItem {
 
 export type LauncherSystemActionId =
   | "open_screenshot"
+  | "open_clipboard_history"
   | "toggle_appearance"
   | "lock_screen"
   | "open_system_settings"
@@ -223,6 +224,25 @@ const SYSTEM_LAUNCHER_ACTION_SPECS: readonly LauncherSystemActionSpec[] = [
     ],
     badge: { zh: "系统动作", en: "System" },
     iconKind: "trash",
+  },
+  {
+    id: "open_clipboard_history",
+    title: { zh: "剪贴板历史", en: "Clipboard History" },
+    subtitle: { zh: "搜索并速贴最近复制的文字、图片与文件", en: "Search and quick-paste recent text, images, and files" },
+    keywords: [
+      "剪贴板",
+      "剪贴板历史",
+      "剪切板",
+      "历史粘贴",
+      "jiantieban",
+      "jtb",
+      "clipboard",
+      "clip",
+      "paste",
+      "history",
+    ],
+    badge: { zh: "系统动作", en: "System" },
+    iconKind: "desk",
   },
   {
     id: "open_desk",

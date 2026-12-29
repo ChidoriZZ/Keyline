@@ -223,7 +223,7 @@ pub fn configure_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
             );
             behavior.insert(NSWindowCollectionBehavior::Stationary);
             window.setHidesOnDeactivate(false);
-        } else if matches!(window_label, "launcher" | "context") {
+        } else if matches!(window_label, "launcher" | "context" | "clipboard-history") {
             // Treat quick-dispatch and context overlays as transient auxiliary panels so
             // they stay out of the Window menu, Dock window list, and Mission Control.
             behavior.remove(NSWindowCollectionBehavior::Managed);

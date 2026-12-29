@@ -30,6 +30,9 @@ const Launcher = lazy(() =>
 const ScreenshotOverlay = lazy(() =>
   import("../panels/ScreenshotOverlay").then(({ ScreenshotOverlay }) => ({ default: ScreenshotOverlay })),
 );
+const ClipboardHistoryPanel = lazy(() =>
+  import("../panels/ClipboardHistoryPanel").then(({ ClipboardHistoryPanel }) => ({ default: ClipboardHistoryPanel })),
+);
 const Settings = lazy(async () => {
   const view = import("../settings/Settings").then(({ Settings }) => ({ default: Settings }));
   await syncProviderUis();
@@ -165,7 +168,7 @@ createRoot(root).render(
   <WindowErrorBoundary windowLabel={pinned ? "pinned-tool" : pinnedShot ? "pinned-shot" : label}>
     <NoticeProvider>
       <Suspense fallback={label === "agent-workspace" ? <WorkspaceLoading /> : null}>
-        {pinned ? <PinnedToolWindow /> : pinnedShot ? <PinnedScreenshotWindow /> : label === "context" ? <ContextPanel /> : label === "screenshot" ? <ScreenshotOverlay /> : label === "settings" ? <Settings /> :
+        {pinned ? <PinnedToolWindow /> : pinnedShot ? <PinnedScreenshotWindow /> : label === "context" ? <ContextPanel /> : label === "screenshot" ? <ScreenshotOverlay /> : label === "clipboard-history" ? <ClipboardHistoryPanel /> : label === "settings" ? <Settings /> :
           label === "agent-workspace" ? <AgentWorkspaceWindow /> :
           label === "desktop-pet" ? <DesktopPetWindow /> :
           label === "dynamic-island" ? <DynamicIslandWindow /> :

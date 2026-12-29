@@ -214,6 +214,57 @@ pub(crate) fn read_raw_video(max_bytes: usize) -> Option<(Vec<u8>, String)> {
     native::read_raw_video(max_bytes)
 }
 
+pub(crate) fn current_sequence() -> Option<u64> {
+    native::sequence()
+}
+
+pub(crate) enum ClipboardSnapshot {
+    Text(String),
+    Image {
+        png: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    Files(Vec<PathBuf>),
+}
+
+pub(crate) fn read_snapshot() -> Option<(u64, ClipboardSnapshot)> {
+    for _ in 0..3 {
+        let sequence = native::sequence()?;
+        let file_paths = native::read_file_paths();
+        if !file_paths.is_empty() {
+            if native::sequence() != Some(sequence) {
+                continue;
+            }
+            return Some((sequence, ClipboardSnapshot::Files(file_paths)));
+        }
+        match native::read(sequence) {
+            ClipboardRead::Retry => continue,
+            ClipboardRead::Skip => return None,
+            ClipboardRead::Text(text) => {
+                if text.trim().is_empty() || text.contains('\0') {
+                    return None;
+                }
+                return Some((sequence, ClipboardSnapshot::Text(text)));
+            }
+            ClipboardRead::Image(image) => {
+                if image.png.is_empty() {
+                    return None;
+                }
+                return Some((
+                    sequence,
+                    ClipboardSnapshot::Image {
+                        png: image.png,
+                        width: image.metadata.width,
+                        height: image.metadata.height,
+                    },
+                ));
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn read_preview() -> ClipboardPreview {
     for _ in 0..3 {
         let Some(sequence) = native::sequence() else {

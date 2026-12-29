@@ -5,6 +5,7 @@ mod autostart;
 mod browser;
 mod browser_favicons;
 mod browser_import;
+mod clipboard_history;
 mod coexistence;
 mod context;
 mod credentials;

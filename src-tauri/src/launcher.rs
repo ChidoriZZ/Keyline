@@ -34,6 +34,7 @@ pub(crate) const AGENT_WORKSPACE_WINDOW_LABEL: &str = "agent-workspace";
 pub(crate) const DESKTOP_PET_WINDOW_LABEL: &str = "desktop-pet";
 pub(crate) const DYNAMIC_ISLAND_WINDOW_LABEL: &str = "dynamic-island";
 pub(crate) const SCREENSHOT_WINDOW_LABEL: &str = "screenshot";
+pub(crate) const CLIPBOARD_HISTORY_WINDOW_LABEL: &str = "clipboard-history";
 
 #[derive(Default)]
 struct AgentWorkspaceTarget(Mutex<Option<Value>>);
@@ -2536,6 +2537,55 @@ fn screenshot_overlay_dismiss(
     Ok(())
 }
 
+pub(crate) fn request_toggle_clipboard_history(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(win) = handle.get_webview_window(CLIPBOARD_HISTORY_WINDOW_LABEL) else {
+            return;
+        };
+        if win.is_visible().unwrap_or(false) {
+            let anchor = handle
+                .state::<crate::clipboard_history::ClipboardHistoryState>()
+                .take_previous_focus();
+            let _ = win.hide();
+            if let Some(prev) = anchor {
+                platform::restore_focus(prev);
+            }
+            return;
+        }
+        let prev_focus = platform::capture_focus();
+        handle
+            .state::<crate::clipboard_history::ClipboardHistoryState>()
+            .set_previous_focus(prev_focus);
+
+        if let Some(launcher) = handle.get_webview_window("launcher") {
+            if launcher.is_visible().unwrap_or(false) {
+                let _ = launcher.hide();
+            }
+        }
+        let win_w = 760.0_f64;
+        let win_h = 500.0_f64;
+        #[cfg(target_os = "macos")]
+        if let Some(rect) = platform::cursor_screen_rect() {
+            let x = rect.quartz_x + ((rect.width - win_w) * 0.5).max(0.0);
+            let y = rect.quartz_y + ((rect.height - win_h) * 0.24).max(40.0);
+            let _ = win.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(x, y)));
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = win.center();
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = win.emit_to(CLIPBOARD_HISTORY_WINDOW_LABEL, "clipboard-history-opened", ());
+    });
+}
+
+#[tauri::command]
+fn open_clipboard_history_window(app: AppHandle) {
+    request_toggle_clipboard_history(&app);
+}
+
 #[tauri::command]
 fn take_pending_screenshot(window: WebviewWindow) -> Option<CapturedScreenshot> {
     if window.label() != "launcher" {
@@ -4390,6 +4440,10 @@ async fn launcher_run_system_action(
             request_global_screenshot(&app);
             Ok(())
         }
+        "open_clipboard_history" => {
+            request_toggle_clipboard_history(&app);
+            Ok(())
+        }
         "open_desk" => {
             agent_workspace_open(app, Some(serde_json::json!({ "section": "tasks" }))).await
         }
@@ -4587,6 +4641,8 @@ pub fn run() {
         .manage(geometry::LauncherGeometry::default())
         .manage(shortcut::LauncherShortcut::default())
         .manage(shortcut::ScreenshotShortcut::default())
+        .manage(shortcut::ClipboardShortcut::default())
+        .manage(crate::clipboard_history::ClipboardHistoryState::default())
         .manage(shortcut::PttShortcut::default())
         .manage(PendingScreenshot::default())
         .manage(ScreenshotOverlayState::default())
@@ -4618,6 +4674,8 @@ pub fn run() {
                             request_show(app);
                         } else if shortcut::matches_screenshot(app, shortcut) {
                             request_global_screenshot(app);
+                        } else if shortcut::matches_clipboard(app, shortcut) {
+                            request_toggle_clipboard_history(app);
                         }
                     }
                 })
@@ -4658,6 +4716,16 @@ pub fn run() {
             shortcut::set_launcher_shortcut,
             shortcut::screenshot_shortcut_settings,
             shortcut::set_screenshot_shortcut,
+            shortcut::clipboard_shortcut_settings,
+            shortcut::set_clipboard_shortcut,
+            crate::clipboard_history::clipboard_history_list,
+            crate::clipboard_history::clipboard_history_get_image,
+            crate::clipboard_history::clipboard_history_toggle_pin,
+            crate::clipboard_history::clipboard_history_delete,
+            crate::clipboard_history::clipboard_history_clear,
+            crate::clipboard_history::clipboard_history_paste,
+            crate::clipboard_history::clipboard_history_dismiss,
+            open_clipboard_history_window,
             shortcut::ptt_shortcut_settings,
             shortcut::set_ptt_shortcut,
             crate::autostart::autostart_status,
@@ -4912,6 +4980,28 @@ pub fn run() {
             platform::configure_screenshot_overlay(&screenshot_window)?;
             apply_native_theme_to_window(app.handle(), &screenshot_window);
 
+            let clipboard_window = crate::platform::webview_window(
+                app,
+                CLIPBOARD_HISTORY_WINDOW_LABEL,
+                WebviewUrl::default(),
+            )
+            .title(crate::i18n::tr("剪贴板历史", "Clipboard History"))
+            .inner_size(760.0, 500.0)
+            .visible(false)
+            .focused(false)
+            .accept_first_mouse(cfg!(target_os = "macos"))
+            .decorations(false)
+            .resizable(false)
+            .always_on_top(true)
+            .visible_on_all_workspaces(true)
+            .skip_taskbar(true)
+            .shadow(!cfg!(target_os = "macos"))
+            .transparent(cfg!(target_os = "macos"))
+            .build()?;
+            platform::configure_window(&clipboard_window)?;
+            apply_native_theme_to_window(app.handle(), &clipboard_window);
+            crate::clipboard_history::start_watcher(app.handle());
+
             let tray_status_item = MenuItem::with_id(
                 app,
                 "tray-status",
@@ -4976,6 +5066,13 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let clipboard_item = MenuItem::with_id(
+                app,
+                "clipboard-history",
+                crate::i18n::tr("剪贴板历史", "Clipboard History"),
+                true,
+                None::<&str>,
+            )?;
             let settings_label = if crate::i18n::is_en() {
                 format!("{app_label} Settings…")
             } else {
@@ -5000,6 +5097,7 @@ pub fn run() {
                         &desktop_pet_item,
                         &open,
                         &capture_item,
+                        &clipboard_item,
                         &settings,
                         &quit,
                     ],
@@ -5015,6 +5113,7 @@ pub fn run() {
                         &desktop_pet_item,
                         &open,
                         &capture_item,
+                        &clipboard_item,
                         &settings,
                         &quit,
                     ],
@@ -5070,6 +5169,7 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "open" => request_show(app),
                     "capture-region" => request_global_screenshot(app),
+                    "clipboard-history" => request_toggle_clipboard_history(app),
                     "tray-status" => {
                         let target = {
                             let state = app.state::<TrayLiveMenu>();
@@ -5194,6 +5294,13 @@ pub fn run() {
             (SCREENSHOT_WINDOW_LABEL, WindowEvent::CloseRequested { api, .. }) => {
                 api.prevent_close();
                 dismiss_screenshot_overlay_inner(window.app_handle(), true);
+            }
+            (CLIPBOARD_HISTORY_WINDOW_LABEL, WindowEvent::CloseRequested { api, .. }) => {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+            (CLIPBOARD_HISTORY_WINDOW_LABEL, WindowEvent::Focused(false)) => {
+                let _ = window.hide();
             }
             (SCREENSHOT_WINDOW_LABEL, WindowEvent::Focused(false)) => {
                 let should_dismiss = {
