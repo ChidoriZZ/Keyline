@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -37,8 +37,12 @@ pub(crate) struct ClipboardHistoryFileEntry {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClipboardHistoryItem {
     pub id: String,
-    pub kind: String, // "text" | "image" | "files"
+    pub kind: String, // "text" | "image" | "files" | "snippet"
     pub hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyword: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     pub preview: String,
@@ -54,6 +58,8 @@ pub(crate) struct ClipboardHistoryItem {
     pub files: Option<Vec<ClipboardHistoryFileEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_app_path: Option<String>,
     #[serde(default)]
     pub pinned: bool,
     pub created_at_ms: u64,
@@ -64,6 +70,10 @@ pub(crate) struct ClipboardHistoryItem {
 pub(crate) struct ClipboardHistoryItemView {
     pub id: String,
     pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyword: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     pub preview: String,
@@ -77,15 +87,19 @@ pub(crate) struct ClipboardHistoryItemView {
     pub files: Option<Vec<ClipboardHistoryFileEntry>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_app: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_app_icon: Option<String>,
     pub pinned: bool,
     pub created_at_ms: u64,
 }
 
-impl From<&ClipboardHistoryItem> for ClipboardHistoryItemView {
-    fn from(item: &ClipboardHistoryItem) -> Self {
+impl ClipboardHistoryItemView {
+    fn from_item(item: &ClipboardHistoryItem, icon: Option<String>) -> Self {
         Self {
             id: item.id.clone(),
             kind: item.kind.clone(),
+            title: item.title.clone(),
+            keyword: item.keyword.clone(),
             text: item.text.clone(),
             preview: item.preview.clone(),
             image_width: item.image_width,
@@ -93,6 +107,7 @@ impl From<&ClipboardHistoryItem> for ClipboardHistoryItemView {
             image_bytes: item.image_bytes,
             files: item.files.clone(),
             source_app: item.source_app.clone(),
+            source_app_icon: icon,
             pinned: item.pinned,
             created_at_ms: item.created_at_ms,
         }
@@ -103,6 +118,7 @@ impl From<&ClipboardHistoryItem> for ClipboardHistoryItemView {
 struct StoreInner {
     data_dir: Option<PathBuf>,
     items: Vec<ClipboardHistoryItem>,
+    icon_cache: HashMap<String, Option<String>>,
 }
 
 pub(crate) struct ClipboardHistoryState {
@@ -249,20 +265,53 @@ fn sort_and_trim(items: &mut Vec<ClipboardHistoryItem>, max_items: usize) {
 }
 
 #[cfg(target_os = "macos")]
-fn current_frontmost_app_name() -> Option<String> {
+fn current_frontmost_app_info() -> (Option<String>, Option<String>) {
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::NSWorkspace;
     autoreleasepool(|_| {
-        NSWorkspace::sharedWorkspace()
-            .frontmostApplication()
-            .and_then(|app| app.localizedName())
-            .map(|name| name.to_string())
-            .filter(|s| !s.trim().is_empty())
+        let Some(app) = NSWorkspace::sharedWorkspace().frontmostApplication() else {
+            return (None, None);
+        };
+        let name = app
+            .localizedName()
+            .map(|n| n.to_string())
+            .filter(|s| !s.trim().is_empty());
+        let path = app
+            .bundleURL()
+            .and_then(|url| url.path())
+            .map(|p| p.to_string())
+            .filter(|s| !s.trim().is_empty());
+        (name, path)
     })
 }
 
 #[cfg(not(target_os = "macos"))]
-fn current_frontmost_app_name() -> Option<String> {
+fn current_frontmost_app_info() -> (Option<String>, Option<String>) {
+    (None, None)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_app_icon_cached(
+    cache: &mut HashMap<String, Option<String>>,
+    app_path: Option<&str>,
+) -> Option<String> {
+    let path_str = app_path?.trim();
+    if path_str.is_empty() {
+        return None;
+    }
+    if let Some(cached) = cache.get(path_str) {
+        return cached.clone();
+    }
+    let icon = platform::application_icon(Path::new(path_str));
+    cache.insert(path_str.to_owned(), icon.clone());
+    icon
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resolve_app_icon_cached(
+    _cache: &mut HashMap<String, Option<String>>,
+    _app_path: Option<&str>,
+) -> Option<String> {
     None
 }
 
@@ -285,7 +334,12 @@ impl ClipboardHistoryState {
         self.previous_focus.lock().unwrap().take()
     }
 
-    fn record_snapshot(&self, snapshot: ClipboardSnapshot, source_app: Option<String>) -> bool {
+    fn record_snapshot(
+        &self,
+        snapshot: ClipboardSnapshot,
+        source_app: Option<String>,
+        source_app_path: Option<String>,
+    ) -> bool {
         let ts = now_ms();
         let mut guard = self.inner.lock().unwrap();
         let Some(dir) = guard.data_dir.clone() else {
@@ -299,10 +353,17 @@ impl ClipboardHistoryState {
                     return false;
                 }
                 let hash = sha256_hex(format!("text:{text}").as_bytes());
-                if let Some(existing) = guard.items.iter_mut().find(|it| it.hash == hash) {
+                if let Some(existing) = guard
+                    .items
+                    .iter_mut()
+                    .find(|it| it.kind == "text" && it.hash == hash)
+                {
                     existing.created_at_ms = ts;
                     if source_app.is_some() {
                         existing.source_app = source_app;
+                    }
+                    if source_app_path.is_some() {
+                        existing.source_app_path = source_app_path;
                     }
                     sort_and_trim(&mut guard.items, MAX_HISTORY_ITEMS);
                     persist_items_to_disk(&dir, &guard.items);
@@ -313,6 +374,8 @@ impl ClipboardHistoryState {
                     id: uuid::Uuid::new_v4().to_string(),
                     kind: "text".to_owned(),
                     hash,
+                    title: None,
+                    keyword: None,
                     text: Some(text),
                     preview,
                     image_rel_path: None,
@@ -321,6 +384,7 @@ impl ClipboardHistoryState {
                     image_bytes: None,
                     files: None,
                     source_app,
+                    source_app_path,
                     pinned: false,
                     created_at_ms: ts,
                 }
@@ -334,6 +398,9 @@ impl ClipboardHistoryState {
                     existing.created_at_ms = ts;
                     if source_app.is_some() {
                         existing.source_app = source_app;
+                    }
+                    if source_app_path.is_some() {
+                        existing.source_app_path = source_app_path;
                     }
                     sort_and_trim(&mut guard.items, MAX_HISTORY_ITEMS);
                     persist_items_to_disk(&dir, &guard.items);
@@ -354,6 +421,8 @@ impl ClipboardHistoryState {
                     id,
                     kind: "image".to_owned(),
                     hash,
+                    title: None,
+                    keyword: None,
                     text: None,
                     preview: format!("Image: {width}×{height} ({})", format_bytes(bytes_len)),
                     image_rel_path: Some(rel_path),
@@ -362,6 +431,7 @@ impl ClipboardHistoryState {
                     image_bytes: Some(bytes_len),
                     files: None,
                     source_app,
+                    source_app_path,
                     pinned: false,
                     created_at_ms: ts,
                 }
@@ -395,6 +465,9 @@ impl ClipboardHistoryState {
                     if source_app.is_some() {
                         existing.source_app = source_app;
                     }
+                    if source_app_path.is_some() {
+                        existing.source_app_path = source_app_path;
+                    }
                     sort_and_trim(&mut guard.items, MAX_HISTORY_ITEMS);
                     persist_items_to_disk(&dir, &guard.items);
                     return true;
@@ -408,6 +481,8 @@ impl ClipboardHistoryState {
                     id: uuid::Uuid::new_v4().to_string(),
                     kind: "files".to_owned(),
                     hash,
+                    title: None,
+                    keyword: None,
                     text: None,
                     preview,
                     image_rel_path: None,
@@ -416,6 +491,7 @@ impl ClipboardHistoryState {
                     image_bytes: None,
                     files: Some(entries),
                     source_app,
+                    source_app_path,
                     pinned: false,
                     created_at_ms: ts,
                 }
@@ -467,8 +543,8 @@ pub(crate) fn start_watcher(app: &AppHandle) {
                     continue;
                 }
                 if let Some((_snap_seq, snapshot)) = system_clipboard::read_snapshot() {
-                    let source_app = current_frontmost_app_name();
-                    if state.record_snapshot(snapshot, source_app) {
+                    let (source_app, source_app_path) = current_frontmost_app_info();
+                    if state.record_snapshot(snapshot, source_app, source_app_path) {
                         let _ = handle.emit("clipboard-history-changed", ());
                     }
                 }
@@ -484,18 +560,19 @@ pub(crate) fn clipboard_history_list(
     kind: Option<String>,
     limit: Option<usize>,
 ) -> Vec<ClipboardHistoryItemView> {
-    let guard = state.inner.lock().unwrap();
+    let mut guard = state.inner.lock().unwrap();
     let q = query.unwrap_or_default().trim().to_lowercase();
     let kind_filter = kind.unwrap_or_default().trim().to_lowercase();
     let cap = limit.unwrap_or(120).clamp(1, MAX_HISTORY_ITEMS);
 
-    guard
+    let matched: Vec<ClipboardHistoryItem> = guard
         .items
         .iter()
         .filter(|item| match kind_filter.as_str() {
             "text" => item.kind == "text",
             "image" => item.kind == "image",
             "files" => item.kind == "files",
+            "snippet" => item.kind == "snippet",
             "pinned" => item.pinned,
             _ => true,
         })
@@ -504,6 +581,20 @@ pub(crate) fn clipboard_history_list(
                 return true;
             }
             if item.preview.to_lowercase().contains(&q) {
+                return true;
+            }
+            if item
+                .title
+                .as_deref()
+                .is_some_and(|t| t.to_lowercase().contains(&q))
+            {
+                return true;
+            }
+            if item
+                .keyword
+                .as_deref()
+                .is_some_and(|k| k.to_lowercase().contains(&q))
+            {
                 return true;
             }
             if item
@@ -530,8 +621,87 @@ pub(crate) fn clipboard_history_list(
             false
         })
         .take(cap)
-        .map(ClipboardHistoryItemView::from)
+        .cloned()
+        .collect();
+
+    matched
+        .iter()
+        .map(|item| {
+            let icon = resolve_app_icon_cached(&mut guard.icon_cache, item.source_app_path.as_deref());
+            ClipboardHistoryItemView::from_item(item, icon)
+        })
         .collect()
+}
+
+#[tauri::command]
+pub(crate) fn clipboard_history_upsert_snippet(
+    app: AppHandle,
+    state: State<'_, ClipboardHistoryState>,
+    id: Option<String>,
+    title: String,
+    keyword: Option<String>,
+    text: String,
+) -> Result<ClipboardHistoryItemView, String> {
+    let clean_title = title.trim().to_owned();
+    let clean_text = truncate_utf8(&text, MAX_STORED_TEXT_BYTES);
+    if clean_title.is_empty() || clean_text.trim().is_empty() {
+        return Err("短语标题和内容不能为空。".into());
+    }
+    let clean_kw = keyword
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let mut guard = state.inner.lock().unwrap();
+    let Some(dir) = guard.data_dir.clone() else {
+        return Err("剪贴板历史未初始化。".into());
+    };
+    let ts = now_ms();
+    let preview = if let Some(ref kw) = clean_kw {
+        format!("{clean_title}  ·  {kw}")
+    } else {
+        clean_title.clone()
+    };
+    let saved = if let Some(target_id) = id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(existing) = guard.items.iter_mut().find(|it| it.id == target_id) {
+            existing.title = Some(clean_title);
+            existing.keyword = clean_kw;
+            existing.text = Some(clean_text.clone());
+            existing.preview = preview;
+            existing.hash = sha256_hex(format!("snippet:{target_id}:{clean_text}").as_bytes());
+            existing.pinned = true;
+            existing.created_at_ms = ts;
+            existing.clone()
+        } else {
+            return Err("未找到该短语。".into());
+        }
+    } else {
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let item = ClipboardHistoryItem {
+            id: new_id.clone(),
+            kind: "snippet".to_owned(),
+            hash: sha256_hex(format!("snippet:{new_id}:{clean_text}").as_bytes()),
+            title: Some(clean_title),
+            keyword: clean_kw,
+            text: Some(clean_text),
+            preview,
+            image_rel_path: None,
+            image_width: None,
+            image_height: None,
+            image_bytes: None,
+            files: None,
+            source_app: Some("短语".to_owned()),
+            source_app_path: None,
+            pinned: true,
+            created_at_ms: ts,
+        };
+        guard.items.insert(0, item.clone());
+        item
+    };
+    sort_and_trim(&mut guard.items, MAX_HISTORY_ITEMS);
+    persist_items_to_disk(&dir, &guard.items);
+    drop(guard);
+    let _ = app.emit("clipboard-history-changed", ());
+    Ok(ClipboardHistoryItemView::from_item(&saved, None))
 }
 
 #[tauri::command]
@@ -649,7 +819,7 @@ pub(crate) async fn clipboard_history_paste(
         .store(now_ms().saturating_add(1500), Ordering::Release);
 
     match item.kind.as_str() {
-        "text" => {
+        "text" | "snippet" => {
             if let Some(text) = item.text.as_deref() {
                 app.clipboard()
                     .write_text(text)
@@ -740,16 +910,19 @@ mod tests {
 
         assert!(state.record_snapshot(
             ClipboardSnapshot::Text("hello keyline".into()),
-            Some("Chrome".into())
+            Some("Chrome".into()),
+            None
         ));
         assert!(state.record_snapshot(
             ClipboardSnapshot::Text("second entry".into()),
-            Some("Antigravity".into())
+            Some("Antigravity".into()),
+            None
         ));
         // Duplicate text should bump instead of duplicating
         assert!(state.record_snapshot(
             ClipboardSnapshot::Text("hello keyline".into()),
-            Some("WeChat".into())
+            Some("WeChat".into()),
+            None
         ));
 
         let guard = state.inner.lock().unwrap();
@@ -766,7 +939,8 @@ mod tests {
             state.ensure_loaded(dir.path().to_path_buf());
             assert!(state.record_snapshot(
                 ClipboardSnapshot::Text("saved snippet".into()),
-                Some("Terminal".into())
+                Some("Terminal".into()),
+                None
             ));
         }
         let reloaded = load_items_from_disk(dir.path());

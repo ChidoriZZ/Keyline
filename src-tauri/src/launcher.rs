@@ -2563,8 +2563,8 @@ pub(crate) fn request_toggle_clipboard_history(app: &AppHandle) {
                 let _ = launcher.hide();
             }
         }
-        let win_w = 760.0_f64;
-        let win_h = 500.0_f64;
+        let win_w = 840.0_f64;
+        let win_h = 540.0_f64;
         #[cfg(target_os = "macos")]
         if let Some(rect) = platform::cursor_screen_rect() {
             let x = rect.quartz_x + ((rect.width - win_w) * 0.5).max(0.0);
@@ -4719,6 +4719,7 @@ pub fn run() {
             shortcut::clipboard_shortcut_settings,
             shortcut::set_clipboard_shortcut,
             crate::clipboard_history::clipboard_history_list,
+            crate::clipboard_history::clipboard_history_upsert_snippet,
             crate::clipboard_history::clipboard_history_get_image,
             crate::clipboard_history::clipboard_history_toggle_pin,
             crate::clipboard_history::clipboard_history_delete,
@@ -4986,7 +4987,7 @@ pub fn run() {
                 WebviewUrl::default(),
             )
             .title(crate::i18n::tr("剪贴板历史", "Clipboard History"))
-            .inner_size(760.0, 500.0)
+            .inner_size(840.0, 540.0)
             .visible(false)
             .focused(false)
             .accept_first_mouse(cfg!(target_os = "macos"))
