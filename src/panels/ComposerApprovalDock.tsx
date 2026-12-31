@@ -716,6 +716,40 @@ export function ComposerApprovalDock({
     }
   };
 
+  const handleDismiss = async () => {
+    if (busy) return;
+    setBusyId(current.id);
+    setBusyOptionId("__dismiss__");
+    setSubmitError("");
+    const rejectOpt = orderedOptions.find((opt) => isRejectApprovalOption(opt));
+    try {
+      const outcome = await onResolve(
+        current.id,
+        "rejected",
+        rejectOpt?.id ?? "decline",
+        note.trim() || undefined,
+        { inlineError: true },
+      );
+      if (outcome && typeof outcome === "object" && "ok" in outcome && !outcome.ok) {
+        setSubmitError(outcome.error || tr("关闭审批失败，请稍后重试。", "Failed to dismiss approval. Please try again."));
+        return;
+      }
+      clearCurrentDraft();
+      setSubmitError("");
+    } catch (failure) {
+      setSubmitError(
+        failure instanceof Error && failure.message
+          ? failure.message
+          : (typeof failure === "string" && failure.trim()
+            ? failure.trim()
+            : tr("关闭审批失败，请稍后重试。", "Failed to dismiss approval. Please try again.")),
+      );
+    } finally {
+      setBusyId((prev) => (prev === current.id ? null : prev));
+      setBusyOptionId(null);
+    }
+  };
+
   const badges = (
     <div className="pp-approval-dock-pills">
       <span className="pp-approval-pill is-warn">{kindLabel}</span>
@@ -803,6 +837,28 @@ export function ComposerApprovalDock({
               data-rotated={collapsed ? "true" : undefined}
             >
               <path d="m3 4.5 3 3 3-3" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            className="pp-approval-dock-dismiss"
+            disabled={busy}
+            title={tr("关闭并忽略此项待确认", "Dismiss and reject this pending request")}
+            aria-label={tr("关闭并忽略", "Dismiss")}
+            onClick={() => { void handleDismiss(); }}
+          >
+            <svg
+              width="12"
+              height="12"
+              viewBox="0 0 12 12"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M3 3l6 6M9 3l-6 6" />
             </svg>
           </button>
         </div>

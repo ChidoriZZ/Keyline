@@ -1173,6 +1173,32 @@
   transform: rotate(180deg);
 }
 
+.pp-approval-dock-dismiss {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--keyline-text-secondary);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.pp-approval-dock-dismiss:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--pp-danger, #e5484d) 12%, transparent);
+  color: var(--pp-danger, #e5484d);
+}
+
+.pp-approval-dock-dismiss:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
 .pp-approval-dock-panel {
   display: flex;
   flex-direction: column;
