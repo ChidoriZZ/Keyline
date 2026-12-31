@@ -172,6 +172,14 @@ export async function invoke<T = unknown>(
     if (method === "cloud_status_get") {
       return cloudBridge.buildCloudStatusSnapshot() as T;
     }
+    if (method === "cloud_transcribe_audio") {
+      return await cloudBridge.transcribeAudio({
+        audioBase64: typeof rpcArgs.audioBase64 === "string" ? rpcArgs.audioBase64 : "",
+        contentType: typeof rpcArgs.contentType === "string" ? rpcArgs.contentType : "audio/webm",
+        ...(typeof rpcArgs.durationSec === "number" ? { durationSec: rpcArgs.durationSec } : {}),
+        ...(typeof rpcArgs.language === "string" ? { language: rpcArgs.language } : {}),
+      }) as T;
+    }
     if (method === "cloud_entitlements_get") {
       return await cloudBridge.getEntitlements() as T;
     }
@@ -188,6 +196,21 @@ export async function invoke<T = unknown>(
         throw new Error(tr("设备备注参数无效。", "Invalid device label."));
       }
       await cloudBridge.setDeviceRemark(rpcArgs.deviceId, rpcArgs.remark);
+      return { ok: true, status: cloudBridge.buildCloudStatusSnapshot() } as T;
+    }
+    if (method === "cloud_profile_update") {
+      const payload: { displayName?: string; avatar?: { dataBase64: string } | null } = {};
+      if (typeof rpcArgs.displayName === "string") payload.displayName = rpcArgs.displayName;
+      if (rpcArgs.avatar === null) {
+        payload.avatar = null;
+      } else if (
+        rpcArgs.avatar
+        && typeof rpcArgs.avatar === "object"
+        && typeof (rpcArgs.avatar as { dataBase64?: unknown }).dataBase64 === "string"
+      ) {
+        payload.avatar = { dataBase64: (rpcArgs.avatar as { dataBase64: string }).dataBase64 };
+      }
+      await cloudBridge.updateUserProfile(payload);
       return { ok: true, status: cloudBridge.buildCloudStatusSnapshot() } as T;
     }
     if (method === "cloud_device_kick") {
@@ -409,6 +432,10 @@ export async function invoke<T = unknown>(
     return (await pickBrowserFiles(limit)) as T;
   }
 
+  if (cmd === "agent_file_list_open_apps") {
+    return { apps: [], fileManagerIcon: null } as T;
+  }
+
   if (cmd === "agent_artifact_save" || cmd === "agent_artifact_open") {
     const id = typeof payload.id === "string" ? payload.id : "";
     if (!id) throw new Error(tr("产物标识无效。", "Invalid artifact ID."));
@@ -448,6 +475,7 @@ export async function invoke<T = unknown>(
     cmd === "agent_open_terminal_dir"
     || cmd === "agent_open_org_dir"
     || cmd === "agent_workspace_reveal"
+    || cmd === "agent_artifact_reveal"
     || cmd === "agent_workspace_trash"
     || cmd === "agent_workspace_open_file"
     || cmd === "agent_pick_directory"

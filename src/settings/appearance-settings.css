@@ -221,6 +221,159 @@
   color: var(--keyline-text-secondary);
 }
 
+/* ── Task Sidebar Layout Selector ─────────────────────────────────────────── */
+
+.kl-layout-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding: 12px 14px 14px;
+}
+
+@media (max-width: 640px) {
+  .kl-layout-mode-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.kl-layout-mode-card {
+  text-align: center;
+}
+
+.kl-layout-thumb {
+  width: 100%;
+  height: 58px;
+  border-radius: 8px;
+  padding: 6px;
+  display: flex;
+  gap: 5px;
+  border: 1px solid var(--keyline-surface-border);
+  background: var(--pp-window-bg, var(--keyline-surface-canvas));
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.kl-layout-thumb[data-layout-kind="auto"] {
+  padding: 0;
+  gap: 0;
+}
+
+.kl-layout-thumb-half {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  gap: 3px;
+  padding: 6px 4px;
+  box-sizing: border-box;
+}
+
+.kl-layout-thumb-half.is-single {
+  border-right: 1px dashed color-mix(in srgb, var(--keyline-text-primary) 22%, transparent);
+}
+
+.kl-layout-thumb-half.is-single .kl-layout-thumb-rail.is-primary {
+  width: 34%;
+}
+
+.kl-layout-thumb-half.is-dual .kl-layout-thumb-rail.is-primary {
+  width: 24%;
+}
+
+.kl-layout-thumb-half.is-dual .kl-layout-thumb-rail.is-secondary {
+  width: 28%;
+  padding-inline: 2px;
+}
+
+.kl-layout-thumb-half .kl-layout-thumb-rail {
+  padding: 4px 3px;
+  gap: 3px;
+}
+
+.kl-layout-thumb-half .kl-layout-thumb-dot {
+  width: 10px;
+}
+
+.kl-layout-thumb-half .kl-layout-thumb-stage {
+  padding: 3px 2px;
+  gap: 4px;
+}
+
+.kl-layout-thumb-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 4px;
+  border-radius: 5px;
+  background: var(--pp-sidebar-bg, var(--keyline-surface-control));
+  box-sizing: border-box;
+}
+
+.kl-layout-thumb[data-layout-kind="single"] .kl-layout-thumb-rail.is-primary {
+  width: 28%;
+}
+
+.kl-layout-thumb[data-layout-kind="dual"] .kl-layout-thumb-rail.is-primary {
+  width: 20%;
+}
+
+.kl-layout-thumb-rail.is-secondary {
+  width: 25%;
+  background: transparent;
+  border-right: 1px solid var(--pp-hairline, var(--keyline-surface-border));
+  border-radius: 0;
+  padding-inline: 3px;
+}
+
+.kl-layout-thumb-dot {
+  width: 14px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--keyline-accent);
+  opacity: 0.72;
+}
+
+.kl-layout-thumb-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--keyline-text-primary) 18%, transparent);
+}
+
+.kl-layout-thumb-bar.is-short {
+  width: 66%;
+}
+
+.kl-layout-thumb-stage {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 4px 5px;
+}
+
+.kl-layout-thumb-line {
+  height: 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--keyline-text-primary) 14%, transparent);
+}
+
+.kl-layout-thumb-line.is-short {
+  width: 62%;
+}
+
+.kl-layout-thumb-accent {
+  width: 26px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--keyline-accent);
+  margin-top: auto;
+}
+
+@media (max-width: 520px) {
+  .kl-layout-mode-grid {
+    grid-template-columns: 1fr;
+  }
+}
 /* ── Theme Swatch Card Grid ───────────────────────────────────────────────── */
 
 .kl-theme-grid {

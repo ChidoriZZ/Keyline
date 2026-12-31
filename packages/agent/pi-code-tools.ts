@@ -131,24 +131,26 @@ export const codeReadTools: McpToolDescriptor[] = [
   {
     name: "update_plan",
     description:
-      "记录或更新当前任务的执行计划与步骤进度，方便清晰跟踪多步工程任务（无副作用）。",
+      "记录或更新当前任务在对话流中的实时步骤进度（无副作用）。多步执行或切换阶段时调用，支持附带简洁 title 与步骤备注 note。",
     inputSchema: {
       type: "object",
       additionalProperties: false,
       required: ["items"],
       properties: {
+        title: { type: "string", maxLength: 120 },
         explanation: { type: "string", maxLength: 400 },
         items: {
           type: "array",
           minItems: 1,
-          maxItems: 30,
+          maxItems: 24,
           items: {
             type: "object",
             additionalProperties: false,
             required: ["step", "status"],
             properties: {
               step: { type: "string", minLength: 1, maxLength: 240 },
-              status: { type: "string", enum: ["pending", "in_progress", "completed"] },
+              status: { type: "string", enum: ["pending", "in_progress", "completed", "blocked", "skipped"] },
+              note: { type: "string", maxLength: 200 },
             },
           },
         },
@@ -1288,25 +1290,48 @@ export function workspaceUpdatePlan(args: Record<string, unknown>) {
   if (!Array.isArray(args.items) || args.items.length === 0 || args.items.length > 30) {
     throw new Error("items 必须为包含 1–30 个步骤的数组。");
   }
-  const items: Array<{ step: string; status: "pending" | "in_progress" | "completed" }> = [];
+  const allowedStatuses = new Set(["pending", "in_progress", "completed", "blocked", "skipped"]);
+  const items: Array<{
+    step: string;
+    status: "pending" | "in_progress" | "completed" | "blocked" | "skipped";
+    note?: string;
+  }> = [];
   for (const raw of args.items) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       throw new Error("每个计划步骤必须为对象。");
     }
     const rec = raw as Record<string, unknown>;
     const step = typeof rec.step === "string" ? rec.step.trim() : "";
-    const status = rec.status;
-    if (!step || step.length > 240 || (status !== "pending" && status !== "in_progress" && status !== "completed")) {
-      throw new Error("计划步骤需提供有效 step 与 status（pending | in_progress | completed）。");
+    const status = typeof rec.status === "string" ? rec.status.trim() : "";
+    if (!step || step.length > 240 || !allowedStatuses.has(status)) {
+      throw new Error("计划步骤需提供有效 step 与 status（pending | in_progress | completed | blocked | skipped）。");
     }
-    items.push({ step, status });
+    const rawNote = typeof rec.note === "string" ? rec.note.trim() : "";
+    const note = rawNote ? boundText(rawNote.replace(/\s+/g, " "), 200) : undefined;
+    items.push({
+      step,
+      status: status as "pending" | "in_progress" | "completed" | "blocked" | "skipped",
+      ...(note ? { note } : {}),
+    });
   }
-  const explanation = typeof args.explanation === "string" ? boundText(args.explanation.trim(), 400) : undefined;
+  const title = typeof args.title === "string" && args.title.trim()
+    ? boundText(args.title.trim().replace(/\s+/g, " "), 120)
+    : undefined;
+  const explanation = typeof args.explanation === "string" && args.explanation.trim()
+    ? boundText(args.explanation.trim(), 400)
+    : undefined;
   const completed = items.filter((i) => i.status === "completed").length;
+  const inProgress = items.find((i) => i.status === "in_progress")?.step;
+  const remaining = items.filter((i) => i.status === "pending" || i.status === "blocked").length;
+  const summaryParts = [`${completed}/${items.length} 已完成`];
+  if (inProgress) summaryParts.push(`进行中：${inProgress}`);
+  if (remaining > 0) summaryParts.push(`剩余 ${remaining} 步`);
   return {
     ok: true,
+    ...(title ? { title } : {}),
     ...(explanation ? { explanation } : {}),
     items,
     summary: `${completed}/${items.length} 已完成`,
+    progressSummary: summaryParts.join("｜"),
   };
 }

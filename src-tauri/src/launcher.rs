@@ -3101,13 +3101,13 @@ fn build_agent_workspace_window(app: &AppHandle) -> tauri::Result<WebviewWindow>
     #[cfg(windows)]
     let builder = builder.inner_size(1220.0, 820.0).min_inner_size(480.0, 420.0);
     #[cfg(not(windows))]
-    let builder = builder.inner_size(1220.0, 820.0).min_inner_size(960.0, 720.0).center();
+    let builder = builder.inner_size(1220.0, 820.0).min_inner_size(720.0, 560.0).center();
     #[cfg(target_os = "macos")]
     {
         let window = builder
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true)
-            .traffic_light_position(tauri::LogicalPosition::new(22.0, 26.0))
+            .traffic_light_position(tauri::LogicalPosition::new(22.0, 23.0))
             .transparent(false)
             .build()?;
         if let Err(error) = platform::configure_workspace_glass(&window) {
@@ -4814,10 +4814,12 @@ pub fn run() {
             agent::agent_memory_graph_versions,
             agent::agent_memory_update,
             agent::agent_memory_delete,
+            agent::agent_file_list_open_apps,
             agent::agent_artifact_get,
             agent::agent_artifact_read,
             agent::agent_artifact_save,
             agent::agent_artifact_open,
+            agent::agent_artifact_reveal,
             agent::agent_artifact_copy_file,
             agent::agent_artifact_preview_html,
             crate::html_preview::agent_html_preview_register,

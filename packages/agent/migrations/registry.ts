@@ -1,13 +1,17 @@
+import { randomBytes } from "node:crypto";
+import { hostname } from "node:os";
 import { indexWorkFiles, WORK_HISTORY_V21, WORK_HISTORY_TRIGGERS, WORK_HISTORY_BACKFILL } from "../work-history-schema.ts";
 import { AUTOMATION_DELIVERIES_V20, SCHEDULE_RUN_RESULTS_V22 } from "../automation-deliveries.ts";
 import { CONNECTOR_INBOX_V14, SUBSCRIPTIONS_SQL } from "../connectors/connector-inbox.ts";
 import { CONNECTOR_CHAT_ORIGINS_SQL } from "../connectors/connector-store.ts";
 import { DEFAULT_AGENT_ID, DEFAULT_CHANNEL_ID } from "../protocol.ts";
+import { deriveSpaceKey, normalizeSpaceKey } from "../workspace-store-mappers.ts";
 import { migrateOfficialSlugsInSqlite } from "../plugins/official-slug-migration.ts";
 import { migrateToSinglePartnerAndSpaces } from "./single-partner-spaces-migration.ts";
 import { repairDanglingPartnerRefs } from "./repair-dangling-partner-refs.ts";
 import { migrateLegacyEndpointIdentities, runConsolidatedLegacyDataRepairs } from "./legacy-schema.ts";
 import type { LocalMigration } from "./types.ts";
+import { SUBAGENT_ROUTING_SCHEMA_V45 } from "../subagent-telemetry.ts";
 
 /**
  * Single ordered registry of all local SQLite migrations for Keyline.
@@ -1004,6 +1008,528 @@ export const LOCAL_MIGRATIONS: readonly LocalMigration[] = [
           FROM signal_flow_rules;
         `);
       }
+    },
+  },
+  {
+    version: 40,
+    name: "0040_space_device_bindings_and_skills",
+    mode: "transactional",
+    up({ db, now }) {
+      const hasTable = (table: string) => Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table),
+      );
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS space_device_bindings (
+          space_key TEXT NOT NULL,
+          device_id TEXT NOT NULL,
+          project_id TEXT NOT NULL DEFAULT '',
+          local_cwd TEXT NOT NULL DEFAULT '',
+          local_wiki_dir TEXT NOT NULL DEFAULT '',
+          local_reference_paths_json TEXT NOT NULL DEFAULT '[]',
+          allow_remote_exec INTEGER NOT NULL DEFAULT 0 CHECK(allow_remote_exec IN (0, 1)),
+          exec_policy_json TEXT NOT NULL DEFAULT '{}',
+          capabilities_json TEXT NOT NULL DEFAULT '{}',
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (space_key, device_id)
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS idx_space_device_bindings_project
+          ON space_device_bindings(project_id, device_id);
+        CREATE INDEX IF NOT EXISTS idx_space_device_bindings_device
+          ON space_device_bindings(device_id, updated_at DESC);
+      `);
+
+      if (!hasTable("task_projects")) return;
+
+      const cols = db.prepare("PRAGMA table_info(task_projects)").all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === "space_key")) {
+        db.exec("ALTER TABLE task_projects ADD COLUMN space_key TEXT NOT NULL DEFAULT '';");
+      }
+      if (!cols.some((c) => c.name === "skill_ids_json")) {
+        db.exec("ALTER TABLE task_projects ADD COLUMN skill_ids_json TEXT NOT NULL DEFAULT '[]';");
+      }
+
+      db.exec("CREATE INDEX IF NOT EXISTS idx_task_projects_org_space_key ON task_projects(org_id, space_key);");
+
+      // Resolve or initialize the local device identity matching workspace-sync.ts format.
+      let localDeviceId = "";
+      if (hasTable("agent_workspace_settings")) {
+        const settingRow = db.prepare("SELECT value_json FROM agent_workspace_settings WHERE key = ?")
+          .get("sync_device_identity") as { value_json?: string } | undefined;
+        if (settingRow?.value_json) {
+          try {
+            const parsed = JSON.parse(settingRow.value_json) as { deviceId?: string };
+            if (typeof parsed?.deviceId === "string" && /^[a-zA-Z0-9_-]{4,64}$/.test(parsed.deviceId)) {
+              localDeviceId = parsed.deviceId;
+            }
+          } catch {
+            // ignore malformed JSON and regenerate below
+          }
+        }
+        if (!localDeviceId) {
+          localDeviceId = `dev-${randomBytes(6).toString("hex")}`;
+          let deviceName = "";
+          try {
+            deviceName = hostname().trim().replace(/\.local$/i, "").slice(0, 48);
+          } catch {
+            deviceName = "";
+          }
+          if (!deviceName) {
+            deviceName = process.platform === "darwin"
+              ? "Mac"
+              : process.platform === "win32"
+                ? "Windows PC"
+                : process.platform === "linux"
+                  ? "Linux Server"
+                  : "Keyline 设备";
+          }
+          db.prepare(`INSERT INTO agent_workspace_settings (key, value_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`)
+            .run(
+              "sync_device_identity",
+              JSON.stringify({
+                deviceId: localDeviceId,
+                deviceName,
+                platform: process.platform,
+                arch: process.arch,
+                createdAt: now,
+              }),
+              now,
+            );
+        }
+      } else {
+        localDeviceId = `dev-${randomBytes(6).toString("hex")}`;
+      }
+
+      const projectRows = db.prepare(
+        `SELECT id, org_id, slug, name, space_key, default_cwd, wiki_dir, reference_paths_json, updated_at
+         FROM task_projects
+         ORDER BY created_at ASC, id ASC`,
+      ).all() as Array<{
+        id: string;
+        org_id: string;
+        slug: string | null;
+        name: string;
+        space_key: string | null;
+        default_cwd: string | null;
+        wiki_dir: string | null;
+        reference_paths_json: string | null;
+        updated_at: number;
+      }>;
+
+      const takenKeys = new Set<string>();
+      for (const row of projectRows) {
+        const existingKey = row.space_key ? normalizeSpaceKey(row.space_key) : "";
+        if (existingKey) takenKeys.add(existingKey);
+      }
+
+      const updateSpaceKeyStmt = db.prepare("UPDATE task_projects SET space_key = ? WHERE id = ?");
+      const upsertBindingStmt = db.prepare(`
+        INSERT OR IGNORE INTO space_device_bindings (
+          space_key, device_id, project_id, local_cwd, local_wiki_dir, local_reference_paths_json,
+          allow_remote_exec, exec_policy_json, capabilities_json, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 0, '{}', '{}', ?)
+      `);
+
+      for (const row of projectRows) {
+        let spaceKey = row.space_key ? normalizeSpaceKey(row.space_key) : "";
+        if (!spaceKey) {
+          spaceKey = deriveSpaceKey({
+            orgId: row.org_id,
+            slug: row.slug,
+            name: row.name,
+            projectId: row.id,
+            takenKeys,
+          });
+          takenKeys.add(spaceKey);
+          updateSpaceKeyStmt.run(spaceKey, row.id);
+        } else if (spaceKey !== row.space_key) {
+          updateSpaceKeyStmt.run(spaceKey, row.id);
+        }
+
+        const localCwd = typeof row.default_cwd === "string" ? row.default_cwd.trim() : "";
+        const localWikiDir = typeof row.wiki_dir === "string" ? row.wiki_dir.trim() : "";
+        let refPathsJson = "[]";
+        if (typeof row.reference_paths_json === "string" && row.reference_paths_json.trim()) {
+          try {
+            const parsed = JSON.parse(row.reference_paths_json);
+            if (Array.isArray(parsed)) {
+              const cleaned = [...new Set(parsed.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map((p) => p.trim()))].slice(0, 24);
+              refPathsJson = JSON.stringify(cleaned);
+            }
+          } catch {
+            refPathsJson = "[]";
+          }
+        }
+        upsertBindingStmt.run(
+          spaceKey,
+          localDeviceId,
+          row.id,
+          localCwd,
+          localWikiDir,
+          refPathsJson,
+          Number(row.updated_at) || now,
+        );
+      }
+    },
+  },
+  {
+    version: 41,
+    name: "0041_space_peer_execution_and_queue",
+    mode: "transactional",
+    up({ db }) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS space_peer_audit_logs (
+          id TEXT PRIMARY KEY,
+          caller_device_id TEXT NOT NULL,
+          caller_device_name TEXT NOT NULL DEFAULT '',
+          space_key TEXT NOT NULL,
+          root_task_id TEXT NOT NULL DEFAULT '',
+          method TEXT NOT NULL,
+          summary TEXT NOT NULL DEFAULT '',
+          verdict TEXT NOT NULL,
+          exit_code INTEGER,
+          duration_ms INTEGER,
+          error_message TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL
+        ) STRICT;
+
+        CREATE INDEX IF NOT EXISTS idx_space_peer_audit_space_created
+          ON space_peer_audit_logs(space_key, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS space_peer_job_queue (
+          id TEXT PRIMARY KEY,
+          org_id TEXT NOT NULL DEFAULT '',
+          project_id TEXT NOT NULL DEFAULT '',
+          space_key TEXT NOT NULL,
+          root_task_id TEXT NOT NULL DEFAULT '',
+          task_id TEXT NOT NULL DEFAULT '',
+          channel_id TEXT NOT NULL DEFAULT '',
+          idempotency_key TEXT NOT NULL DEFAULT '',
+          target_device_id TEXT NOT NULL DEFAULT '',
+          target_condition_json TEXT NOT NULL DEFAULT '{}',
+          method TEXT NOT NULL,
+          payload_json TEXT NOT NULL DEFAULT '{}',
+          status TEXT NOT NULL DEFAULT 'queued',
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 3,
+          expires_at INTEGER NOT NULL,
+          dispatched_device_id TEXT NOT NULL DEFAULT '',
+          result_json TEXT NOT NULL DEFAULT '',
+          error_message TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          completed_at INTEGER
+        ) STRICT;
+
+        CREATE INDEX IF NOT EXISTS idx_space_peer_queue_status
+          ON space_peer_job_queue(status, space_key, created_at ASC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_space_peer_queue_idempotency
+          ON space_peer_job_queue(space_key, idempotency_key)
+          WHERE idempotency_key != '';
+      `);
+
+      const bgCols = db.prepare("PRAGMA table_info(background_tasks)").all() as Array<{ name: string }>;
+      if (bgCols.length > 0 && !bgCols.some((c) => c.name === "target_node_json")) {
+        db.exec("ALTER TABLE background_tasks ADD COLUMN target_node_json TEXT;");
+      }
+    },
+  },
+  {
+    version: 42,
+    name: "0042_skill_project_ownership",
+    mode: "transactional",
+    up({ db, now }) {
+      const hasTable = (table: string) => Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table),
+      );
+      if (!hasTable("agent_skills")) return;
+
+      const skillCols = db.prepare("PRAGMA table_info(agent_skills)").all() as Array<{ name: string }>;
+      if (!skillCols.some((c) => c.name === "project_id")) {
+        db.exec("ALTER TABLE agent_skills ADD COLUMN project_id TEXT;");
+      }
+      db.exec("CREATE INDEX IF NOT EXISTS idx_agent_skills_project_id ON agent_skills(project_id);");
+
+      // Backfill single-owner legacy `task_projects.skill_ids_json` entries onto `agent_skills.project_id`
+      // and strip migrated IDs from `skill_ids_json` so ownership lives in one authoritative column.
+      if (!hasTable("task_projects")) return;
+      const projCols = db.prepare("PRAGMA table_info(task_projects)").all() as Array<{ name: string }>;
+      if (!projCols.some((c) => c.name === "skill_ids_json")) return;
+
+      const projects = db.prepare(
+        "SELECT id, skill_ids_json, archived FROM task_projects WHERE archived = 0",
+      ).all() as Array<{ id: string; skill_ids_json: string | null; archived: number }>;
+
+      const ownersBySkill = new Map<string, Set<string>>();
+      const parsedByProject = new Map<string, string[]>();
+      for (const proj of projects) {
+        let ids: string[] = [];
+        try {
+          const parsed = JSON.parse(proj.skill_ids_json || "[]");
+          if (Array.isArray(parsed)) {
+            ids = parsed
+              .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+              .map((s) => s.trim());
+          }
+        } catch {
+          ids = [];
+        }
+        parsedByProject.set(proj.id, ids);
+        for (const sid of ids) {
+          let owners = ownersBySkill.get(sid);
+          if (!owners) {
+            owners = new Set<string>();
+            ownersBySkill.set(sid, owners);
+          }
+          owners.add(proj.id);
+        }
+      }
+
+      const migratedByProject = new Map<string, Set<string>>();
+      const updateSkillOwner = db.prepare(
+        "UPDATE agent_skills SET project_id = ?, enabled = 1 WHERE id = ? AND instructions IS NOT NULL AND (project_id IS NULL OR project_id = '')",
+      );
+      for (const [skillId, owners] of ownersBySkill.entries()) {
+        if (owners.size !== 1) continue;
+        const [onlyProjectId] = owners;
+        if (!onlyProjectId) continue;
+        const res = updateSkillOwner.run(onlyProjectId, skillId);
+        if (Number(res.changes) > 0) {
+          let migrated = migratedByProject.get(onlyProjectId);
+          if (!migrated) {
+            migrated = new Set<string>();
+            migratedByProject.set(onlyProjectId, migrated);
+          }
+          migrated.add(skillId);
+        }
+      }
+
+      const updateProjSkills = db.prepare(
+        "UPDATE task_projects SET skill_ids_json = ?, updated_at = ? WHERE id = ?",
+      );
+      for (const [projId, migrated] of migratedByProject.entries()) {
+        const currentIds = parsedByProject.get(projId) ?? [];
+        const remaining = currentIds.filter((sid) => !migrated.has(sid));
+        updateProjSkills.run(JSON.stringify(remaining), now, projId);
+      }
+    },
+  },
+  {
+    version: 43,
+    name: "0043_remove_matter_doc_plan_kind",
+    mode: "fk_off_rebuild",
+    up({ db }) {
+      const hasTable = (table: string) => Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table),
+      );
+
+      // 1. Rebuild `matter_documents` to drop `'plan'` from the CHECK constraint
+      //    and migrate all historical `'plan'` rows to regular `'doc'`.
+      if (hasTable("matter_documents")) {
+        const existingCols = new Set(
+          (db.prepare("PRAGMA table_info(matter_documents)").all() as Array<{ name: string }>).map((c) => c.name),
+        );
+        const orgExpr = existingCols.has("org_id") ? "org_id" : "NULL";
+        db.exec(`
+          CREATE TABLE matter_documents__new (
+            id TEXT PRIMARY KEY,
+            scope_key TEXT NOT NULL,
+            channel_id TEXT REFERENCES channels(id),
+            root_task_id TEXT REFERENCES background_tasks(id),
+            org_id TEXT,
+            doc_key TEXT NOT NULL,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'doc' CHECK(kind IN ('review', 'spec', 'doc')),
+            format TEXT NOT NULL DEFAULT 'markdown' CHECK(format IN ('markdown', 'text', 'json')),
+            content TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'proposed', 'approved', 'changes_requested', 'archived')),
+            author_type TEXT NOT NULL DEFAULT 'agent' CHECK(author_type IN ('user', 'agent', 'system')),
+            author_agent_id TEXT REFERENCES agents(id),
+            source_run_id TEXT REFERENCES runs(id),
+            current_revision INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            UNIQUE(scope_key, doc_key)
+          ) STRICT;
+
+          INSERT INTO matter_documents__new (
+            id, scope_key, channel_id, root_task_id, org_id, doc_key, title,
+            kind, format, content, status, author_type, author_agent_id,
+            source_run_id, current_revision, created_at, updated_at
+          )
+          SELECT
+            id, scope_key, channel_id, root_task_id, ${orgExpr}, doc_key, title,
+            CASE WHEN kind IN ('review', 'spec', 'doc') THEN kind ELSE 'doc' END,
+            format, content, status, author_type, author_agent_id,
+            source_run_id, current_revision, created_at, updated_at
+          FROM matter_documents;
+
+          DROP TABLE matter_documents;
+          ALTER TABLE matter_documents__new RENAME TO matter_documents;
+
+          CREATE INDEX IF NOT EXISTS matter_docs_channel_idx ON matter_documents(channel_id, updated_at DESC);
+          CREATE INDEX IF NOT EXISTS matter_docs_root_idx ON matter_documents(root_task_id, updated_at DESC);
+          CREATE INDEX IF NOT EXISTS matter_docs_status_idx ON matter_documents(kind, status, updated_at DESC);
+          CREATE INDEX IF NOT EXISTS matter_docs_org_idx ON matter_documents(org_id, updated_at DESC);
+        `);
+      }
+
+      // 2. Strip retired linkedDoc* fields from persisted `background_tasks.execution_plan_json`.
+      if (hasTable("background_tasks")) {
+        const bgCols = db.prepare("PRAGMA table_info(background_tasks)").all() as Array<{ name: string }>;
+        if (bgCols.some((c) => c.name === "execution_plan_json")) {
+          const rows = db.prepare(
+            "SELECT id, execution_plan_json FROM background_tasks WHERE execution_plan_json IS NOT NULL AND execution_plan_json != ''",
+          ).all() as Array<{ id: string; execution_plan_json: string }>;
+          const updateStmt = db.prepare(
+            "UPDATE background_tasks SET execution_plan_json = ? WHERE id = ?",
+          );
+          for (const row of rows) {
+            try {
+              const parsed = JSON.parse(row.execution_plan_json) as Record<string, unknown>;
+              if (
+                parsed
+                && typeof parsed === "object"
+                && !Array.isArray(parsed)
+                && ("linkedDocId" in parsed || "linkedDocKey" in parsed || "linkedDocTitle" in parsed || "linkedDocRevision" in parsed)
+              ) {
+                delete parsed.linkedDocId;
+                delete parsed.linkedDocKey;
+                delete parsed.linkedDocTitle;
+                delete parsed.linkedDocRevision;
+                updateStmt.run(JSON.stringify(parsed), row.id);
+              }
+            } catch {
+              // Ignore malformed legacy JSON
+            }
+          }
+        }
+      }
+    },
+  },
+  {
+    version: 44,
+    name: "0044_add_project_lobby_matter_role",
+    mode: "transactional",
+    up({ db }) {
+      const hasBg = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'background_tasks'").get(),
+      );
+      if (!hasBg) return;
+      const cols = new Set(
+        (db.prepare("PRAGMA table_info(background_tasks)").all() as Array<{ name: string }>).map((c) => c.name),
+      );
+      if (!cols.has("matter_role")) {
+        db.exec("ALTER TABLE background_tasks ADD COLUMN matter_role TEXT NOT NULL DEFAULT 'standard';");
+      }
+      if (!cols.has("source_matter_id")) {
+        db.exec("ALTER TABLE background_tasks ADD COLUMN source_matter_id TEXT;");
+      }
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_background_tasks_project_lobby
+          ON background_tasks(project_id)
+          WHERE matter_role = 'project_lobby' AND project_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_background_tasks_source_matter
+          ON background_tasks(source_matter_id)
+          WHERE source_matter_id IS NOT NULL;
+      `);
+    },
+  },
+  {
+    version: 45,
+    name: "0045_subagent_routing_learning",
+    mode: "transactional",
+    up({ db }) {
+      db.exec(SUBAGENT_ROUTING_SCHEMA_V45);
+    },
+  },
+  {
+    version: 46,
+    name: "0046_global_lobby_matter_role",
+    mode: "transactional",
+    up({ db }) {
+      const hasTable = (table: string): boolean => Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table),
+      );
+      if (!hasTable("background_tasks")) return;
+      db.exec("DROP INDEX IF EXISTS idx_background_tasks_project_lobby;");
+      const tableCols = (table: string): Set<string> => (
+        hasTable(table)
+          ? new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name))
+          : new Set<string>()
+      );
+      const runsCols = tableCols("runs");
+      const mailCols = tableCols("agent_mailbox");
+      const docCols = tableCols("matter_documents");
+      const approvalCols = tableCols("approval_requests");
+      const sessionCols = tableCols("channel_sessions");
+      const legacyLobbies = db.prepare(
+        "SELECT id FROM background_tasks WHERE matter_role = 'project_lobby'",
+      ).all() as Array<{ id: string }>;
+      for (const row of legacyLobbies) {
+        const runRefCols = ["background_task_id", "foreground_task_id", "topic_id"].filter((c) => runsCols.has(c));
+        const runCount = runRefCols.length > 0
+          ? Number(
+              (db.prepare(
+                `SELECT COUNT(*) AS cnt FROM runs WHERE ${runRefCols.map((c) => `${c} = ?`).join(" OR ")}`,
+              ).get(...runRefCols.map(() => row.id)) as { cnt: number } | undefined)?.cnt ?? 0,
+            )
+          : 0;
+        const mailCount = mailCols.has("task_id") && mailCols.has("root_task_id")
+          ? Number((db.prepare("SELECT COUNT(*) AS cnt FROM agent_mailbox WHERE task_id = ? OR root_task_id = ?").get(row.id, row.id) as { cnt: number } | undefined)?.cnt ?? 0)
+          : 0;
+        const docCount = docCols.has("root_task_id")
+          ? Number((db.prepare("SELECT COUNT(*) AS cnt FROM matter_documents WHERE root_task_id = ?").get(row.id) as { cnt: number } | undefined)?.cnt ?? 0)
+          : 0;
+        const approvalCount = approvalCols.has("task_id")
+          ? Number((db.prepare("SELECT COUNT(*) AS cnt FROM approval_requests WHERE task_id = ?").get(row.id) as { cnt: number } | undefined)?.cnt ?? 0)
+          : 0;
+        const childCount = Number(
+          (db.prepare("SELECT COUNT(*) AS cnt FROM background_tasks WHERE parent_task_id = ? OR (root_task_id = ? AND id != ?)").get(row.id, row.id, row.id) as { cnt: number } | undefined)?.cnt ?? 0,
+        );
+        if (runCount === 0 && mailCount === 0 && docCount === 0 && approvalCount === 0 && childCount === 0) {
+          if (sessionCols.has("task_id")) {
+            db.prepare("DELETE FROM channel_sessions WHERE task_id = ?").run(row.id);
+          }
+          db.prepare("DELETE FROM background_tasks WHERE id = ?").run(row.id);
+        } else {
+          db.prepare("UPDATE background_tasks SET matter_role = 'standard' WHERE id = ?").run(row.id);
+        }
+      }
+      db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_background_tasks_global_lobby
+          ON background_tasks(org_id)
+          WHERE matter_role = 'global_lobby' AND org_id IS NOT NULL;
+      `);
+    },
+  },
+  {
+    version: 47,
+    name: "0047_subagent_plan_step_routing",
+    mode: "transactional",
+    up({ db }) {
+      const hasTable = Boolean(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'subagent_routing_runs'").get(),
+      );
+      if (!hasTable) return;
+      const cols = new Set(
+        (db.prepare("PRAGMA table_info(subagent_routing_runs)").all() as Array<{ name: string }>).map((c) => c.name),
+      );
+      if (!cols.has("plan_step_id")) {
+        db.exec("ALTER TABLE subagent_routing_runs ADD COLUMN plan_step_id TEXT");
+      }
+      if (!cols.has("plan_suggested_tier")) {
+        db.exec("ALTER TABLE subagent_routing_runs ADD COLUMN plan_suggested_tier TEXT");
+      }
+      if (!cols.has("tier_override_direction")) {
+        db.exec("ALTER TABLE subagent_routing_runs ADD COLUMN tier_override_direction TEXT");
+      }
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS subagent_routing_runs_plan_step_idx
+          ON subagent_routing_runs(root_task_id, plan_step_id, finished_at DESC);
+      `);
     },
   },
 ];

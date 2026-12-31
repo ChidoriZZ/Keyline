@@ -27,6 +27,11 @@ import {
   type ThemePalette,
 } from "../shared/theme-system";
 import { SettingsGroup, SettingsHeading, SettingsInput, SettingsRow, SettingsSelect } from "./controls";
+import {
+  useResolvedSidebarLayoutMode,
+  useSidebarLayoutMode,
+  type SidebarLayoutMode,
+} from "../panels/sidebar-layout-mode";
 import "./appearance-settings.css";
 
 function resolvePreviewPrimary(palette: ThemePalette, mode: ResolvedAppearance): { bg: string; fg: string } {
@@ -700,6 +705,37 @@ export function AppearanceSettings({
     [starterBaseId, tr],
   );
 
+  const { mode: sidebarLayoutMode, setMode: setSidebarLayoutMode } = useSidebarLayoutMode();
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 0,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const autoResolvedSidebarLayout = useResolvedSidebarLayoutMode("auto", viewportWidth);
+  const sidebarLayoutOptions: readonly { mode: SidebarLayoutMode; label: string; sub: string }[] = [
+    {
+      mode: "auto",
+      label: tr("自动", "Auto"),
+      sub: autoResolvedSidebarLayout === "dual"
+        ? tr("按窗口宽度自适应 · 当前：双侧栏", "Adapts to window width · Now: Dual")
+        : tr("按窗口宽度自适应 · 当前：单侧栏", "Adapts to window width · Now: Single"),
+    },
+    {
+      mode: "single",
+      label: tr("单侧栏", "Single Sidebar"),
+      sub: tr("空间与任务合并，内容区更宽敞", "Spaces and tasks in one rail for wider content"),
+    },
+    {
+      mode: "dual",
+      label: tr("双侧栏", "Dual Sidebars"),
+      sub: tr("导航与任务列表分栏并列展示", "Separate navigation rail and task list column"),
+    },
+  ];
+
   const modeOptions: readonly { mode: AppearanceMode; label: string; sub: string }[] = [
     {
       mode: "system",
@@ -779,7 +815,85 @@ export function AppearanceSettings({
         </div>
       </SettingsGroup>
 
-      {/* 2. Built-in Preset Themes */}
+      {/* 2. Sidebar Layout Mode */}
+      <SettingsGroup data-settings-target="sidebar-layout" title={tr("任务侧边栏布局", "Task Sidebar Layout")}>
+        <div className="kl-layout-mode-grid" role="group" aria-label={tr("任务侧边栏布局选择", "Task sidebar layout selection")}>
+          {sidebarLayoutOptions.map((item) => {
+            const selected = sidebarLayoutMode === item.mode;
+            return (
+              <button
+                key={item.mode}
+                type="button"
+                className="kl-appearance-mode-card kl-layout-mode-card"
+                aria-pressed={selected}
+                onClick={() => {
+                  setSidebarLayoutMode(item.mode);
+                  showNotice(tr("侧边栏布局已切换为「{label}」", "Switched sidebar layout to “{label}”", { label: item.label }));
+                }}
+              >
+                <div className="kl-layout-thumb" data-layout-kind={item.mode} aria-hidden="true">
+                  {item.mode === "auto" ? (
+                    <>
+                      <div className="kl-layout-thumb-half is-single">
+                        <div className="kl-layout-thumb-rail is-primary">
+                          <span className="kl-layout-thumb-dot" />
+                          <span className="kl-layout-thumb-bar" />
+                          <span className="kl-layout-thumb-bar is-short" />
+                        </div>
+                        <div className="kl-layout-thumb-stage">
+                          <span className="kl-layout-thumb-line" />
+                          <span className="kl-layout-thumb-line is-short" />
+                        </div>
+                      </div>
+                      <div className="kl-layout-thumb-half is-dual">
+                        <div className="kl-layout-thumb-rail is-primary">
+                          <span className="kl-layout-thumb-dot" />
+                          <span className="kl-layout-thumb-bar" />
+                        </div>
+                        <div className="kl-layout-thumb-rail is-secondary">
+                          <span className="kl-layout-thumb-bar" />
+                          <span className="kl-layout-thumb-bar is-short" />
+                        </div>
+                        <div className="kl-layout-thumb-stage">
+                          <span className="kl-layout-thumb-line" />
+                          <span className="kl-layout-thumb-accent" />
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="kl-layout-thumb-rail is-primary">
+                        <span className="kl-layout-thumb-dot" />
+                        <span className="kl-layout-thumb-bar" />
+                        <span className="kl-layout-thumb-bar is-short" />
+                        <span className="kl-layout-thumb-bar" />
+                      </div>
+                      {item.mode === "dual" && (
+                        <div className="kl-layout-thumb-rail is-secondary">
+                          <span className="kl-layout-thumb-bar" />
+                          <span className="kl-layout-thumb-bar is-short" />
+                          <span className="kl-layout-thumb-bar" />
+                        </div>
+                      )}
+                      <div className="kl-layout-thumb-stage">
+                        <span className="kl-layout-thumb-line" />
+                        <span className="kl-layout-thumb-line is-short" />
+                        <span className="kl-layout-thumb-accent" />
+                      </div>
+                    </>
+                  )}
+                </div>
+                <div className="kl-mode-label-wrap">
+                  <span className="kl-mode-label">{item.label}</span>
+                  <span className="kl-mode-sub">{item.sub}</span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      </SettingsGroup>
+
+      {/* 3. Built-in Preset Themes */}
       <SettingsGroup data-settings-target="themes" title={tr("内置配色主题", "Built-in Themes")}>
         <div className="kl-theme-grid" role="list" aria-label={tr("内置配色主题", "Built-in Themes")}>
           {BUILTIN_THEMES.map((theme) => {

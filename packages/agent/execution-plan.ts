@@ -2,11 +2,20 @@ import { createHash } from "node:crypto";
 import {
   boundText,
   type ExecutionPlanStep,
+  type ExecutionPlanStepExecution,
   type ExecutionPlanStepStatus,
   type MatterExecutionPlan,
 } from "./protocol.ts";
+import {
+  defaultTierForTaskKind,
+  normalizeSubagentTaskKind,
+  normalizeSubagentTier,
+  type SubagentModelTier,
+  type SubagentTaskKind,
+} from "./subagent-tiers.ts";
 
 const MAX_PLAN_STEPS = 24;
+const MAX_PLAN_TITLE_BYTES = 120;
 const MAX_STEP_TITLE_BYTES = 180;
 const MAX_STEP_NOTE_BYTES = 200;
 const MAX_EXPLANATION_BYTES = 280;
@@ -15,10 +24,38 @@ export interface ParsedExecutionPlanItem {
   title: string;
   status: ExecutionPlanStepStatus;
   note?: string;
+  execution?: ExecutionPlanStepExecution;
+  taskKind?: SubagentTaskKind;
+  tier?: SubagentModelTier;
+}
+
+export interface ActivePlanStepRouting {
+  stepId: string;
+  stepTitle: string;
+  taskKind: SubagentTaskKind;
+  tier: SubagentModelTier;
+  readOnly: boolean;
+  hint: string;
+}
+
+export interface ResolvedPlanStepForSubagent {
+  step: ExecutionPlanStep;
+  explicit: boolean;
+  suggestedTaskKind?: SubagentTaskKind;
+  suggestedTier?: SubagentModelTier;
+}
+
+export function normalizeExecutionPlanStepExecution(raw: unknown): ExecutionPlanStepExecution | undefined {
+  if (typeof raw !== "string") return undefined;
+  const clean = raw.trim().toLowerCase();
+  if (clean === "main") return "main";
+  if (clean === "subagent") return "subagent";
+  return undefined;
 }
 
 export interface ParsedExecutionPlanPayload {
   items: ParsedExecutionPlanItem[];
+  title?: string;
   explanation?: string;
 }
 
@@ -50,6 +87,12 @@ function tryParseJson(raw?: string): unknown {
   }
 }
 
+export function isKeylineMcpPlanToolName(name?: string | null): boolean {
+  if (!name) return false;
+  const lower = name.trim().toLowerCase();
+  return lower === "matter_plan_update" || lower.endsWith("__matter_plan_update");
+}
+
 export function isExecutionPlanToolName(name?: string | null): boolean {
   if (!name) return false;
   const lower = name.trim().toLowerCase();
@@ -58,7 +101,9 @@ export function isExecutionPlanToolName(name?: string | null): boolean {
     || lower === "todo_write"
     || lower === "plan"
     || lower === "update_plan"
+    || lower === "matter_plan_update"
     || lower.endsWith("__update_plan")
+    || lower.endsWith("__matter_plan_update")
     || lower.endsWith("__todowrite")
     || lower.endsWith("__todo_write");
 }
@@ -146,9 +191,42 @@ export function parseExecutionPlanItems(raw: unknown): ParsedExecutionPlanItem[]
     const note = rawNote.trim()
       ? boundText(rawNote.replace(/\s+/g, " ").trim(), MAX_STEP_NOTE_BYTES)
       : undefined;
-    out.push({ title, status, ...(note ? { note } : {}) });
+    const execution = normalizeExecutionPlanStepExecution(rec.execution);
+    const taskKind = normalizeSubagentTaskKind(rec.taskKind);
+    const tier = execution === "main" ? undefined : normalizeSubagentTier(rec.tier);
+    out.push({
+      title,
+      status,
+      ...(note ? { note } : {}),
+      ...(execution ? { execution } : {}),
+      ...(taskKind ? { taskKind } : {}),
+      ...(tier ? { tier } : {}),
+    });
   }
   return out;
+}
+
+function unwrapStructuredRecord(record?: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!record) return undefined;
+  if (Array.isArray(record.content)) {
+    for (const part of record.content) {
+      const partRec = asRecord(part);
+      if (partRec?.type === "text" && typeof partRec.text === "string") {
+        const nested = asRecord(tryParseJson(partRec.text));
+        if (nested) return nested;
+      }
+    }
+  }
+  return record;
+}
+
+function readTrimmedString(record: Record<string, unknown> | undefined, keys: readonly string[]): string {
+  if (!record) return "";
+  for (const key of keys) {
+    const val = record[key];
+    if (typeof val === "string" && val.trim()) return val.trim();
+  }
+  return "";
 }
 
 export function extractExecutionPlanFromTool(
@@ -159,20 +237,57 @@ export function extractExecutionPlanFromTool(
   if (!isExecutionPlanToolName(name)) return null;
   const parsedOutput = asRecord(tryParseJson(output));
   const parsedInput = asRecord(tryParseJson(input));
+  const unwrappedOutput = unwrapStructuredRecord(parsedOutput);
   const rawList = extractRawPlanArray(parsedOutput) ?? extractRawPlanArray(parsedInput);
   if (!rawList) return null;
   const items = parseExecutionPlanItems(rawList);
   if (items.length === 0) return null;
-  const rawExplanation = typeof parsedInput?.explanation === "string" ? parsedInput.explanation
-    : typeof parsedOutput?.explanation === "string" ? parsedOutput.explanation
-      : "";
-  const explanation = rawExplanation.trim()
+  const rawTitle = readTrimmedString(parsedInput, ["title", "planTitle"])
+    || readTrimmedString(unwrappedOutput, ["title", "planTitle"]);
+  const title = rawTitle
+    ? boundText(rawTitle.replace(/\s+/g, " ").trim(), MAX_PLAN_TITLE_BYTES)
+    : undefined;
+  const rawExplanation = readTrimmedString(parsedInput, ["explanation"])
+    || readTrimmedString(unwrappedOutput, ["explanation"]);
+  const explanation = rawExplanation
     ? boundText(rawExplanation.replace(/\s+/g, " ").trim(), MAX_EXPLANATION_BYTES)
     : undefined;
   return {
     items,
+    ...(title ? { title } : {}),
     ...(explanation ? { explanation } : {}),
   };
+}
+
+export function isExecutionPlanSemanticallyEqual(
+  a: MatterExecutionPlan | undefined,
+  b: MatterExecutionPlan | undefined,
+): boolean {
+  if (!a || !b) return false;
+  if ((a.title ?? "") !== (b.title ?? "")) return false;
+  if ((a.explanation ?? "") !== (b.explanation ?? "")) return false;
+  if ((a.chainStartTaskId ?? "") !== (b.chainStartTaskId ?? "")) return false;
+  if ((a.updatedByTaskId ?? "") !== (b.updatedByTaskId ?? "")) return false;
+  const prevTaskIds = new Set(a.taskIds ?? []);
+  for (const tid of b.taskIds ?? []) {
+    if (!prevTaskIds.has(tid)) return false;
+  }
+  if (a.steps.length !== b.steps.length) return false;
+  for (let i = 0; i < a.steps.length; i += 1) {
+    const sa = a.steps[i]!;
+    const sb = b.steps[i]!;
+    if (
+      sa.title !== sb.title
+      || sa.status !== sb.status
+      || (sa.note ?? "") !== (sb.note ?? "")
+      || (sa.execution ?? "") !== (sb.execution ?? "")
+      || (sa.taskKind ?? "") !== (sb.taskKind ?? "")
+      || (sa.tier ?? "") !== (sb.tier ?? "")
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function mergeMatterExecutionPlan(
@@ -229,6 +344,11 @@ export function mergeMatterExecutionPlan(
       ? ctx.taskId
       : (matched?.taskId ?? (item.status !== "pending" ? ctx.taskId : undefined));
     const note = item.note ?? matched?.note;
+    const execution = item.execution ?? matched?.execution;
+    const taskKind = item.taskKind ?? matched?.taskKind;
+    const tier = execution === "main"
+      ? undefined
+      : (item.tier ?? (item.execution === undefined || execution === matched?.execution ? matched?.tier : undefined));
 
     return {
       id,
@@ -238,6 +358,9 @@ export function mergeMatterExecutionPlan(
       ...(startedAt !== undefined ? { startedAt } : {}),
       ...(finishedAt !== undefined ? { finishedAt } : {}),
       ...(taskId ? { taskId } : {}),
+      ...(execution ? { execution } : {}),
+      ...(taskKind ? { taskKind } : {}),
+      ...(tier ? { tier } : {}),
     };
   });
 
@@ -245,10 +368,12 @@ export function mergeMatterExecutionPlan(
   if (ctx.chainStartTaskId) taskIds.add(ctx.chainStartTaskId);
   if (ctx.taskId) taskIds.add(ctx.taskId);
 
+  const title = update.title ?? (sameChain ? prev?.title : undefined);
   const explanation = update.explanation ?? (sameChain ? prev?.explanation : undefined);
 
   return {
     revision: (prev?.revision ?? 0) + 1,
+    ...(title ? { title } : {}),
     ...(explanation ? { explanation } : {}),
     steps: nextSteps,
     ...(ctx.taskId ? { updatedByTaskId: ctx.taskId } : prev?.updatedByTaskId && sameChain ? { updatedByTaskId: prev.updatedByTaskId } : {}),
@@ -303,6 +428,68 @@ export function summarizeExecutionPlanProgress(plan?: MatterExecutionPlan | null
   };
 }
 
+export function resolveActivePlanStepRouting(plan?: MatterExecutionPlan | null): ActivePlanStepRouting | undefined {
+  const steps = plan?.steps ?? [];
+  const inProgressSteps = steps.filter((step) => step.status === "in_progress");
+  // Stay consistent with resolvePlanStepForSubagent: never guess a single routing hint when multiple steps run concurrently.
+  if (inProgressSteps.length !== 1) return undefined;
+  const active = inProgressSteps[0]!;
+  if (active.execution !== "subagent") return undefined;
+  const taskKind: SubagentTaskKind = active.taskKind ?? "general";
+  const tier: SubagentModelTier = active.tier ?? defaultTierForTaskKind(taskKind);
+  const readOnly = taskKind !== "code_edit";
+  return {
+    stepId: active.id,
+    stepTitle: active.title,
+    taskKind,
+    tier,
+    readOnly,
+    hint: "该步骤计划由隔离上下文子代理执行；若现场复杂度变化，可直接覆写 tier 或留在主会话完成。",
+  };
+}
+
+export function buildPlanStepAttributionKey(
+  plan: MatterExecutionPlan | undefined | null,
+  stepId: string | undefined,
+): string | undefined {
+  const cleanId = stepId?.trim();
+  if (!cleanId) return undefined;
+  const chainPrefix = plan?.chainStartTaskId?.trim();
+  return chainPrefix ? `${chainPrefix}:${cleanId}` : cleanId;
+}
+
+export function resolvePlanStepForSubagent(
+  plan: MatterExecutionPlan | undefined | null,
+  requestedPlanStepId?: string,
+): ResolvedPlanStepForSubagent | undefined {
+  const steps = plan?.steps ?? [];
+  if (steps.length === 0) return undefined;
+  const cleanId = requestedPlanStepId?.trim();
+  let matched: ExecutionPlanStep | undefined;
+  let explicit = false;
+  if (cleanId) {
+    matched = steps.find((step) => step.id === cleanId);
+    explicit = true;
+  } else {
+    const inProgress = steps.filter((step) => step.status === "in_progress");
+    if (inProgress.length === 1) {
+      matched = inProgress[0];
+    }
+  }
+  if (!matched) return undefined;
+  if (matched.execution !== "subagent") {
+    return { step: matched, explicit };
+  }
+  const suggestedTaskKind: SubagentTaskKind = matched.taskKind ?? "general";
+  const suggestedTier: SubagentModelTier = matched.tier ?? defaultTierForTaskKind(suggestedTaskKind);
+  return {
+    step: matched,
+    explicit,
+    suggestedTaskKind,
+    suggestedTier,
+  };
+}
+
 const STATUS_LABEL_ZH: Record<ExecutionPlanStepStatus, string> = {
   completed: "已完成",
   in_progress: "进行中",
@@ -312,27 +499,39 @@ const STATUS_LABEL_ZH: Record<ExecutionPlanStepStatus, string> = {
 };
 
 /**
- * Compact checkpoint injected on autonomous wakeups / continuation turns ONLY while
- * unfinished steps remain, preventing context loss across long multi-round runs at
- * minimal token overhead (~80-160 tokens).
+ * Compact checkpoint injected on autonomous wakeups / continuation turns for the active turn chain.
+ * Even when all currently listed steps are marked completed, keep injecting the plan while the chain
+ * is still waking up so the agent can append/adjust remaining steps instead of leaving a stale "all done"
+ * checklist on screen while continuing to work.
  */
 export function formatExecutionPlanPromptBlock(plan?: MatterExecutionPlan | null): string | undefined {
   if (!plan || plan.steps.length === 0) return undefined;
   const stats = summarizeExecutionPlanProgress(plan);
-  if (stats.inProgress === 0 && stats.pending === 0 && stats.blocked === 0) {
-    return undefined;
-  }
+  const allStepsClosed = stats.inProgress === 0 && stats.pending === 0 && stats.blocked === 0;
 
-  const lines: string[] = [
-    `【当前执行进度（共 ${stats.total} 步，已完成 ${stats.completed} 步）】`,
-  ];
+  const titlePart = plan.title?.trim() ? `「${plan.title.trim()}」` : "";
+  const header = allStepsClosed
+    ? `【当前推进链计划${titlePart}（已有 ${stats.total} 步已全部标记完成，但本轮尚未最终交付）】`
+    : `【当前推进链计划${titlePart}（共 ${stats.total} 步，已完成 ${stats.completed} 步）】`;
+  const lines: string[] = [header];
   for (const step of plan.steps.slice(0, 14)) {
     const suffix = step.note ? `（${step.note}）` : "";
-    lines.push(`- [${STATUS_LABEL_ZH[step.status]}] ${step.title}${suffix}`);
+    const routingTag = step.execution === "subagent"
+      ? (() => {
+          const tk = step.taskKind ?? "general";
+          const tr = step.tier ?? defaultTierForTaskKind(tk);
+          return ` [subagent · ${tk}/${tr}]`;
+        })()
+      : "";
+    lines.push(`- [${STATUS_LABEL_ZH[step.status]}] ${step.title}${routingTag}${suffix}`);
   }
   if (plan.steps.length > 14) {
     lines.push(`- …其余 ${plan.steps.length - 14} 步略`);
   }
-  lines.push("推进或切换阶段时请用计划工具（update_plan / TodoWrite）同步更新状态，避免重复已完成步骤。");
+  if (allStepsClosed) {
+    lines.push("当前计划已有步骤已全部标记完成，但本轮推进仍在继续；若接下来还有新增或后续工作（如核验回调/评审结果、修复问题、重新构建或收尾交付），请先调用步骤进度工具（matter_plan_update / update_plan / TodoWrite）追加或调整计划步骤，让用户实时看到剩余进度。");
+  } else {
+    lines.push("这是当前任务从接单到最终交付的实时计划；推进、进入等待或发现新事项需要调整路径时，请用步骤进度工具（matter_plan_update / update_plan / TodoWrite）同步更新或增改步骤，避免重复已完成步骤。");
+  }
   return lines.join("\n");
 }

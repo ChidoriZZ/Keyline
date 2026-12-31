@@ -17,6 +17,7 @@ import { AsyncWakeupStore } from "./async-wakeup-manager.ts";
 import { SignalFlowStore } from "./signal-flow-store.ts";
 import { StagedActionStore } from "./staged-action-store.ts";
 import { ProjectWikiVersionStore } from "./project-wiki-versions.ts";
+import { SubagentRoutingStore } from "./subagent-telemetry.ts";
 import { WebWatcherStore } from "./web-watcher.ts";
 import { BUILTIN_TOOL_SYNC_ITEMS } from "./builtin-tools.ts";
 import { KEYLINE_APP_VERSION } from "./diagnostics-updater.ts";
@@ -28,21 +29,31 @@ import { SkillSyncService } from "./skill-sync.ts";
 import { SkillStore } from "./skills.ts";
 import { WorkspaceStore } from "./workspace-store.ts";
 import { CREDENTIAL_IN_MEMORY, MemoryStore, type MemoryChange } from "./memory.ts";
+import { isCurrentDeviceMemoryScope, isDeviceMemoryScope } from "./memory-scope.ts";
 import { WEB_SEARCH_HISTORY_NAMES, canonicalToolName } from "./tool-names.ts";
 import {
   DEFAULT_AGENT_ID, DEFAULT_CHANNEL_ID,
   MAX_ARTIFACT_READ_BYTES, MAX_UPLOAD_BYTES, boundText, hasFilteredReply, normalizeReasoningEffort,
   type AbnormalExitReason, type AbnormalExitRecoveryItem, type AbnormalExitRecoveryRecord,
-  type ActiveAsyncCommandSummary, type ActiveWakeupWatchSummary, type Artifact, type ArtifactMediaProvenance, type AutomationRuleKind, type AutomationTaskCursor, type BackgroundTask, type BackgroundTaskDetail, type ChannelSession, type Checkpoint, type ConnectorPlatform, type ConversationMessage,
+  type ActiveAsyncCommandSummary, type ActiveAsyncSubagentSummary, type ActiveWakeupWatchSummary, type Artifact, type ArtifactMediaProvenance, type AutomationRuleKind, type AutomationTaskCursor, type BackgroundTask, type BackgroundTaskDetail, type ChannelSession, type Checkpoint, type ConnectorPlatform, type ConversationMessage,
   type DetachedBrokerRunState, type ExecutionSafetyMode, type ExtensionHandoff, type InboxItem, type InterruptedRunResumeBrief,
   type ReasoningEffortLevel,
-  type MailboxMessage, type MatterAutomationOrigin, type MatterEngineSessionSummary, type MatterNavigation, type MatterDisposition, type MatterExecutionPlan, type MatterInteractionState, type MatterLedgerPatchInput, type MatterPhase, type MatterRunSessionMode, type MatterRunSummary, type MatterSummary, type MatterTimelineItem, type MatterWaitingMeta, type MatterWorkingLedger, type MatterXray,
+  type MailboxMessage, type MatterAutomationOrigin, type MatterDocument, type MatterEngineSessionSummary, type MatterNavigation, type MatterDisposition, type MatterExecutionPlan, type MatterInteractionState, type MatterLedgerPatchInput, type MatterPhase, type MatterRunSessionMode, type MatterRunSummary, type MatterSummary, type MatterTimelineItem, type MatterWaitingMeta, type MatterWorkingLedger, type MatterXray,
   type Memory, type MessageExternalOrigin, type MessageReference, type PlannedRestartCheckpoint, type PlannedRestartReason, type Run,
   type RunStatus, type RunTrace, type RunTraceDigest, type RuntimeKind, type RunUsage, type Send, type SendReceipt, type Snapshot, type TaskKind, type TaskProject, type TaskReview, type TaskScheduleCadence,
   type ThinkingStep, type ToolExecution, type FulltextWikiHit, type PartnerCreationState,
 } from "./protocol.ts";
 import { buildRunTraceDigest, mergeUsage, type TraceDigestToolRow } from "./execution-trace.ts";
-import { extractExecutionPlanFromTool, mergeMatterExecutionPlan } from "./execution-plan.ts";
+import {
+  compactSubagentProgressPayload,
+  isSubagentToolName,
+  parseSubagentProgressPayload,
+} from "./subagent-protocol.ts";
+import {
+  extractExecutionPlanFromTool,
+  isExecutionPlanSemanticallyEqual,
+  mergeMatterExecutionPlan,
+} from "./execution-plan.ts";
 import {
   boundMediaAwareToolPayload,
   compactMediaToolForPagePreview,
@@ -444,6 +455,7 @@ export class AgentStore {
   readonly wikiVersions: ProjectWikiVersionStore;
   readonly proactive: ProactiveHelp;
   readonly workHistory: WorkHistory;
+  readonly subagentRouting: SubagentRoutingStore;
   readonly migrationReport: MigrationRunReport;
   private readonly completedRunCache = new Map<string, { sig: string; run: Run; messages: ConversationMessage[] }>();
   private readonly completedMatterRunCache = new Map<string, {
@@ -463,10 +475,15 @@ export class AgentStore {
   }>();
   private readonly matterUsageCache = new Map<string, { sig: string; usage: ReturnType<typeof readMatterUsage> }>();
   private activeAsyncCommandsResolver?: (rootTaskId: string) => ActiveAsyncCommandSummary[];
+  private activeAsyncSubagentsResolver?: (rootTaskId: string) => ActiveAsyncSubagentSummary[];
   private activeWakeupWatchesResolver?: (rootTaskId: string) => ActiveWakeupWatchSummary[];
 
   setActiveAsyncCommandsResolver(resolver: (rootTaskId: string) => ActiveAsyncCommandSummary[]) {
     this.activeAsyncCommandsResolver = resolver;
+  }
+
+  setActiveAsyncSubagentsResolver(resolver: (rootTaskId: string) => ActiveAsyncSubagentSummary[]) {
+    this.activeAsyncSubagentsResolver = resolver;
   }
 
   setActiveWakeupWatchesResolver(resolver: (rootTaskId: string) => ActiveWakeupWatchSummary[]) {
@@ -511,6 +528,7 @@ export class AgentStore {
     this.proactive = new ProactiveHelp(this.db, this);
     this.workHistory = new WorkHistory(this.db, this, (operation) => this.transaction(operation));
     this.wikiVersions = new ProjectWikiVersionStore(this.db);
+    this.subagentRouting = new SubagentRoutingStore(this.db);
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -629,7 +647,7 @@ export class AgentStore {
     `);
     this.memory.initialize();
     this.skills.initialize();
-    this.background.initialize();
+    this.background.initialize({ deferPostV11Indexes: options?.preMigration });
     this.db.exec(AUTOMATION_DELIVERIES_V20);
     this.db.exec(SCHEDULE_RUN_RESULTS_V22);
     this.workspace.initialize({ deferPostV11Indexes: options?.preMigration });
@@ -641,6 +659,7 @@ export class AgentStore {
     this.signalFlows.initialize();
     this.stagedActions.initialize();
     this.wikiVersions.initialize();
+    this.subagentRouting.initialize();
     this.db.exec(WORK_HISTORY_V21);
     this.db.exec(WORK_HISTORY_TRIGGERS);
   }
@@ -808,6 +827,7 @@ export class AgentStore {
           userText: text,
           interruptedAt: at,
         });
+        this.reconcileRunningSubagentRowsForRun(id, at);
         this.db.prepare("UPDATE tool_executions SET status = 'failed', error = ? WHERE run_id = ? AND status = 'running'")
           .run("执行结果未知。", id);
         const tools = this.db.prepare("SELECT name, status, error FROM tool_executions WHERE run_id = ? ORDER BY rowid")
@@ -894,6 +914,7 @@ export class AgentStore {
         }
       });
     }
+    this.reconcileOrphanRunningToolExecutions(protectedBrokerRunIds);
     this.reconcileStaleActiveMatters();
     this.backfillMatterDispositions();
     if (activePlannedCheckpoint) {
@@ -1704,6 +1725,12 @@ export class AgentStore {
     });
   }
 
+  runStatus(runId: string): RunStatus | undefined {
+    return (this.db.prepare("SELECT status FROM runs WHERE id = ?").get(runId) as
+      | { status: RunStatus }
+      | undefined)?.status;
+  }
+
   private isBackgroundOnly(runId: string) {
     return this.db.prepare("SELECT background_only FROM runs WHERE id = ?").get(runId)?.background_only === 1;
   }
@@ -2296,10 +2323,12 @@ export class AgentStore {
         || matter.matterPhase === "finalizing";
       if (!isRawActive) return matter;
       const activeAsync = this.activeAsyncCommandsResolver?.(matter.id) ?? [];
+      const activeSubagents = this.activeAsyncSubagentsResolver?.(matter.id) ?? [];
       const activeWakeups = this.activeWakeupWatchesResolver?.(matter.id) ?? [];
       if (
         this.background.hasActiveMatterWork(matter.id)
         || activeAsync.some((c) => c.wakeOnComplete)
+        || activeSubagents.some((s) => s.wakeOnComplete)
         || activeWakeups.some((w) => w.status === "active")
       ) return matter;
       const pendingRow = this.db.prepare(`SELECT COUNT(*) AS n FROM approval_requests
@@ -2311,6 +2340,261 @@ export class AgentStore {
         ...(nextPhase === "completed" && matter.status === "completed" ? { error: null } : {}),
       }, Date.now());
     });
+  }
+
+  private static readonly UNKNOWN_RESULT_ERROR = "执行结果未知。";
+  private static readonly SUBAGENT_INTERRUPTED_ERROR = "应用或后台服务已重启，后台子代理已中断。";
+
+  private pickSubagentError(...candidates: (string | null | undefined)[]): string {
+    for (const candidate of candidates) {
+      const trimmed = typeof candidate === "string" ? candidate.trim() : "";
+      if (trimmed && trimmed !== AgentStore.UNKNOWN_RESULT_ERROR) return trimmed;
+    }
+    return AgentStore.SUBAGENT_INTERRUPTED_ERROR;
+  }
+
+  /**
+   * Reconciles a single subagent tool_executions row belonging to a non-running parent run.
+   * Returns true if the row was updated.
+   */
+  private reconcileSubagentToolRow(
+    row: {
+      runId: string;
+      id: string;
+      name: string;
+      status: string;
+      error: string | null;
+      output: string | null;
+      runUpdatedAt: number | null;
+    },
+    now: number,
+    stmts: {
+      updateFailedWithOutput: ReturnType<DatabaseSync["prepare"]>;
+      updateFailedKeepOutput: ReturnType<DatabaseSync["prepare"]>;
+      updateCompletedWithOutput: ReturnType<DatabaseSync["prepare"]>;
+      updateCompletedPlain: ReturnType<DatabaseSync["prepare"]>;
+    },
+  ): boolean {
+    const payload = parseSubagentProgressPayload(row.output);
+    if (payload && payload.status === "running") {
+      let maxStepTs = payload.startedAt;
+      for (const step of payload.steps) {
+        const ts = step.finishedAt ?? step.startedAt;
+        if (Number.isFinite(ts) && ts > maxStepTs) maxStepTs = ts;
+      }
+      const finishedAt = (typeof row.runUpdatedAt === "number" && Number.isFinite(row.runUpdatedAt) && row.runUpdatedAt >= maxStepTs)
+        ? row.runUpdatedAt
+        : Math.max(maxStepTs, now);
+      const resolvedError = this.pickSubagentError(payload.error, row.error);
+      const patchedPayload = {
+        ...payload,
+        status: "failed" as const,
+        finishedAt,
+        durationMs: Math.max(0, finishedAt - payload.startedAt),
+        error: resolvedError,
+        steps: payload.steps.map((step) => (
+          step.status === "running"
+            ? { ...step, status: "failed" as const, finishedAt }
+            : step
+        )),
+      };
+      delete patchedPayload.activeLabel;
+      stmts.updateFailedWithOutput.run(resolvedError, JSON.stringify(patchedPayload), row.runId, row.id);
+      return true;
+    }
+
+    if (payload && payload.status === "completed") {
+      const needsPayloadCleanup =
+        Boolean(payload.error)
+        || Boolean(payload.activeLabel)
+        || payload.steps.some((step) => step.status === "running");
+      const needsSqlSync = row.status !== "completed" || row.error !== null;
+      if (!needsPayloadCleanup && !needsSqlSync) return false;
+      if (needsPayloadCleanup) {
+        let maxStepTs = payload.finishedAt ?? payload.startedAt;
+        for (const step of payload.steps) {
+          const ts = step.finishedAt ?? step.startedAt;
+          if (Number.isFinite(ts) && ts > maxStepTs) maxStepTs = ts;
+        }
+        const finishedAt = typeof payload.finishedAt === "number" && Number.isFinite(payload.finishedAt)
+          ? payload.finishedAt
+          : maxStepTs;
+        const patchedPayload = {
+          ...payload,
+          finishedAt,
+          durationMs: payload.durationMs > 0 ? payload.durationMs : Math.max(0, finishedAt - payload.startedAt),
+          steps: payload.steps.map((step) => (
+            step.status === "running"
+              ? { ...step, status: "completed" as const, finishedAt }
+              : step
+          )),
+        };
+        delete patchedPayload.activeLabel;
+        delete patchedPayload.error;
+        stmts.updateCompletedWithOutput.run(JSON.stringify(patchedPayload), row.runId, row.id);
+      } else {
+        stmts.updateCompletedPlain.run(row.runId, row.id);
+      }
+      return true;
+    }
+
+    if (payload && payload.status === "failed") {
+      const resolvedError = this.pickSubagentError(payload.error, row.error);
+      const needsPayloadPatch =
+        payload.error !== resolvedError
+        || Boolean(payload.activeLabel)
+        || payload.steps.some((step) => step.status === "running");
+      const needsSqlSync = row.status !== "failed" || row.error !== resolvedError;
+      if (!needsPayloadPatch && !needsSqlSync) return false;
+      if (needsPayloadPatch) {
+        let maxStepTs = payload.finishedAt ?? payload.startedAt;
+        for (const step of payload.steps) {
+          const ts = step.finishedAt ?? step.startedAt;
+          if (Number.isFinite(ts) && ts > maxStepTs) maxStepTs = ts;
+        }
+        const finishedAt = typeof payload.finishedAt === "number" && Number.isFinite(payload.finishedAt)
+          ? payload.finishedAt
+          : Math.max(maxStepTs, now);
+        const patchedPayload = {
+          ...payload,
+          finishedAt,
+          durationMs: payload.durationMs > 0 ? payload.durationMs : Math.max(0, finishedAt - payload.startedAt),
+          error: resolvedError,
+          steps: payload.steps.map((step) => (
+            step.status === "running"
+              ? { ...step, status: "failed" as const, finishedAt }
+              : step
+          )),
+        };
+        delete patchedPayload.activeLabel;
+        stmts.updateFailedWithOutput.run(resolvedError, JSON.stringify(patchedPayload), row.runId, row.id);
+      } else {
+        stmts.updateFailedKeepOutput.run(resolvedError, row.runId, row.id);
+      }
+      return true;
+    }
+
+    if (row.status === "running") {
+      stmts.updateFailedKeepOutput.run(this.pickSubagentError(row.error), row.runId, row.id);
+      return true;
+    }
+    if (row.status === "failed" && row.error === AgentStore.UNKNOWN_RESULT_ERROR) {
+      stmts.updateFailedKeepOutput.run(AgentStore.SUBAGENT_INTERRUPTED_ERROR, row.runId, row.id);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Reconciles subagent tool_executions rows for a single crashed parent run before the
+   * generic non-subagent tool failure sweep runs.
+   */
+  private reconcileRunningSubagentRowsForRun(runId: string, at: number) {
+    const rows = this.db.prepare(`
+      SELECT run_id AS runId, id, name, status, error, output, ? AS runUpdatedAt
+      FROM tool_executions
+      WHERE run_id = ?
+        AND (status = 'running' OR name LIKE '%subagent%' OR output LIKE '%__keylineSubagent%')
+    `).all(at, runId) as unknown as {
+      runId: string;
+      id: string;
+      name: string;
+      status: string;
+      error: string | null;
+      output: string | null;
+      runUpdatedAt: number | null;
+    }[];
+    if (rows.length === 0) return;
+
+    const stmts = {
+      updateFailedWithOutput: this.db.prepare(
+        "UPDATE tool_executions SET status = 'failed', error = ?, output = ? WHERE run_id = ? AND id = ?",
+      ),
+      updateFailedKeepOutput: this.db.prepare(
+        "UPDATE tool_executions SET status = 'failed', error = ? WHERE run_id = ? AND id = ?",
+      ),
+      updateCompletedWithOutput: this.db.prepare(
+        "UPDATE tool_executions SET status = 'completed', error = NULL, output = ? WHERE run_id = ? AND id = ?",
+      ),
+      updateCompletedPlain: this.db.prepare(
+        "UPDATE tool_executions SET status = 'completed', error = NULL WHERE run_id = ? AND id = ?",
+      ),
+    };
+    for (const row of rows) {
+      if (!isSubagentToolName(row.name)) continue;
+      this.reconcileSubagentToolRow(row, at, stmts);
+    }
+  }
+
+  /**
+   * Startup self-healing: finalize any orphaned `running` tool_executions rows belonging to
+   * already-finished parent runs (e.g. an async cross-engine subagent that was running in memory
+   * when the daemon restarted or crashed after its parent turn had already completed).
+   */
+  private reconcileOrphanRunningToolExecutions(protectedRunIds: ReadonlySet<string>) {
+    const orphanRows = this.db.prepare(`
+      SELECT te.run_id AS runId, te.id, te.name, te.status, te.error, te.output, r.updated_at AS runUpdatedAt
+      FROM tool_executions te
+      JOIN runs r ON r.id = te.run_id
+      WHERE r.status != 'running'
+        AND (
+          te.status = 'running'
+          OR (
+            (te.name LIKE '%subagent%' OR te.output LIKE '%__keylineSubagent%')
+            AND (
+              te.output LIKE '%running%'
+              OR te.output LIKE '%\\u00%'
+              OR te.error = '执行结果未知。'
+              OR te.output LIKE '%执行结果未知。%'
+            )
+          )
+        )
+    `).all() as unknown as {
+      runId: string;
+      id: string;
+      name: string;
+      status: string;
+      error: string | null;
+      output: string | null;
+      runUpdatedAt: number | null;
+    }[];
+    if (orphanRows.length === 0) return;
+
+    const now = Date.now();
+    const touchedRunIds = new Set<string>();
+    this.transaction(() => {
+      const stmts = {
+        updateFailedWithOutput: this.db.prepare(
+          "UPDATE tool_executions SET status = 'failed', error = ?, output = ? WHERE run_id = ? AND id = ?",
+        ),
+        updateFailedKeepOutput: this.db.prepare(
+          "UPDATE tool_executions SET status = 'failed', error = ? WHERE run_id = ? AND id = ?",
+        ),
+        updateCompletedWithOutput: this.db.prepare(
+          "UPDATE tool_executions SET status = 'completed', error = NULL, output = ? WHERE run_id = ? AND id = ?",
+        ),
+        updateCompletedPlain: this.db.prepare(
+          "UPDATE tool_executions SET status = 'completed', error = NULL WHERE run_id = ? AND id = ?",
+        ),
+      };
+      const updatePlain = this.db.prepare(
+        "UPDATE tool_executions SET status = 'failed', error = COALESCE(error, ?) WHERE run_id = ? AND id = ? AND status = 'running'",
+      );
+      for (const row of orphanRows) {
+        if (protectedRunIds.has(row.runId)) continue;
+        if (isSubagentToolName(row.name)) {
+          if (this.reconcileSubagentToolRow(row, now, stmts)) {
+            touchedRunIds.add(row.runId);
+          }
+        } else if (row.status === "running") {
+          updatePlain.run(AgentStore.UNKNOWN_RESULT_ERROR, row.runId, row.id);
+          touchedRunIds.add(row.runId);
+        }
+      }
+    });
+    for (const runId of touchedRunIds) {
+      this.invalidateRunCache(runId);
+    }
   }
 
   /**
@@ -2521,7 +2805,7 @@ export class AgentStore {
       CASE WHEN kind = 'boss_instruction' THEN created_at END AS instructionAt,
       CASE WHEN kind = 'boss_instruction' AND from_agent_id IS NULL
         AND CASE WHEN json_valid(metadata_json) THEN COALESCE(json_extract(metadata_json, '$.triggerKind'), '') ELSE '' END
-          NOT IN ('async_command_completed', 'async_wakeup_triggered', 'signal_flow_wake')
+          NOT IN ('async_command_completed', 'async_subagent_completed', 'async_wakeup_triggered', 'signal_flow_wake')
         THEN 1 ELSE 0 END AS isUserFollowup
       FROM agent_mailbox
       WHERE root_task_id IN (SELECT value FROM json_each(?))`).all(scope) as {
@@ -2606,12 +2890,14 @@ export class AgentStore {
     const completedSubtaskCount = Number(subRow?.done ?? 0);
     const activeAsyncCommands = this.activeAsyncCommandsResolver?.(task.id) ?? [];
     const hasWakeAsyncCommands = activeAsyncCommands.some((c) => c.wakeOnComplete);
+    const activeAsyncSubagents = this.activeAsyncSubagentsResolver?.(task.id) ?? [];
+    const hasWakeAsyncSubagents = activeAsyncSubagents.some((s) => s.wakeOnComplete);
     const activeWakeupWatches = this.activeWakeupWatchesResolver?.(task.id) ?? [];
     const hasActiveWakeupWatches = activeWakeupWatches.some((w) => w.status === "active");
     const hasDbLiveWork = batch
       ? batch.activeMatterIds.has(task.id)
       : this.background.hasActiveMatterWork(task.id);
-    const hasLiveWork = hasDbLiveWork || hasWakeAsyncCommands || hasActiveWakeupWatches;
+    const hasLiveWork = hasDbLiveWork || hasWakeAsyncCommands || hasWakeAsyncSubagents || hasActiveWakeupWatches;
     const rawPhase = enriched.matterPhase;
     const normalizedRawPhase: MatterPhase | undefined = rawPhase === "planning" || rawPhase === "triaged"
       ? "running"
@@ -2623,7 +2909,7 @@ export class AgentStore {
       pendingDecisionCount > 0 && normalizedRawPhase !== "cancelled"
     )
       ? "needs_boss"
-      : ((hasWakeAsyncCommands || hasActiveWakeupWatches) && normalizedRawPhase !== "cancelled")
+      : ((hasWakeAsyncCommands || hasWakeAsyncSubagents || hasActiveWakeupWatches) && normalizedRawPhase !== "cancelled")
         ? (isRawActivePhase ? normalizedRawPhase : "running")
         : (!hasLiveWork && (!normalizedRawPhase || isRawActivePhase))
           ? this.resolveIdleMatterPhase(enriched, pendingDecisionCount)
@@ -2688,6 +2974,12 @@ export class AgentStore {
       if (matterPhase === "interrupted") return enriched.error || "应用关闭或重启导致任务中断，已有进展已保留，可重启继续";
       if (matterPhase === "cancelled") return "已按你的指令终止该事项";
       if (matterPhase === "finalizing") return "所有子步骤已完成，负责人正在汇总交付";
+      if (!hasDbLiveWork && hasWakeAsyncSubagents) {
+        const wakeSubagents = activeAsyncSubagents.filter((s) => s.wakeOnComplete);
+        return wakeSubagents.length === 1
+          ? `正在后台执行 ${wakeSubagents[0]!.providerName} 子代理：${wakeSubagents[0]!.title}（完成后自动续跑）`
+          : `正在后台执行 ${wakeSubagents.length} 个跨引擎子代理（完成后自动续跑）`;
+      }
       if (!hasDbLiveWork && hasWakeAsyncCommands) {
         const wakeJobs = activeAsyncCommands.filter((c) => c.wakeOnComplete);
         return wakeJobs.length === 1
@@ -2745,7 +3037,7 @@ export class AgentStore {
           CASE WHEN kind = 'boss_instruction' THEN created_at END AS instructionAt,
           CASE WHEN kind = 'boss_instruction' AND from_agent_id IS NULL
             AND CASE WHEN json_valid(metadata_json) THEN COALESCE(json_extract(metadata_json, '$.triggerKind'), '') ELSE '' END
-              NOT IN ('async_command_completed', 'async_wakeup_triggered', 'signal_flow_wake')
+              NOT IN ('async_command_completed', 'async_subagent_completed', 'async_wakeup_triggered', 'signal_flow_wake')
             THEN 1 ELSE 0 END AS isUserFollowup
           FROM agent_mailbox
           WHERE root_task_id = ?`).all(task.id) as {
@@ -2873,6 +3165,8 @@ export class AgentStore {
 
     return {
       task: resolvedTask,
+      ...(resolvedTask.matterRole ? { matterRole: resolvedTask.matterRole } : {}),
+      ...(resolvedTask.sourceMatterId ? { sourceMatterId: resolvedTask.sourceMatterId } : {}),
       ownerAgentId,
       collaboratorIds: [...collaboratorSet],
       matterPhase: effectiveMatterPhase,
@@ -2894,6 +3188,7 @@ export class AgentStore {
       ...(subtasksPreview.length ? { subtasksPreview } : {}),
       hasActiveTaskWork: hasDbLiveWork,
       ...(activeAsyncCommands.length > 0 ? { activeAsyncCommands } : {}),
+      ...(activeAsyncSubagents.length > 0 ? { activeAsyncSubagents } : {}),
       ...(activeWakeupWatches.length > 0 ? { activeWakeupWatches } : {}),
       ...(pendingStagedActionCount > 0 ? { pendingStagedActionCount } : {}),
       ...(userIntervened ? { userIntervened: true } : {}),
@@ -3104,7 +3399,11 @@ export class AgentStore {
       item.metadata = meta;
       // These system turns carry host wake-up prompts instead of user text.
       // The trigger and task IDs alone preserve their place in the thread.
-      if (meta.triggerKind === "async_command_completed" || meta.triggerKind === "async_wakeup_triggered") {
+      if (
+        meta.triggerKind === "async_command_completed"
+        || meta.triggerKind === "async_subagent_completed"
+        || meta.triggerKind === "async_wakeup_triggered"
+      ) {
         item.body = "";
       }
     }
@@ -3358,11 +3657,16 @@ export class AgentStore {
           const list = toolsByRun.get(tr.runId) ?? [];
           const timing = activityByRun.get(tr.runId)?.toolTiming.get(tr.id);
           const isMedia = isMediaToolName(tr.name, tr.input ?? undefined);
+          const compactSubagent = isSubagentToolName(tr.name)
+            ? compactSubagentProgressPayload(tr.output)
+            : null;
           const boundedInput = tr.input ? boundMediaAwareToolPayload(tr.name, tr.input, 1_600) : undefined;
-          const boundedOutput = tr.output ? boundMediaAwareToolPayload(tr.name, tr.output, 2_000) : undefined;
-          const mediaDeferred = Boolean(
-            isMedia
-            && ((tr.input && boundedInput !== tr.input) || (tr.output && boundedOutput !== tr.output)),
+          const boundedOutput = compactSubagent
+            ? compactSubagent.compactJson
+            : (tr.output ? boundMediaAwareToolPayload(tr.name, tr.output, 2_000) : undefined);
+          const outputDeferred = Boolean(
+            compactSubagent?.deferred
+            || (isMedia && ((tr.input && boundedInput !== tr.input) || (tr.output && boundedOutput !== tr.output))),
           );
           list.push({
             id: tr.id,
@@ -3373,7 +3677,7 @@ export class AgentStore {
             ...(tr.error ? { error: tr.error } : {}),
             ...(boundedInput ? { input: boundedInput } : {}),
             ...(boundedOutput ? { output: boundedOutput } : {}),
-            ...(mediaDeferred ? { outputDeferred: true as const } : {}),
+            ...(outputDeferred ? { outputDeferred: true as const } : {}),
           });
           toolsByRun.set(tr.runId, list);
         }
@@ -3553,8 +3857,13 @@ export class AgentStore {
     const triggerMailByReviewTaskId = new Map<string, (typeof mails)[number]>();
     const relayEntryByWokenTaskId = new Map<string, { mail: (typeof mails)[number]; timelineItem: MatterTimelineItem }>();
     const activeRelayMailIds = new Set<string>();
+    const plannedDispatchSourceByTaskId = new Map<string, string>();
     const latestLifecycleMailAtByTaskId = new Map<string, number>();
     for (const m of mails) {
+      if (m.kind === "delegate" && m.taskId && typeof m.metadata?.stepKey === "string"
+        && typeof m.metadata.sourceTaskId === "string") {
+        plannedDispatchSourceByTaskId.set(m.taskId, m.metadata.sourceTaskId);
+      }
       if (m.kind === "boss_instruction" && typeof m.metadata?.reviewTaskId === "string" && m.metadata.reviewTaskId) {
         triggerMailByReviewTaskId.set(m.metadata.reviewTaskId, m);
       }
@@ -3762,6 +4071,7 @@ export class AgentStore {
           : "");
       const isIndependentReview = isReviewTurn && !matchedReview
         && usesTemporaryMatterSession(sub.taskKind, reviewRequestId, sub.executionSafetyMode);
+      const plannedSourceTaskId = plannedDispatchSourceByTaskId.get(sub.id);
       const relayMeta = triggerRelay?.mail.metadata;
       const relayIntent = typeof relayMeta?.relayIntent === "string" ? relayMeta.relayIntent : undefined;
       const relayContextMode = relayMeta?.contextMode === "clean" || relayMeta?.contextMode === "continue"
@@ -3789,6 +4099,11 @@ export class AgentStore {
         ...(subArts.length ? { artifactIds: subArts } : {}),
         metadata: {
           taskKind: sub.taskKind,
+          ...(subRequestId.startsWith("plan:") ? {
+            plannedSubtask: true,
+            subtaskInstructions: sub.text,
+            ...(plannedSourceTaskId ? { plannedSourceTaskId } : {}),
+          } : {}),
           status: sub.status,
           createdAt: sub.createdAt,
           displayAt,
@@ -3891,8 +4206,10 @@ export class AgentStore {
         const sourceTaskId = typeof triggerRelay?.mail.metadata?.sourceTaskId === "string"
           ? triggerRelay.mail.metadata.sourceTaskId
           : undefined;
+        const plannedSourceTaskId = plannedDispatchSourceByTaskId.get(sub.id);
+        const parentTaskId = plannedSourceTaskId ?? sub.parentTaskId;
         const parentAnchor = (sourceTaskId ? activeBranchSortAt.get(sourceTaskId) : undefined)
-          ?? (sub.parentTaskId ? activeBranchSortAt.get(sub.parentTaskId) : undefined);
+          ?? (parentTaskId ? activeBranchSortAt.get(parentTaskId) : undefined);
         if (parentAnchor === undefined) continue;
         if (triggerRelay && triggerRelay.mail.metadata?.matterRelay === true && triggerRelay.timelineItem.at <= parentAnchor) {
           triggerRelay.timelineItem.at = parentAnchor + 1;
@@ -3962,8 +4279,19 @@ export class AgentStore {
           }))
       : [];
 
+    const executionPlansByChain = this.listMatterExecutionPlansByChain(rootId);
+    let latestMatterPlan = matter.executionPlan;
+    for (const plan of Object.values(executionPlansByChain)) {
+      if (!latestMatterPlan || plan.updatedAt >= latestMatterPlan.updatedAt) {
+        latestMatterPlan = plan;
+      }
+    }
+    const matterWithPlan = latestMatterPlan && latestMatterPlan !== matter.executionPlan
+      ? { ...matter, executionPlan: latestMatterPlan }
+      : matter;
+
     return {
-      matter,
+      matter: matterWithPlan,
       subtasks: overviewSubtasks,
       edges,
       timeline: projectedTimeline,
@@ -3973,12 +4301,14 @@ export class AgentStore {
       documents,
       runsByTask,
       reviewsByTask,
+      ...(Object.keys(executionPlansByChain).length > 0 ? { executionPlansByChain } : {}),
       ...(engineSessions.length > 0 ? { engineSessions } : {}),
       ...(page ? { threadPage: {
         rootTurnIncluded,
         ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
       } } : {}),
       ...(matter.activeAsyncCommands?.length ? { activeAsyncCommands: matter.activeAsyncCommands } : {}),
+      ...(matter.activeAsyncSubagents?.length ? { activeAsyncSubagents: matter.activeAsyncSubagents } : {}),
       ...(matter.activeWakeupWatches?.length ? { activeWakeupWatches: matter.activeWakeupWatches } : {}),
     };
   }
@@ -4066,7 +4396,8 @@ export class AgentStore {
     // does not get pushed below the async children it just dispatched.
     const inTurnEvents = matterTimeline.filter((item) => !(
       isTrigger(item)
-      || (item.kind === "subtask_event" && item.taskId && activeSubtaskIds?.has(item.taskId))
+      || (item.kind === "subtask_event" && (item.metadata?.plannedSubtask === true || (item.taskId && activeSubtaskIds?.has(item.taskId))))
+      || (item.kind === "mail" && item.subKind === "delegate" && typeof item.metadata?.stepKey === "string")
       || activeRelayMailIds?.has(item.id)
     ));
 
@@ -4247,12 +4578,153 @@ export class AgentStore {
     return { rootTaskId: rootId, ledger: persisted };
   }
 
+  private listMatterExecutionPlansByChain(rootId: string): Record<string, MatterExecutionPlan> {
+    const rows = this.db.prepare(
+      `SELECT id, execution_plan_json AS executionPlanJson
+       FROM background_tasks
+       WHERE (id = ? OR root_task_id = ?)
+         AND execution_plan_json IS NOT NULL
+         AND execution_plan_json != ''`,
+    ).all(rootId, rootId) as Array<{ id: string; executionPlanJson: string }>;
+    const byChain: Record<string, MatterExecutionPlan> = {};
+    for (const row of rows) {
+      let parsed: MatterExecutionPlan | undefined;
+      try {
+        const raw = JSON.parse(row.executionPlanJson) as MatterExecutionPlan;
+        if (raw && Array.isArray(raw.steps) && raw.steps.length > 0) {
+          parsed = raw;
+        }
+      } catch {
+        // Ignore malformed legacy payload.
+      }
+      if (!parsed) continue;
+      const chainKey = parsed.chainStartTaskId?.trim() || row.id;
+      const prev = byChain[chainKey];
+      if (!prev || parsed.updatedAt > prev.updatedAt || (parsed.updatedAt === prev.updatedAt && parsed.revision > prev.revision)) {
+        byChain[chainKey] = parsed;
+      }
+    }
+    return byChain;
+  }
+
   getMatterExecutionPlan(taskOrRootId: string): MatterExecutionPlan | undefined {
     const target = this.background.findTask(taskOrRootId);
     if (!target) return undefined;
     const rootId = target.taskKind === "matter" ? target.id : (target.rootTaskId ?? target.id);
-    const rootTask = this.background.findTask(rootId);
-    return rootTask?.executionPlan;
+    const { chainStartTaskId } = this.resolveTurnChainStartTaskId(rootId, target.id);
+    const chainHeadTask = chainStartTaskId === target.id
+      ? target
+      : this.background.findTask(chainStartTaskId);
+    const chainPlan = chainHeadTask?.executionPlan;
+    if (
+      chainPlan?.steps?.length
+      && (
+        !chainPlan.chainStartTaskId
+        || chainPlan.chainStartTaskId === chainStartTaskId
+        || Boolean(chainPlan.taskIds?.includes(chainStartTaskId))
+      )
+    ) {
+      return chainPlan;
+    }
+    // Legacy compatibility: pre-migration followup plans were persisted on rootTask.execution_plan_json.
+    if (chainStartTaskId !== rootId) {
+      const rootTask = this.background.findTask(rootId);
+      const rootPlan = rootTask?.executionPlan;
+      if (
+        rootPlan?.steps?.length
+        && (
+          rootPlan.chainStartTaskId === chainStartTaskId
+          || rootPlan.updatedByTaskId === chainStartTaskId
+          || Boolean(rootPlan.taskIds?.includes(chainStartTaskId))
+        )
+      ) {
+        return rootPlan;
+      }
+    }
+    return undefined;
+  }
+
+  private resolveFollowupPlanContext(rootId: string, taskId: string): {
+    isAutoContinuation: boolean;
+    sourceTaskId?: string;
+  } {
+    if (!taskId || taskId === rootId) return { isAutoContinuation: false };
+    const task = this.background.findTask(taskId);
+    if (!task || (task.taskKind !== "followup" && task.taskKind !== "recovery")) {
+      return { isAutoContinuation: false };
+    }
+    const triggerMail = this.workspace.findFollowupTriggerMail(rootId, taskId);
+    const triggerKind = typeof triggerMail?.metadata?.triggerKind === "string"
+      ? triggerMail.metadata.triggerKind.trim()
+      : "";
+    const isAutoContinuation = Boolean(
+      task.taskKind === "recovery"
+      || triggerKind === "async_command_completed"
+      || triggerKind === "async_subagent_completed"
+      || triggerKind === "async_wakeup_triggered"
+      || triggerKind === "auto_resume_dependency"
+      || triggerKind === "auto_resume_schedule"
+      || triggerKind === "signal_flow_wake"
+      || triggerKind === "silent_continuity_advance"
+      || triggerKind === "retry_with_runtime"
+      || triggerKind === "engine_handoff"
+      || triggerKind === "engine_return"
+      || triggerMail?.metadata?.silentContinuity === true,
+    );
+    const sourceTaskId = typeof triggerMail?.metadata?.asyncSourceTaskId === "string" && triggerMail.metadata.asyncSourceTaskId.trim()
+      ? triggerMail.metadata.asyncSourceTaskId.trim()
+      : (typeof triggerMail?.metadata?.sourceTaskId === "string" && triggerMail.metadata.sourceTaskId.trim()
+          ? triggerMail.metadata.sourceTaskId.trim()
+          : undefined);
+    return {
+      isAutoContinuation,
+      ...(sourceTaskId ? { sourceTaskId } : {}),
+    };
+  }
+
+  private resolveTurnChainStartTaskId(rootId: string, taskId: string): {
+    chainStartTaskId: string;
+    isAutoContinuation: boolean;
+  } {
+    if (!taskId || taskId === rootId) {
+      return { chainStartTaskId: rootId, isAutoContinuation: false };
+    }
+    let cur = taskId;
+    let sawAutoContinuation = false;
+    const visited = new Set<string>();
+    for (let depth = 0; depth < 32; depth += 1) {
+      if (cur === rootId) {
+        return { chainStartTaskId: rootId, isAutoContinuation: sawAutoContinuation };
+      }
+      if (visited.has(cur)) break;
+      visited.add(cur);
+      const ctx = this.resolveFollowupPlanContext(rootId, cur);
+      if (!ctx.isAutoContinuation) {
+        return { chainStartTaskId: cur, isAutoContinuation: sawAutoContinuation };
+      }
+      sawAutoContinuation = true;
+      if (ctx.sourceTaskId && !visited.has(ctx.sourceTaskId)) {
+        const sourceTask = this.background.findTask(ctx.sourceTaskId);
+        if (sourceTask && (sourceTask.id === rootId || sourceTask.rootTaskId === rootId)) {
+          cur = ctx.sourceTaskId;
+          continue;
+        }
+      }
+      break;
+    }
+    // Fallback for auto-continuations without an explicit sourceTaskId: anchor to the latest
+    // non-auto-continuation turn created at or before `taskId` (or `rootId`).
+    const targetTask = this.background.findTask(taskId);
+    const cutoff = targetTask?.createdAt ?? Number.POSITIVE_INFINITY;
+    const followups = this.background.listFollowupsForMatter(rootId);
+    for (let i = followups.length - 1; i >= 0; i -= 1) {
+      const f = followups[i]!;
+      if (f.createdAt > cutoff || f.id === taskId) continue;
+      if (!this.resolveFollowupPlanContext(rootId, f.id).isAutoContinuation) {
+        return { chainStartTaskId: f.id, isAutoContinuation: sawAutoContinuation };
+      }
+    }
+    return { chainStartTaskId: rootId, isAutoContinuation: sawAutoContinuation };
   }
 
   recordMatterExecutionPlanFromTool(
@@ -4263,6 +4735,8 @@ export class AgentStore {
       output?: string;
       taskId?: string;
       agentId?: string;
+      channelId?: string;
+      orgId?: string;
       chainStartTaskId?: string;
       now?: number;
     },
@@ -4274,16 +4748,57 @@ export class AgentStore {
     const rootId = target.taskKind === "matter" ? target.id : (target.rootTaskId ?? target.id);
     const rootTask = this.background.findTask(rootId);
     if (!rootTask) return undefined;
-    const merged = mergeMatterExecutionPlan(rootTask.executionPlan, parsed, {
-      taskId: params.taskId ?? target.id,
+    if (params.channelId && rootTask.channelId && rootTask.channelId !== params.channelId) {
+      return undefined;
+    }
+    if (params.orgId && rootTask.orgId && rootTask.orgId !== params.orgId) {
+      return undefined;
+    }
+    const effectiveTaskId = params.taskId ?? target.id;
+    const effectiveTask = effectiveTaskId === target.id ? target : (this.background.findTask(effectiveTaskId) ?? target);
+    const effectiveTaskRoot = effectiveTask.taskKind === "matter" ? effectiveTask.id : (effectiveTask.rootTaskId ?? effectiveTask.id);
+    if (effectiveTaskRoot !== rootId) {
+      return undefined;
+    }
+    const resolvedChain = this.resolveTurnChainStartTaskId(rootId, effectiveTaskId);
+    const resolvedChainStartTaskId = params.chainStartTaskId?.trim() || resolvedChain.chainStartTaskId;
+    const chainHeadTask = resolvedChainStartTaskId === rootId
+      ? rootTask
+      : (this.background.findTask(resolvedChainStartTaskId) ?? effectiveTask);
+    const directChainPlan = chainHeadTask.executionPlan;
+    const prevPlan = (
+      directChainPlan?.steps?.length
+      && (
+        !directChainPlan.chainStartTaskId
+        || directChainPlan.chainStartTaskId === resolvedChainStartTaskId
+        || Boolean(directChainPlan.taskIds?.includes(resolvedChainStartTaskId))
+      )
+    )
+      ? directChainPlan
+      : (
+          resolvedChainStartTaskId !== rootId
+          && rootTask.executionPlan?.steps?.length
+          && (
+            rootTask.executionPlan.chainStartTaskId === resolvedChainStartTaskId
+            || rootTask.executionPlan.updatedByTaskId === resolvedChainStartTaskId
+            || Boolean(rootTask.executionPlan.taskIds?.includes(resolvedChainStartTaskId))
+          )
+            ? rootTask.executionPlan
+            : undefined
+        );
+    const merged = mergeMatterExecutionPlan(prevPlan, parsed, {
+      taskId: effectiveTaskId,
       agentId: params.agentId ?? target.assigneeAgentId,
-      chainStartTaskId: params.chainStartTaskId,
+      chainStartTaskId: resolvedChainStartTaskId,
       now: params.now,
     });
-    this.updateMatterMeta(rootId, {
+    if (isExecutionPlanSemanticallyEqual(prevPlan, merged)) {
+      return prevPlan;
+    }
+    this.background.updateMatterMeta(chainHeadTask.id, {
       executionPlan: merged,
       touchUpdatedAt: false,
-    });
+    }, params.now ?? Date.now());
     return merged;
   }
 
@@ -4712,7 +5227,7 @@ export class AgentStore {
 
     items.sort((a, b) => {
       if (a.status !== b.status) return a.status === "pending" ? -1 : 1;
-      const rank = { decision: 0, staged_action: 1, plan_review: 2, matter_completed: 3 } as const;
+      const rank = { decision: 0, staged_action: 1, matter_completed: 2 } as const;
       if (a.status === "pending" && rank[a.kind] !== rank[b.kind]) return rank[a.kind] - rank[b.kind];
       return b.updatedAt - a.updatedAt;
     });
@@ -5779,6 +6294,11 @@ export class AgentStore {
         deleteByIds("wakeup_waits", "agent_id", agentIds);
         deleteByIds("wakeup_waits", "target_agent_id", agentIds);
       }
+      if (hasTable("space_device_bindings")) {
+        this.db.prepare(
+          "DELETE FROM space_device_bindings WHERE space_key IN (SELECT space_key FROM task_projects WHERE org_id = ? AND space_key IS NOT NULL)",
+        ).run(cleanId);
+      }
       this.db.prepare("DELETE FROM task_projects WHERE org_id = ?").run(cleanId);
 
       // 6. Channels, sessions, quick actions refs, agents, organization
@@ -5903,6 +6423,141 @@ export class AgentStore {
     });
   }
 
+  recordQuickRunTurn(input: {
+    channelId: string;
+    agentId: string;
+    userText: string;
+    assistantText: string;
+    attachments?: Array<{ name: string; mimeType: string; base64: string }>;
+    externalOrigin: MessageExternalOrigin;
+    replyToMessageId?: string;
+    runtimeKind?: string;
+    reinject?: boolean;
+    createdAt?: number;
+  }): {
+    runId: string;
+    userMessageId: string;
+    assistantMessageId: string;
+    channelId: string;
+    agentId: string;
+  } {
+    const runId = randomUUID();
+    const userMessageId = randomUUID();
+    const assistantMessageId = randomUUID();
+    const now = input.createdAt ?? Date.now();
+    const written: string[] = [];
+    try {
+      const result = this.transaction(() => {
+        const channel = this.workspace.getChannel(input.channelId);
+        const orgId = channel.orgId ?? null;
+        let replyTo: string | null = null;
+        if (input.replyToMessageId) {
+          try {
+            const original = this.messageReference(input.replyToMessageId);
+            if (original && original.channelId === channel.id) {
+              replyTo = JSON.stringify({
+                id: original.id,
+                role: original.role,
+                excerpt: boundText(
+                  original.text.trim().replace(/\s+/g, " ")
+                    || original.attachments.map(({ name }) => name).join("、"),
+                  480,
+                ),
+              } satisfies MessageReference);
+            }
+          } catch {
+            replyTo = null;
+          }
+        }
+        const reinject = input.reinject ? 1 : 0;
+        this.db.prepare(`INSERT INTO runs
+          (id, request_id, user_id, assistant_id, status, created_at, updated_at, reinject,
+           background_task_id, background_only, foreground_task_id, topic_id,
+           channel_id, agent_id, runtime_kind, workspace_path)
+          VALUES (?, ?, ?, ?, 'completed', ?, ?, ?, NULL, 0, NULL, NULL, ?, ?, ?, NULL)`)
+          .run(
+            runId,
+            `quick:${runId}`,
+            userMessageId,
+            assistantMessageId,
+            now,
+            now + 1,
+            reinject,
+            channel.id,
+            input.agentId,
+            input.runtimeKind ?? "quick_dispatch",
+          );
+        const savedAttachments = input.attachments?.length
+          ? this.saveAttachments(runId, input.attachments, written, orgId)
+          : [];
+        this.db.prepare(`INSERT INTO messages
+          (id, run_id, role, text, attachments, created_at, reply_to, channel_id, sender_type, mentions_json, external_origin_json)
+          VALUES (?, ?, 'user', ?, ?, ?, ?, ?, 'user', '[]', ?)`)
+          .run(
+            userMessageId,
+            runId,
+            input.userText,
+            JSON.stringify(savedAttachments),
+            now,
+            replyTo,
+            channel.id,
+            JSON.stringify(input.externalOrigin),
+          );
+        this.db.prepare(`INSERT INTO messages
+          (id, run_id, role, text, attachments, created_at, channel_id, sender_type, sender_agent_id)
+          VALUES (?, ?, 'assistant', ?, '[]', ?, ?, 'agent', ?)`)
+          .run(
+            assistantMessageId,
+            runId,
+            input.assistantText,
+            now + 1,
+            channel.id,
+            input.agentId,
+          );
+        if (input.userText.trim()) {
+          this.fts.upsert({
+            kind: "message",
+            entityId: userMessageId,
+            orgId,
+            title: channel.title ?? "",
+            body: input.userText,
+            updatedAt: now,
+          });
+        }
+        if (input.assistantText.trim()) {
+          this.fts.upsert({
+            kind: "message",
+            entityId: assistantMessageId,
+            orgId,
+            title: channel.title ?? "",
+            body: stripProactiveHints(input.assistantText),
+            updatedAt: now + 1,
+          });
+        }
+        this.workspace.touchChannel(channel.id, now + 1);
+        this.event(runId, "submitted", {
+          userId: userMessageId,
+          channelId: channel.id,
+          agentId: input.agentId,
+          attachments: savedAttachments.map(({ id }) => id),
+        });
+        this.event(runId, "completed", { assistantId: assistantMessageId });
+        return {
+          runId,
+          userMessageId,
+          assistantMessageId,
+          channelId: channel.id,
+          agentId: input.agentId,
+        };
+      });
+      this.invalidateRunCache(runId);
+      return result;
+    } catch (error) {
+      for (const filename of written) rmSync(filename, { force: true });
+      throw error;
+    }
+  }
+
   toolStart(runId: string, id: string, name: string, label?: string, input?: string) {
     this.invalidateRunCache(runId);
     this.transaction(() => {
@@ -5950,6 +6605,21 @@ export class AgentStore {
     this.transaction(() => {
       const status = opts?.status ?? (error ? "failed" : "completed");
       let mergedInput = opts?.input ?? null;
+      let mergedOutput = output ?? null;
+      let mergedLabel = opts?.label ?? null;
+      if (isSubagentToolName(name)) {
+        const existing = this.db.prepare(
+          "SELECT label, output FROM tool_executions WHERE run_id = ? AND id = ?",
+        ).get(runId, id) as { label?: string | null; output?: string | null } | undefined;
+        const existingProgress = parseSubagentProgressPayload(existing?.output);
+        const incomingProgress = parseSubagentProgressPayload(mergedOutput);
+        if (existingProgress && !incomingProgress) {
+          // Preserve structured subagent step trace & output written by the host runner
+          // instead of letting the outer CLI's truncated raw tool result clobber it.
+          mergedOutput = existing?.output ?? mergedOutput;
+          if (!mergedLabel && existing?.label) mergedLabel = existing.label;
+        }
+      }
       if (mergedInput && isMediaToolName(name, mergedInput)) {
         const existing = this.db.prepare(
           "SELECT input FROM tool_executions WHERE run_id = ? AND id = ?",
@@ -5977,20 +6647,90 @@ export class AgentStore {
           label = COALESCE(excluded.label, tool_executions.label),
           input = COALESCE(excluded.input, tool_executions.input),
           output = COALESCE(excluded.output, tool_executions.output)`)
-        .run(runId, id, name, opts?.label ?? null, status, error ?? null, mergedInput, output ?? null);
+        .run(runId, id, name, mergedLabel, status, error ?? null, mergedInput, mergedOutput);
       this.event(runId, "tool_finished", { id, name, status, error });
+    });
+  }
+
+  findRunningSubagentToolCall(
+    runId: string,
+    canonicalTool: "run_engine_subagent" | "subagent",
+    hint: { engine?: string; title?: string; prompt?: string },
+    claimedIds?: ReadonlySet<string>,
+  ): { id: string; name: string } | undefined {
+    const rows = this.db.prepare(
+      "SELECT id, name, input FROM tool_executions WHERE run_id = ? AND status = 'running' ORDER BY rowid DESC",
+    ).all(runId) as unknown as { id: string; name: string; input: string | null }[];
+    const matching = rows.filter((row) => {
+      if (claimedIds?.has(row.id)) return false;
+      if (!isSubagentToolName(row.name)) return false;
+      const lower = row.name.trim().toLowerCase();
+      return canonicalTool === "run_engine_subagent"
+        ? lower.endsWith("run_engine_subagent")
+        : lower === "subagent" || lower.endsWith("__subagent") || lower.endsWith("_subagent");
+    });
+    if (matching.length === 0) return undefined;
+    if (matching.length === 1) return { id: matching[0]!.id, name: matching[0]!.name };
+    const titleNeedle = hint.title?.trim();
+    const promptNeedle = hint.prompt?.trim().slice(0, 80);
+    const engineNeedle = hint.engine?.trim().toLowerCase();
+    for (const row of matching) {
+      if (!row.input) continue;
+      if (titleNeedle && row.input.includes(titleNeedle)) return { id: row.id, name: row.name };
+      if (promptNeedle && row.input.includes(promptNeedle)) return { id: row.id, name: row.name };
+    }
+    if (engineNeedle) {
+      const byEngine = matching.find((row) => row.input?.toLowerCase().includes(engineNeedle));
+      if (byEngine) return { id: byEngine.id, name: byEngine.name };
+    }
+    return { id: matching[0]!.id, name: matching[0]!.name };
+  }
+
+  updateSubagentProgress(
+    runId: string,
+    id: string,
+    name: string,
+    label: string,
+    payloadJson: string,
+    opts?: { status?: "running" | "completed" | "failed"; error?: string; createIfMissing?: boolean },
+  ) {
+    this.invalidateRunCache(runId);
+    this.transaction(() => {
+      const existing = this.db.prepare(
+        "SELECT status FROM tool_executions WHERE run_id = ? AND id = ?",
+      ).get(runId, id) as { status?: string | null } | undefined;
+      if (!existing && opts?.createIfMissing === false) return;
+      const nextStatus = opts?.status ?? existing?.status ?? "running";
+      this.db.prepare(`INSERT INTO tool_executions (run_id, id, name, label, status, error, output)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id, id) DO UPDATE SET
+          label = CASE WHEN tool_executions.status = 'failed' AND excluded.status != 'failed' THEN tool_executions.label ELSE excluded.label END,
+          status = CASE
+            WHEN tool_executions.status = 'failed' THEN 'failed'
+            WHEN tool_executions.status = 'completed' AND excluded.status = 'running' THEN 'completed'
+            ELSE excluded.status
+          END,
+          error = CASE
+            WHEN tool_executions.status = 'failed' AND excluded.status != 'failed' THEN tool_executions.error
+            ELSE COALESCE(excluded.error, tool_executions.error)
+          END,
+          output = CASE WHEN tool_executions.status = 'failed' AND excluded.status != 'failed' THEN tool_executions.output ELSE excluded.output END`)
+        .run(runId, id, name, label, nextStatus, opts?.error ?? null, payloadJson);
+      if (!existing) {
+        this.event(runId, "tool_started", { id, name, label });
+      }
     });
   }
 
   toolExecutionDetail(runId: string, toolCallId: string): { input?: string; output: string } {
     const row = this.db.prepare(`SELECT name, input, output FROM tool_executions
       WHERE run_id = ? AND id = ?`).get(runId, toolCallId) as { name?: string; input?: string | null; output?: string | null } | undefined;
-    if (!row?.name) throw new Error("找不到这次搜索的结果。");
+    if (!row?.name) throw new Error("找不到这次执行的结果。");
     if ((WEB_SEARCH_HISTORY_NAMES as readonly string[]).includes(row.name)) {
       if (typeof row.output !== "string") throw new Error("找不到这次搜索的结果。");
       return { output: row.output };
     }
-    if (isMediaToolName(row.name, row.input ?? undefined)) {
+    if (isMediaToolName(row.name, row.input ?? undefined) || isSubagentToolName(row.name)) {
       return {
         ...(typeof row.input === "string" ? { input: row.input } : {}),
         output: typeof row.output === "string" ? row.output : "",
@@ -6369,6 +7109,36 @@ export class AgentStore {
       const run = this.db.prepare(`UPDATE runs SET status = ?, error = ?, updated_at = ?
         WHERE id = ? AND status = 'running' RETURNING background_task_id, topic_id, channel_id, agent_id`).get(status, error ?? null, at, runId);
       if (!run) return;
+      if (status === "completed") {
+        // Dispatched async/detached subagents continue running independently after the parent
+        // turn completes, while subagent rows that already reached a terminal payload state
+        // must preserve that exact terminal status (completed vs failed).
+        const runningSubagentRows = this.db.prepare(
+          "SELECT id, name, error, output FROM tool_executions WHERE run_id = ? AND status = 'running'",
+        ).all(runId) as unknown as { id: string; name: string; error: string | null; output: string | null }[];
+        if (runningSubagentRows.length > 0) {
+          const markSubagentCompleted = this.db.prepare(
+            "UPDATE tool_executions SET status = 'completed', error = NULL WHERE run_id = ? AND id = ? AND status = 'running'",
+          );
+          const markSubagentFailed = this.db.prepare(
+            "UPDATE tool_executions SET status = 'failed', error = ? WHERE run_id = ? AND id = ? AND status = 'running'",
+          );
+          for (const candidate of runningSubagentRows) {
+            if (!isSubagentToolName(candidate.name)) continue;
+            const payload = parseSubagentProgressPayload(candidate.output);
+            if (!payload) continue;
+            if (payload.status === "failed") {
+              markSubagentFailed.run(this.pickSubagentError(payload.error, candidate.error), runId, candidate.id);
+            } else if (
+              payload.status === "completed"
+              || payload.asyncMode === "async"
+              || payload.asyncMode === "detached"
+            ) {
+              markSubagentCompleted.run(runId, candidate.id);
+            }
+          }
+        }
+      }
       this.db.prepare("UPDATE tool_executions SET status = 'failed', error = ? WHERE run_id = ? AND status = 'running'")
         .run("执行结果未知。", runId);
       if (groupContext?.matterId && run.background_task_id && status === "completed") {
@@ -6786,9 +7556,15 @@ export class AgentStore {
       if (task) taskMap.set(taskId, this.withTaskResults(task, true));
     }
     const tasks = [...taskMap.values()];
+    const localDeviceId = conversationPage ? null : this.workspace.getOrCreateLocalDeviceId();
+    const visibleMemory = conversationPage
+      ? []
+      : this.listMemory().filter((m) => (
+          !isDeviceMemoryScope(m.scope) || isCurrentDeviceMemoryScope(m.scope, localDeviceId)
+        ));
     return {
       channelId: channel.id,
-      messages, runs, memory: conversationPage ? [] : this.listMemory(), hasEarlier: rows.length > pageSize,
+      messages, runs, memory: visibleMemory, hasEarlier: rows.length > pageSize,
       ...(tasks.length ? { tasks } : {}),
       ...(background?.schedules.length ? { schedules: background.schedules } : {}),
       ...(background?.hasEarlierTasks ? { hasEarlierTasks: true, nextTaskCursor: background.nextTaskCursor } : {}),
@@ -6816,17 +7592,22 @@ export class AgentStore {
     return {
       tools: taskId ? tools.map((tool) => {
         const isMedia = isMediaToolName(tool.name, tool.input);
+        const compactSubagent = isSubagentToolName(tool.name)
+          ? compactSubagentProgressPayload(tool.output)
+          : null;
         const boundedInput = tool.input ? boundMediaAwareToolPayload(tool.name, tool.input, 1_600) : undefined;
-        const boundedOutput = tool.output ? boundMediaAwareToolPayload(tool.name, tool.output, 2_000) : undefined;
-        const mediaDeferred = Boolean(
-          isMedia
-          && ((tool.input && boundedInput !== tool.input) || (tool.output && boundedOutput !== tool.output)),
+        const boundedOutput = compactSubagent
+          ? compactSubagent.compactJson
+          : (tool.output ? boundMediaAwareToolPayload(tool.name, tool.output, 2_000) : undefined);
+        const outputDeferred = Boolean(
+          compactSubagent?.deferred
+          || (isMedia && ((tool.input && boundedInput !== tool.input) || (tool.output && boundedOutput !== tool.output))),
         );
         return {
           ...tool,
           ...(boundedInput ? { input: boundedInput } : {}),
           ...(boundedOutput ? { output: boundedOutput } : {}),
-          ...(mediaDeferred ? { outputDeferred: true as const } : {}),
+          ...(outputDeferred ? { outputDeferred: true as const } : {}),
         };
       }) : tools,
       ...(visibleThinking?.length ? { thinking: visibleThinking } : {}),
@@ -6898,16 +7679,18 @@ export class AgentStore {
     const toolRows = this.db.prepare(`SELECT run_id AS runId, id, name, label, status, error,
       CASE
         WHEN input IS NULL THEN NULL
-        WHEN lower(name) IN ('todo_list', 'todowrite', 'todo_write', 'plan', 'update_plan')
+        WHEN lower(name) IN ('todo_list', 'todowrite', 'todo_write', 'plan', 'update_plan', 'matter_plan_update')
           OR lower(name) LIKE '%__update_plan'
+          OR lower(name) LIKE '%__matter_plan_update'
           OR lower(name) LIKE '%__todowrite'
           OR lower(name) LIKE '%__todo_write' THEN substr(input, 1, 4096)
         ELSE substr(input, 1, 512)
       END AS input,
       CASE
         WHEN output IS NULL THEN NULL
-        WHEN lower(name) IN ('todo_list', 'todowrite', 'todo_write', 'plan', 'update_plan')
+        WHEN lower(name) IN ('todo_list', 'todowrite', 'todo_write', 'plan', 'update_plan', 'matter_plan_update')
           OR lower(name) LIKE '%__update_plan'
+          OR lower(name) LIKE '%__matter_plan_update'
           OR lower(name) LIKE '%__todowrite'
           OR lower(name) LIKE '%__todo_write' THEN substr(output, 1, 4096)
         ELSE substr(output, 1, 256)
@@ -7168,16 +7951,23 @@ export class AgentStore {
           } = timeline(activitiesByRun.get(run.id) ?? []);
           const cliLogCount = cliLogCountsByRun.get(run.id) ?? 0;
           const tools = (toolsByRun.get(run.id) ?? [])
-            .map(({ error: toolErr, label, input, output, deferred, ...tool }) => ({
-              ...tool,
-              name: canonicalToolName(tool.name),
-              ...toolTiming.get(tool.id),
-              ...(label ? { label } : {}),
-              ...(toolErr ? { error: toolErr } : {}),
-              ...(input ? { input } : {}),
-              ...(output ? { output } : {}),
-              ...(deferred ? { outputDeferred: true as const } : {}),
-            }));
+            .map(({ error: toolErr, label, input, output, deferred, ...tool }) => {
+              const compactSubagent = isSubagentToolName(tool.name)
+                ? compactSubagentProgressPayload(output)
+                : null;
+              const nextOutput = compactSubagent ? compactSubagent.compactJson : output;
+              const nextDeferred = Boolean(deferred || compactSubagent?.deferred);
+              return {
+                ...tool,
+                name: canonicalToolName(tool.name),
+                ...toolTiming.get(tool.id),
+                ...(label ? { label } : {}),
+                ...(toolErr ? { error: toolErr } : {}),
+                ...(input ? { input } : {}),
+                ...(nextOutput ? { output: nextOutput } : {}),
+                ...(nextDeferred ? { outputDeferred: true as const } : {}),
+              };
+            });
           const thinking = run.status === "running" ? activity
             : activity.filter(({ detail }) => detail?.trim() && detail !== error);
           const artifacts = (artifactsByRun.get(run.id) ?? []).filter(({ id }) => !inputs.has(id));
@@ -7785,7 +8575,7 @@ export class AgentStore {
         schedule_id, scheduled_at, error, finished_at, created_at, updated_at,
         mode, source_message_id, channel_id, assignee_agent_id,
         reviewer_runtime_provider_id, reviewer_model, parent_task_id, workspace_mode, review_round, max_review_rounds,
-        priority, task_kind, root_task_id,
+        priority, task_kind, matter_role, source_matter_id, root_task_id,
         matter_phase, progress_done, progress_total, boss_summary, org_id, project_id,
         execution_safety_mode, reasoning_effort, disposition, last_delivered_at, last_viewed_at, closed_at,
         waiting_meta_json, handoff_brief_json, working_ledger_json, execution_plan_json, title_source
@@ -8114,14 +8904,14 @@ export class AgentStore {
           schedule_id, scheduled_at, error, finished_at, created_at, updated_at,
           mode, source_message_id, channel_id, assignee_agent_id,
           reviewer_runtime_provider_id, reviewer_model, parent_task_id, workspace_mode, workspace_path,
-          review_round, max_review_rounds, priority, task_kind, root_task_id,
+          review_round, max_review_rounds, priority, task_kind, matter_role, source_matter_id, root_task_id,
           matter_phase, progress_done,
           progress_total, boss_summary, org_id, project_id, execution_safety_mode, reasoning_effort,
           disposition, last_delivered_at, last_viewed_at, closed_at,
           waiting_meta_json, handoff_brief_json, working_ledger_json, execution_plan_json, title_source
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL,
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
       `);
       const updateTaskStmt = this.db.prepare(`
@@ -8132,7 +8922,9 @@ export class AgentStore {
           org_id = COALESCE(?, org_id), project_id = COALESCE(?, project_id),
           disposition = ?, last_delivered_at = ?, closed_at = ?,
           waiting_meta_json = ?, handoff_brief_json = ?, working_ledger_json = ?, execution_plan_json = ?,
-          title_source = COALESCE(?, title_source)
+          title_source = COALESCE(?, title_source),
+          matter_role = COALESCE(?, matter_role),
+          source_matter_id = COALESCE(?, source_matter_id)
         WHERE id = ?
       `);
 
@@ -8172,6 +8964,8 @@ export class AgentStore {
             Number(t.max_review_rounds ?? 3) || 3,
             Number(t.priority ?? 0) || 0,
             t.task_kind ?? "matter",
+            t.matter_role === "global_lobby" ? "global_lobby" : "standard",
+            t.source_matter_id ?? null,
             t.root_task_id ?? null,
             t.matter_phase === "planning" || t.matter_phase === "triaged" ? "running" : (t.matter_phase ?? null),
             Number(t.progress_done ?? 0) || 0,
@@ -8219,6 +9013,8 @@ export class AgentStore {
             t.working_ledger_json ?? null,
             t.execution_plan_json ?? null,
             t.title_source ?? null,
+            t.matter_role === "global_lobby" ? "global_lobby" : null,
+            t.source_matter_id ?? null,
             t.id,
           );
           result.updatedTasks += 1;
@@ -8468,6 +9264,7 @@ export class AgentStore {
           const sepIdx = entry.entityId.indexOf("::");
           if (sepIdx <= 0) return false;
           const scope = entry.entityId.slice(0, sepIdx);
+          if (isDeviceMemoryScope(scope)) return false;
           const key = entry.entityId.slice(sepIdx + 2);
           const existing = this.memory.list().find((m) => m.scope === scope && m.key.toLowerCase() === key.toLowerCase());
           if (!existing || existing.updatedAt > deletedAt) return false;
@@ -9266,6 +10063,8 @@ export interface SyncThreadTaskRow {
   max_review_rounds: number;
   priority: number;
   task_kind: string;
+  matter_role?: string | null;
+  source_matter_id?: string | null;
   root_task_id: string | null;
   owner_agent_id?: string | null;
   collaborator_ids_json?: string;

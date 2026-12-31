@@ -1,6 +1,7 @@
 import type { ConnectorPlatform, ConnectorSourceKind, ConnectorTrustScope } from "./connectors/types.ts";
 import type { ArtifactMediaProvenance } from "./media-provenance.ts";
 import type { PartnerArchitectDraft } from "./partner-architect.ts";
+import type { SubagentModelTier, SubagentTaskKind } from "./subagent-tiers.ts";
 
 export type { ArtifactMediaProvenance };
 
@@ -92,6 +93,8 @@ export type ChannelKind = "direct" | "team";
 export type ChannelRole = "leader" | "worker" | "reviewer";
 export type ChannelSessionStatus = "active" | "reset" | "expired";
 export type TaskKind = "matter" | "subtask" | "review" | "recovery" | "followup";
+/** Product-level role of a top-level Matter: standard tracked work vs global default chat entry. */
+export type MatterRole = "standard" | "global_lobby";
 /**
  * Lifecycle phase of a top-level Matter.
  * Legacy `"triaged"` and `"planning"` values are retained only for reading old databases / older clients
@@ -128,12 +131,20 @@ export type MatterInteractionState =
 
 export interface MatterWaitingMeta {
   reason?: string;
+  /** Failed lead turn awaiting a user-selected retry or model change. */
+  lockedRuntimeTaskId?: string;
   waitForMatterIds?: string[];
   waitMode?: "any" | "all";
   wakeAt?: number;
   onWakeAction?: "notify_user" | "auto_resume";
   autoResumePrompt?: string;
   setAt: number;
+}
+
+export const LOCKED_RUNTIME_PAUSE_PREFIX = "主模型已锁定，当前轮次已暂停。";
+
+export function isLockedRuntimePauseError(error?: string | null): boolean {
+  return Boolean(error?.startsWith(LOCKED_RUNTIME_PAUSE_PREFIX));
 }
 
 export type MatterLedgerItemStatus =
@@ -769,7 +780,7 @@ export interface ExtensionCommandDescriptor {
   attachmentArguments?: string[];
 }
 
-export type MatterDocumentKind = "plan" | "review" | "spec" | "doc";
+export type MatterDocumentKind = "review" | "spec" | "doc";
 export type MatterDocumentFormat = "markdown" | "text" | "json";
 /**
  * Versioned document lifecycle status.
@@ -815,6 +826,8 @@ export interface OrganizationInput {
 export interface TaskProject {
   id: string;
   orgId: string;
+  /** Cross-device stable logical identifier for this Space (synced across devices). */
+  spaceKey?: string;
   /** Safe folder slug under `<orgWorkspaceDir>/projects/<slug>/`. */
   slug?: string;
   name: string;
@@ -831,6 +844,8 @@ export interface TaskProject {
   referencePaths?: string[];
   /** Optional associated websites/URL prefixes (e.g. "github.com/org/superun") for desktop context auto-matching. */
   contextUrls?: string[];
+  /** Space-scoped skill IDs injected only when working inside this Space. */
+  skillIds?: string[];
   /** Legacy MatterDocument IDs promoted into this space's shared reference library. */
   pinnedDocIds?: string[];
   /** Cross-space reference mode: `'self'` (focused) or `'linked'` (read-only linked spaces & external channels). */
@@ -860,6 +875,7 @@ export interface TaskProject {
 export interface TaskProjectInput {
   id?: string;
   orgId?: string;
+  spaceKey?: string;
   slug?: string;
   name: string;
   description?: string;
@@ -868,6 +884,7 @@ export interface TaskProjectInput {
   wikiDir?: string | null;
   referencePaths?: string[];
   contextUrls?: string[];
+  skillIds?: string[];
   pinnedDocIds?: string[];
   contextScopeMode?: "self" | "linked";
   linkedProjectIds?: string[];
@@ -878,6 +895,191 @@ export interface TaskProjectInput {
   defaultCwd?: string | null;
   archived?: boolean;
   sortOrder?: number;
+}
+
+export interface SpaceDeviceBinding {
+  spaceKey: string;
+  deviceId: string;
+  projectId: string;
+  localCwd?: string;
+  localWikiDir?: string;
+  localReferencePaths?: string[];
+  allowRemoteExec: boolean;
+  execPolicy?: Record<string, unknown>;
+  capabilities?: Record<string, unknown>;
+  updatedAt: number;
+}
+
+export interface SpaceDeviceBindingInput {
+  spaceKey: string;
+  deviceId?: string;
+  projectId?: string;
+  localCwd?: string | null;
+  localWikiDir?: string | null;
+  localReferencePaths?: string[] | null;
+  allowRemoteExec?: boolean;
+  execPolicy?: Record<string, unknown> | null;
+  capabilities?: Record<string, unknown> | null;
+}
+
+export interface SpacePeerNodeSummary {
+  deviceId: string;
+  deviceName: string;
+  os?: string;
+  arch?: string;
+  online: boolean;
+  isCurrentDevice?: boolean;
+  allowRemoteExec: boolean;
+  hasLocalCwd: boolean;
+  publicKey?: string;
+  publicKeyFingerprint?: string;
+  activePeerCalls?: number;
+  queuedPeerJobs?: number;
+  engines?: string[];
+  toolchains?: string[];
+  lastSeenAt?: number;
+}
+
+export interface TaskTargetNodeSpec {
+  nodeId?: string;
+  os?: "darwin" | "win32" | "linux";
+  arch?: string;
+  toolchains?: string[];
+  requireRemoteExec?: boolean;
+  queueIfOffline?: boolean;
+}
+
+export interface ActiveSpacePeerCall {
+  callId: string;
+  callerDeviceId: string;
+  callerDeviceName: string;
+  spaceKey: string;
+  spaceName: string;
+  method: string;
+  summary: string;
+  startedAt: number;
+}
+
+export type SpacePeerAuditVerdict =
+  | "allowed"
+  | "approved"
+  | "denied_auth"
+  | "denied_signature"
+  | "denied_policy"
+  | "denied_path"
+  | "denied_approval"
+  | "aborted"
+  | "error";
+
+export interface SpacePeerAuditLogRecord {
+  id: string;
+  callerDeviceId: string;
+  callerDeviceName: string;
+  spaceKey: string;
+  rootTaskId?: string;
+  method: string;
+  summary: string;
+  verdict: SpacePeerAuditVerdict;
+  exitCode?: number | null;
+  durationMs?: number | null;
+  errorMessage?: string;
+  createdAt: number;
+}
+
+export type SpacePeerQueueStatus =
+  | "queued"
+  | "dispatching"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "expired";
+
+export interface SpacePeerQueuedJob {
+  id: string;
+  orgId?: string;
+  projectId?: string;
+  spaceKey: string;
+  rootTaskId?: string;
+  taskId?: string;
+  channelId?: string;
+  idempotencyKey?: string;
+  targetDeviceId?: string;
+  targetCondition?: TaskTargetNodeSpec;
+  method: string;
+  payload: Record<string, unknown>;
+  status: SpacePeerQueueStatus;
+  attempts: number;
+  maxAttempts: number;
+  expiresAt: number;
+  dispatchedDeviceId?: string;
+  result?: Record<string, unknown>;
+  errorMessage?: string;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
+}
+
+export interface SpacePeerQueuedJobInput {
+  orgId?: string;
+  projectId?: string;
+  spaceKey: string;
+  rootTaskId?: string;
+  taskId?: string;
+  channelId?: string;
+  idempotencyKey?: string;
+  targetDeviceId?: string;
+  targetCondition?: TaskTargetNodeSpec;
+  method: string;
+  payload: Record<string, unknown>;
+  maxAttempts?: number;
+  ttlMs?: number;
+}
+
+export interface SpacePeerExecResult {
+  ok: boolean;
+  nodeId: string;
+  nodeName: string;
+  os: string;
+  spaceKey: string;
+  relCwd: string;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  truncated?: boolean;
+  redactedCount: number;
+  status: "completed" | "failed" | "running" | "timed_out" | "aborted" | "queued";
+  jobId?: string;
+  queueJobId?: string;
+}
+
+export interface SpacePeerReadResult {
+  ok: boolean;
+  nodeId: string;
+  spaceKey: string;
+  relPath: string;
+  startLine: number;
+  endLine: number;
+  totalLines: number;
+  content: string;
+  truncated?: boolean;
+  redactedCount: number;
+}
+
+export interface SpacePeerCaptureResult {
+  ok: boolean;
+  nodeId: string;
+  spaceKey: string;
+  kind: "file" | "browser_screenshot";
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  dataBase64?: string;
+  artifactId?: string;
+  relPath?: string;
+  redactedCount?: number;
 }
 
 export type ProjectWikiEntrySource = "wiki" | "repo_agents" | "reference";
@@ -1150,8 +1352,7 @@ export interface MatterDocumentRevision {
   createdAt: number;
 }
 
-/** Legacy `"plan_review"` is retained for additive compatibility only and is no longer emitted by the inbox. */
-export type InboxItemKind = "decision" | "plan_review" | "matter_completed" | "staged_action";
+export type InboxItemKind = "decision" | "matter_completed" | "staged_action";
 
 export interface InboxItem {
   id: string;
@@ -1637,6 +1838,36 @@ export interface AgentMcpPolicy {
   servers?: AgentMcpServerConfig[];
 }
 
+export type SkillRequiresOs = "darwin" | "win32" | "linux";
+
+export interface SkillRequires {
+  os?: SkillRequiresOs[];
+  bins?: string[];
+  connectors?: string[];
+  spaceBound?: boolean;
+}
+
+export type SkillAvailabilityStatus = "active" | "reference_only" | "hidden";
+
+export interface SkillAvailabilityResult {
+  status: SkillAvailabilityStatus;
+  missingOs?: SkillRequiresOs[];
+  missingBins?: string[];
+  missingConnectors?: string[];
+  missingSpaceBinding?: boolean;
+  reason?: string;
+}
+
+export interface DeviceCapabilitySnapshot {
+  os: string;
+  arch: string;
+  engines: string[];
+  connectors: string[];
+  binsCache: Record<string, boolean>;
+  toolchains: string[];
+  probedAt: number;
+}
+
 export interface SkillPackageFile {
   relativePath: string;
   size: number;
@@ -1787,6 +2018,8 @@ export interface ActivityFeedItem {
 export interface RuntimeModelOption {
   supportsImages?: boolean;
   supportsReasoning?: boolean;
+  /** Optional semantic capability tier advertised by Keyline-Cloud or runtime metadata. */
+  tier?: "light" | "balanced" | "heavy";
   /** Native reasoning effort levels reported or supported by this model (`[]` means unsupported). */
   supportedReasoningEfforts?: ReasoningEffortLevel[];
   /** Native default reasoning effort reported by the model (e.g. Codex `defaultReasoningEffort`). */
@@ -1797,6 +2030,8 @@ export interface RuntimeModelOption {
   displayName: string;
   description?: string;
   isDefault?: boolean;
+  /** Selection evidence when a catalog mixes discovered entries and suggestions. */
+  availableForAutoSelection?: boolean;
 }
 
 export interface RuntimeModelCatalog {
@@ -2186,10 +2421,13 @@ export interface ExtensionHandoff {
   image?: Artifact;
 }
 
+export type MessageOriginPlatform = ConnectorPlatform | "quick_dispatch";
+export type MessageOriginSourceKind = ConnectorSourceKind | "quick_dispatch";
+
 export interface MessageExternalOrigin {
-  platform: ConnectorPlatform;
+  platform: MessageOriginPlatform;
   platformLabel: string;
-  sourceKind: ConnectorSourceKind;
+  sourceKind: MessageOriginSourceKind;
   chatTitle?: string;
   senderName?: string;
   senderId?: string;
@@ -2203,6 +2441,9 @@ export interface MessageExternalOrigin {
   relayHop?: number;
   relayMaxHops?: number;
   handoffSummary?: string;
+  quickActionId?: string;
+  quickActionLabel?: string;
+  sourceAppName?: string;
 }
 
 export interface ConversationMessage {
@@ -2296,7 +2537,7 @@ export interface Run {
   topicId?: string;
   channelId?: string;
   agentId?: string;
-  runtimeKind?: RuntimeKind | "builtin_api";
+  runtimeKind?: RuntimeKind | "builtin_api" | "quick_dispatch" | "local_ocr";
   runtimeProviderId?: string;
   runtimeModel?: string;
   reasoningEffort?: ReasoningEffortLevel;
@@ -2385,6 +2626,43 @@ export interface ActiveAsyncCommandSummary {
   timeoutSec: number;
   logPath: string;
   outputBytes: number;
+  wakeOnComplete: boolean;
+  wakeNote?: string;
+}
+
+export interface ActiveAsyncSubagentStep {
+  id: string;
+  kind: "thinking" | "tool";
+  name: string;
+  label: string;
+  status: "running" | "completed" | "failed";
+  startedAt: number;
+  finishedAt?: number;
+  detail?: string;
+}
+
+export interface ActiveAsyncSubagentSummary {
+  jobId: string;
+  engine: string;
+  providerId: string;
+  providerName: string;
+  providerPreset?: string;
+  model?: string;
+  tier?: "light" | "balanced" | "heavy";
+  title: string;
+  readOnly: boolean;
+  status: "running";
+  agentId: string;
+  channelId: string;
+  runId: string;
+  taskId?: string;
+  rootTaskId?: string;
+  startedAt: number;
+  timeoutSec: number;
+  stepCount: number;
+  activeLabel?: string;
+  steps?: ActiveAsyncSubagentStep[];
+  detachedFromSync?: boolean;
   wakeOnComplete: boolean;
   wakeNote?: string;
 }
@@ -2552,7 +2830,9 @@ export interface Snapshot {
   latestTopicReply?: { runId: string; taskId: string };
   anchorTopicId?: string;
   activeAsyncCommands?: ActiveAsyncCommandSummary[];
+  activeAsyncSubagents?: ActiveAsyncSubagentSummary[];
   activeWakeupWatches?: ActiveWakeupWatchSummary[];
+  activeSpacePeerCalls?: ActiveSpacePeerCall[];
 }
 
 export type MatterTitleSource = "auto_pending" | "auto" | "user" | "explicit";
@@ -2614,6 +2894,8 @@ export type RuntimeRoutingSource =
 
 export interface RuntimeRoutingMeta {
   source: RuntimeRoutingSource;
+  /** A user-selected recovery engine stays fixed even if it uses its default model. */
+  lockModel?: boolean;
   ruleId?: string;
   ruleCondition?: string;
   reason?: string;
@@ -2645,6 +2927,8 @@ export interface BackgroundTask {
   reviewerModel?: string;
   parentTaskId?: string;
   taskKind?: TaskKind;
+  matterRole?: MatterRole;
+  sourceMatterId?: string;
   rootTaskId?: string;
   matterPhase?: MatterPhase;
   disposition?: MatterDisposition;
@@ -2669,6 +2953,8 @@ export interface BackgroundTask {
   runtimeProviderId?: string;
   /** Optional per-task model ID override (paired with runtimeProviderId or Space/Partner default engine). */
   runtimeModel?: string;
+  /** Optional Phase 3 target node routing requirement for multi-device space orchestration. */
+  targetNode?: TaskTargetNodeSpec;
   /** Structured metadata explaining why this task/turn selected its runtime engine & model. */
   runtimeRoutingMeta?: RuntimeRoutingMeta;
   reviewRound?: number;
@@ -2735,6 +3021,8 @@ export interface AutomationDelivery {
 export interface MatterSummary {
   automationDelivery?: AutomationDelivery;
   task: BackgroundTask;
+  matterRole?: MatterRole;
+  sourceMatterId?: string;
   ownerAgentId: string;
   collaboratorIds: string[];
   matterPhase: MatterPhase;
@@ -2762,6 +3050,8 @@ export interface MatterSummary {
   hasActiveTaskWork?: boolean;
   /** Live runtime hint: currently running host background commands associated with this Matter. */
   activeAsyncCommands?: ActiveAsyncCommandSummary[];
+  /** Live runtime hint: currently running async or detached cross-engine subagents associated with this Matter. */
+  activeAsyncSubagents?: ActiveAsyncSubagentSummary[];
   /** Live runtime hint: currently active durable async wakeup watches associated with this Matter. */
   activeWakeupWatches?: ActiveWakeupWatchSummary[];
   /** Number of pending staged write-back/delivery actions attached to this Matter. */
@@ -2856,6 +3146,8 @@ export type ExecutionPlanStepStatus =
   | "blocked"
   | "skipped";
 
+export type ExecutionPlanStepExecution = "main" | "subagent";
+
 export interface ExecutionPlanStep {
   id: string;
   title: string;
@@ -2865,10 +3157,18 @@ export interface ExecutionPlanStep {
   finishedAt?: number;
   /** Task/round ID that last updated or completed this step. */
   taskId?: string;
+  /** Optional planned execution locus: keep on main thread (default) or delegate to a subagent. */
+  execution?: ExecutionPlanStepExecution;
+  /** Optional semantic task category (reuses SubagentTaskKind single vocabulary). */
+  taskKind?: SubagentTaskKind;
+  /** Optional capability tier override when execution === "subagent". */
+  tier?: SubagentModelTier;
 }
 
 export interface MatterExecutionPlan {
   revision: number;
+  /** Optional concise human-readable checklist title (e.g. "FDE 服务端正式发布"). */
+  title?: string;
   explanation?: string;
   steps: ExecutionPlanStep[];
   updatedByTaskId?: string;
@@ -2933,6 +3233,8 @@ export interface MatterXray {
   documents?: MatterDocument[];
   runsByTask?: Record<string, MatterRunSummary>;
   reviewsByTask?: Record<string, TaskReview[]>;
+  /** Per-turn-chain persisted execution plans keyed by `chainStartTaskId`. */
+  executionPlansByChain?: Record<string, MatterExecutionPlan>;
   /** Active preserved per-engine sessions for this Matter (isolated by runtimeProviderId). */
   engineSessions?: MatterEngineSessionSummary[];
   threadPage?: { nextCursor?: string; rootTurnIncluded: boolean };
@@ -2946,6 +3248,8 @@ export interface MatterXray {
   overviewCurating?: boolean;
   /** Live runtime hint: currently running host background commands associated with this Matter. */
   activeAsyncCommands?: ActiveAsyncCommandSummary[];
+  /** Live runtime hint: currently running async or detached cross-engine subagents associated with this Matter. */
+  activeAsyncSubagents?: ActiveAsyncSubagentSummary[];
   /** Live runtime hint: currently active durable async wakeup watches associated with this Matter. */
   activeWakeupWatches?: ActiveWakeupWatchSummary[];
   /** Number of pending staged write-back/delivery actions attached to this Matter. */
@@ -4001,6 +4305,9 @@ export interface BrokerMcpGrantSnapshot {
   runId: string;
   channelId: string;
   agentId: string;
+  runtimeProviderId?: string;
+  runtimeModel?: string;
+  executionSafetyMode?: ExecutionSafetyMode;
   taskId?: string;
   rootTaskId?: string;
   role: ChannelRole | "reviewer";
@@ -4111,14 +4418,18 @@ export interface StagedUpdateManifest {
   logPath?: string;
 }
 
+export type RuntimeWorkOccupancyKind = "browser" | "browser_takeover" | "async_command" | "async_subagent";
+
 export interface RuntimeWorkActiveItem {
-  kind: "foreground_chat" | "matter" | "async_command" | "browser";
+  kind: "foreground_chat" | "matter" | "async_command" | "async_subagent" | "browser";
   id: string;
   title: string;
   startedAt?: number;
   phase?: RunPhase;
   waitingApprovalTitle?: string;
   brokerProtected?: boolean;
+  occupancies?: RuntimeWorkOccupancyKind[];
+  unprotectedCommandCount?: number;
 }
 
 export interface RuntimeWorkStatus {
@@ -4128,6 +4439,7 @@ export interface RuntimeWorkStatus {
   activeBackgroundRuns: number;
   activeZeroTokenTasks: number;
   runningAsyncCommands: number;
+  runningAsyncSubagents?: number;
   activeBrowserTabs: number;
   awaitingBrowserTakeovers: number;
   activeItems: RuntimeWorkActiveItem[];

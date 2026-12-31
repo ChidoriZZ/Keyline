@@ -1,5 +1,6 @@
 import type {
   ActiveAsyncCommandSummary,
+  ActiveAsyncSubagentSummary,
   ActiveWakeupWatchSummary,
   BackgroundTask,
   MatterExecutionPlan,
@@ -12,6 +13,10 @@ import {
   formatElapsedDuration,
   resolveUsageBreakdown,
 } from "../../packages/agent/execution-trace.ts";
+import {
+  parseSubagentProgressPayload,
+  type SubagentProgressPayload,
+} from "../../packages/agent/subagent-protocol.ts";
 import { getIntlLocale, tr } from "./i18n.ts";
 import { resolveFollowupTimelineStatus } from "./matter-queue-dock.ts";
 import {
@@ -26,6 +31,7 @@ import {
 
 export type AutonomousTriggerKind =
   | "async_command_completed"
+  | "async_subagent_completed"
   | "async_wakeup_triggered"
   | "auto_resume_dependency"
   | "auto_resume_schedule"
@@ -33,6 +39,24 @@ export type AutonomousTriggerKind =
   | "silent_continuity_advance"
   | "engine_handoff"
   | "engine_return";
+
+export interface AutonomousSubagentNodeMeta {
+  jobId?: string;
+  providerId: string;
+  providerName: string;
+  providerPreset?: string;
+  model?: string;
+  title: string;
+  status: "completed" | "failed" | "timed_out";
+  startedAt?: number;
+  finishedAt?: number;
+  durationMs: number;
+  stepCount: number;
+  detached?: boolean;
+  readOnly?: boolean;
+  outputPath?: string;
+  payload?: SubagentProgressPayload;
+}
 
 export function isEngineRelayTriggerKind(kind: AutonomousTriggerKind): boolean {
   return kind === "engine_handoff" || kind === "engine_return";
@@ -70,6 +94,8 @@ export interface AutonomousRoundTrigger {
   commandPreview?: string;
   /** Human-readable command/watch label when available. */
   label?: string;
+  /** Structured metadata when this trigger represents an independent async/detached subagent node. */
+  subagent?: AutonomousSubagentNodeMeta;
   at: number;
   followupTaskId?: string;
   asyncSourceTaskId?: string;
@@ -128,6 +154,7 @@ export interface MatterAutonomousWorkGroup {
   /** All taskIds belonging to rounds in this chain (head through tail). */
   taskIds: string[];
   activeCommands: ActiveAsyncCommandSummary[];
+  activeSubagents: ActiveAsyncSubagentSummary[];
   activeWatches: ActiveWakeupWatchSummary[];
   /** Unified execution plan (persisted across rounds or recovered from latest round trace digest). */
   executionPlan?: MatterExecutionPlan;
@@ -145,7 +172,7 @@ export interface AutonomousRoundPlacement {
   group: MatterAutonomousWorkGroup;
   round: AutonomousWorkRound;
   index: number;
-  role: "head" | "middle" | "tail";
+  role: "head" | "middle" | "tail" | "single";
 }
 
 export interface MatterAutonomousWorkModel {
@@ -161,6 +188,7 @@ export interface MatterAutonomousWorkModel {
 }
 
 const ASYNC_COMMAND_LEGACY_RE = /^【Keyline 异步后台命令完成通知】/;
+const ASYNC_SUBAGENT_LEGACY_RE = /^【Keyline 跨引擎异步子代理完成通知】/;
 const ASYNC_WAKEUP_LEGACY_RE = /^【Keyline 长周期异步唤醒通知】/;
 const AUTO_RESUME_DEP_LEGACY_RE = /^前置等待的任务「/;
 const AUTO_RESUME_SCHEDULE_LEGACY_RE = /^已到约定时间(?:（备注：(.+?)）)?[，,]/;
@@ -193,6 +221,9 @@ function extractTriggerEntityLabel(
     candidate = asTrimmedString(meta?.asyncCommandLabel)
       ?? body.match(ASYNC_BODY_LABEL_RE)?.[1]?.trim()
       ?? fullLabel.match(ASYNC_TRIGGER_LABEL_RE)?.[1]?.trim();
+  } else if (kind === "async_subagent_completed") {
+    candidate = asTrimmedString(meta?.asyncSubagentTitle)
+      ?? asTrimmedString(meta?.asyncSubagentProviderName);
   } else if (kind === "async_wakeup_triggered") {
     candidate = asTrimmedString(meta?.wakeupWatchLabel)
       ?? body.match(WAKEUP_BODY_LABEL_RE)?.[1]?.trim()
@@ -261,6 +292,7 @@ export function detectAutonomousTriggerKind(ev: MatterTimelineItem): AutonomousT
   }
   if (
     triggerKind === "async_command_completed"
+    || triggerKind === "async_subagent_completed"
     || triggerKind === "async_wakeup_triggered"
     || triggerKind === "auto_resume_dependency"
     || triggerKind === "auto_resume_schedule"
@@ -272,6 +304,7 @@ export function detectAutonomousTriggerKind(ev: MatterTimelineItem): AutonomousT
   const body = (ev.body || ev.title || "").trim();
   if (!body) return null;
   if (ASYNC_COMMAND_LEGACY_RE.test(body)) return "async_command_completed";
+  if (ASYNC_SUBAGENT_LEGACY_RE.test(body)) return "async_subagent_completed";
   if (ASYNC_WAKEUP_LEGACY_RE.test(body)) return "async_wakeup_triggered";
   if (AUTO_RESUME_DEP_LEGACY_RE.test(body)) return "auto_resume_dependency";
   if (AUTO_RESUME_SCHEDULE_LEGACY_RE.test(body)) return "auto_resume_schedule";
@@ -351,6 +384,33 @@ export function formatAutonomousTriggerShortLabel(
   const rawText = `${fullLabel} ${ev.body ?? ""}`;
   const entityLabel = extractTriggerEntityLabel(ev, kind, fullLabel);
   const shortEntity = entityLabel ? truncateText(entityLabel, 24) : undefined;
+
+  if (kind === "async_subagent_completed") {
+    const providerName = asTrimmedString(meta?.asyncSubagentProviderName) || tr("子代理", "Sub-agent");
+    const subStatus = asTrimmedString(meta?.asyncSubagentStatus)
+      || (/超时终止|执行超时/.test(rawText) ? "timed_out" : /执行失败/.test(rawText) ? "failed" : "completed");
+    const durMs = asNumber(meta?.asyncSubagentDurationMs);
+    const dur = durMs !== undefined && durMs >= 1_000
+      ? formatElapsedDuration(Math.round(durMs / 1_000), tr)
+      : (rawText.match(ASYNC_DURATION_RE)?.[1]?.replace(/\s+/g, "") ?? "");
+    const titlePart = shortEntity && shortEntity !== providerName ? shortEntity : undefined;
+    if (subStatus === "timed_out") {
+      return titlePart
+        ? tr("{engine} · {title} · 超时", "{engine} · {title} · timed out", { engine: providerName, title: titlePart })
+        : tr("{engine} 子代理超时", "{engine} timed out", { engine: providerName });
+    }
+    if (subStatus === "failed") {
+      return titlePart
+        ? tr("{engine} · {title} · 失败", "{engine} · {title} · failed", { engine: providerName, title: titlePart })
+        : tr("{engine} 子代理失败", "{engine} failed", { engine: providerName });
+    }
+    if (titlePart) {
+      return dur ? `${providerName} · ${titlePart} · ${dur}` : `${providerName} · ${titlePart}`;
+    }
+    return dur
+      ? tr("{engine} 子代理 · {dur}", "{engine} · {dur}", { engine: providerName, dur })
+      : tr("{engine} 子代理完成", "{engine} done", { engine: providerName });
+  }
 
   if (kind === "async_command_completed") {
     const cmdStatus = asTrimmedString(meta?.asyncCommandStatus)
@@ -680,13 +740,70 @@ interface CandidateChain {
  * - Any human turn (user bubble, plan review, decision card, manual resume, runtime switch)
  *   or collaborator/review turn cleanly breaks the chain.
  */
+/**
+ * Resolve the persisted ExecutionPlan strictly belonging to a specific turn chain (or single task).
+ * Prefers `executionPlansByChain` keyed by `chainStartTaskId`, falling back to legacy single-slot
+ * `fallbackMatterPlan` only when it explicitly matches one of `taskIds`. Never bleeds plans across
+ * distinct user-initiated chains.
+ */
+export function resolveExecutionPlanForTaskIds(params: {
+  taskIds: Iterable<string>;
+  executionPlansByChain?: Readonly<Record<string, MatterExecutionPlan>>;
+  fallbackMatterPlan?: MatterExecutionPlan;
+}): MatterExecutionPlan | undefined {
+  const idSet = new Set<string>();
+  for (const id of params.taskIds) {
+    if (id) idSet.add(id);
+  }
+  if (idSet.size === 0) return undefined;
+
+  const matchesSet = (plan?: MatterExecutionPlan): boolean => Boolean(
+    plan?.steps?.length
+    && (
+      (plan.chainStartTaskId && idSet.has(plan.chainStartTaskId))
+      || (plan.updatedByTaskId && idSet.has(plan.updatedByTaskId))
+      || Boolean(plan.taskIds?.some((tid) => idSet.has(tid)))
+    ),
+  );
+
+  let best: MatterExecutionPlan | undefined;
+  const consider = (plan?: MatterExecutionPlan) => {
+    if (!plan || !matchesSet(plan)) return;
+    if (
+      !best
+      || plan.updatedAt > best.updatedAt
+      || (plan.updatedAt === best.updatedAt && plan.revision > best.revision)
+    ) {
+      best = plan;
+    }
+  };
+
+  if (params.executionPlansByChain) {
+    for (const id of idSet) {
+      const direct = params.executionPlansByChain[id];
+      if (direct?.steps?.length) consider(direct);
+    }
+    if (!best) {
+      for (const plan of Object.values(params.executionPlansByChain)) {
+        consider(plan);
+      }
+    }
+  }
+  if (!best) {
+    consider(params.fallbackMatterPlan);
+  }
+  return best;
+}
+
 export function buildMatterAutonomousWorkModel(params: {
   matter: MatterSummary;
   entries: readonly MatterThreadEntry[];
   presentations: ReadonlyMap<string, MatterTimelinePresentation>;
   runsByTask: Record<string, MatterRunSummary>;
   rootRunSummary?: MatterRunSummary;
+  executionPlansByChain?: Readonly<Record<string, MatterExecutionPlan>>;
   activeAsyncCommands?: readonly ActiveAsyncCommandSummary[];
+  activeAsyncSubagents?: readonly ActiveAsyncSubagentSummary[];
   activeWakeupWatches?: readonly ActiveWakeupWatchSummary[];
   nowMs?: number;
 }): MatterAutonomousWorkModel {
@@ -696,7 +813,9 @@ export function buildMatterAutonomousWorkModel(params: {
     presentations,
     runsByTask,
     rootRunSummary,
+    executionPlansByChain,
     activeAsyncCommands = [],
+    activeAsyncSubagents = [],
     activeWakeupWatches = [],
     nowMs = Date.now(),
   } = params;
@@ -795,6 +914,17 @@ export function buildMatterAutonomousWorkModel(params: {
         ))
       : [];
 
+    const matchedSubagents = !hasSubsequent
+      ? activeAsyncSubagents.filter((sub) => (
+          sub.wakeOnComplete !== false
+          && (
+            (sub.taskId && chainTaskIds.has(sub.taskId))
+            || (!sub.taskId && sub.agentId === chain.agentId)
+            || (rounds.length >= 2 && sub.agentId === chain.agentId)
+          )
+        ))
+      : [];
+
     const matchedWatches = !hasSubsequent
       ? activeWakeupWatches.filter((watch) => (
           watch.status === "active"
@@ -808,18 +938,18 @@ export function buildMatterAutonomousWorkModel(params: {
     const tailIsActive = tail.status === "running" || tail.status === "queued";
     const tailIsIncomplete = tail.status === "failed" || tail.status === "interrupted" || tail.status === "stopped";
     const tailWaitingOnAsyncCmd = !tailIsActive && !tailIsIncomplete && matchedCommands.length > 0;
+    const tailWaitingOnAsyncSubagent = !tailIsActive && !tailIsIncomplete && matchedSubagents.length > 0;
     const tailWaitingOnWatch = !tailIsActive && !tailIsIncomplete && matchedWatches.length > 0;
 
-    // Single-round turns always stay in standard single-turn presentation
-    // (with execution trace on the avatar header row). Only multi-round
-    // autonomous chains (>= 2 rounds) switch to the vertical timeline layout.
-    if (rounds.length < 2) {
+    // Single-round turns stay in standard single-turn presentation unless they are actively
+    // waiting on a live independent async/detached subagent timeline node.
+    if (rounds.length < 2 && !tailWaitingOnAsyncSubagent) {
       return;
     }
 
     const phase: AutonomousWorkPhase = tailIsActive
       ? "running"
-      : (tailWaitingOnAsyncCmd || tailWaitingOnWatch)
+      : (tailWaitingOnAsyncCmd || tailWaitingOnAsyncSubagent || tailWaitingOnWatch)
         ? "waiting"
         : tailIsIncomplete
           ? "incomplete"
@@ -848,21 +978,16 @@ export function buildMatterAutonomousWorkModel(params: {
       && !hasAsyncWaitToolCall(tail.runSummary)
       && !hasRunningToolCall(tail.runSummary);
 
-    // Resolve the unified ExecutionPlan for this chain:
-    // 1) Prefer the Matter's persisted cross-round `executionPlan` when it belongs to this chain;
+    // Resolve the unified ExecutionPlan strictly scoped to this turn chain:
+    // 1) Prefer per-chain persisted `executionPlansByChain` (falling back to legacy `matter.executionPlan`
+    //    only when it explicitly matches a taskId in this chain — never bleeding plans across chains);
     // 2) Fall back to the latest `traceDigest.latestPlan` captured in any round of this chain
-    //    (covers older historical chains before the latest human turn and pre-migration runs).
-    const matterPlan = matter.executionPlan;
-    const planMatchesChain = Boolean(
-      matterPlan?.steps?.length
-      && (
-        (matterPlan.updatedByTaskId && chainTaskIds.has(matterPlan.updatedByTaskId))
-        || (matterPlan.chainStartTaskId && chainTaskIds.has(matterPlan.chainStartTaskId))
-        || Boolean(matterPlan.taskIds?.some((tid) => chainTaskIds.has(tid)))
-        || (!hasSubsequent && (phase === "running" || phase === "waiting"))
-      ),
-    );
-    let executionPlan: MatterExecutionPlan | undefined = planMatchesChain ? matterPlan : undefined;
+    //    (covers older historical chains before per-chain persistence).
+    let executionPlan: MatterExecutionPlan | undefined = resolveExecutionPlanForTaskIds({
+      taskIds: chainTaskIds,
+      executionPlansByChain,
+      fallbackMatterPlan: matter.executionPlan,
+    });
     if (!executionPlan) {
       for (let i = rounds.length - 1; i >= 0; i -= 1) {
         const round = rounds[i]!;
@@ -925,6 +1050,7 @@ export function buildMatterAutonomousWorkModel(params: {
       foldedEntryIds: groupFolded,
       taskIds: rounds.map((r) => r.taskId),
       activeCommands: matchedCommands,
+      activeSubagents: matchedSubagents,
       activeWatches: matchedWatches,
       ...(executionPlan ? { executionPlan } : {}),
       totalDurationMs,
@@ -940,7 +1066,13 @@ export function buildMatterAutonomousWorkModel(params: {
     groupByAnchorEntryId.set(group.anchorEntryId, group);
     for (let i = 0; i < rounds.length; i += 1) {
       const round = rounds[i]!;
-      const role = i === 0 ? "head" : i === rounds.length - 1 ? "tail" : "middle";
+      const role: AutonomousRoundPlacement["role"] = rounds.length === 1
+        ? "single"
+        : i === 0
+          ? "head"
+          : i === rounds.length - 1
+            ? "tail"
+            : "middle";
       roundByEntryId.set(round.entry.id, { group, round, index: i, role });
     }
     for (const id of groupFoldedTriggers) foldedTriggerEntryIds.add(id);
@@ -988,6 +1120,47 @@ export function buildMatterAutonomousWorkModel(params: {
           : triggerKind === "engine_return"
             ? "ready"
             : "accent";
+        const subagentMeta: AutonomousSubagentNodeMeta | undefined = triggerKind === "async_subagent_completed"
+          ? (() => {
+              const meta = entry.item.metadata;
+              const rawPayload = asTrimmedString(meta?.asyncSubagentPayload);
+              const parsedPayload = rawPayload ? parseSubagentProgressPayload(rawPayload) ?? undefined : undefined;
+              const providerId = asTrimmedString(meta?.asyncSubagentProviderId) ?? parsedPayload?.providerId ?? "external";
+              const providerName = asTrimmedString(meta?.asyncSubagentProviderName) ?? parsedPayload?.providerName ?? tr("跨引擎子代理", "Sub-agent");
+              const providerPreset = asTrimmedString(meta?.asyncSubagentProviderPreset) ?? parsedPayload?.providerPreset;
+              const model = asTrimmedString(meta?.asyncSubagentModel) ?? parsedPayload?.model;
+              const title = asTrimmedString(meta?.asyncSubagentTitle) ?? parsedPayload?.title ?? entityLabel ?? providerName;
+              const rawStatus = asTrimmedString(meta?.asyncSubagentStatus);
+              const status: AutonomousSubagentNodeMeta["status"] = rawStatus === "timed_out"
+                ? "timed_out"
+                : (rawStatus === "failed" || parsedPayload?.status === "failed")
+                  ? "failed"
+                  : "completed";
+              const startedAt = asNumber(meta?.asyncSubagentStartedAt) ?? parsedPayload?.startedAt;
+              const finishedAt = asNumber(meta?.asyncSubagentFinishedAt) ?? parsedPayload?.finishedAt;
+              const durationMs = asNumber(meta?.asyncSubagentDurationMs) ?? parsedPayload?.durationMs ?? 0;
+              const stepCount = asNumber(meta?.asyncSubagentStepCount) ?? parsedPayload?.steps.length ?? 0;
+              const jobId = asTrimmedString(meta?.asyncSubagentJobId) ?? parsedPayload?.jobId;
+              const outputPath = asTrimmedString(meta?.asyncSubagentOutputPath);
+              return {
+                ...(jobId ? { jobId } : {}),
+                providerId,
+                providerName,
+                ...(providerPreset ? { providerPreset } : {}),
+                ...(model ? { model } : {}),
+                title,
+                status,
+                ...(startedAt !== undefined ? { startedAt } : {}),
+                ...(finishedAt !== undefined ? { finishedAt } : {}),
+                durationMs,
+                stepCount,
+                ...(meta?.asyncSubagentDetached === true ? { detached: true } : {}),
+                ...(meta?.asyncSubagentReadOnly !== undefined ? { readOnly: meta.asyncSubagentReadOnly !== false } : {}),
+                ...(outputPath ? { outputPath } : {}),
+                ...(parsedPayload ? { payload: parsedPayload } : {}),
+              };
+            })()
+          : undefined;
         const trigger: AutonomousRoundTrigger = {
           entryId: entry.id,
           item: entry.item,
@@ -998,6 +1171,7 @@ export function buildMatterAutonomousWorkModel(params: {
           ...(detail ? { detail } : {}),
           ...(commandPreview ? { commandPreview } : {}),
           ...(entityLabel ? { label: entityLabel } : {}),
+          ...(subagentMeta ? { subagent: subagentMeta } : {}),
           at: noticePres?.displayAt ?? asNumber(entry.item.metadata?.displayAt) ?? entry.at,
           followupTaskId: asTrimmedString(entry.item.metadata?.followupTaskId)
             ?? asTrimmedString(entry.item.metadata?.wokenTaskId)
@@ -1298,7 +1472,17 @@ export function buildAutonomousWorkHeadline(
 
   if (group.phase === "waiting") {
     let waitTarget: string | undefined;
-    if (group.activeCommands.length === 1) {
+    if (group.activeSubagents.length === 1) {
+      const sub = group.activeSubagents[0]!;
+      waitTarget = tr("等待 {engine} 子代理：{label}", "Waiting on {engine}: {label}", {
+        engine: sub.providerName,
+        label: truncateText(sub.title, 30),
+      });
+    } else if (group.activeSubagents.length > 1) {
+      waitTarget = tr("等待 {count} 个跨引擎子代理", "Waiting on {count} sub-agents", {
+        count: group.activeSubagents.length,
+      });
+    } else if (group.activeCommands.length === 1) {
       waitTarget = tr("等待后台命令：{label}", "Waiting on command: {label}", {
         label: truncateText(group.activeCommands[0]!.label, 34),
       });

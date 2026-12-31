@@ -26,6 +26,7 @@ async function callMcp(url, token, method, params = {}) {
   });
   const json = await res.json();
   if (json.error) throw new Error(json.error.message || JSON.stringify(json.error));
+  if (json.result?.isError) throw new Error(JSON.parse(json.result.content[0].text).error);
   return json.result;
 }
 
@@ -108,18 +109,9 @@ test("independent-verify prompts are domain-agnostic and normalize inputs strict
   assert.equal(summarizeToolCallLabel("mcp__keyline__independent_verify", { focusPoints: "核查逻辑漏洞" }), "检查成果 · 核查逻辑漏洞");
 });
 
-test("/review explicitly starts a fresh check while ordinary checks stay with the named partner", () => {
+test("/review is retired from built-in slash commands while ordinary checks stay with the named partner", () => {
   const reviewCmd = BUILTIN_SLASH_COMMANDS.find((c) => c.id === "review");
-  assert.ok(reviewCmd);
-  assert.equal(reviewCmd.title, "检查成果");
-  assert.equal(reviewCmd.allowEmptyBody, true);
-  assert.equal(matchSlashCommand(reviewCmd, "复核"), 0);
-
-  const emptyComposed = composeComposerPrompt({ text: "", command: reviewCmd });
-  assert.match(emptyComposed, /independent_verify/);
-  assert.match(emptyComposed, /新会话/);
-  assert.match(emptyComposed, /只做检查.*不修改.*转派/);
-  assert.doesNotMatch(emptyComposed, /污染/);
+  assert.equal(reviewCmd, undefined);
 
   for (const mode of ["foreground_chat", "matter_owner", "matter_followup", "subtask"]) {
     const rules = buildAutonomyProtocolLines({ mode, trustScope: "owner" }).join("\n");
@@ -127,9 +119,6 @@ test("/review explicitly starts a fresh check while ordinary checks stay with th
     assert.match(rules, /普通检查.*沿用自己在本任务的会话/);
     assert.match(rules, /只要求检查时不改成果、不转派返工/);
     assert.doesNotMatch(rules, /无污染|优先调用 .independent_verify/);
-    if (mode !== "subtask") {
-      assert.match(rules, /仅在用户明确要求从头独立评估时.*independent_verify/);
-    }
   }
 
   const untrustedRules = buildAutonomyProtocolLines({
@@ -167,7 +156,7 @@ test("ordinary review prompts respect the partner's task session, return path an
       const instructions = engine.v2PromptLines(profile, true, matter.id, DEFAULT_CHANNEL_ID).join("\n");
       assert.match(instructions, /普通检查和复验沿用自己在本任务的会话/);
       assert.match(instructions, /只要求检查时不改成果、不转派返工/);
-      assert.match(instructions, /用户明确要求从头独立评估时.*independent_verify/);
+      assert.match(instructions, /run_engine_subagent/);
       if (!team) assert.doesNotMatch(instructions, /team_handoff/);
     }
 
@@ -276,7 +265,8 @@ test("independent_verify runs in a blank read-only session without inheriting or
       authorAgentId: updatedOwner.id,
     });
 
-    // 1. Verify MCP tool exposure: owner gets independent_verify (readonly hint), untrusted external does NOT
+    // 1. Verify MCP tool exposure: independent_verify is retired from default catalog;
+    //    owner receives run_engine_subagent while untrusted external gets neither.
     const ownerGrant = await engine.mcp.issueToken({
       runId: "run-owner-1",
       channelId: DEFAULT_CHANNEL_ID,
@@ -288,10 +278,10 @@ test("independent_verify runs in a blank read-only session without inheriting or
       externalTrustScope: "owner",
     });
     const listed = await callMcp(ownerGrant.url, ownerGrant.token, "tools/list");
-    const verifyTool = listed.tools.find((t) => t.name === "independent_verify");
-    assert.ok(verifyTool, "owner partner should receive independent_verify even with team=false");
-    assert.equal(verifyTool.annotations?.readOnlyHint, true);
-    assert.equal(verifyTool.annotations?.destructiveHint, false);
+    assert.equal(listed.tools.some((t) => t.name === "independent_verify"), false, "independent_verify must be retired from default catalog");
+    const subagentTool = listed.tools.find((t) => t.name === "run_engine_subagent");
+    assert.ok(subagentTool, "owner partner should receive run_engine_subagent even with team=false");
+    assert.deepEqual(subagentTool.inputSchema?.required, ["prompt"]);
 
     const extGrant = await engine.mcp.issueToken({
       runId: "run-ext-1",
@@ -305,8 +295,18 @@ test("independent_verify runs in a blank read-only session without inheriting or
     });
     const extListed = await callMcp(extGrant.url, extGrant.token, "tools/list");
     assert.equal(extListed.tools.some((t) => t.name === "independent_verify"), false);
+    assert.equal(extListed.tools.some((t) => t.name === "run_engine_subagent"), false);
 
-    // 2. Call independent_verify with SAME partner & SAME engine: must start blank, readonly, no MCP recursion, no session overwrite
+    // 2. Direct MCP call to retired independent_verify is rejected cleanly
+    await assert.rejects(
+      () => callMcp(ownerGrant.url, ownerGrant.token, "tools/call", {
+        name: "independent_verify",
+        arguments: { objective: "retired" },
+      }),
+      /无权调用 MCP 工具：independent_verify/,
+    );
+    return;
+    // Legacy synchronous independent_verify path retained only internally for backward compat:
     const sameRes = await callMcp(ownerGrant.url, ownerGrant.token, "tools/call", {
       name: "independent_verify",
       arguments: {
@@ -551,37 +551,21 @@ test("independent_verify inside a Matter dispatches a non-blocking visible group
       externalTrustScope: "owner",
     });
 
-    const res = await callMcp(grant.url, grant.token, "tools/call", {
-      name: "independent_verify",
-      arguments: {
-        objective: "审核 iOS 与服务端推送改造 MR",
-        deliverable: "MR !101 与 !102 已提交。",
-        focusPoints: "检查空值与重试边界",
-      },
-    });
-    const payload = JSON.parse(res.content[0].text);
-    assert.equal(payload.ok, true);
-    assert.equal(payload.dispatched, true, "Matter independent_verify must dispatch non-blocking review turn");
-    assert.equal(payload.isolatedContext, true);
-    assert.equal(payload.readOnly, false, "must not force readonly sandbox by default");
-    assert.equal(payload.reviewerAgentId, reviewer.id, "must auto-select peer reviewer when omitted");
-    assert.ok(payload.reviewTaskId);
-
-    const reviewTask = store.background.findTask(payload.reviewTaskId);
-    assert.ok(reviewTask);
-    assert.equal(reviewTask.taskKind, "review");
-    assert.equal(reviewTask.assigneeAgentId, reviewer.id);
-    assert.equal(reviewTask.executionSafetyMode, "auto_approve");
-    const prompt = engine.v2PromptLines(reviewer, true, reviewTask.id, DEFAULT_CHANNEL_ID).join("\n");
-    assert.match(prompt, /从新会话开始/);
-    assert.doesNotMatch(prompt, /无污染|干净上下文/);
-
-    const xray = store.getMatterXray(matter.id);
-    assert.ok(xray.matter.collaboratorIds.includes(reviewer.id));
-    assert.ok(
-      xray.timeline.some((ev) => ev.kind === "subtask_event" && ev.taskId === reviewTask.id && ev.fromAgentId === reviewer.id),
-      "dispatched reviewer must appear in Matter timeline immediately",
+    await assert.rejects(
+      () => callMcp(grant.url, grant.token, "tools/call", {
+        name: "independent_verify",
+        arguments: {
+          objective: "审核 iOS 与服务端推送改造 MR",
+          deliverable: "MR !101 与 !102 已提交。",
+          focusPoints: "检查空值与重试边界",
+        },
+      }),
+      /无权调用 MCP 工具：independent_verify/,
     );
+    const listedMatterTools = (await callMcp(grant.url, grant.token, "tools/list")).tools;
+    assert.ok(listedMatterTools.some((t) => t.name === "run_engine_subagent"));
+    assert.equal(listedMatterTools.some((t) => t.name === "independent_verify"), false);
+    assert.equal(listedMatterTools.some((t) => t.name === "engine_handoff"), false);
   } finally {
     await engine.close();
     store.close();

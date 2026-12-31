@@ -51,11 +51,11 @@ import {
   type PartnerRowLiveStatus,
 } from "../../panels/partner-sidebar-status.ts";
 
-export type MobileRootTab = "tasks" | "me";
+export type MobileRootTab = "partners" | "tasks" | "me";
 
 export function normalizeMobileRootTab(tab: unknown, fallback: MobileRootTab = "tasks"): MobileRootTab {
-  if (tab === "tasks" || tab === "me") return tab;
-  if (tab === "approvals" || tab === "inbox" || tab === "devices" || tab === "partners") return "tasks";
+  if (tab === "partners" || tab === "tasks" || tab === "me") return tab;
+  if (tab === "approvals" || tab === "inbox" || tab === "devices") return "tasks";
   return fallback;
 }
 
@@ -559,7 +559,7 @@ function isCollaboratorFoldCandidate(
   // Never absorb learning receipts or review turns (independent verify / QA verdicts stay prominent!)
   if (extractLearningReceiptFromTimelineItem(item)) return null;
   if (item.kind === "subtask_event") {
-    if (presentation.kind === "agent_message" && presentation.turnKind === "subtask") {
+    if (presentation.kind === "agent_message" && presentation.turnKind === "subtask" && !presentation.plannedSubtask) {
       return "subtask";
     }
     return null;

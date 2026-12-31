@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from "react";
+import { MOBILE_ATTACHMENT_LIMIT, useMobileAttachmentUpload } from "./mobile-attachment-upload.ts";
+import { MobileDraftAttachments } from "./MobileAttachments.tsx";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { extractLeadingMentionTokens } from "../../../packages/agent/agent-mention.ts";
 import { deviceDisplayName } from "../../shared/cloud-presentation.ts";
 import { useI18n } from "../../shared/i18n.ts";
@@ -7,11 +9,16 @@ import {
   CheckIcon,
   ChevronDownIcon,
   ComputerIcon,
+  MobileAttachmentPicker,
   MobileBottomSheet,
   MobileNavBar,
-  PaperclipIcon,
   SendArrowIcon,
 } from "./MobilePrimitives.tsx";
+import { useMobileCloudVoice } from "./useMobileCloudVoice.ts";
+import {
+  MobileVoiceStatusBar,
+  MobileVoiceTriggerButton,
+} from "./MobileVoiceControl.tsx";
 import { useMobileDraft } from "./mobile-draft.ts";
 import {
   findChiefOfStaffAgent,
@@ -102,17 +109,52 @@ function MobileNewTaskComposer({
   const normalizedDefaultProjectId = normalizeMobileNewTaskProjectId(defaultProjectId);
   const initialProjectId = normalizedDefaultProjectId ?? (activeProjects.length > 0 ? "auto" : "");
   const slotId = mobileNewTaskDraftSlotId(normalizedDefaultProjectId, defaultOwnerAgentId);
-  const { draft, edit, setAttachments, clearSubmitted } = useMobileDraft(store.draftSlot("new", slotId));
+  const { draft, edit, clearSubmitted } = useMobileDraft(store.draftSlot("new", slotId));
   const {
     text,
-    attachments,
     projectId = initialProjectId,
   } = draft;
-  const [uploading, setUploading] = useState(false);
+  const targetDeviceId = targetDevice?.deviceId ?? initialDeviceId;
+  const legacyAttachmentDevice = useRef(targetDeviceId);
+  const attachments = draft.attachmentsByDevice?.[targetDeviceId]
+    ?? (legacyAttachmentDevice.current === targetDeviceId ? draft.attachments : []);
+  const updateAttachments = (update: (items: typeof attachments) => typeof attachments) => {
+    edit((current) => {
+      const groups = current.attachmentsByDevice ?? {
+        [legacyAttachmentDevice.current]: current.attachments,
+      };
+      return {
+        attachments: [],
+        attachmentsByDevice: { ...groups, [targetDeviceId]: update(groups[targetDeviceId] ?? []) },
+      };
+    });
+  };
+  const otherAttachmentCount = Object.entries(draft.attachmentsByDevice ?? {
+    [legacyAttachmentDevice.current]: draft.attachments,
+  }).reduce((count, [id, items]) => count + (id === targetDeviceId ? 0 : items.length), 0);
+  const { uploading, handleFiles, remaining } = useMobileAttachmentUpload({
+    attachmentCount: attachments.length,
+    upload: (files) => store.uploadFiles(files, targetDeviceId),
+    onUploaded: (files) => updateAttachments((items) => [...items, ...files]),
+  });
   const [submitting, setSubmitting] = useState(false);
   const [selectedRuntimeProviderId, setSelectedRuntimeProviderId] = useState("");
-  const fileRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const textRef = useRef(text);
+  textRef.current = text;
+
+  const voice = useMobileCloudVoice({
+    getCurrentText: () => textRef.current,
+    getSelectionRange: () => {
+      const el = textareaRef.current;
+      if (!el || document.activeElement !== el) return null;
+      return { start: el.selectionStart ?? el.value.length, end: el.selectionEnd ?? el.value.length };
+    },
+    onTextChange: (nextText) => edit({ text: nextText }),
+    transcribeAudio: store.transcribeAudio,
+    onNotice: (message, tone) => store.showToast(message, tone === "error" ? "error" : "info"),
+    disabled: submitting,
+  });
 
   const selectableProviders = useMemo(() => {
     const list = (store.providers ?? []).filter((p) => p.available !== false);
@@ -169,25 +211,9 @@ function MobileNewTaskComposer({
     ? autoProjectShortLabel
     : (project?.name ?? noProjectLabel);
 
-  const canSend = Boolean(targetDevice && targetDeviceOnline && text.trim() && !submitting && !uploading);
+  const canSend = Boolean(targetDevice && targetDeviceOnline && text.trim() && !submitting && !uploading && !voice.isBusy);
 
-  const handleFiles = async (event: ChangeEvent<HTMLInputElement>) => {
-    const files = event.target.files;
-    if (!files?.length) return;
-    setUploading(true);
-    try {
-      const uploaded = await store.uploadFiles(files, targetDevice?.deviceId);
-      setAttachments((previous) => [...previous, ...uploaded].slice(0, 6));
-    } catch (error) {
-      store.showToast(
-        error instanceof Error ? error.message : tr("上传附件失败", "Failed to upload attachment"),
-        "error",
-      );
-    } finally {
-      setUploading(false);
-      if (fileRef.current) fileRef.current.value = "";
-    }
-  };
+
 
   const handleCreate = async () => {
     const cleanText = text.trim();
@@ -208,7 +234,9 @@ function MobileNewTaskComposer({
         ...(attachments.length ? { attachments } : {}),
       });
       setSelectedRuntimeProviderId("");
-      clearSubmitted();
+      const remaining = { ...draft.attachmentsByDevice };
+      delete remaining[targetDevice.deviceId];
+      clearSubmitted({ text: "", attachments: [], attachmentsByDevice: remaining });
       onCreated(taskId);
     } catch (error) {
       store.showToast(
@@ -228,15 +256,13 @@ function MobileNewTaskComposer({
   };
 
   return (
-    <>
-      <input ref={fileRef} type="file" multiple hidden onChange={(event) => { void handleFiles(event); }} />
-      <form
-        className={`m-compose-form${presentation === "page" ? " is-page" : ""}`}
-        onSubmit={(event) => {
-          event.preventDefault();
-          void handleCreate();
-        }}
-      >
+    <form
+      className={`m-compose-form${presentation === "page" ? " is-page" : ""}`}
+      onSubmit={(event) => {
+        event.preventDefault();
+        void handleCreate();
+      }}
+    >
       {presentation === "sheet" && (
         <div className="m-compose-head">
           <div className="m-compose-head-left">
@@ -246,7 +272,7 @@ function MobileNewTaskComposer({
                 className={`m-compose-target-pill${activePicker === "device" ? " is-open" : ""}`}
                 aria-haspopup="listbox"
                 aria-expanded={activePicker === "device"}
-                disabled={submitting}
+                disabled={submitting || uploading || voice.isBusy}
                 onClick={() => togglePicker("device")}
               >
                 <i className={targetDeviceOnline ? "m-live-dot" : "m-live-dot is-off"} />
@@ -278,7 +304,7 @@ function MobileNewTaskComposer({
             className={`m-compose-target-pill${activePicker === "device" ? " is-open" : ""}`}
             aria-haspopup="listbox"
             aria-expanded={activePicker === "device"}
-            disabled={submitting}
+            disabled={submitting || uploading || voice.isBusy}
             onClick={() => togglePicker("device")}
           >
             <i className={targetDeviceOnline ? "m-live-dot" : "m-live-dot is-off"} />
@@ -305,24 +331,11 @@ function MobileNewTaskComposer({
         />
 
         {attachments.length > 0 && (
-          <div className="m-compose-attachments">
-            {attachments.map((attachment) => (
-              <span key={attachment.stagedAttachmentId} className="m-composer-att-chip">
-                <span>{attachment.name}</span>
-                <button
-                  type="button"
-                  className="m-composer-att-remove"
-                  aria-label={tr("移除 {name}", "Remove {name}", { name: attachment.name })}
-                  disabled={submitting}
-                  onClick={() => setAttachments((previous) => previous.filter(
-                    (item) => item.stagedAttachmentId !== attachment.stagedAttachmentId,
-                  ))}
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
+          <MobileDraftAttachments
+            attachments={attachments}
+            removeDisabled={submitting}
+            onRemove={(id) => updateAttachments((items) => items.filter((item) => item.stagedAttachmentId !== id))}
+          />
         )}
 
         {targetDevice && !targetDeviceOnline && (
@@ -351,13 +364,13 @@ function MobileNewTaskComposer({
                   key={computer.deviceId}
                   type="button"
                   role="option"
+                  disabled={submitting || uploading || voice.isBusy}
                   aria-selected={selected}
                   className={`m-compose-tray-row${selected ? " is-selected" : ""}`}
                   onClick={() => {
                     if (computer.deviceId !== targetDevice?.deviceId) {
                       setSelectedDeviceId(computer.deviceId);
                       store.setPreferredDispatchDevice?.(computer.deviceId);
-                      setAttachments(() => []);
                     }
                     setPicker(null);
                   }}
@@ -497,66 +510,90 @@ function MobileNewTaskComposer({
         </div>
       )}
 
-      <footer className="m-compose-toolbar">
-        <div className="m-compose-toolbar-left">
-          <button
-            type="button"
-            className={`m-compose-icon-btn${attachments.length > 0 ? " has-badge" : ""}`}
-            aria-label={tr("添加附件", "Add File")}
-            disabled={uploading || submitting || !targetDeviceOnline}
-            onClick={() => fileRef.current?.click()}
-          >
-            {uploading ? <span className="m-spinner is-sm" /> : <PaperclipIcon />}
-            {attachments.length > 0 && <span className="m-compose-att-count">{attachments.length}</span>}
-          </button>
 
-          {activeProjects.length > 0 && (
-            <button
-              type="button"
-              className={`m-compose-project-pill${activePicker === "project" ? " is-open" : ""}${effectiveProjectId && effectiveProjectId !== "auto" ? " is-specific" : ""}`}
-              aria-haspopup="listbox"
-              aria-expanded={activePicker === "project"}
-              data-project-mode={effectiveProjectId || "none"}
-              disabled={submitting}
-              onClick={() => togglePicker("project")}
-            >
-              <ProjectHashIcon />
-              <span data-project-mode={effectiveProjectId || "none"}>{resolvedProjectValue}</span>
-              <ChevronDownIcon />
-            </button>
-          )}
-
-          {selectableProviders.length > 0 && (
-            <button
-              type="button"
-              className={`m-compose-project-pill${activePicker === "runtime" ? " is-open" : ""}${selectedRuntimeProviderId ? " is-specific" : ""}`}
-              aria-haspopup="listbox"
-              aria-expanded={activePicker === "runtime"}
-              disabled={submitting}
-              onClick={() => togglePicker("runtime")}
-            >
-              <span>{selectedRuntimeProvider?.name ?? defaultRuntimeProvider?.name ?? tr("默认引擎", "Default Engine")}</span>
-              <ChevronDownIcon />
-            </button>
-          )}
+      {voice.hasRetryableAudio && (
+        <div className="m-composer-voice-retry-banner is-compose">
+          <MobileVoiceStatusBar voice={voice} />
         </div>
+      )}
 
-        <button
-          type="submit"
-          className="m-compose-send-btn"
-          aria-label={
-            targetDeviceOnline
-              ? tr("派发给「{name}」", "Dispatch to {name}", { name: targetDeviceName })
-              : tr("「{name}」当前离线", "{name} is offline", { name: targetDeviceName })
-          }
-          disabled={!canSend}
-          aria-busy={submitting}
-        >
-          {submitting ? <span className="m-spinner is-sm" /> : <SendArrowIcon />}
-        </button>
+      {otherAttachmentCount > 0 && (
+        <div className="m-composer-hint m-compose-upload-status" role="status">
+          {tr("{count} 个附件保留在其他执行电脑的草稿中。", "{count} attachments are saved in drafts for other computers.", { count: otherAttachmentCount })}
+        </div>
+      )}
+      {uploading && <div className="m-composer-hint m-compose-upload-status" role="status">{tr("正在上传附件…", "Uploading attachments…")}</div>}
+      <footer className={`m-compose-toolbar${voice.isRecording ? " is-recording" : ""}${voice.isTranscribing ? " is-transcribing" : ""}`}>
+        {voice.isBusy ? (
+          <MobileVoiceStatusBar voice={voice} />
+        ) : (
+          <>
+            <div className="m-compose-toolbar-left">
+              <div className="m-composer-action-group">
+                <MobileAttachmentPicker
+                  className="m-composer-control"
+                  label={tr("添加附件（{count}/{limit}）", "Add attachments ({count}/{limit})", { count: attachments.length, limit: MOBILE_ATTACHMENT_LIMIT })}
+                  disabled={submitting || !targetDeviceOnline || remaining === 0}
+                  uploading={uploading}
+                  count={attachments.length}
+                  onFiles={handleFiles}
+                />
+                <MobileVoiceTriggerButton
+                  voice={voice}
+                  disabled={submitting || uploading}
+                />
+              </div>
+
+              {activeProjects.length > 0 && (
+                <button
+                  type="button"
+                  className={`m-compose-project-pill${activePicker === "project" ? " is-open" : ""}${effectiveProjectId && effectiveProjectId !== "auto" ? " is-specific" : ""}`}
+                  aria-haspopup="listbox"
+                  aria-expanded={activePicker === "project"}
+                  data-project-mode={effectiveProjectId || "none"}
+                  disabled={submitting}
+                  onClick={() => togglePicker("project")}
+                >
+                  <ProjectHashIcon />
+                  <span data-project-mode={effectiveProjectId || "none"}>{resolvedProjectValue}</span>
+                  <ChevronDownIcon />
+                </button>
+              )}
+
+              {selectableProviders.length > 0 && (
+                <button
+                  type="button"
+                  className={`m-compose-project-pill${activePicker === "runtime" ? " is-open" : ""}${selectedRuntimeProviderId ? " is-specific" : ""}`}
+                  aria-haspopup="listbox"
+                  aria-expanded={activePicker === "runtime"}
+                  disabled={submitting}
+                  onClick={() => togglePicker("runtime")}
+                >
+                  <span>{selectedRuntimeProvider?.name ?? defaultRuntimeProvider?.name ?? tr("默认引擎", "Default Engine")}</span>
+                  <ChevronDownIcon />
+                </button>
+              )}
+            </div>
+
+            <div className="m-compose-toolbar-right">
+              <button
+                type="submit"
+                className="m-composer-send-btn"
+                aria-label={
+                  targetDeviceOnline
+                    ? tr("派发给「{name}」", "Dispatch to {name}", { name: targetDeviceName })
+                    : tr("「{name}」当前离线", "{name} is offline", { name: targetDeviceName })
+                }
+                disabled={!canSend}
+                aria-busy={submitting}
+              >
+                {submitting ? <span className="m-spinner is-sm" /> : <SendArrowIcon />}
+              </button>
+            </div>
+          </>
+        )}
       </footer>
     </form>
-    </>
   );
 }
 
@@ -581,6 +618,7 @@ export function MobileNewTaskSheet({
     <MobileBottomSheet
       open={open}
       panelClassName="m-compose-sheet"
+      closeOnBackdrop={false}
       onClose={onClose}
     >
       <MobileNewTaskComposer

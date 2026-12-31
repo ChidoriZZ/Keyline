@@ -104,6 +104,13 @@ import type {
   IndependentVerifyResult,
 } from "../independent-verify.ts";
 import type {
+  PiSubagentInput,
+  RunEngineSubagentCallResult,
+  RunEngineSubagentInput,
+  RunEngineSubagentResult,
+} from "../subagent-runner.ts";
+import type { AsyncSubagentJobSnapshot } from "../async-subagent-manager.ts";
+import type {
   KeylinePluginImportPreview,
   KeylinePluginRecord,
 } from "../plugins/types.ts";
@@ -162,6 +169,8 @@ export interface McpRunGrant {
   runtimeModel?: string;
   taskId?: string;
   rootTaskId?: string;
+  projectId?: string;
+  spaceKey?: string;
   role: ChannelRole;
   agent: AgentProfile;
   taskDir: string;
@@ -193,6 +202,8 @@ export interface McpRunGrant {
   mediaSource?: string;
   /** External turns cannot use local execution, even with owner identity. */
   piHostMode?: "local" | "automation" | "external";
+  /** Nesting depth for in-process Keyline AI subagents (0 = top-level run; >0 forbids recursive subagent calls). */
+  piSubagentDepth?: number;
   /** True when the current run was triggered by an automation/schedule/watcher rather than direct human interaction. */
   automated?: boolean;
   /** Effective execution safety mode for this turn (may narrow agent default, e.g. readonly review/subtask). */
@@ -369,6 +380,7 @@ export interface McpBridgeCallbacks {
   editTrigger?: <T extends import("../trigger-evidence.ts").TriggerRule>(kind:"watcher"|"signal_flow",id:string|undefined,save:()=>T)=>T;
   updateSchedule?: (id: string, input: TaskScheduleInput) => TaskSchedule;
   onMatterChanged?: (channelId: string) => void;
+  onWorkspaceSyncDirty?: () => void;
   onMatterDocumentWritten?: (doc: MatterDocument, meta: { agentId: string; runId?: string; taskId?: string }) => void;
   onProjectWikiWritten?: (params: {
     projectId: string;
@@ -388,11 +400,39 @@ export interface McpBridgeCallbacks {
     grant: McpRunGrant,
     input: IndependentVerifyRequest,
   ) => Promise<IndependentVerifyResult>;
+  onRunEngineSubagent?: (
+    grant: McpRunGrant,
+    input: RunEngineSubagentInput,
+    opts?: { requestSignal?: AbortSignal },
+  ) => Promise<RunEngineSubagentCallResult>;
+  onEngineSubagentStatus?: (
+    grant: McpRunGrant,
+    args: { jobId?: string },
+  ) => { job: AsyncSubagentJobSnapshot | null } | { jobs: AsyncSubagentJobSnapshot[] };
+  onEngineSubagentCancel?: (
+    grant: McpRunGrant,
+    args: { jobId: string; reason?: string },
+  ) => { ok: boolean; job?: AsyncSubagentJobSnapshot };
+  onUsageAnalyticsSummary?: (args: {
+    days?: number;
+    todayOnly?: boolean;
+    includeSubagentRouting?: boolean;
+  }) => unknown;
+  onRunPiSubagent?: (
+    grant: McpRunGrant,
+    input: PiSubagentInput,
+  ) => Promise<RunEngineSubagentResult>;
   onSubtaskSkipped?: (taskId: string, channelId: string, reason: string) => void;
   listRunningAgentCounts: () => Record<string, number>;
+  listActiveRunDetails?: (orgId?: string) => ActiveRunDetail[];
   getPartnerCapabilities?: (agents: readonly AgentProfile[]) => Record<string, PartnerCapabilityProfile>;
   listRuntimeModels?: (providerId: string, refresh?: boolean) => Promise<RuntimeModelCatalog>;
   getRuntimeQuickHealth?: (provider: RuntimeProviderRecord) => RuntimeQuickHealth;
+  getRuntimeFailover?: (input: Record<string, unknown>) => unknown;
+  configureRuntimeFailover?: (
+    input: Record<string, unknown>,
+    confirmMeteredChange: (change: { engineName: string; targets: string[]; reservePercent: number }) => Promise<void>,
+  ) => Promise<unknown>;
   onExecuteGroupRelay?: (params: {
     fromAgentId: string;
     fromChannelId: string;
@@ -608,6 +648,33 @@ export interface McpBridgeCallbacks {
   resolvePiMcpServer?: (agent: AgentProfile, serverId: string) => Promise<import("../protocol.ts").AgentMcpServerConfig | undefined>;
   resolveWorkspaceEnv?: (runId: string) => Record<string, string> | undefined;
   onAsyncCommandChanged?: (channelId: string) => void;
+  spacePeer?: {
+    hasSpacePeers: (spaceKey: string) => boolean;
+    listSpaceNodes: (spaceKey: string) => import("../protocol.ts").SpacePeerNodeSummary[];
+    callPeerRpc: <T = unknown>(params: {
+      targetDeviceId: string;
+      spaceKey: string;
+      method: string;
+      payload: Record<string, unknown>;
+      timeoutMs?: number;
+    }) => Promise<T>;
+    enqueuePeerJob: (input: import("../protocol.ts").SpacePeerQueuedJobInput) => {
+      job: import("../protocol.ts").SpacePeerQueuedJob;
+      deduplicated: boolean;
+    };
+    listQueuedJobs: (spaceKey: string) => import("../protocol.ts").SpacePeerQueuedJob[];
+    cancelQueuedJob: (jobId: string) => import("../protocol.ts").SpacePeerQueuedJob | undefined;
+    runLocalSpaceCommand: (params: {
+      spaceKey: string;
+      projectId?: string;
+      channelId?: string;
+      agentId?: string;
+      rootTaskId?: string;
+      cwd: string;
+      command: string;
+      timeoutSec: number;
+    }) => Promise<import("../protocol.ts").SpacePeerExecResult>;
+  };
   asyncWakeups?: AsyncWakeupManager;
   onWakeupWatchChanged?: (channelId: string, rootTaskId?: string) => void;
   getRunAbortSignal?: (runId: string) => AbortSignal | undefined;
@@ -654,6 +721,30 @@ export interface McpBridgeCallbacks {
   registerActiveToolGrant?: (grant: McpRunGrant, ctx: McpToolContext) => () => void;
 }
 
+export interface ActiveRunDetail {
+  source: "run" | "async_command" | "async_subagent";
+  kind: "chat" | "task" | "schedule" | "async_command" | "async_subagent";
+  runId: string;
+  jobId?: string;
+  agentId: string;
+  agentName?: string;
+  channelId: string;
+  channelTitle?: string;
+  taskId?: string;
+  rootTaskId?: string;
+  scheduleId?: string;
+  projectId?: string;
+  projectName?: string;
+  title: string;
+  phase: string;
+  startedAt: number;
+  elapsedMs: number;
+  runtimeProviderId?: string;
+  runtimeModel?: string;
+  stopRequested?: boolean;
+  link?: string;
+}
+
 export interface McpToolAnnotations {
   readOnlyHint: boolean;
   destructiveHint: boolean;
@@ -668,11 +759,17 @@ export interface McpToolDescriptor {
   annotations?: McpToolAnnotations;
 }
 
+export function isGrantReadonly(grant: Pick<McpRunGrant, "executionSafetyMode" | "agent">): boolean {
+  return grant.executionSafetyMode === "readonly" || grant.agent.executionSafetyMode === "readonly";
+}
+
 const CORE_READ_ONLY_TOOLS = new Set([
   "keyline_toolset_help",
   "keyline_toolset_read",
   "team_list_agents",
+  "team_list_active_runs",
   "runtime_list_providers",
+  "runtime_failover_get",
   "team_get_task",
   "team_read_mail",
   "artifact_list",
@@ -707,12 +804,16 @@ const CORE_READ_ONLY_TOOLS = new Set([
   "update_plan",
   "workspace_read_command",
   "project_list",
+  "usage_analytics_summary",
   "project_wiki_list",
   "project_wiki_read",
   "project_wiki_search",
   "space_list_linked",
   "space_read_digest",
   "space_read_wiki",
+  "space_node_list",
+  "space_node_read",
+  "space_node_capture",
   "channel_read_digest",
   "skill_list",
   "skill_read",
@@ -733,7 +834,6 @@ const CORE_READ_ONLY_TOOLS = new Set([
   "external_group_set_reply_mode",
   "browser_list_tabs",
   "browser_snapshot",
-  "browser_screenshot",
   "browser_diagnostics",
   "async_command_status",
   "wakeup_watch_list",
@@ -794,6 +894,66 @@ export function isPathInside(root: string, candidate: string): boolean {
     return resolvedTarget === resolvedRoot || resolvedTarget.startsWith(resolvedRoot + sep);
   } catch {
     return false;
+  }
+}
+
+export function isExternalChannelGrant(
+  grant: Pick<McpRunGrant, "channelId" | "externalLink" | "piHostMode">,
+): boolean {
+  return Boolean(grant.externalLink) || grant.piHostMode === "external" || grant.channelId.startsWith("ext:");
+}
+
+export function resolveGrantOrgId(
+  ctx: Pick<McpToolContext, "store">,
+  grant: Pick<McpRunGrant, "channelId" | "agent">,
+): string | undefined {
+  return grant.agent.orgId ?? ctx.store.workspace.findChannel(grant.channelId)?.orgId;
+}
+
+export function resolveTaskOrgId(
+  ctx: Pick<McpToolContext, "store">,
+  target: { orgId?: string; channelId?: string },
+): string | undefined {
+  return target.orgId ?? (target.channelId ? ctx.store.workspace.findChannel(target.channelId)?.orgId : undefined);
+}
+
+/**
+ * Unified read boundary for tasks and task artifacts:
+ * - Cross-space (`orgId` mismatch) is always denied.
+ * - External channel grants (`ext:*`, `externalLink`, or `piHostMode === "external"`) stay strictly scoped to their own `channelId`.
+ * - Local workspace grants may read tasks across channels within the same space (`orgId`), e.g. checking a schedule-triggered task from a different local channel.
+ */
+export function assertTaskReadableByGrant(
+  ctx: Pick<McpToolContext, "store">,
+  grant: Pick<McpRunGrant, "channelId" | "agent" | "externalLink" | "piHostMode">,
+  task: { orgId?: string; channelId?: string },
+  errorMessage: string,
+): void {
+  const grantOrgId = resolveGrantOrgId(ctx, grant);
+  const taskOrgId = resolveTaskOrgId(ctx, task);
+  if (grantOrgId && taskOrgId && grantOrgId !== taskOrgId) {
+    throw new Error(errorMessage);
+  }
+  if (!task.channelId || task.channelId === grant.channelId) return;
+  if (isExternalChannelGrant(grant)) {
+    throw new Error(errorMessage);
+  }
+  if (grantOrgId && taskOrgId && grantOrgId === taskOrgId) return;
+  throw new Error(errorMessage);
+}
+
+export function assertScheduleAccessibleByGrant(
+  ctx: Pick<McpToolContext, "store">,
+  grant: Pick<McpRunGrant, "channelId" | "agent" | "externalLink" | "piHostMode">,
+  schedule: { orgId?: string; channelId?: string },
+): void {
+  const grantOrgId = resolveGrantOrgId(ctx, grant);
+  const scheduleOrgId = resolveTaskOrgId(ctx, schedule);
+  if (grantOrgId && scheduleOrgId && grantOrgId !== scheduleOrgId) {
+    throw new Error("不能跨空间操作该定时任务。");
+  }
+  if (isExternalChannelGrant(grant) && schedule.channelId && schedule.channelId !== grant.channelId) {
+    throw new Error("不能跨频道操作该定时任务。");
   }
 }
 
@@ -925,6 +1085,7 @@ export interface McpToolContext {
   syncPartnerSkills: (partner: AgentProfile) => ReturnType<typeof syncAgentRuntimeSkills>;
   refreshRunGrantAgent: (runId: string, agent: AgentProfile) => void;
   unlockRunGrantToolsets?: (runId: string, toolsets: readonly McpToolsetId[]) => void;
+  requestSignal?: AbortSignal;
 }
 
 /**
@@ -938,5 +1099,13 @@ export class McpStructuredToolError extends Error {
     super(message);
     this.name = "McpStructuredToolError";
     this.payload = { ok: false, error: message, ...payload };
+  }
+}
+
+/** A refused operation still has a tools/call result for the caller. */
+export class McpToolDenial extends McpStructuredToolError {
+  constructor(code: "policy_denied" | "user_denied", message: string) {
+    super(message, { code, status: "rejected" });
+    this.name = "McpToolDenial";
   }
 }

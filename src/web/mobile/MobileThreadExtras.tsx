@@ -50,18 +50,17 @@ export function MobileInlineDocCard({
 }) {
   const { tr } = useI18n();
   const statusMeta = getMobileDocStatusMeta(doc);
-  const isPlan = doc.kind === "plan";
 
   return (
     <button
       type="button"
-      className={`m-inline-doc-card${isPlan ? " is-plan" : ""}`}
+      className="m-inline-doc-card"
       data-doc-kind={doc.kind}
       data-doc-status={doc.status}
       onClick={() => onOpen(doc)}
     >
-      <span className={`m-inline-doc-badge${isPlan ? " is-plan" : ""}`} aria-hidden="true">
-        {isPlan ? "PLAN" : "DOC"}
+      <span className="m-inline-doc-badge" aria-hidden="true">
+        DOC
       </span>
       <div className="m-cell-body">
         <div className="m-inline-doc-head">

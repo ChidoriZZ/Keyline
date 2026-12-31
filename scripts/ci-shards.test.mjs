@@ -73,23 +73,24 @@ test("each required check waits for its platform's complete matrix and fails clo
       return selected;
     };
     assert.equal(step(/npm run ci:build/).if, "runner.os == 'Windows' && matrix.lane == 'build'");
-    assert.equal(step(/npm run build/).if, "matrix.lane == 'release'");
-    assert.match(step(/cargo check --locked --all-targets/).if, /matrix.lane == 'native'/);
-    assert.match(step(/cargo test --locked --manifest-path src-tauri/).if, /matrix.lane == 'native'/);
+    assert.equal(step(/npm exec --no -- vite build/).if, "matrix.lane == 'release'");
+    assert.equal(step(/cargo check --locked --all-targets/).if, "matrix.lane == 'native'");
+    assert.equal(step(/cargo test --locked --manifest-path src-tauri/).if, "matrix.lane == 'native'");
     const setup = step(os === "macos" ? /installer:mac .*universal-apple-darwin/ : /installer:windows -- --check/);
     if (os === "macos") {
       assert.equal(setup.if, "runner.os == 'macOS' && matrix.lane == 'build'");
       assert.match(setup.run, /npm run ci:build/);
       assert.match(setup.run, /bash installer\/macos\/test-window.sh/);
     } else {
-      assert.match(setup.if, /runner.os == 'Windows' && \(matrix.lane == 'installer'/);
+      assert.equal(setup.if, "runner.os == 'Windows' && matrix.lane == 'installer'");
       assert.match(setup.run, /cargo test --locked --manifest-path installer\/windows/);
     }
     const regression = step(/run-tests.mjs all/);
-    assert.match(regression.if, /contains\(matrix.lane, '\/'\)/);
-    assert.match(regression.run, /--test-shard=\{0\}', matrix.lane/);
+    assert.equal(regression.if, "contains(matrix.lane, '/')");
+    assert.equal(regression.run, "node scripts/run-tests.mjs all --test-shard=${{ matrix.lane }}");
     assert.equal(regression.env.KEYLINE_DISABLE_CLI_BRIDGE, "1");
     assert.equal(regression.env.KEYLINE_TEST_FILE_TIMEOUT_MS, "180000");
+    assert.equal(regression.env.KEYLINE_TEST_CASE_TIMEOUT_MS, "60000");
   }
 });
 
@@ -121,9 +122,12 @@ test("the actual Node runner schedules every file once across each CI matrix", t
   const run = (...flags) => execFileSync(process.execPath, [runner, "all", ...flags], { cwd, env, encoding: "utf8", stdio: "pipe" })
     .match(/probe-\d+/g) ?? [];
   assert.deepEqual(run().sort(), fixtures);
+  const windowsRelease = JSON.parse(jobs.windows.strategy.matrix.lane.match(/&& '([^']+)' \|\|/)[1]);
   const windows = JSON.parse(jobs.windows.strategy.matrix.lane.match(/\|\| '([^']+)'/)[1]);
+  assert.deepEqual(windowsRelease.slice(0, windows.length), windows);
+  assert.deepEqual(windowsRelease.slice(windows.length), ["release"]);
   assert.equal(windows.filter(lane => lane === "installer").length, 1);
-  for (const lanes of [jobs.macos.strategy.matrix.lane, windows]) {
+  for (const lanes of [jobs.macos.strategy.matrix.lane, windows, windowsRelease]) {
     assert.equal(lanes.filter(lane => lane === "build").length, 1);
     assert.equal(lanes.filter(lane => lane === "native").length, 1);
     const shards = lanes.filter(lane => lane.includes("/"));
@@ -134,4 +138,52 @@ test("the actual Node runner schedules every file once across each CI matrix", t
   assert.throws(() => run("--test-shard=3/2"));
   writeFileSync(join(cwd, "packages/agent/0.test.mjs"), 'throw new Error("failed shard");');
   assert.throws(() => run("--test-shard=1/2"), { status: 1 });
+});
+
+test("run-tests strips host npm_config_* and KEYLINE_* env and enforces per-case timeout", t => {
+  const cwd = mkdtempSync(join(tmpdir(), "keyline-runner-env-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, "env-check.test.mjs"), `
+import test from "node:test";
+import assert from "node:assert/strict";
+test("host env is stripped", () => {
+  assert.equal(process.env.npm_config_userconfig, undefined);
+  assert.equal(process.env.NPM_CONFIG_REGISTRY, undefined);
+  assert.equal(process.env.KEYLINE_MCP_TOKEN, undefined);
+  assert.equal(process.env.KEYLINE_TASK_ID, undefined);
+  assert.equal(process.env.KEYLINE_DISABLE_CLI_BRIDGE, "1");
+});
+`);
+  const env = {
+    ...process.env,
+    npm_config_userconfig: "/tmp/leaked.npmrc",
+    NPM_CONFIG_REGISTRY: "https://leaked.example",
+    KEYLINE_MCP_TOKEN: "leaked-token",
+    KEYLINE_TASK_ID: "leaked-task",
+    KEYLINE_DISABLE_CLI_BRIDGE: "1",
+    KEYLINE_TEST_CASE_TIMEOUT_MS: "5000",
+  };
+  delete env.NODE_TEST_CONTEXT;
+  execFileSync(process.execPath, [runner, join(cwd, "env-check.test.mjs")], {
+    cwd,
+    env,
+    encoding: "utf8",
+    stdio: "pipe",
+  });
+
+  writeFileSync(join(cwd, "hang.test.mjs"), `
+import test, { it } from "node:test";
+test("default import hangs", async () => { await new Promise((r) => setTimeout(r, 10000)); });
+it("named import ok", () => {});
+`);
+  const started = Date.now();
+  assert.throws(() => {
+    execFileSync(process.execPath, [runner, join(cwd, "hang.test.mjs")], {
+      cwd,
+      env: { ...env, KEYLINE_TEST_CASE_TIMEOUT_MS: "400" },
+      encoding: "utf8",
+      stdio: "pipe",
+    });
+  }, { status: 1 });
+  assert.ok(Date.now() - started < 5000, "Hanging test case should fail fast under KEYLINE_TEST_CASE_TIMEOUT_MS");
 });

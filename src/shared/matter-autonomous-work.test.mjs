@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { buildMatterThreadModel } from "./matter-thread-order.ts";
 import { classifyMatterTimelineItem } from "./matter-thread-presentation.ts";
 import {
@@ -11,6 +12,7 @@ import {
   getAutonomousRecentRounds,
 } from "./matter-autonomous-work.ts";
 import { matterThreadRows } from "../panels/matter-thread-rows.ts";
+import { buildAsyncSubagentDockSummary } from "./async-subagent-presentation.ts";
 
 function makeMatter(overrides = {}) {
   const baseTask = {
@@ -44,7 +46,9 @@ function buildModel({
   matter,
   timeline = [],
   runsByTask = {},
+  executionPlansByChain,
   activeAsyncCommands = [],
+  activeAsyncSubagents = [],
   activeWakeupWatches = [],
   nowMs = 60_000,
 }) {
@@ -70,7 +74,9 @@ function buildModel({
     entries: threadModel.entries,
     presentations,
     runsByTask,
+    executionPlansByChain,
     activeAsyncCommands,
+    activeAsyncSubagents,
     activeWakeupWatches,
     nowMs,
   });
@@ -881,6 +887,139 @@ test("surfaces command/watch labels, command previews, and unified ExecutionPlan
   assert.match(doneHeadline.secondary ?? "", /完成 2\/2 步/);
 });
 
+test("isolates executionPlansByChain across separate user turn chains and never bleeds completed plans into a new running chain", () => {
+  const chain1Plan = {
+    revision: 2,
+    title: "第一轮计划",
+    chainStartTaskId: "root-1",
+    updatedByTaskId: "f-1-auto",
+    taskIds: ["root-1", "f-1-auto"],
+    updatedAt: 9_000,
+    steps: [
+      { id: "c1-s1", title: "改提示词并推 MR", status: "completed", startedAt: 1_000, finishedAt: 4_000, taskId: "root-1" },
+      { id: "c1-s2", title: "核验评审结论", status: "completed", startedAt: 5_000, finishedAt: 9_000, taskId: "f-1-auto" },
+    ],
+  };
+  const matter = makeMatter({
+    executionPlan: chain1Plan,
+  });
+  const timeline = [
+    {
+      id: "mail-c1-wake",
+      kind: "mail",
+      subKind: "boss_instruction",
+      taskId: "root-1",
+      title: "异步监听命中",
+      body: "评审完成",
+      at: 5_000,
+      metadata: {
+        triggerKind: "async_wakeup_triggered",
+        followupTaskId: "f-1-auto",
+        asyncSourceTaskId: "root-1",
+      },
+    },
+    {
+      id: "followup:f-1-auto",
+      kind: "followup",
+      subKind: "followup_completed",
+      taskId: "f-1-auto",
+      fromAgentId: "agent-dev",
+      title: "第一轮收尾",
+      body: "第一轮已交付。",
+      at: 9_000,
+      metadata: { status: "completed", displayAt: 9_000 },
+    },
+    {
+      id: "mail-user-2",
+      kind: "mail",
+      subKind: "boss_instruction",
+      taskId: "root-1",
+      title: "用户补充",
+      body: "再帮我查下另一个问题",
+      at: 20_000,
+      metadata: { followupTaskId: "f-2-user" },
+    },
+    {
+      id: "followup:f-2-user",
+      kind: "followup",
+      subKind: "followup_completed",
+      taskId: "f-2-user",
+      fromAgentId: "agent-dev",
+      title: "第二轮首轮",
+      body: "开始检查。",
+      at: 22_000,
+      metadata: { status: "completed", displayAt: 22_000 },
+    },
+    {
+      id: "mail-c2-wake",
+      kind: "mail",
+      subKind: "boss_instruction",
+      taskId: "root-1",
+      title: "异步监听命中",
+      body: "后台日志就绪",
+      at: 25_000,
+      metadata: {
+        triggerKind: "async_wakeup_triggered",
+        followupTaskId: "f-2-auto",
+        asyncSourceTaskId: "f-2-user",
+      },
+    },
+    {
+      id: "followup:f-2-auto",
+      kind: "followup",
+      subKind: "followup_running",
+      taskId: "f-2-auto",
+      fromAgentId: "agent-dev",
+      title: "第二轮续跑",
+      body: "",
+      at: 26_000,
+      metadata: { status: "running", displayAt: 26_000 },
+    },
+  ];
+  const runsByTask = {
+    "root-1": { runId: "r-1", status: "completed", startedAt: 1_000, updatedAt: 4_000, finishedAt: 4_000, durationMs: 3_000, tools: [] },
+    "f-1-auto": { runId: "r-2", status: "completed", startedAt: 5_000, updatedAt: 9_000, finishedAt: 9_000, durationMs: 4_000, tools: [] },
+    "f-2-user": { runId: "r-3", status: "completed", startedAt: 20_500, updatedAt: 22_000, finishedAt: 22_000, durationMs: 1_500, tools: [] },
+    "f-2-auto": { runId: "r-4", status: "running", startedAt: 25_500, updatedAt: 30_000, durationMs: 4_500, tools: [] },
+  };
+
+  // Chain 2 is actively running without its own plan: must NOT inherit Chain 1's completed plan
+  const { autoModel: isolatedModel } = buildModel({
+    matter,
+    timeline,
+    runsByTask,
+    executionPlansByChain: { "root-1": chain1Plan },
+  });
+  assert.equal(isolatedModel.groups.length, 2);
+  assert.equal(isolatedModel.groups[0].executionPlan?.title, "第一轮计划");
+  assert.equal(isolatedModel.groups[1].phase, "running");
+  assert.equal(isolatedModel.groups[1].executionPlan, undefined, "new running chain must not inherit earlier chain's completed plan");
+
+  // Once Chain 2 creates its own plan, both chains retain and display their own independent plans
+  const chain2Plan = {
+    revision: 1,
+    title: "第二轮排查计划",
+    chainStartTaskId: "f-2-user",
+    updatedByTaskId: "f-2-auto",
+    taskIds: ["f-2-user", "f-2-auto"],
+    updatedAt: 29_000,
+    steps: [
+      { id: "c2-s1", title: "拉取错误日志", status: "in_progress", startedAt: 26_000, taskId: "f-2-auto" },
+    ],
+  };
+  const { autoModel: dualModel } = buildModel({
+    matter: makeMatter({ executionPlan: chain2Plan }),
+    timeline,
+    runsByTask,
+    executionPlansByChain: {
+      "root-1": chain1Plan,
+      "f-2-user": chain2Plan,
+    },
+  });
+  assert.equal(dualModel.groups[0].executionPlan?.title, "第一轮计划");
+  assert.equal(dualModel.groups[1].executionPlan?.title, "第二轮排查计划");
+});
+
 test("unifies same-partner cross-engine review handoff (without autoReturn) into one vertical timeline", () => {
   const matter = makeMatter();
   const timeline = [
@@ -1157,4 +1296,290 @@ test("keeps multi-partner review handoff (different agents) outside the lead aut
   const { autoModel } = buildModel({ matter, timeline });
   assert.equal(autoModel.groups.length, 0);
   assert.equal(autoModel.foldedTriggerEntryIds.has("mail-peer-review"), false);
+});
+
+test("autonomous step engine pill and trigger tag avoid descender clipping and keep uniform pill height", () => {
+  const css = readFileSync(new URL("../panels/styles/desk-chat-and-matters.css", import.meta.url), "utf8");
+  const getBlock = (selectorRe) => css.match(selectorRe)?.[0] ?? "";
+
+  const enginePillBlock = getBlock(/\.pp-autowork-engine-pill\s*\{[^}]+\}/);
+  assert.ok(enginePillBlock, "expected .pp-autowork-engine-pill rule");
+  const engineLineHeightMatch = enginePillBlock.match(/line-height:\s*([0-9.]+)\s*;/);
+  assert.ok(engineLineHeightMatch, "expected unitless line-height on .pp-autowork-engine-pill");
+  const engineLineHeight = Number(engineLineHeightMatch[1]);
+  assert.ok(
+    engineLineHeight >= 1.35,
+    `expected .pp-autowork-engine-pill unitless line-height >= 1.35 to avoid clipping descenders (got ${engineLineHeight})`,
+  );
+  assert.match(enginePillBlock, /max-width:\s*min\(240px,\s*100%\)/);
+
+  const engineSvgBlock = getBlock(/\.pp-autowork-engine-pill > svg\s*\{[^}]+\}/);
+  assert.match(engineSvgBlock, /flex:\s*none;/);
+
+  const engineSpanBlock = getBlock(/\.pp-autowork-engine-pill > span\s*\{[^}]+\}/);
+  assert.match(engineSpanBlock, /min-width:\s*0;/);
+  assert.match(engineSpanBlock, /overflow:\s*hidden;/);
+  assert.match(engineSpanBlock, /text-overflow:\s*ellipsis;/);
+  assert.match(engineSpanBlock, /white-space:\s*nowrap;/);
+
+  const stepTagBlock = getBlock(/\.pp-autowork-step-tag\s*\{[^}]+\}/);
+  assert.ok(stepTagBlock, "expected .pp-autowork-step-tag rule");
+  assert.match(stepTagBlock, /display:\s*inline-block;/);
+  assert.match(stepTagBlock, /max-width:\s*min\(300px,\s*100%\)/);
+
+  const stepTagBtnBlock = getBlock(/\.pp-autowork-step-tag-btn\s*\{[^}]+\}/);
+  assert.ok(stepTagBtnBlock, "expected .pp-autowork-step-tag-btn rule");
+  assert.match(stepTagBtnBlock, /display:\s*inline-flex;/);
+  assert.match(stepTagBtnBlock, /height:\s*19px;/);
+
+  const stepTagBtnSpanBlock = getBlock(/\.pp-autowork-step-tag-btn > span\s*\{[^}]+\}/);
+  assert.match(stepTagBtnSpanBlock, /min-width:\s*0;/);
+  assert.match(stepTagBtnSpanBlock, /overflow:\s*hidden;/);
+  assert.match(stepTagBtnSpanBlock, /text-overflow:\s*ellipsis;/);
+  assert.match(stepTagBtnSpanBlock, /white-space:\s*nowrap;/);
+});
+
+test("chains async_subagent_completed into an independent subagent timeline node without marking main model switch", () => {
+  const matter = makeMatter();
+  const subPayload = JSON.stringify({
+    __keylineSubagent: 1,
+    executionPath: "external_adapter",
+    providerId: "rt:codex",
+    providerName: "Codex",
+    providerPreset: "codex",
+    model: "gpt-6.2-sol",
+    title: "深度复核主模型固定与无框细轨",
+    readOnly: true,
+    status: "completed",
+    startedAt: 2_500,
+    finishedAt: 197_500,
+    durationMs: 195_000,
+    steps: [
+      { id: "st1", kind: "tool", name: "shell", label: "git show 986ab44f", status: "completed", startedAt: 2_600, finishedAt: 4_000 },
+    ],
+    output: "总体结论：通过，无 P0/P1 阻塞项。",
+    jobId: "sub_abc123",
+    asyncMode: "detached",
+  });
+  const timeline = [
+    {
+      id: "mail-subagent-done",
+      kind: "mail",
+      subKind: "boss_instruction",
+      taskId: "root-1",
+      title: "Codex 子代理已完成（深度复核主模型固定与无框细轨，36 步 · 3m 15s）",
+      body: "【Keyline 跨引擎异步子代理完成通知】\n总体结论：通过",
+      at: 197_600,
+      metadata: {
+        triggerKind: "async_subagent_completed",
+        triggerLabel: "Codex 子代理已完成（深度复核主模型固定与无框细轨，36 步 · 3m 15s）",
+        asyncSubagentJobId: "sub_abc123",
+        asyncSubagentProviderId: "rt:codex",
+        asyncSubagentProviderName: "Codex",
+        asyncSubagentProviderPreset: "codex",
+        asyncSubagentModel: "gpt-6.2-sol",
+        asyncSubagentTitle: "深度复核主模型固定与无框细轨",
+        asyncSubagentStatus: "completed",
+        asyncSubagentStartedAt: 2_500,
+        asyncSubagentFinishedAt: 197_500,
+        asyncSubagentDurationMs: 195_000,
+        asyncSubagentStepCount: 36,
+        asyncSubagentDetached: true,
+        asyncSubagentReadOnly: true,
+        asyncSubagentPayload: subPayload,
+        followupTaskId: "fu-after-sub",
+        asyncSourceTaskId: "root-1",
+      },
+    },
+    {
+      id: "followup:fu-after-sub",
+      kind: "followup",
+      subKind: "completed",
+      taskId: "fu-after-sub",
+      fromAgentId: "agent-dev",
+      title: "子代理完成续跑",
+      body: "已吸收 Codex 复核结论并完成收口交付。",
+      at: 205_000,
+      metadata: { status: "completed" },
+    },
+  ];
+
+  const { autoModel } = buildModel({
+    matter,
+    timeline,
+    runsByTask: {
+      "root-1": { runId: "r-root", status: "completed", runtimeProviderId: "rt:agy", runtimeModel: "gemini-neon", startedAt: 1_000, updatedAt: 122_000, finishedAt: 122_000, durationMs: 121_000, tools: [] },
+      "fu-after-sub": { runId: "r-fu", status: "completed", runtimeProviderId: "rt:agy", runtimeModel: "gemini-neon", startedAt: 198_000, updatedAt: 205_000, finishedAt: 205_000, durationMs: 7_000, tools: [] },
+    },
+  });
+
+  assert.equal(autoModel.groups.length, 1);
+  const group = autoModel.groups[0];
+  assert.equal(group.phase, "delivered");
+  assert.equal(group.hasEngineSwitch, false, "cross-engine subagent wakeup must NOT look like a main model switch");
+  assert.equal(group.rounds.length, 2);
+  assert.equal(autoModel.foldedTriggerEntryIds.has("mail-subagent-done"), true);
+
+  const trigger = group.rounds[0].outcomeTrigger;
+  assert.ok(trigger);
+  assert.equal(trigger.kind, "async_subagent_completed");
+  assert.ok(trigger.subagent);
+  assert.equal(trigger.subagent.providerName, "Codex");
+  assert.equal(trigger.subagent.detached, true);
+  assert.equal(trigger.subagent.stepCount, 36);
+  assert.equal(trigger.subagent.payload?.steps.length, 1);
+  assert.match(trigger.subagent.payload?.output ?? "", /无 P0\/P1 阻塞项/);
+});
+
+test("promotes a single completed round waiting on an active async subagent into a live waiting timeline group", () => {
+  const matter = makeMatter();
+  const { autoModel, threadModel, presentations } = buildModel({
+    matter,
+    timeline: [],
+    runsByTask: {
+      "root-1": { runId: "r-root", status: "completed", runtimeProviderId: "rt:agy", startedAt: 1_000, updatedAt: 121_000, finishedAt: 121_000, durationMs: 120_000, tools: [] },
+    },
+    activeAsyncSubagents: [
+      {
+        jobId: "sub_live_1",
+        engine: "codex",
+        providerId: "rt:codex",
+        providerName: "Codex",
+        providerPreset: "codex",
+        title: "复核认证边界",
+        readOnly: true,
+        status: "running",
+        agentId: "agent-dev",
+        channelId: "ch-1",
+        runId: "r-root",
+        taskId: "root-1",
+        rootTaskId: "root-1",
+        startedAt: 10_000,
+        timeoutSec: 600,
+        stepCount: 14,
+        activeLabel: "读取 subagent-runner.ts",
+        detachedFromSync: true,
+        wakeOnComplete: true,
+      },
+    ],
+  });
+
+  assert.equal(autoModel.groups.length, 1);
+  const group = autoModel.groups[0];
+  assert.equal(group.phase, "waiting");
+  assert.equal(group.activeSubagents.length, 1);
+  assert.equal(group.hasEngineSwitch, false);
+  const placement = autoModel.roundByEntryId.get(group.rounds[0].entry.id);
+  assert.equal(placement?.role, "single");
+
+  const items = threadModel.entries.map((entry) => ({ kind: "entry", entry }));
+  const expandedRows = matterThreadRows(items, presentations, matter.task.id, false, autoModel, new Set());
+  const collapsedRows = matterThreadRows(items, presentations, matter.task.id, false, autoModel, new Set([group.tailTaskId]));
+  assert.equal(expandedRows.filter((r) => r.autonomousStep).length, 1);
+  assert.equal(expandedRows[0].autonomousStep?.role, "single");
+  assert.equal(collapsedRows.filter((r) => r.autonomousStep).length, 1, "collapsing a single-round waiting group must never drop the row");
+  assert.equal(collapsedRows[0].autonomousStep?.role, "single");
+  assert.equal(collapsedRows[0].autonomousStep?.collapsed, true);
+
+  const headline = buildAutonomousWorkHeadline(group);
+  assert.match(headline.secondary ?? "", /等待 Codex 子代理：复核认证边界/);
+
+  // Guard MatterXrayView so collapsing a single-round waiting chain never drops the row.
+  const xraySrc = readFileSync(new URL("../panels/MatterXrayView.tsx", import.meta.url), "utf8");
+  assert.match(xraySrc, /if \(isCollapsed && role !== "tail" && role !== "single"\) return null;/);
+  assert.match(xraySrc, /<ActiveAsyncSubagentDock\b/);
+});
+
+test("buildAsyncSubagentDockSummary formats single and multi-subagent outer dock headlines cleanly", () => {
+  const one = buildAsyncSubagentDockSummary([
+    {
+      jobId: "sub_1",
+      engine: "codex",
+      providerId: "rt:codex",
+      providerName: "Codex",
+      title: "审核鉴权改动",
+      readOnly: true,
+      status: "running",
+      agentId: "a1",
+      channelId: "ch-1",
+      runId: "r1",
+      startedAt: 2_000,
+      timeoutSec: 300,
+      stepCount: 6,
+      wakeOnComplete: true,
+    },
+  ]);
+  assert.match(one.headline, /Codex 子代理运行中 · 审核鉴权改动/);
+  assert.equal(one.wakeBadge, "完成后自动续跑");
+  assert.equal(one.totalSteps, 6);
+  assert.equal(one.oldestStartedAt, 2_000);
+
+  const two = buildAsyncSubagentDockSummary([
+    {
+      jobId: "sub_1",
+      engine: "codex",
+      providerId: "rt:codex",
+      providerName: "Codex",
+      title: "任务一",
+      readOnly: true,
+      status: "running",
+      agentId: "a1",
+      channelId: "ch-1",
+      runId: "r1",
+      startedAt: 5_000,
+      timeoutSec: 300,
+      stepCount: 3,
+      wakeOnComplete: true,
+    },
+    {
+      jobId: "sub_2",
+      engine: "claude-code",
+      providerId: "rt:claude",
+      providerName: "Claude Code",
+      title: "任务二",
+      readOnly: true,
+      status: "running",
+      agentId: "a1",
+      channelId: "ch-1",
+      runId: "r1",
+      startedAt: 1_500,
+      timeoutSec: 300,
+      stepCount: 4,
+      wakeOnComplete: true,
+    },
+  ]);
+  assert.match(two.headline, /跨引擎子代理运行中（2 项）· Codex \/ Claude Code/);
+  assert.equal(two.totalSteps, 7);
+  assert.equal(two.oldestStartedAt, 1_500);
+});
+
+test("async dock drawer enforces bounded vertical scrolling so multiple expanded subagents never collapse message panes", () => {
+  const workbenchCss = readFileSync(new URL("../panels/styles/desk-workbench-and-rail.css", import.meta.url), "utf8");
+  const sideChatCss = readFileSync(new URL("../panels/styles/task-side-chat.css", import.meta.url), "utf8");
+  const sideChatTsx = readFileSync(new URL("../panels/TaskSideChatExtension.tsx", import.meta.url), "utf8");
+
+  const drawerMatch = workbenchCss.match(/\.pp-async-cmd-drawer\s*\{([^}]*)\}/);
+  assert.ok(drawerMatch, ".pp-async-cmd-drawer rule must exist");
+  assert.match(drawerMatch[1], /box-sizing:\s*border-box\b/);
+  assert.match(drawerMatch[1], /max-height:\s*min\(360px,\s*38vh\)/);
+  assert.match(drawerMatch[1], /overflow-y:\s*auto\b/);
+  assert.match(drawerMatch[1], /overscroll-behavior:\s*contain\b/);
+
+  const itemMatch = workbenchCss.match(/\.pp-async-cmd-item\s*\{([^}]*)\}/);
+  assert.ok(itemMatch, ".pp-async-cmd-item rule must exist");
+  assert.match(itemMatch[1], /flex:\s*none\b/);
+
+  const barMatch = workbenchCss.match(/\.pp-async-cmd-bar\s*\{([^}]*)\}/);
+  assert.ok(barMatch, ".pp-async-cmd-bar rule must exist");
+  assert.match(barMatch[1], /flex:\s*none\b/);
+
+  const sideChatStackMatch = sideChatCss.match(/\.pp-sidechat-pane\s+\.pp-sidechat-async-docks-stack\s*\{([^}]*)\}/);
+  assert.ok(sideChatStackMatch, "side chat must cap combined height of simultaneous async docks");
+  assert.match(sideChatStackMatch[1], /max-height:\s*min\(400px,\s*44vh\)/);
+  assert.match(sideChatStackMatch[1], /overflow-y:\s*auto\b/);
+  assert.match(sideChatTsx, /className="pp-sidechat-async-docks-stack"/);
+
+  const sideChatDrawerMatch = sideChatCss.match(/\.pp-sidechat-pane\s+\.pp-async-cmd-drawer\s*\{([^}]*)\}/);
+  assert.ok(sideChatDrawerMatch, "side chat must apply a tighter vertical cap to .pp-async-cmd-drawer");
+  assert.match(sideChatDrawerMatch[1], /max-height:\s*min\(320px,\s*34vh\)/);
 });

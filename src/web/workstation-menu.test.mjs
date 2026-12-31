@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createMobileSession, mobileDraftKey } from "./mobile/mobile-session.ts";
-import { shortComputerName, nativeComputerMenu } from "../shared/workstation-presentation.ts";
+import { ALL_WORKSTATIONS_ID, shortComputerName, nativeComputerMenu } from "../shared/workstation-presentation.ts";
 import { build } from "esbuild";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -340,4 +340,158 @@ test("freeRemoteAccess keeps peer computers and remote approval badges available
   assert.deepEqual([...menu.approvalDeviceIds], [office.deviceId]);
   menu.select(office.deviceId);
   assert.deepEqual(opened, [office]);
+});
+
+test("OrgSwitcher surfaces direct remote-access sign-in action when signed out and highlights expired sessions", () => {
+  const signedOut = { ...localStatus, signedIn: false, devices: [] };
+  const guestMenu = renderToStaticMarkup(React.createElement(OrgSwitcher, {
+    computerMenu: nativeComputerMenu(signedOut, () => {}),
+    onManageComputers: () => {},
+    onSignIn: () => {},
+    organizations: [legacy],
+    activeOrg: legacy,
+    open: true,
+  }));
+  assert.match(guestMenu, /pp-org-popover-signin/);
+  assert.match(guestMenu, /登录开启远程访问|Sign in for remote access/);
+  assert.doesNotMatch(guestMenu, /管理设备|Manage devices/);
+  assert.doesNotMatch(guestMenu, /data-expired="true"/);
+  assert.doesNotMatch(guestMenu, /data-attention="true"/);
+
+  const expiredMenu = renderToStaticMarkup(React.createElement(OrgSwitcher, {
+    computerMenu: nativeComputerMenu(signedOut, () => {}),
+    onManageComputers: () => {},
+    onSignIn: () => {},
+    sessionEndedReason: "登录凭据已失效",
+    organizations: [legacy],
+    activeOrg: legacy,
+    open: true,
+  }));
+  assert.match(expiredMenu, /data-expired="true"/);
+  assert.match(expiredMenu, /data-attention="true"/);
+  assert.match(expiredMenu, /pp-org-popover-signin is-expired/);
+  assert.match(expiredMenu, /重新登录以恢复远程访问|Sign in again for remote access/);
+
+  const signedInMenu = renderToStaticMarkup(React.createElement(OrgSwitcher, {
+    computerMenu: nativeComputerMenu(localStatus, () => {}),
+    onManageComputers: () => {},
+    onSignIn: () => {},
+    organizations: [legacy],
+    activeOrg: legacy,
+    open: true,
+  }));
+  assert.doesNotMatch(signedInMenu, /pp-org-popover-signin/);
+  assert.match(signedInMenu, /管理设备|Manage devices/);
+  assert.match(signedInMenu, /data-placement="down"/);
+  assert.doesNotMatch(signedInMenu, /data-attention="true"/);
+
+  const upwardRemoteMenu = renderToStaticMarkup(React.createElement(OrgSwitcher, {
+    computerMenu: {
+      ...nativeComputerMenu(localStatus, () => {}),
+      localId: "d-local",
+      activeId: "d-remote",
+      options: [
+        { deviceId: "d-local", name: "MacBook Pro", remark: "", online: true, lastSeenAt: 0 },
+        { deviceId: "d-remote", name: "Mac Studio", remark: "公司主机", online: true, lastSeenAt: 0 },
+      ],
+    },
+    organizations: [legacy],
+    activeOrg: legacy,
+    open: true,
+    popoverPlacement: "up",
+  }));
+  assert.match(upwardRemoteMenu, /data-placement="up"/);
+  assert.match(upwardRemoteMenu, /data-remote="true"/);
+  assert.match(upwardRemoteMenu, /data-attention="true"/);
+
+  const allOfflineMenu = renderToStaticMarkup(React.createElement(OrgSwitcher, {
+    computerMenu: {
+      ...nativeComputerMenu(localStatus, () => {}),
+      localId: "d-local",
+      activeId: ALL_WORKSTATIONS_ID,
+      supportsAllOption: true,
+      onlineCount: 0,
+      options: [
+        { deviceId: "d-local", name: "MacBook Pro", remark: "", online: false, lastSeenAt: 0 },
+        { deviceId: "d-remote", name: "Mac Studio", remark: "公司主机", online: false, lastSeenAt: 0 },
+      ],
+    },
+    organizations: [legacy],
+    activeOrg: legacy,
+    open: false,
+    popoverPlacement: "up",
+  }));
+  assert.match(allOfflineMenu, /data-attention="true"/);
+
+  const pendingApprovalMenu = renderToStaticMarkup(React.createElement(OrgSwitcher, {
+    computerMenu: {
+      ...nativeComputerMenu(localStatus, () => {}),
+      localId: "d-local",
+      activeId: ALL_WORKSTATIONS_ID,
+      supportsAllOption: true,
+      onlineCount: 2,
+      approvalDeviceIds: new Set(["d-remote"]),
+      options: [
+        { deviceId: "d-local", name: "MacBook Pro", remark: "", online: true, lastSeenAt: 0 },
+        { deviceId: "d-remote", name: "Mac Studio", remark: "公司主机", online: true, lastSeenAt: 0 },
+      ],
+    },
+    organizations: [legacy],
+    activeOrg: legacy,
+    open: false,
+    popoverPlacement: "up",
+  }));
+  assert.match(pendingApprovalMenu, /data-attention="true"/);
+
+  const footerIconQuiet = renderToStaticMarkup(React.createElement(OrgSwitcher, {
+    computerMenu: {
+      ...nativeComputerMenu(localStatus, () => {}),
+      localId: "d-local",
+      activeId: ALL_WORKSTATIONS_ID,
+      supportsAllOption: true,
+      onlineCount: 2,
+      options: [
+        { deviceId: "d-local", name: "MacBook Pro", remark: "", online: true, lastSeenAt: 0 },
+        { deviceId: "d-remote", name: "Mac Studio", remark: "公司主机", online: true, lastSeenAt: 0 },
+      ],
+    },
+    organizations: [legacy],
+    activeOrg: legacy,
+    open: false,
+    popoverPlacement: "up",
+    triggerVariant: "icon",
+  }));
+  assert.match(footerIconQuiet, /data-variant="icon"/);
+  assert.match(footerIconQuiet, /data-placement="up"/);
+  assert.match(footerIconQuiet, /pp-org-switcher-device-icon/);
+  assert.match(footerIconQuiet, /keyline-tooltip/);
+  assert.match(footerIconQuiet, /全部设备 · 2\/2 台在线|All computers · 2\/2 online/);
+  assert.doesNotMatch(footerIconQuiet, /pp-org-switcher-name/);
+  assert.doesNotMatch(footerIconQuiet, /data-attention="true"/);
+
+  const footerIconAttentionOpen = renderToStaticMarkup(React.createElement(OrgSwitcher, {
+    computerMenu: {
+      ...nativeComputerMenu(localStatus, () => {}),
+      localId: "d-local",
+      activeId: ALL_WORKSTATIONS_ID,
+      supportsAllOption: true,
+      onlineCount: 2,
+      approvalDeviceIds: new Set(["d-remote"]),
+      options: [
+        { deviceId: "d-local", name: "MacBook Pro", remark: "", online: true, lastSeenAt: 0 },
+        { deviceId: "d-remote", name: "Mac Studio", remark: "公司主机", online: true, lastSeenAt: 0 },
+      ],
+    },
+    organizations: [legacy],
+    activeOrg: legacy,
+    open: true,
+    popoverPlacement: "up",
+    triggerVariant: "icon",
+  }));
+  assert.match(footerIconAttentionOpen, /data-variant="icon"/);
+  assert.match(footerIconAttentionOpen, /data-open="true"/);
+  assert.match(footerIconAttentionOpen, /data-request="true"/);
+  assert.match(footerIconAttentionOpen, /data-attention="true"/);
+  assert.match(footerIconAttentionOpen, /pp-org-popover/);
+  assert.match(footerIconAttentionOpen, /keyline-tooltip-anchor/);
 });
